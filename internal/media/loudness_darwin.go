@@ -434,7 +434,7 @@ func tsADTSFrames(data []byte, limit int) (aacConfigInfo, [][]byte) {
 				pmtPID = p
 			}
 		case pid == pmtPID && audioPID == 0:
-			_, audioPID, _ = parsePMT(payload, pusi)
+			_, audioPID, _, _ = parsePMT(payload, pusi)
 		case audioPID != 0 && pid == audioPID:
 			if pusi {
 				flush()
@@ -514,7 +514,7 @@ func decodeAAC(cfg aacConfigInfo, frames [][]byte) ([]float32, error) {
 		return nil, errors.New("media: AudioConverterNew failed")
 	}
 	defer acDispose(conv)
-	cookie := buildESDS(cfg.asc)[12:] // the ES descriptor, without its box header
+	cookie := buildESDS(cfg.fmp4Config())[12:] // the ES descriptor, without its box header
 	acSetProp(conv, acMagicCookieProperty, uint32(len(cookie)), unsafe.Pointer(&cookie[0]))
 
 	id := aacFeedLast.Add(1)

@@ -560,7 +560,7 @@ func (a *app) usersRow(c *ui.Context, us []dy.User) {
 				ui.Text(c, u.Name).FontSize(11.5).TextColor(pal.muted).SingleLine().MaxWidth(64)
 			})
 			if b.Clicked() {
-				a.openAuthor(a.cur(), u.Name, u.ID)
+				a.openAuthorHandle(a.cur(), u.Name, u.ID, u.Handle)
 			}
 		}
 	})
@@ -1373,7 +1373,7 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, alpha float32, active boo
 				}
 			})
 			if b.Clicked() {
-				a.openAuthor(p, s.v.Author, s.v.AuthorID)
+				a.openAuthorHandle(p, s.v.Author, s.v.AuthorID, s.v.AuthorHandle)
 			}
 			when := ago(s.v.Created, time.Now())
 			if s.v.Live != nil {
@@ -2340,7 +2340,7 @@ func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, activ
 			if ab.Clicked() {
 				switch {
 				case !works:
-					a.openAuthor(p, s.v.Author, s.v.AuthorID)
+					a.openAuthorHandle(p, s.v.Author, s.v.AuthorID, s.v.AuthorHandle)
 				case a.sheet == nil:
 					a.comments(s)
 					a.showSheetTab(a.sheet, sheetTabAuthor)
@@ -2901,7 +2901,7 @@ func (a *app) commentAvatar(c *ui.Context, cm dy.Comment, size float32) {
 		a.avatar(c, pal, cm.Avatar, cm.Author, size)
 	})
 	if b.Clicked() {
-		a.openAuthor(a.cur(), cm.Author, cm.AuthorID)
+		a.openAuthorHandle(a.cur(), cm.Author, cm.AuthorID, cm.AuthorHandle)
 	}
 }
 
@@ -2909,8 +2909,8 @@ func (a *app) commentAvatar(c *ui.Context, cm dy.Comment, size float32) {
 // and when and where from, in its text size, beside its reply and like buttons.
 func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32, reply bool, rootID string) {
 	nameSize := size - 2
-	nameBtn := func(key, name, id string) {
-		if id == "" {
+	nameBtn := func(key, name, id, handle string) {
+		if id == "" && handle == "" {
 			ui.Text(c, name).FontSize(nameSize).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
 			return
 		}
@@ -2922,10 +2922,10 @@ func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32,
 			}
 		})
 		if b.Clicked() {
-			a.openAuthor(a.cur(), name, id)
+			a.openAuthorHandle(a.cur(), name, id, handle)
 		}
 	}
-	if cm.AuthorID == "" && cm.ReplyToID == "" {
+	if cm.AuthorID == "" && cm.ReplyToID == "" && cm.AuthorHandle == "" {
 		who := cm.Author
 		if cm.ReplyTo != "" {
 			who += " ▸ " + cm.ReplyTo
@@ -2933,10 +2933,10 @@ func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32,
 		ui.Text(c, who).FontSize(nameSize).TextColor(pal.muted).SingleLine()
 	} else {
 		ui.Row(c.Key("who")).Gap(4).AlignItems(ui.Center).Children(func() {
-			nameBtn("author:"+cm.ID, cm.Author, cm.AuthorID)
+			nameBtn("author:"+cm.ID, cm.Author, cm.AuthorID, cm.AuthorHandle)
 			if cm.ReplyTo != "" {
 				ui.Text(c, "▸").FontSize(nameSize).TextColor(pal.faint)
-				nameBtn("replyto:"+cm.ID, cm.ReplyTo, cm.ReplyToID)
+				nameBtn("replyto:"+cm.ID, cm.ReplyTo, cm.ReplyToID, "")
 			}
 		})
 	}
@@ -3274,7 +3274,7 @@ func (a *app) worksHead(c *ui.Context, sh *sheet, u *dy.User) {
 			})
 		})
 		if who.Clicked() {
-			a.openAuthor(a.cur(), v.Author, v.AuthorID)
+			a.openAuthorHandle(a.cur(), v.Author, v.AuthorID, v.AuthorHandle)
 		}
 		if a.isTikTok() || v.AuthorID == "" || v.AuthorID == a.me.ID {
 			return

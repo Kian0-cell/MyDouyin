@@ -114,55 +114,229 @@ func (d *flvReader) readHeader() error {
 // next returns the next frame, io.EOF where the stream ends between tags.
 func (d *flvReader) next() (flvFrame, error) {
 	for {
-		if _, err := io.ReadFull(d.r, d.hdr[:]); err != nil {
-			if errors.Is(err, io.ErrUnexpectedEOF) {
-				return flvFrame{}, io.EOF // a cut-off last tag
-			}
-			return flvFrame{}, err
-		}
-		h := d.hdr
-		if h[0]&0x20 != 0 {
-			return flvFrame{}, fmt.Errorf("%w: FLV is encrypted", ErrNeedsExternalPlayer)
-		}
-		kind := h[0] & 0x1f
-		size := int(h[1])<<16 | int(h[2])<<8 | int(h[3])
-		if kind != flvTagAudio && kind != flvTagVideo && kind != flvTagScript || size > flvMaxTag {
-			return flvFrame{}, fmt.Errorf("media: invalid FLV tag at %d", d.pos)
-		}
-		ts := int64(uint32(h[7])<<24 | uint32(h[4])<<16 | uint32(h[5])<<8 | uint32(h[6]))
-		data := make([]byte, size+4) // and its PreviousTagSize
-		if n, err := io.ReadFull(d.r, data); err != nil && n < size {
-			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-				return flvFrame{}, io.EOF
-			}
-			return flvFrame{}, err
-		}
-		data = data[:size]
-		at := d.pos
-		d.pos += 11 + int64(size) + 4
-		var (
-			f   flvFrame
-			ok  bool
-			err error
-		)
-		switch kind {
-		case flvTagScript:
-			if d.meta.duration == 0 && d.meta.keyPos == nil {
-				d.meta = parseFLVMeta(data)
-			}
-		case flvTagVideo:
-			f, ok, err = d.videoTag(data, ts)
-		case flvTagAudio:
-			f, ok, err = d.audioTag(data, ts)
-		}
+		f, ok, err := d.readTag(false)
 		if err != nil {
 			return flvFrame{}, err
 		}
 		if ok {
-			f.pos = at
 			return f, nil
 		}
 	}
+}
+
+// nextMeta returns the next frame's metadata (dts, pts, key, pos) without
+// allocating or retaining payload bytes once track configs are already known.
+func (d *flvReader) nextMeta() (flvFrame, error) {
+	for {
+		f, ok, err := d.readTag(true)
+		if err != nil {
+			return flvFrame{}, err
+		}
+		if ok {
+			return f, nil
+		}
+	}
+}
+
+func (d *flvReader) readTag(metaOnly bool) (flvFrame, bool, error) {
+	if _, err := io.ReadFull(d.r, d.hdr[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return flvFrame{}, false, io.EOF // a cut-off last tag
+		}
+		return flvFrame{}, false, err
+	}
+	h := d.hdr
+	if h[0]&0x20 != 0 {
+		return flvFrame{}, false, fmt.Errorf("%w: FLV is encrypted", ErrNeedsExternalPlayer)
+	}
+	kind := h[0] & 0x1f
+	size := int(h[1])<<16 | int(h[2])<<8 | int(h[3])
+	if kind != flvTagAudio && kind != flvTagVideo && kind != flvTagScript || size > flvMaxTag {
+		return flvFrame{}, false, fmt.Errorf("media: invalid FLV tag at %d", d.pos)
+	}
+	ts := int64(uint32(h[7])<<24 | uint32(h[4])<<16 | uint32(h[5])<<8 | uint32(h[6]))
+	at := d.pos
+	d.pos += 11 + int64(size) + 4
+
+	if metaOnly && kind == flvTagVideo && d.video != nil && size >= 5 {
+		var head [5]byte
+		if _, err := io.ReadFull(d.r, head[:]); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return flvFrame{}, false, io.EOF
+			}
+			return flvFrame{}, false, err
+		}
+		isSeq := (head[0]&0x80 != 0 && head[0]&0x0f == 0) || (head[0]&0x80 == 0 && head[1] == 0)
+		if !isSeq {
+			if err := d.skipBytes(int64(size) - 5 + 4); err != nil {
+				return flvFrame{}, false, err
+			}
+			f, ok, err := d.videoTagHeader(head[:], ts, size)
+			if err != nil {
+				return flvFrame{}, false, err
+			}
+			if ok {
+				f.pos = at
+			}
+			return f, ok, nil
+		}
+		data := make([]byte, size+4)
+		copy(data, head[:])
+		if n, err := io.ReadFull(d.r, data[5:]); err != nil && n+5 < size {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return flvFrame{}, false, io.EOF
+			}
+			return flvFrame{}, false, err
+		}
+		f, ok, err := d.videoTag(data[:size], ts)
+		if err != nil {
+			return flvFrame{}, false, err
+		}
+		if ok {
+			f.pos = at
+		}
+		return f, ok, nil
+	}
+	if metaOnly && kind == flvTagAudio && d.audio != nil && size >= 2 {
+		var head [2]byte
+		if _, err := io.ReadFull(d.r, head[:]); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return flvFrame{}, false, io.EOF
+			}
+			return flvFrame{}, false, err
+		}
+		isSeq := head[0]>>4 == 10 && head[1] == 0
+		if !isSeq {
+			if err := d.skipBytes(int64(size) - 2 + 4); err != nil {
+				return flvFrame{}, false, err
+			}
+			format := head[0] >> 4
+			if format == 10 || format == 2 || format == 14 {
+				return flvFrame{dts: ts, pts: ts, pos: at}, true, nil
+			}
+			_, _, err := d.audioTag(head[:], ts)
+			return flvFrame{}, false, err
+		}
+		data := make([]byte, size+4)
+		copy(data, head[:])
+		if n, err := io.ReadFull(d.r, data[2:]); err != nil && n+2 < size {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return flvFrame{}, false, io.EOF
+			}
+			return flvFrame{}, false, err
+		}
+		f, ok, err := d.audioTag(data[:size], ts)
+		if err != nil {
+			return flvFrame{}, false, err
+		}
+		if ok {
+			f.pos = at
+		}
+		return f, ok, nil
+	}
+	if metaOnly && kind == flvTagScript && (d.meta.duration != 0 || d.meta.keyPos != nil) {
+		if err := d.skipBytes(int64(size) + 4); err != nil {
+			return flvFrame{}, false, err
+		}
+		return flvFrame{}, false, nil
+	}
+
+	data := make([]byte, size+4) // and its PreviousTagSize
+	if n, err := io.ReadFull(d.r, data); err != nil && n < size {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return flvFrame{}, false, io.EOF
+		}
+		return flvFrame{}, false, err
+	}
+	data = data[:size]
+	var (
+		f   flvFrame
+		ok  bool
+		err error
+	)
+	switch kind {
+	case flvTagScript:
+		if d.meta.duration == 0 && d.meta.keyPos == nil {
+			d.meta = parseFLVMeta(data)
+		}
+	case flvTagVideo:
+		f, ok, err = d.videoTag(data, ts)
+	case flvTagAudio:
+		f, ok, err = d.audioTag(data, ts)
+	}
+	if err != nil {
+		return flvFrame{}, false, err
+	}
+	if ok {
+		f.pos = at
+	}
+	return f, ok, nil
+}
+
+func (d *flvReader) skipBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if br, ok := d.r.(*bufio.Reader); ok {
+		if _, err := br.Discard(int(n)); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return io.EOF
+			}
+			return err
+		}
+		return nil
+	}
+	_, err := io.CopyN(io.Discard, d.r, n)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return io.EOF
+	}
+	return err
+}
+
+func (d *flvReader) videoTagHeader(head []byte, ts int64, size int) (flvFrame, bool, error) {
+	var (
+		frameType, packet byte
+		codec             string
+		bodyLen           int
+	)
+	if head[0]&0x80 != 0 {
+		frameType, packet = (head[0]>>4)&7, head[0]&0x0f
+		switch string(head[1:5]) {
+		case "avc1":
+			codec = "avc"
+		case "hvc1":
+			codec = "hevc"
+		default:
+			return flvFrame{}, false, fmt.Errorf("%w: FLV video is %s", ErrNeedsExternalPlayer, strings.TrimSpace(string(head[1:5])))
+		}
+		switch packet {
+		case 1:
+			bodyLen = size - 8
+		case 3:
+			bodyLen = size - 5
+		default:
+			return flvFrame{}, false, nil
+		}
+	} else {
+		frameType = head[0] >> 4
+		switch head[0] & 0x0f {
+		case 7:
+			codec = "avc"
+		case 12:
+			codec = "hevc"
+		default:
+			name := flvVideoCodecs[head[0]&0x0f]
+			if name == "" {
+				name = "codec " + strconv.Itoa(int(head[0]&0x0f))
+			}
+			return flvFrame{}, false, fmt.Errorf("%w: FLV video is %s", ErrNeedsExternalPlayer, name)
+		}
+		packet, bodyLen = head[1], size-5
+	}
+	if frameType == 5 || packet != 1 || d.video == nil || d.video.Codec != codec || bodyLen <= 0 {
+		return flvFrame{}, false, nil
+	}
+	return flvFrame{video: true, key: frameType == 1, dts: ts, pts: ts}, true, nil
 }
 
 // videoTag reads a video tag: H.264 or HEVC, as legacy FLV (codec 7, and 12
@@ -263,7 +437,14 @@ func (d *flvReader) audioTag(data []byte, ts int64) (flvFrame, bool, error) {
 		return flvFrame{dts: ts, pts: ts, data: data[2:]}, true, nil
 	case 2, 14:
 		if d.audio == nil {
-			d.audio = &InitTrackMeta{Timescale: 1000, Codec: "mp3"}
+			meta := &InitTrackMeta{Timescale: 1000, Codec: "mp3"}
+			if cfg, _, ok := parseMP3FrameHeader(data[1:]); ok {
+				meta.AudioObjectType = cfg.objectTypeIndication
+				meta.ChannelConfig = uint8(cfg.channels)
+				meta.SampleRate = cfg.sampleRate
+				meta.SamplesPerFrame = cfg.samplesPerFrame
+			}
+			d.audio = meta
 		}
 		return flvFrame{dts: ts, pts: ts, data: data[1:]}, true, nil
 	default:
@@ -569,7 +750,7 @@ func newFLVPlan(ctx, routeCtx context.Context, client *http.Client, source strin
 		return nil, context.DeadlineExceeded
 	}
 	p.live = true
-	if !vod && (d.audio == nil || d.audio.Codec == "aac") {
+	if !vod && (d.audio == nil || d.audio.Codec == "aac" || d.audio.Codec == "mp3") {
 		p.frag, p.hevcFMP4, p.keySeq, p.startSeq = true, false, -1, -1
 		go p.follow(newFragCutter(p), d, pending, body, true)
 		return p, nil
@@ -655,19 +836,55 @@ func (p *flvPlan) indexByMeta(m flvMeta, first int64) bool {
 }
 
 // scan reads the file on to lay out its segments, which its onMetaData
-// does not, carrying on by range where its body breaks.
+// does not, carrying on by range where its body breaks. For files larger than
+// 1 MiB, it also pre-muxes and caches up to the first flvVODCache segments while
+// reading them once, then switches to zero-alloc header scanning.
 func (p *flvPlan) scan(d *flvReader, pending []flvFrame, body io.ReadCloser) {
+	const (
+		scanCacheMinFile = 1 << 20 // keep small test fixtures going through fileSeg Range path
+		scanCacheMaxSeg  = 2 << 20 // cap per-segment buffered chunk bytes during scan
+	)
 	segStart, segPos, last := int64(-1), int64(0), int64(0)
+	cacheWarm := p.total > scanCacheMinFile
+	var curChunk *flvChunk
+	var curBytes int64
+	cachedSegs := 0
+	flushSeg := func(end, dur int64) {
+		var ts []byte
+		if curChunk != nil && len(curChunk.v) > 0 {
+			ts, _ = curChunk.mux()
+			curChunk, curBytes = nil, 0
+		}
+		p.addFileSegAndCache(segPos, end, dur, ts)
+		if ts != nil {
+			cachedSegs++
+		}
+		if cachedSegs >= flvVODCache {
+			cacheWarm = false
+		}
+	}
 	see := func(f flvFrame) {
 		last = max(last, f.dts)
-		if !f.video || !f.key {
-			return
+		if f.video && f.key {
+			if segStart >= 0 && f.dts-segStart >= flvVODTarget {
+				flushSeg(f.pos, f.dts-segStart)
+			}
+			if segStart < 0 || f.dts-segStart >= flvVODTarget {
+				segStart, segPos = f.dts, f.pos
+				if cacheWarm && cachedSegs < flvVODCache {
+					curChunk = &flvChunk{video: d.video, audio: d.audio}
+					curBytes = 0
+				}
+			}
 		}
-		if segStart >= 0 && f.dts-segStart >= flvVODTarget {
-			p.addFileSeg(segPos, f.pos, f.dts-segStart)
-		}
-		if segStart < 0 || f.dts-segStart >= flvVODTarget {
-			segStart, segPos = f.dts, f.pos
+		if curChunk != nil && f.pos >= segPos {
+			curBytes += int64(len(f.data))
+			if curBytes > scanCacheMaxSeg {
+				curChunk, curBytes, cacheWarm = nil, 0, false
+			} else {
+				curChunk.video, curChunk.audio = d.video, d.audio
+				curChunk.add(f)
+			}
 		}
 	}
 	for _, f := range pending {
@@ -675,7 +892,15 @@ func (p *flvPlan) scan(d *flvReader, pending []flvFrame, body io.ReadCloser) {
 	}
 	fails := 0
 	for {
-		f, err := d.next()
+		var (
+			f   flvFrame
+			err error
+		)
+		if curChunk != nil {
+			f, err = d.next()
+		} else {
+			f, err = d.nextMeta()
+		}
 		if err == nil {
 			see(f)
 			fails = 0
@@ -685,7 +910,7 @@ func (p *flvPlan) scan(d *flvReader, pending []flvFrame, body io.ReadCloser) {
 		// The file's end, give or take what a tool left after its last tag;
 		// short of it, the body broke.
 		if errors.Is(err, io.EOF) && d.pos >= p.total-16 || errors.Is(err, io.EOF) && fails >= 5 {
-			p.addFileSeg(segPos, p.total, last-segStart+40)
+			flushSeg(p.total, last-segStart+40)
 			p.finish(nil)
 			return
 		}
@@ -706,9 +931,17 @@ func (p *flvPlan) scan(d *flvReader, pending []flvFrame, body io.ReadCloser) {
 }
 
 func (p *flvPlan) addFileSeg(start, end, dur int64) {
+	p.addFileSegAndCache(start, end, dur, nil)
+}
+
+func (p *flvPlan) addFileSegAndCache(start, end, dur int64, ts []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.segs = append(p.segs, flvSeg{seq: len(p.segs), start: start, end: end, dur: dur})
+	seq := len(p.segs)
+	p.segs = append(p.segs, flvSeg{seq: seq, start: start, end: end, dur: dur})
+	if len(ts) > 0 && len(p.cache) < flvVODCache {
+		p.cache = append(p.cache, flvSeg{seq: seq, data: ts})
+	}
 	p.grewLocked()
 }
 

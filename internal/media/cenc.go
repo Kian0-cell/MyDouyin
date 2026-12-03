@@ -1896,12 +1896,20 @@ func xorCTR(block cipher.Block, data []byte, iv [16]byte, encPos uint64) {
 		}
 		ctr = addCounter128(ctr, 1)
 	}
-	if len(data) <= 16 {
+	for len(data) > 0 && len(data) <= 256 {
 		var ks [16]byte
 		block.Encrypt(ks[:], ctr[:])
-		for i := range data {
+		n := min(16, len(data))
+		for i := range n {
 			data[i] ^= ks[i]
 		}
+		data = data[n:]
+		if len(data) == 0 {
+			return
+		}
+		ctr = addCounter128(ctr, 1)
+	}
+	if len(data) == 0 {
 		return
 	}
 	cipher.NewCTR(block, ctr[:]).XORKeyStream(data, data)

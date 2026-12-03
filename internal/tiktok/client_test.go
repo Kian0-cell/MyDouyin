@@ -853,3 +853,35 @@ func TestFollowersSendBackCursors(t *testing.T) {
 		t.Fatalf("queries = %q", queries)
 	}
 }
+
+func TestProfileWithHandleAndCachedSecUID(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var gotPath string
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		if strings.Contains(js, "/api/user/detail/") {
+			return json.Marshal(map[string]any{"status": 200, "text": "{}"})
+		}
+		if idx := strings.Index(js, "/@"); idx >= 0 {
+			end := strings.IndexByte(js[idx:], '"')
+			gotPath = js[idx : idx+end]
+			return []byte(`{"user":{"id":"2001","uniqueId":"carol_tt","secUid":"MS4w_carol","nickname":"Carol"},"stats":{"followerCount":42}}`), nil
+		}
+		return nil, errors.New("unexpected js")
+	}})
+	u, err := c.ProfileWithHandle("MS4w_carol", "carol_tt")
+	if err != nil {
+		t.Fatalf("ProfileWithHandle: %v", err)
+	}
+	if u.ID != "MS4w_carol" || u.Handle != "carol_tt" || u.Followers != 42 || gotPath != "/@carol_tt" {
+		t.Fatalf("ProfileWithHandle = %+v (path=%q)", u, gotPath)
+	}
+	// Subsequent ProfileWithHandle by secUID alone reuses the cached uniqueId mapping.
+	gotPath = ""
+	u2, err := c.ProfileWithHandle("MS4w_carol", "")
+	if err != nil || u2.Handle != "carol_tt" || gotPath != "/@carol_tt" {
+		t.Fatalf("cached ProfileWithHandle(MS4w_carol) = %+v, err=%v (path=%q)", u2, err, gotPath)
+	}
+}

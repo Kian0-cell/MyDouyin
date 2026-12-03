@@ -89,6 +89,16 @@ func (c *videoColour) colrBox() []byte {
 	return buildMP4Box("colr", b[:])
 }
 
+// fmp4AudioConfig holds the audio track parameters for init.mp4 (AAC or MP3).
+type fmp4AudioConfig struct {
+	objectTypeIndication byte   // 0x40 MPEG-4 AAC, 0x6B MPEG-1 Audio, 0x69 MPEG-2 Audio
+	sampleRate           uint32
+	channels             uint16
+	samplesPerFrame      uint32
+	avgBitrate           uint32
+	asc                  []byte // optional DecoderSpecificInfo (2 bytes for AAC, nil for MP3)
+}
+
 // aacConfigInfo holds the AAC parameters parsed from an ADTS header.
 type aacConfigInfo struct {
 	audioObjectType uint8
@@ -98,18 +108,60 @@ type aacConfigInfo struct {
 	asc             [2]byte
 }
 
+func (c *aacConfigInfo) fmp4Config() *fmp4AudioConfig {
+	if c == nil {
+		return nil
+	}
+	return &fmp4AudioConfig{
+		objectTypeIndication: 0x40,
+		sampleRate:           c.sampleRate,
+		channels:             c.channels,
+		samplesPerFrame:      aacFrameSamples,
+		avgBitrate:           128000,
+		asc:                  c.asc[:],
+	}
+}
+
+// mp3ConfigInfo holds the MPEG audio parameters parsed from an MP3 frame header.
+type mp3ConfigInfo struct {
+	objectTypeIndication byte // 0x6B (MPEG-1) or 0x69 (MPEG-2/2.5)
+	sampleRate           uint32
+	channels             uint16
+	samplesPerFrame      uint32
+	bitrate              uint32
+}
+
+func (c *mp3ConfigInfo) fmp4Config() *fmp4AudioConfig {
+	if c == nil {
+		return nil
+	}
+	br := c.bitrate
+	if br == 0 {
+		br = 128000
+	}
+	return &fmp4AudioConfig{
+		objectTypeIndication: c.objectTypeIndication,
+		sampleRate:           c.sampleRate,
+		channels:             c.channels,
+		samplesPerFrame:      c.samplesPerFrame,
+		avgBitrate:           br,
+	}
+}
+
 // tsDemuxResult holds demuxed video/audio samples and codec headers from an
 // MPEG-TS buffer.
 type tsDemuxResult struct {
 	hasHEVC  bool
 	videoPID uint16
 	audioPID uint16
+	audioTyp byte
 
 	vps []byte
 	sps []byte
 	pps []byte
 
-	aacCfg    *aacConfigInfo
+	aacCfg     *aacConfigInfo
+	mp3Cfg     *mp3ConfigInfo
 	videoSamps []tsVideoSample
 	audioSamps []tsAudioSample
 }
@@ -123,7 +175,8 @@ type tsVideoSample struct {
 
 type tsAudioSample struct {
 	pts90k int64
-	data   []byte // raw AAC frame without ADTS header
+	dur    uint32 // in audio sampleRate ticks; 0 uses default samplesPerFrame
+	data   []byte // raw AAC frame without ADTS header, or complete MP3 frame
 }
 
 // probeTSHasHEVC parses an MPEG-TS buffer (typically the first 128 KiB of the
@@ -144,7 +197,13 @@ func probeTSHasHEVC(tsData []byte) (*tsFMP4Plan, bool, error) {
 	if err != nil {
 		return nil, true, fmt.Errorf("media: parse HEVC SPS: %w", err)
 	}
-	initMP4, err := buildInitMP4(res.vps, res.sps, res.pps, spsInfo, res.aacCfg)
+	var audioCfg *fmp4AudioConfig
+	if res.aacCfg != nil {
+		audioCfg = res.aacCfg.fmp4Config()
+	} else if res.mp3Cfg != nil {
+		audioCfg = res.mp3Cfg.fmp4Config()
+	}
+	initMP4, err := buildInitMP4(res.vps, res.sps, res.pps, spsInfo, audioCfg)
 	if err != nil {
 		return nil, true, fmt.Errorf("media: build init.mp4: %w", err)
 	}
@@ -155,10 +214,10 @@ func probeTSHasHEVC(tsData []byte) (*tsFMP4Plan, bool, error) {
 		height:   spsInfo.height,
 		initMP4:  initMP4,
 	}
-	if res.aacCfg != nil {
+	if audioCfg != nil {
 		plan.hasAudio = true
-		plan.sampleRate = res.aacCfg.sampleRate
-		plan.channels = res.aacCfg.channels
+		plan.sampleRate = audioCfg.sampleRate
+		plan.channels = audioCfg.channels
 	}
 	return plan, true, nil
 }
@@ -205,15 +264,19 @@ func remuxTSToFMP4(tsData []byte, seqNum uint32, plan *tsFMP4Plan) ([]byte, erro
 	}
 	var audio []fMP4Sample
 	if useAudio {
-		var aBaseDTS int64
+		var aPos int64
 		if res.audioSamps[0].pts90k > 0 {
 			// Convert 90 kHz PTS to audio track timescale (sampleRate).
-			aBaseDTS = res.audioSamps[0].pts90k * int64(plan.sampleRate) / hevcTimescale
+			aPos = res.audioSamps[0].pts90k * int64(plan.sampleRate) / hevcTimescale
 		}
 		audio = make([]fMP4Sample, len(res.audioSamps))
 		for i, s := range res.audioSamps {
-			at := aBaseDTS + int64(i)*aacFrameSamples
-			audio[i] = fMP4Sample{DTS: at, PTS: at, Dur: aacFrameSamples, IsSync: true, Data: s.data}
+			dur := s.dur
+			if dur == 0 {
+				dur = aacFrameSamples
+			}
+			audio[i] = fMP4Sample{DTS: aPos, PTS: aPos, Dur: dur, IsSync: true, Data: s.data}
+			aPos += int64(dur)
 		}
 	}
 	return muxFMP4Fragment(seqNum, video, audio), nil
@@ -327,6 +390,8 @@ func demuxTS(data []byte, probeOnly bool) (*tsDemuxResult, error) {
 
 	var vPES []byte
 	var aPES []byte
+	var mp3Tail []byte
+	var mp3TailPTS int64
 
 	flushVideoPES := func() {
 		if len(vPES) == 0 {
@@ -401,6 +466,52 @@ func demuxTS(data []byte, probeOnly bool) (*tsDemuxResult, error) {
 		if !ok || len(payload) == 0 {
 			return
 		}
+		if res.audioTyp == tsStreamMP3a || res.audioTyp == tsStreamMP3b {
+			buf := payload
+			basePTS := pts
+			if len(mp3Tail) > 0 {
+				buf = append(mp3Tail, payload...)
+				basePTS = mp3TailPTS
+				mp3Tail = nil
+			}
+			off := 0
+			var elapsedTicks int64
+			for off+4 <= len(buf) {
+				if buf[off] != 0xFF || (buf[off+1]&0xE0) != 0xE0 {
+					off++
+					continue
+				}
+				cfg, frameLen, ok := parseMP3FrameHeader(buf[off:])
+				if !ok {
+					off++
+					continue
+				}
+				if off+frameLen > len(buf) {
+					if !probeOnly {
+						mp3Tail = append([]byte(nil), buf[off:]...)
+						mp3TailPTS = basePTS + elapsedTicks
+					}
+					break
+				}
+				if res.mp3Cfg == nil {
+					c := cfg
+					res.mp3Cfg = &c
+				}
+				if !probeOnly {
+					raw := append([]byte(nil), buf[off:off+frameLen]...)
+					res.audioSamps = append(res.audioSamps, tsAudioSample{
+						pts90k: basePTS + elapsedTicks,
+						dur:    cfg.samplesPerFrame,
+						data:   raw,
+					})
+					if cfg.sampleRate > 0 {
+						elapsedTicks += int64(cfg.samplesPerFrame) * hevcTimescale / int64(cfg.sampleRate)
+					}
+				}
+				off += frameLen
+			}
+			return
+		}
 		off := 0
 		frameIdx := 0
 		for off+7 <= len(payload) {
@@ -428,6 +539,7 @@ func demuxTS(data []byte, probeOnly bool) (*tsDemuxResult, error) {
 				raw := append([]byte(nil), payload[off+hdrLen:off+frameLen]...)
 				res.audioSamps = append(res.audioSamps, tsAudioSample{
 					pts90k: framePTS,
+					dur:    aacFrameSamples,
 					data:   raw,
 				})
 			}
@@ -471,12 +583,13 @@ func demuxTS(data []byte, probeOnly bool) (*tsDemuxResult, error) {
 			continue
 		}
 		if pmtPID != 0 && pid == pmtPID && !havePMT {
-			vPID, aPID, hasHEVC := parsePMT(payload, pusi)
+			vPID, aPID, aTyp, hasHEVC := parsePMT(payload, pusi)
 			if vPID != 0 || aPID != 0 {
 				havePMT = true
 				res.hasHEVC = hasHEVC
 				res.videoPID = vPID
 				res.audioPID = aPID
+				res.audioTyp = aTyp
 				if probeOnly && !hasHEVC {
 					return res, nil
 				}
@@ -504,8 +617,8 @@ func demuxTS(data []byte, probeOnly bool) (*tsDemuxResult, error) {
 		}
 
 		// In probe mode, stop early once we have VPS/SPS/PPS and (if audio PID
-		// exists) the AAC AudioSpecificConfig.
-		if probeOnly && len(res.sps) > 0 && len(res.pps) > 0 && (res.audioPID == 0 || res.aacCfg != nil) {
+		// exists) the audio config.
+		if probeOnly && len(res.sps) > 0 && len(res.pps) > 0 && (res.audioPID == 0 || res.aacCfg != nil || res.mp3Cfg != nil) {
 			break
 		}
 	}
@@ -562,19 +675,19 @@ func parsePAT(payload []byte, pusi bool) uint16 {
 	return 0
 }
 
-func parsePMT(payload []byte, pusi bool) (videoPID, audioPID uint16, hasHEVC bool) {
+func parsePMT(payload []byte, pusi bool) (videoPID, audioPID uint16, audioType byte, hasHEVC bool) {
 	if pusi {
 		if len(payload) < 1 {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		ptr := int(payload[0])
 		if 1+ptr >= len(payload) {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		payload = payload[1+ptr:]
 	}
 	if len(payload) < 12 || payload[0] != 0x02 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	secLen := int(payload[1]&0x0F)<<8 | int(payload[2])
 	progInfoLen := int(payload[10]&0x0F)<<8 | int(payload[11])
@@ -593,13 +706,14 @@ func parsePMT(payload []byte, pusi bool) (videoPID, audioPID uint16, hasHEVC boo
 				videoPID = elemPID
 				hasHEVC = true
 			}
-		case tsStreamAAC:
+		case tsStreamAAC, tsStreamMP3a, tsStreamMP3b:
 			if audioPID == 0 {
 				audioPID = elemPID
+				audioType = streamType
 			}
 		}
 	}
-	return videoPID, audioPID, hasHEVC
+	return videoPID, audioPID, audioType, hasHEVC
 }
 
 func parsePES(pes []byte) (pts, dts int64, payload []byte, ok bool) {
@@ -744,6 +858,84 @@ func parseADTSHeader(b []byte) (cfg aacConfigInfo, hdrLen, frameLen int, ok bool
 		},
 	}
 	return cfg, hdrLen, frameLen, true
+}
+
+var (
+	mp3RatesV1  = [3]uint32{44100, 48000, 32000}
+	mp3RatesV2  = [3]uint32{22050, 24000, 16000}
+	mp3RatesV25 = [3]uint32{11025, 12000, 8000}
+	mp3BitrateL3V1 = [16]uint32{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}
+	mp3BitrateL3V2 = [16]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}
+	mp3BitrateL2V1 = [16]uint32{0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0}
+	mp3BitrateL1V1 = [16]uint32{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0}
+	mp3BitrateL1V2 = [16]uint32{0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0}
+)
+
+// parseMP3FrameHeader parses an MPEG-1/2/2.5 Audio Layer I/II/III frame header.
+func parseMP3FrameHeader(b []byte) (cfg mp3ConfigInfo, frameLen int, ok bool) {
+	if len(b) < 4 || b[0] != 0xFF || (b[1]&0xE0) != 0xE0 {
+		return cfg, 0, false
+	}
+	ver := (b[1] >> 3) & 0x03
+	layer := (b[1] >> 1) & 0x03
+	brIdx := (b[2] >> 4) & 0x0F
+	srIdx := (b[2] >> 2) & 0x03
+	pad := int((b[2] >> 1) & 0x01)
+	chMode := (b[3] >> 6) & 0x03
+	if ver == 1 || layer == 0 || brIdx == 0 || brIdx == 15 || srIdx == 3 {
+		return cfg, 0, false
+	}
+	var sr uint32
+	var oti byte
+	switch ver {
+	case 3: // MPEG-1
+		sr, oti = mp3RatesV1[srIdx], 0x6B
+	case 2: // MPEG-2
+		sr, oti = mp3RatesV2[srIdx], 0x69
+	case 0: // MPEG-2.5
+		sr, oti = mp3RatesV25[srIdx], 0x69
+	}
+	var kbps, spf uint32
+	switch layer {
+	case 3: // Layer I
+		spf = 384
+		if ver == 3 {
+			kbps = mp3BitrateL1V1[brIdx]
+		} else {
+			kbps = mp3BitrateL1V2[brIdx]
+		}
+		frameLen = (12*int(kbps)*1000/int(sr) + pad) * 4
+	case 2: // Layer II
+		spf = 1152
+		if ver == 3 {
+			kbps = mp3BitrateL2V1[brIdx]
+		} else {
+			kbps = mp3BitrateL3V2[brIdx]
+		}
+		frameLen = 144*int(kbps)*1000/int(sr) + pad
+	case 1: // Layer III (MP3)
+		if ver == 3 {
+			kbps, spf = mp3BitrateL3V1[brIdx], 1152
+			frameLen = 144*int(kbps)*1000/int(sr) + pad
+		} else {
+			kbps, spf = mp3BitrateL3V2[brIdx], 576
+			frameLen = 72*int(kbps)*1000/int(sr) + pad
+		}
+	}
+	if frameLen < 4 || kbps == 0 || sr == 0 {
+		return cfg, 0, false
+	}
+	ch := uint16(2)
+	if chMode == 3 {
+		ch = 1
+	}
+	return mp3ConfigInfo{
+		objectTypeIndication: oti,
+		sampleRate:           sr,
+		channels:             ch,
+		samplesPerFrame:      spf,
+		bitrate:              kbps * 1000,
+	}, frameLen, true
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,17 +1326,17 @@ func readVUIColour(b *bitFields) *videoColour {
 // ISO-BMFF init.mp4 Builder (ftyp + moov: mvhd, hvc1 trak, mp4a trak, mvex)
 // ---------------------------------------------------------------------------
 
-func buildInitMP4(vps, sps, pps []byte, spsInfo hevcSPSInfo, aacCfg *aacConfigInfo) ([]byte, error) {
+func buildInitMP4(vps, sps, pps []byte, spsInfo hevcSPSInfo, audioCfg *fmp4AudioConfig) ([]byte, error) {
 	if len(sps) == 0 || len(pps) == 0 {
 		return nil, errors.New("media: missing HEVC SPS/PPS for init.mp4")
 	}
 	hvcc := buildHVCC(vps, sps, pps, spsInfo)
-	return buildFMP4Init(buildVideoTrak(1, hevcTimescale, "hvc1", spsInfo.width, spsInfo.height, hvcc, spsInfo.colour.colrBox()), aacCfg), nil
+	return buildFMP4Init(buildVideoTrak(1, hevcTimescale, "hvc1", spsInfo.width, spsInfo.height, hvcc, spsInfo.colour.colrBox()), audioCfg), nil
 }
 
 // buildFMP4Init is the init.mp4 of fragments of videoTrak, track 1, and of
-// AAC audio as aacCfg tells, if any, on track 2.
-func buildFMP4Init(videoTrak []byte, aacCfg *aacConfigInfo) []byte {
+// audio (AAC or MP3) as audioCfg tells, if any, on track 2.
+func buildFMP4Init(videoTrak []byte, audioCfg *fmp4AudioConfig) []byte {
 	// ftyp box
 	var ftypBody bytes.Buffer
 	ftypBody.WriteString("isom")
@@ -1154,7 +1346,7 @@ func buildFMP4Init(videoTrak []byte, aacCfg *aacConfigInfo) []byte {
 
 	// mvhd box (v0)
 	nextTrackID := uint32(2)
-	if aacCfg != nil {
+	if audioCfg != nil {
 		nextTrackID = 3
 	}
 	mvhd := buildMVHD(hevcTimescale, nextTrackID)
@@ -1167,10 +1359,14 @@ func buildFMP4Init(videoTrak []byte, aacCfg *aacConfigInfo) []byte {
 	moovBody.Write(mvhd)
 	moovBody.Write(videoTrak)
 
-	if aacCfg != nil {
-		audioTrak := buildAudioTrak(2, aacCfg)
+	if audioCfg != nil {
+		audioTrak := buildAudioTrak(2, audioCfg)
 		moovBody.Write(audioTrak)
-		mvexBody.Write(buildTREX(2, aacFrameSamples, 0, 0x02000000))
+		defDur := audioCfg.samplesPerFrame
+		if defDur == 0 {
+			defDur = aacFrameSamples
+		}
+		mvexBody.Write(buildTREX(2, defDur, 0, 0x02000000))
 	}
 
 	moovBody.Write(buildMP4Box("mvex", mvexBody.Bytes()))
@@ -1218,20 +1414,34 @@ func buildHVCC(vps, sps, pps []byte, spsInfo hevcSPSInfo) []byte {
 	return buildMP4Box("hvcC", buf.Bytes())
 }
 
-func buildESDS(asc [2]byte) []byte {
+func buildESDS(cfg *fmp4AudioConfig) []byte {
 	// SLConfigDescriptor (tag 0x06)
 	slCfg := []byte{0x06, 0x01, 0x02}
-	// DecoderSpecificInfo (tag 0x05)
-	decSpec := []byte{0x05, byte(len(asc)), asc[0], asc[1]}
+	// DecoderSpecificInfo (tag 0x05), present for AAC and omitted for MP3.
+	var decSpec []byte
+	if len(cfg.asc) > 0 {
+		decSpec = make([]byte, 2+len(cfg.asc))
+		decSpec[0] = 0x05
+		decSpec[1] = byte(len(cfg.asc))
+		copy(decSpec[2:], cfg.asc)
+	}
+	br := cfg.avgBitrate
+	if br == 0 {
+		br = 128000
+	}
+	oti := cfg.objectTypeIndication
+	if oti == 0 {
+		oti = 0x40
+	}
 	// DecoderConfigDescriptor (tag 0x04)
 	var decCfg bytes.Buffer
 	decCfg.WriteByte(0x04)
 	decCfg.WriteByte(byte(13 + len(decSpec)))
-	decCfg.WriteByte(0x40) // MPEG-4 Audio
+	decCfg.WriteByte(oti)  // e.g. 0x40 MPEG-4 Audio, 0x6B MPEG-1 Audio, 0x69 MPEG-2 Audio
 	decCfg.WriteByte(0x15) // AudioStream
 	decCfg.Write([]byte{0, 0, 0})
-	_ = binary.Write(&decCfg, binary.BigEndian, uint32(128000)) // maxBitrate
-	_ = binary.Write(&decCfg, binary.BigEndian, uint32(128000)) // avgBitrate
+	_ = binary.Write(&decCfg, binary.BigEndian, br) // maxBitrate
+	_ = binary.Write(&decCfg, binary.BigEndian, br) // avgBitrate
 	decCfg.Write(decSpec)
 	// ES_Descriptor (tag 0x03)
 	var es bytes.Buffer
@@ -1362,7 +1572,7 @@ func buildVideoTrak(trackID, timescale uint32, fourCC string, width, height uint
 	return buildMP4Box("trak", trak.Bytes())
 }
 
-func buildAudioTrak(trackID uint32, cfg *aacConfigInfo) []byte {
+func buildAudioTrak(trackID uint32, cfg *fmp4AudioConfig) []byte {
 	var mp4a bytes.Buffer
 	mp4a.Write(make([]byte, 6))                       // reserved
 	_ = binary.Write(&mp4a, binary.BigEndian, uint16(1)) // data_reference_index
@@ -1371,7 +1581,7 @@ func buildAudioTrak(trackID uint32, cfg *aacConfigInfo) []byte {
 	_ = binary.Write(&mp4a, binary.BigEndian, uint16(16)) // samplesize
 	mp4a.Write(make([]byte, 4))                           // pre_defined + reserved
 	_ = binary.Write(&mp4a, binary.BigEndian, cfg.sampleRate<<16)
-	mp4a.Write(buildESDS(cfg.asc))
+	mp4a.Write(buildESDS(cfg))
 
 	var minf bytes.Buffer
 	minf.Write(buildMP4FullBox("smhd", 0, 0, make([]byte, 4)))

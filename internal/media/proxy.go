@@ -34,6 +34,33 @@ const (
 	vodHeadCacheSize = 256 << 10 // 256 KiB preflight head cache for instant VOD startup
 )
 
+var copyBufPool = sync.Pool{
+	New: func() any { return new([32 << 10]byte) },
+}
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[32 << 10]byte)
+	n, err := io.CopyBuffer(dst, src, bp[:])
+	copyBufPool.Put(bp)
+	return n, err
+}
+
+func copyNPooled(dst io.Writer, src io.Reader, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	bp := copyBufPool.Get().(*[32 << 10]byte)
+	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), bp[:])
+	copyBufPool.Put(bp)
+	if written == n {
+		return n, nil
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	return written, err
+}
+
 var m3u8URIAttr = regexp.MustCompile(`URI="([^"]+)"`)
 
 // StreamOptions configures custom HTTP headers and optional ISO-BMFF CENC
@@ -1017,11 +1044,11 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if method == http.MethodGet {
 		if route.renamesHEV1(r.URL.Path, ct) {
 			pw := &hev1PatchWriter{dst: w}
-			_, _ = io.Copy(pw, body)
+			_, _ = copyPooled(pw, body)
 			_ = pw.Flush()
 			return
 		}
-		_, _ = io.Copy(w, body)
+		_, _ = copyPooled(w, body)
 	}
 }
 
@@ -1293,7 +1320,7 @@ func (p *streamProxy) serveCachedHead(w http.ResponseWriter, r *http.Request, ro
 	pos := headLen
 	if rest := route.takeHeadRest(); rest != nil {
 		restState, tailFirst = "used", time.Since(t0)
-		n, _ := io.CopyN(out, rest, end-pos+1)
+		n, _ := copyNPooled(out, rest, end-pos+1)
 		rest.Close()
 		pos += n
 		fromRest = n
@@ -1324,10 +1351,10 @@ func (p *streamProxy) serveCachedHead(w http.ResponseWriter, r *http.Request, ro
 	defer resp.Body.Close()
 	tailFirst = time.Since(t0)
 	if resp.StatusCode == http.StatusPartialContent {
-		fromFallback, _ = io.CopyN(out, resp.Body, end-pos+1)
+		fromFallback, _ = copyNPooled(out, resp.Body, end-pos+1)
 	} else if resp.StatusCode == http.StatusOK {
 		if _, err := io.CopyN(io.Discard, resp.Body, pos); err == nil {
-			fromFallback, _ = io.CopyN(out, resp.Body, end-pos+1)
+			fromFallback, _ = copyNPooled(out, resp.Body, end-pos+1)
 		}
 	}
 	return true

@@ -54,4 +54,10 @@ func TestProxySystemAndResolver(t *testing.T) {
 	if got, _ := r.Proxy(req); got == nil || got.String() != "socks5://127.0.0.1:1080" {
 		t.Fatalf("explicit proxy not taken: %v", got)
 	}
+	for _, raw := range []string{"http://127.0.0.1:8080/x", "http://localhost:8080/x", "http://[::1]:8080/x"} {
+		localReq, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if got, err := r.Proxy(localReq); err != nil || got != nil {
+			t.Fatalf("loopback %s routed through proxy %v (%v)", raw, got, err)
+		}
+	}
 }

@@ -3133,6 +3133,15 @@ func (a *app) suggest() {
 // openAuthor opens a user's videos, their profile above, unless p is that
 // page already.
 func (a *app) openAuthor(p *page, name, id string) {
+	a.openAuthorHandle(p, name, id, "")
+}
+
+// openAuthorHandle works like openAuthor, carrying an optional @handle
+// (TikTok uniqueId) so profile metadata falls back to /@handle when needed.
+func (a *app) openAuthorHandle(p *page, name, id, handle string) {
+	if id == "" {
+		id = handle
+	}
 	if id == "" || p.authorID == id {
 		return
 	}
@@ -3144,7 +3153,7 @@ func (a *app) openAuthor(p *page, name, id string) {
 		q := &page{title: "@" + name, authorID: id, next: a.tt.Posts(id), grid: true, covers: portraitCovers}
 		a.open(q)
 		go func() {
-			if u, err := a.tt.Profile(id); err == nil {
+			if u, err := a.tt.ProfileWithHandle(id, handle); err == nil {
 				a.post(func() { q.user = &u })
 			}
 		}()

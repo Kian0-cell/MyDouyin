@@ -371,6 +371,7 @@ func parseItems(items []ttItem) []dy.Video {
 			Author:       authorName,
 			AuthorID:     firstNonEmpty(it.Author.SecUID, it.Author.UniqueID),
 			AuthorUID:    it.Author.ID,
+			AuthorHandle: it.Author.UniqueID,
 			AuthorFollow: it.Author.Relation,
 			Size:         size,
 			PlayURL:      playURL,
@@ -472,11 +473,12 @@ func (c ttComment) toComment() dy.Comment {
 		avatar = c.User.AvatarCamel
 	}
 	return dy.Comment{
-		ID:       c.CID,
-		Text:     c.Text,
-		Author:   firstNonEmpty(c.User.Nickname, c.User.UniqueID, c.User.UniqueCamel),
-		AuthorID: firstNonEmpty(c.User.SecUID, c.User.SecUIDCamel, c.User.UniqueID, c.User.UniqueCamel),
-		Avatar:   avatar,
+		ID:           c.CID,
+		Text:         c.Text,
+		Author:       firstNonEmpty(c.User.Nickname, c.User.UniqueID, c.User.UniqueCamel),
+		AuthorID:     firstNonEmpty(c.User.SecUID, c.User.SecUIDCamel, c.User.UniqueID, c.User.UniqueCamel),
+		AuthorHandle: firstNonEmpty(c.User.UniqueID, c.User.UniqueCamel),
+		Avatar:       avatar,
 		ReplyTo:  c.ReplyToNickname,
 		Likes:    int(c.DiggCount),
 		Liked:    c.UserDigged == 1,

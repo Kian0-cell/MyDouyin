@@ -132,6 +132,8 @@ type Client struct {
 	webUA             atomic.Value // string captured from WebView navigator.userAgent
 	region            atomic.Value // string, e.g. "US"
 	lang              atomic.Value // string, e.g. "en"
+	handleMu          sync.Mutex
+	handles           map[string]string // secUID -> uniqueId cache for /@handle fallback
 }
 
 // New creates a TikTok client, loading saved cookies if present.
@@ -742,20 +744,64 @@ func pager[T any](fetch func() ([]T, bool, error)) dy.Pager[T] {
 	}
 }
 
+func (c *Client) rememberHandle(secUID, handle string) {
+	secUID = strings.TrimSpace(secUID)
+	handle = strings.TrimSpace(handle)
+	if secUID == "" || handle == "" || secUID == handle {
+		return
+	}
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.handles == nil {
+		c.handles = make(map[string]string, 64)
+	}
+	if len(c.handles) >= 1024 {
+		clear(c.handles)
+	}
+	c.handles[secUID] = handle
+}
+
+func (c *Client) lookupHandle(secUID string) string {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	return c.handles[secUID]
+}
+
+func (c *Client) rememberVideos(vs []dy.Video) []dy.Video {
+	for _, v := range vs {
+		c.rememberHandle(v.AuthorID, v.AuthorHandle)
+	}
+	return vs
+}
+
+func (c *Client) rememberUsers(us []dy.User) []dy.User {
+	for _, u := range us {
+		c.rememberHandle(u.ID, u.Handle)
+	}
+	return us
+}
+
+func (c *Client) rememberComments(cs []dy.Comment) []dy.Comment {
+	for _, cm := range cs {
+		c.rememberHandle(cm.AuthorID, cm.AuthorHandle)
+	}
+	return cs
+}
+
 // Feed returns the next batch of For You recommended videos, falling back to
 // TikTok's explore feed and finally the page's hydrated SSR item list.
 func (c *Client) Feed() ([]dy.Video, error) {
 	vs, err := c.fetchItemList("/api/recommend/item_list/", "count=15&from_page=fyp")
 	if err == nil && len(vs) > 0 {
-		return vs, nil
+		return c.rememberVideos(vs), nil
 	}
 	// Fallback 1: Explore feed which is more permissive for anonymous sessions.
 	if fallback, ferr := c.fetchItemList("/api/explore/item_list/", "count=16&categoryType=120"); ferr == nil && len(fallback) > 0 {
-		return fallback, nil
+		return c.rememberVideos(fallback), nil
 	}
 	// Fallback 2: Extract hydrated items embedded in the loaded TikTok page.
 	if ssr, serr := c.extractPageItems(); serr == nil && len(ssr) > 0 {
-		return ssr, nil
+		return c.rememberVideos(ssr), nil
 	}
 	return nil, err
 }
@@ -858,7 +904,7 @@ func (c *Client) FollowFeed() dy.Pager[dy.Video] {
 		if r.Level > 0 {
 			level = int64(r.Level)
 		}
-		return parseItems(r.ItemList), more, nil
+		return c.rememberVideos(parseItems(r.ItemList)), more, nil
 	})
 }
 
@@ -891,7 +937,7 @@ func (c *Client) userList(scene int) dy.Pager[dy.User] {
 		}
 		moved := int64(r.MaxCursor) != maxCursor || int64(r.MinCursor) != minCursor
 		maxCursor, minCursor = int64(r.MaxCursor), int64(r.MinCursor)
-		return out, r.HasMore && moved, nil
+		return c.rememberUsers(out), r.HasMore && moved, nil
 	})
 }
 
@@ -938,7 +984,7 @@ func (c *Client) Search(keyword string) dy.Pager[dy.Video] {
 		} else {
 			offset += len(r.Data)
 		}
-		return parseItems(items), more, nil
+		return c.rememberVideos(parseItems(items)), more, nil
 	})
 }
 
@@ -981,18 +1027,46 @@ func (c *Client) SearchUsers(keyword string) ([]dy.User, error) {
 			Followers: int(info.Followers),
 		})
 	}
-	return out, nil
+	return c.rememberUsers(out), nil
 }
 
 // Profile fetches a creator's profile by secUid or uniqueId. Given a
-// uniqueId, a failed /api/user/detail/ falls back to the creator's page.
+// uniqueId, a failed /api/user/detail/ falls back to the creator's /@handle page.
 func (c *Client) Profile(secUID string) (dy.User, error) {
-	u, err := c.userDetail(secUID)
+	return c.profile(secUID, "", false)
+}
+
+// ProfileWithHandle fetches a creator's profile by secUid or uniqueId,
+// using handle (or a previously seen handle for secUid) for the /@handle page
+// fallback when /api/user/detail/ answers empty.
+func (c *Client) ProfileWithHandle(secUID, handle string) (dy.User, error) {
+	return c.profile(secUID, handle, true)
+}
+
+func (c *Client) profile(secUID, handle string, useCache bool) (dy.User, error) {
+	handle = strings.TrimSpace(handle)
+	if handle != "" && secUID != "" {
+		c.rememberHandle(secUID, handle)
+	}
+	lookup := firstNonEmpty(secUID, handle)
+	u, err := c.userDetail(lookup)
 	if err == nil && u.ID == "" {
 		err = errors.New("tiktok: user detail is empty")
 	}
-	if err != nil && !strings.HasPrefix(secUID, "MS4w") {
-		if pu, perr := c.profileFromPage(secUID); perr == nil {
+	if err == nil {
+		c.rememberHandle(u.ID, u.Handle)
+		return u, nil
+	}
+	if handle == "" {
+		if !strings.HasPrefix(secUID, "MS4w") {
+			handle = secUID
+		} else if useCache {
+			handle = c.lookupHandle(secUID)
+		}
+	}
+	if handle != "" {
+		if pu, perr := c.profileFromPage(handle); perr == nil {
+			c.rememberHandle(pu.ID, pu.Handle)
 			return pu, nil
 		}
 	}
@@ -1074,7 +1148,7 @@ func (c *Client) Posts(secUID string) dy.Pager[dy.Video] {
 		next := int64(r.Cursor)
 		more := r.HasMore && next != cursor
 		cursor = next
-		return parseItems(r.ItemList), more, nil
+		return c.rememberVideos(parseItems(r.ItemList)), more, nil
 	})
 }
 
@@ -1101,7 +1175,7 @@ func (c *Client) Liked(secUID string) dy.Pager[dy.Video] {
 		next := int64(r.Cursor)
 		more := r.HasMore && next != cursor
 		cursor = next
-		return parseItems(r.ItemList), more, nil
+		return c.rememberVideos(parseItems(r.ItemList)), more, nil
 	})
 }
 
@@ -1128,7 +1202,7 @@ func (c *Client) Collected() dy.Pager[dy.Video] {
 		next := int64(r.Cursor)
 		more := r.HasMore && next != cursor
 		cursor = next
-		return parseItems(r.ItemList), more, nil
+		return c.rememberVideos(parseItems(r.ItemList)), more, nil
 	})
 }
 
@@ -1161,7 +1235,7 @@ func (c *Client) Comments(videoID string) dy.Pager[dy.Comment] {
 		next := int64(r.Cursor)
 		more := r.HasMore != 0 && next != cursor
 		cursor = next
-		return out, more, nil
+		return c.rememberComments(out), more, nil
 	})
 }
 
@@ -1194,7 +1268,7 @@ func (c *Client) Replies(videoID, commentID string) dy.Pager[dy.Comment] {
 		next := int64(r.Cursor)
 		more := r.HasMore != 0 && next != cursor
 		cursor = next
-		return out, more, nil
+		return c.rememberComments(out), more, nil
 	})
 }
 
@@ -1219,6 +1293,7 @@ func (c *Client) Video(id string) (dy.Video, error) {
 	if len(vs) == 0 {
 		return dy.Video{}, errors.New("tiktok: video has no playable stream")
 	}
+	c.rememberVideos(vs)
 	return vs[0], nil
 }
 

@@ -205,6 +205,7 @@ func decodePictureEdgeBytes(data []byte, maxEdge int) (*ui.Bitmap, []byte, error
 			return nil, nil, err
 		}
 		var buf bytes.Buffer
+		buf.Grow(max(4096, len(rgba.Pix)/8))
 		if isOpaqueRGBA(rgba) {
 			err = jpeg.Encode(&buf, rgba, &jpeg.Options{Quality: 84})
 		} else {
@@ -244,6 +245,7 @@ func decodePictureEdgeBytes(data []byte, maxEdge int) (*ui.Bitmap, []byte, error
 	// Re-encode the downscaled image so ui.DecodeBitmap keeps only compact
 	// compressed bytes and ReleasePixels can drop 100% of CPU RGBA pixels.
 	var buf bytes.Buffer
+	buf.Grow(max(4096, len(small.Pix)/8))
 	if format == "jpeg" || isOpaqueRGBA(small) {
 		err = jpeg.Encode(&buf, small, &jpeg.Options{Quality: 82})
 	} else {

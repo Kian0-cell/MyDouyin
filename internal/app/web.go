@@ -931,12 +931,15 @@ func (a *app) verify(path string, retry func()) {
 		return
 	}
 	wasFull := a.web.v != nil && !a.web.signOnly
+	// Lay the panel out before loading douyinHome so its initial requests do
+	// not run in a 0x0 viewport (#34).
+	a.loginOpen, a.web.layout = true, true
 	if err := a.web.open(douyinHome); err != nil {
+		a.loginOpen, a.web.layout = false, false
 		a.toast = "验证页打不开：" + err.Error()
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	a.loginOpen, a.web.layout = true, true
 	a.login = login{verify: true, stop: cancel, retry: []func(){retry}}
 	a.loginGen++
 	gen := a.loginGen

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -51,12 +52,27 @@ func (r *Resolver) Set(raw string) error {
 	return nil
 }
 
-// Proxy returns the proxy URL for req.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.TrimSuffix(strings.ToLower(host), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+// Proxy returns the proxy URL for req. Loopback destinations always stay direct.
 func (r *Resolver) Proxy(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil && isLoopbackHost(req.URL.Hostname()) {
+		return nil, nil
+	}
 	if r != nil {
 		if u := r.override.Load(); u != nil {
 			return u, nil
 		}
+	}
+	if req == nil || req.URL == nil {
+		return nil, nil
 	}
 	if u := System(req.URL.Scheme); u != nil {
 		return u, nil

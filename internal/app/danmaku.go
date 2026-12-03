@@ -1036,7 +1036,11 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 		flying, next := fly(r.W, r.H, late, pt)
 		for _, f := range flying {
 			sh := a.danmakuText(f.d.Text)
-			if f.x+a.danmakuWidth(f.d.Text, f.n) <= 0 || f.x >= r.W {
+			fw := sh.w
+			if f.n > 1 {
+				fw += dmBadgeGap + a.danmakuBadge(f.n).w
+			}
+			if f.x+fw <= 0 || f.x >= r.W {
 				continue
 			}
 			x := r.X + f.x
@@ -1054,7 +1058,7 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 			src := ui.Rect{W: float32(sp.pxW), H: float32(sp.pxH)}
 			p.Transform(ui.Translation(x, y), 0, 0, func() {
 				if f.held {
-					hl := ui.Rect{X: -7, Y: -3, W: a.danmakuWidth(f.d.Text, f.n) + 14, H: sh.h + 6}
+					hl := ui.Rect{X: -7, Y: -3, W: fw + 14, H: sh.h + 6}
 					p.Fill(hl, ui.RGBA(0, 0, 0, 0.8*st.Opacity), hl.H/2) // dark enough that those flying on under it do not show through
 					p.Stroke(hl, ui.RGBA(255, 255, 255, 0.6*st.Opacity), hl.H/2, 1)
 				}

@@ -89,6 +89,7 @@ type Video struct {
 	ID, Desc, Author string
 	AuthorID         string // sec_uid, which Posts takes
 	AuthorUID        string // the numeric ID, which Watched takes
+	AuthorHandle     string // uniqueId / @handle (TikTok profile fallback)
 	AuthorFollow     int    // 0: not following, 1: following, 2: mutual
 	Size             int64
 	PlayURL          string // carries audio; the bit_rate gears named adapt_* are video-only
@@ -1562,6 +1563,7 @@ func (p CommentPic) Full() string {
 type Comment struct {
 	ID, Author, Text, Place string // Place is the region Douyin shows, as 广东
 	AuthorID                string // the commenter's sec_uid, for opening their profile
+	AuthorHandle            string // the commenter's uniqueId / @handle, when available
 	Avatar                  string // the author's picture
 	ReplyTo                 string // in a reply to a reply, whom it answers
 	ReplyToID               string // the answered user's sec_uid, when Douyin includes it

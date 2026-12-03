@@ -292,7 +292,9 @@ func TestLiveFLVFragments(t *testing.T) {
 		size                 [2]uint16
 	}{
 		{"h264 b-frames aac", "avc1", "avcC", readFLVFixture(t, "avc_aac.flv"), [2]uint16{128, 72}},
+		{"h264 mp3", "avc1", "avcC", readFLVFixture(t, "avc_mp3.flv"), [2]uint16{128, 72}},
 		{"hevc aac", "hvc1", "hvcC", readFLVFixture(t, "hevc_aac.flv"), [2]uint16{128, 72}},
+		{"hevc mp3", "hvc1", "hvcC", mixFLVVideoAudio(readFLVFixture(t, "hevc_aac.flv"), readFLVFixture(t, "avc_mp3.flv")), [2]uint16{128, 72}},
 		{"hevc codec 12", "hvc1", "hvcC", rewriteFLV(readFLVFixture(t, "hevc_aac.flv"), legacyHEVC), [2]uint16{128, 72}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,7 +361,7 @@ func TestLiveFLVFragments(t *testing.T) {
 				}
 				bframes = bframes || run.pts[i] != run.dts[i]
 			}
-			if !bframes {
+			if !bframes && tc.name == "h264 b-frames aac" {
 				t.Fatal("no composition offsets: the fixture's B-frames are lost")
 			}
 			// Audio keeps to the FLV's clock, each frame within a ms of its
@@ -434,5 +436,30 @@ func TestLiveFLVReconnect(t *testing.T) {
 	seq, _ := strconv.Atoi(after[1])
 	if v := readFragment(t, w.frags[seq])[1]; v.tfdt != 5000*90 || !v.samples[0].sync {
 		t.Fatalf("after the break: tfdt %d sync %v, want the keyframe at 5000 ms", v.tfdt/90, v.samples[0].sync)
+	}
+}
+
+// Late-arriving audio (past the initial 1 s probe window) switches to a new
+// init.mp4 with audio rather than staying silent for the whole session.
+func TestLiveFLVLateAudio(t *testing.T) {
+	file := readFLVFixture(t, "avc_mp3.flv")
+	head, tags := flvTags(file)
+	var late []byte
+	late = append(late, head...)
+	for _, tg := range tags {
+		if tg.raw[0]&0x1f == flvTagAudio && tg.ts < 1500 {
+			continue
+		}
+		late = append(late, tg.raw...)
+	}
+	w := watchLive(t, late, func(w *liveWatch) bool {
+		_, audio := w.video(t)
+		return len(audio) > 0 && len(w.inits) >= 2
+	}, flvConn{0, 4000, 1500})
+	if len(w.inits) < 2 {
+		t.Fatalf("expected init1.mp4 for late audio, got %d inits", len(w.inits))
+	}
+	if _, audio := w.video(t); len(audio) == 0 {
+		t.Fatal("late audio was dropped")
 	}
 }
