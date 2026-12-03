@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"douyin/internal/dy"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -52,6 +53,7 @@ type settings struct {
 	SubtitleSize   float32  `json:"subtitleSize,omitempty"` // 字幕大小, a scale of subSizes; 0 for 标准
 	SeeThrough     float64  `json:"seeThrough,omitempty"`   // the pinned window's and 小窗's 透明度, 0 to maxSeeThrough
 	CloseToTray    bool     `json:"closeToTray,omitempty"`  // 关闭窗口时缩到托盘 rather than quit
+	DownloadDir    string   `json:"downloadDir,omitempty"`  // custom download folder; empty uses the OS Downloads folder
 	UIScale        float32  `json:"uiScale,omitempty"`      // 界面大小, one of uiScales; 0 for 100%
 
 	// KeyBindings are the shortcuts bound to other keys than their defaults,
@@ -108,6 +110,7 @@ func (s settings) equal(other settings) bool {
 		s.SubtitleSize == other.SubtitleSize &&
 		s.SeeThrough == other.SeeThrough &&
 		s.CloseToTray == other.CloseToTray &&
+		s.DownloadDir == other.DownloadDir &&
 		s.UIScale == other.UIScale &&
 		maps.Equal(s.KeyBindings, other.KeyBindings)
 }
@@ -168,6 +171,7 @@ func (a *app) loadSettings(file string) {
 	a.subSize = s.SubtitleSize
 	a.seeThrough = min(maxSeeThrough, max(0, s.SeeThrough))
 	a.closeToTray = s.CloseToTray
+	a.downloadDir = strings.TrimSpace(s.DownloadDir)
 	if slices.Contains(uiScales, s.UIScale) {
 		a.uiScale = s.UIScale
 	}
@@ -233,6 +237,7 @@ func (a *app) current() settings {
 		SubtitleSize:   a.subSize,
 		SeeThrough:     a.seeThrough,
 		CloseToTray:    a.closeToTray,
+		DownloadDir:    a.downloadDir,
 		UIScale:        onOff(a.uiScale == 1, 0, a.uiScale),
 		KeyBindings:    a.keyOverrides,
 	}
@@ -414,6 +419,17 @@ func (a *app) settingsBody(c *ui.Context) {
 			q = "智能"
 		}
 		group("", func() {
+			row("下载位置", onOff(a.downloadDir == "", "默认使用系统下载文件夹", "已选择文件夹："+filepath.Base(a.downloadDir)), func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					if ui.Button(c.Key("downloadDir"), "选择文件夹").Label("选择下载文件夹").Clicked() {
+						a.pickDownloadDir()
+					}
+					if a.downloadDir != "" && ui.Button(c.Key("downloadDir-reset"), "恢复默认").Label("恢复默认下载文件夹").Clicked() {
+						a.downloadDir = ""
+						a.toast = "已恢复系统下载文件夹"
+					}
+				})
+			})
 			row("连播", "播完自动下一个", func() { ui.Switch(c.Key("autoNext"), &a.autoNext).Label("连播开关") })
 			row("跳过直播", "推荐、关注等视频流自动跳过直播间（「直播」页不受影响）", func() {
 				on := a.skipLive

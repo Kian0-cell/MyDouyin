@@ -698,15 +698,15 @@ func photoName(n, i int, ext string) string {
 // savePhotos downloads s's pictures to Downloads/抖音-<author>-<id>/: all of
 // them, or only the one shown.
 func (a *app) savePhotos(s *slot, all bool) {
-	if s.saved == "保存中…" || !s.v.IsAlbum() {
+	if s.saved == "保存中…" || s.saved == "下载中…" || !s.v.IsAlbum() {
 		return
 	}
-	home, err := os.UserHomeDir()
+	root, err := a.downloadRoot()
 	if err != nil {
 		s.saved = "下载失败：" + err.Error()
 		return
 	}
-	dir := filepath.Join(home, "Downloads", albumDir("抖音", s.v))
+	dir := filepath.Join(root, albumDir("抖音", s.v))
 	ps := s.photos()
 	n, from := len(ps), 0
 	if !all {
@@ -745,7 +745,11 @@ func (a *app) savePhotos(s *slot, all bool) {
 				log.Printf("douyin: saved %d of %d pictures of %s: %v", saved, len(ps), s.v.ID, err)
 				s.saved = "下载失败：" + err.Error()
 			} else {
-				s.saved = fmt.Sprintf("已存到 下载/%s（%d 张）", filepath.Base(dir), saved)
+				rel, relErr := filepath.Rel(root, dir)
+				if relErr != nil {
+					rel = filepath.Base(dir)
+				}
+				s.saved = fmt.Sprintf("已存到 %s（%d 张）", rel, saved)
 			}
 			a.toast = s.saved
 		})
@@ -757,26 +761,32 @@ func (a *app) savePhotos(s *slot, all bool) {
 // by 02.jpeg.
 func (a *app) saveLiveClip(s *slot) {
 	ph, i := s.photoAt()
-	if s.saved == "保存中…" || !ph.IsLive() || a.c == nil {
+	if s.saved == "保存中…" || s.saved == "下载中…" || !ph.IsLive() || a.c == nil {
 		return
 	}
-	home, err := os.UserHomeDir()
+	root, err := a.downloadRoot()
 	if err != nil {
 		s.saved = "下载失败：" + err.Error()
 		return
 	}
-	dir := filepath.Join(home, "Downloads", albumDir("抖音", s.v))
+	dir := filepath.Join(root, albumDir("抖音", s.v))
 	dst := filepath.Join(dir, photoName(len(s.photos()), i, ".mp4"))
-	download := a.c.Download
-	s.saved = "保存中…"
+	download := a.c.DownloadWithProgress
+	s.saved, s.downloaded, s.downloadSize = "下载中…", 0, -1
 	go func() {
-		err := download(ph.LiveVideoURL, dst)
+		err := download(ph.LiveVideoURL, dst, func(done, total int64) {
+			a.post(func() { s.downloaded, s.downloadSize = done, total })
+		})
 		a.post(func() {
 			if err != nil {
 				log.Printf("douyin: 实况 clip %d of %s: %v", i+1, s.v.ID, err)
 				s.saved = "下载失败：" + err.Error()
 			} else {
-				s.saved = "已存到 下载/" + filepath.Base(dir) + "/" + filepath.Base(dst)
+				rel, relErr := filepath.Rel(root, dst)
+				if relErr != nil {
+					rel = filepath.Base(dst)
+				}
+				s.saved = "已存到 " + rel
 			}
 			a.toast = s.saved
 		})

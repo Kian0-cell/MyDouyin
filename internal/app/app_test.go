@@ -565,7 +565,7 @@ func TestSaveButton(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if a.paused || s.saved != "保存中…" || a.moreOpen {
+	if a.paused || s.saved != "下载中…" || a.moreOpen {
 		t.Fatalf("after click: paused %v, saved %q, menu open %v", a.paused, s.saved, a.moreOpen)
 	}
 }

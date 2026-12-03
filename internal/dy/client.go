@@ -2319,7 +2319,10 @@ func (c *Client) Image(u string) ([]byte, error) {
 }
 
 // Download saves a video to dst. The CDN refuses a request without the Referer.
-func (c *Client) Download(u, dst string) error {
+func (c *Client) Download(u, dst string) error { return c.DownloadWithProgress(u, dst, nil) }
+
+// DownloadWithProgress saves a video to dst and reports copied and total bytes.
+func (c *Client) DownloadWithProgress(u, dst string, progress func(done, total int64)) error {
 	req, err := http.NewRequest("GET", u, nil)
 	if err != nil {
 		return err
@@ -2345,7 +2348,11 @@ func (c *Client) Download(u, dst string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(f, resp.Body)
+	total := resp.ContentLength
+	if progress != nil {
+		progress(0, total)
+	}
+	_, err = io.Copy(f, &downloadProgressReader{r: resp.Body, total: total, progress: progress})
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

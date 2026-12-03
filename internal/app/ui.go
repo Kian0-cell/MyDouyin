@@ -2537,7 +2537,7 @@ func (a *app) sharePanel(c *ui.Context, anchor ui.Element, s *slot) {
 // canSave reports whether s can be saved to Downloads now: a video once
 // opened, a 图文 post at once, neither while a save is on its way.
 func canSave(s *slot) bool {
-	return (s.vp != nil || s.v.IsAlbum()) && s.saved != "保存中…"
+	return (s.vp != nil || s.v.IsAlbum()) && s.saved != "保存中…" && s.saved != "下载中…"
 }
 
 // moreMenu drops from the rail's 更多: saving the video to Downloads,
@@ -2555,6 +2555,8 @@ func (a *app) moreMenu(c *ui.Context, anchor ui.Element, s *slot) {
 		switch {
 		case s.saved == "保存中…":
 			label = "保存中…"
+		case s.saved == "下载中…":
+			label, ic = downloadProgressText(s.downloaded, s.downloadSize), iconDownload
 		case strings.HasPrefix(s.saved, "已存到"):
 			label, ic = "已下载", iconCheck
 		}
@@ -2565,6 +2567,12 @@ func (a *app) moreMenu(c *ui.Context, anchor ui.Element, s *slot) {
 				a.moreOpen = false
 				a.save(s)
 			}
+		}
+		if s.saved == "下载中…" && s.downloadSize > 0 {
+			track := ui.Box(c.Key("download-progress-track")).Height(4).Margin(0, 8).Radius(2).Background(pal.hairline)
+			track.Children(func() {
+				ui.Box(c.Key("download-progress-fill")).Height(4).Width(track.Bounds().W * float32(min(1, float64(s.downloaded)/float64(s.downloadSize)))).Radius(2).Background(pal.accent)
+			})
 		}
 		if len(s.photos()) > 1 {
 			if b := menuItem(c, iconDownload, "保存当前图片"); !canSave(s) {
@@ -2606,6 +2614,24 @@ func menuItem(c *ui.Context, ic *ui.SVG, label string) ui.Element {
 		ui.Icon(c, ic).Size(15, 15).TextColor(vid.muted)
 		ui.Text(c, label).FontSize(13).TextColor(vid.text)
 	})
+}
+
+func downloadProgressText(done, total int64) string {
+	if total <= 0 {
+		return fmt.Sprintf("下载中 %s", formatDownloadBytes(done))
+	}
+	pct := min(100, int(done*100/total))
+	return fmt.Sprintf("下载中 %d%% · %s / %s", pct, formatDownloadBytes(done), formatDownloadBytes(total))
+}
+
+func formatDownloadBytes(n int64) string {
+	if n < 0 {
+		n = 0
+	}
+	if n < 1<<20 {
+		return fmt.Sprintf("%.0f KB", float64(n)/1024)
+	}
+	return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 }
 
 func liveRoomURL(webRID string) string { return "https://live.douyin.com/" + webRID }

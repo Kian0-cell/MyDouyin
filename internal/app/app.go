@@ -38,15 +38,17 @@ import (
 type slot struct {
 	v dy.Video
 	players
-	loading     bool
-	cached      bool // seeded from disk fast-start cache: refresh PlayURL before playing
-	cancel      context.CancelFunc
-	loadGen     int
-	gone        bool // dropped while loading: close what arrives
-	err         error
-	liveFreshAt time.Time // when LiveRoom last refreshed this live slot's streams
-	liveFrom    int       // the first of liveCandidates to open: those before showed no picture
-	saved       string    // what saving to Downloads came to: "" before the click
+	loading      bool
+	cached       bool // seeded from disk fast-start cache: refresh PlayURL before playing
+	cancel       context.CancelFunc
+	loadGen      int
+	gone         bool // dropped while loading: close what arrives
+	err          error
+	liveFreshAt  time.Time // when LiveRoom last refreshed this live slot's streams
+	liveFrom     int       // the first of liveCandidates to open: those before showed no picture
+	saved        string    // what saving to Downloads came to: "" before the click
+	downloaded   int64     // bytes written so far
+	downloadSize int64     // expected size; -1 if unknown
 
 	liking, saving bool // a like or a save of it on its way to Douyin
 
@@ -187,8 +189,8 @@ type page struct {
 	next         dy.Pager[dy.Video]
 	list         []*slot
 	grid         bool
-	playing      bool // a grid page playing its idx
-	liveOnly     bool // dedicated 直播 page: never filtered by skipLive
+	playing      bool   // a grid page playing its idx
+	liveOnly     bool   // dedicated 直播 page: never filtered by skipLive
 	sheetAway    *sheet // the panel the live room at idx put away: the next video opens it again (#29)
 	gridList     ui.ListState
 	idx          int
@@ -377,6 +379,7 @@ type app struct {
 	// quitting is set once a quit is under way, which closes it all the same.
 	closeToTray bool
 	quitting    bool
+	downloadDir string  // custom download destination; empty uses the OS Downloads folder
 	uiScale     float32 // 界面大小, one of uiScales; 0 for 100% (#37)
 	tray        *mygo.Tray
 	// 老板键 (#48): bossHidden while it hid the window, bossResume plays
@@ -385,10 +388,10 @@ type app struct {
 	bossHidden       bool
 	bossResume       func()
 	bossAcc, bossErr string
-	dmText      string // the bullet comment being written
-	dmBox       ui.Handle
-	later       map[string]bool // the videos in 稍后再看, by ID, as far as known
-	laterBusy   map[string]bool // those with a change on its way
+	dmText           string // the bullet comment being written
+	dmBox            ui.Handle
+	later            map[string]bool // the videos in 稍后再看, by ID, as far as known
+	laterBusy        map[string]bool // those with a change on its way
 	// sendDanmaku and setLater write to Douyin; a test puts its own.
 	sendDanmaku func(id string, at time.Duration, text string) error
 	setLater    func(id string, on bool) error
@@ -2540,33 +2543,52 @@ func (a *app) prepare(s *slot) {
 	}()
 }
 
-// save downloads the video at the chosen quality to Downloads, through the
-// platform's own client: streaming does not retain a full file.
+// save downloads the video at the chosen quality to the configured downloads
+// folder, through the platform's own client: streaming does not retain a file.
 func (a *app) save(s *slot) {
 	if s.v.IsAlbum() {
 		a.savePhotos(s, true)
 		return
 	}
-	home, err := os.UserHomeDir()
+	if s.saved == "下载中…" {
+		return
+	}
+	root, err := a.downloadRoot()
 	if err != nil {
 		s.saved = "下载失败：" + err.Error()
 		return
 	}
-	s.saved = "保存中…"
+	platform := "抖音"
+	isTT := a.isTikTok() && a.tt != nil
+	if isTT {
+		platform = "TikTok"
+	}
+	dst := filepath.Join(root, fileName(platform, s.v))
 	u := videoQuality(s.v, a.quality).URL
-	dst := filepath.Join(home, "Downloads", fileName("抖音", s.v))
-	download := a.c.Download
-	if a.isTikTok() && a.tt != nil {
-		dst = filepath.Join(home, "Downloads", fileName("TikTok", s.v))
-		download = a.tt.Download
+	s.saved, s.downloaded, s.downloadSize = "下载中…", 0, -1
+	var download func(string, string, func(int64, int64)) error
+	if isTT {
+		client := a.tt
+		download = client.DownloadWithProgress
+	} else {
+		client := a.c
+		download = client.DownloadWithProgress
 	}
 	go func() {
-		err := download(u, dst)
+		err := download(u, dst, func(done, total int64) {
+			a.post(func() {
+				s.downloaded, s.downloadSize = done, total
+			})
+		})
 		a.post(func() {
 			if err != nil {
 				s.saved = "下载失败：" + err.Error()
 			} else {
-				s.saved = "已存到 下载/" + filepath.Base(dst)
+				rel := filepath.Base(dst)
+				if filepath.Clean(filepath.Dir(dst)) != filepath.Clean(root) {
+					rel = filepath.Join(filepath.Base(root), rel)
+				}
+				s.saved = "已存到 " + rel
 			}
 			a.toast = s.saved
 		})
