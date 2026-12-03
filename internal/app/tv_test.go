@@ -2831,3 +2831,34 @@ func TestTVExplainErrWindowsWinsock(t *testing.T) {
 		t.Fatalf("WSAENETUNREACH = %q", got)
 	}
 }
+
+func TestTVDepotSwitchDoesNotPanic(t *testing.T) {
+	svc := newFakeTVService()
+	svc.cfg.Depots = []tvbox.Depot{
+		{Name: "仓库一", URL: "http://repo/1.json"},
+		{Name: "仓库二", URL: "http://repo/2.json"},
+		{Name: "仓库三", URL: "http://repo/3.json"},
+	}
+
+	a, tt, _ := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("多仓", "http://repo/index.json")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+
+	// Click a non-last depot in the site switcher popover; previously this panicked
+	// on the next loop iteration because tvSelectDepot cleared t.loaded to nil.
+	a.tv.siteMenuOpen = true
+	tvFrames(a, tt, 2)
+	if err := tt.Click("仓库一"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "depot 1 loaded", func() bool { return a.tv.loaded != nil && a.tv.state.ActiveDepotURL == "http://repo/1.json" })
+
+	// Click a non-last depot inside the subscription management dialog as well.
+	a.tvOpenSubDialog()
+	tvFrames(a, tt, 2)
+	if err := tt.Click("仓库二"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "depot 2 loaded", func() bool { return a.tv.loaded != nil && a.tv.state.ActiveDepotURL == "http://repo/2.json" })
+}
