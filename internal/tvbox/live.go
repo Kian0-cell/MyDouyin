@@ -18,7 +18,7 @@ func (c *Client) LoadLive(ctx context.Context, src LiveSource) ([]LiveGroup, err
 		if u == "" {
 			return nil, fmt.Errorf("tvbox: live source %q has no url", src.Name)
 		}
-		data, _, err := c.fetchSource(ctx, u, src.Headers, maxLiveBytes)
+		data, _, err := c.fetchSource(ctx, u, src.Headers, maxLiveBytes, true)
 		if err != nil {
 			return nil, err
 		}
