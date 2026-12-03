@@ -20,8 +20,8 @@ import (
 func TestSettings(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
-	a.downloadDir = filepath.Join(t.TempDir(), "custom-downloads")
 	a.loadSettings(file)
+	a.downloadDir = filepath.Join(t.TempDir(), "custom-downloads")
 	if a.autoNext || a.dmOff || a.volume != 1 || a.speed != 1 || !a.upd.auto {
 		t.Fatalf("defaults: %+v", a.current())
 	}

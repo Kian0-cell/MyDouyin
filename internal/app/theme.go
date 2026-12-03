@@ -173,6 +173,9 @@ func (a *app) orbitIsDark() bool {
 
 // applyThemeSource has the native parts (menus, scroll bars) follow the choice.
 func (a *app) applyThemeSource() {
+	if a.win == nil {
+		return
+	}
 	if a.orbit.theme == "dark" {
 		mygo.Theme.SetSource(mygo.ThemeDark)
 	} else if a.orbit.theme == "light" {
