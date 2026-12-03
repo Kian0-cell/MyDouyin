@@ -422,9 +422,20 @@ func (yp *ytPlayer) applyVolume(gain float64, muted bool) {
 	}
 }
 
+func (yp *ytPlayer) isLive() bool {
+	return yp != nil && (yp.video.IsLive || (yp.session != nil && yp.session.IsLive))
+}
+
+func (a *app) ytLivePlaying() bool {
+	return a.ytPlaying() && a.yt.player.isLive()
+}
+
 func (yp *ytPlayer) applySpeed(speed float64) {
 	if yp == nil || speed <= 0 {
 		return
+	}
+	if yp.isLive() {
+		speed = 1
 	}
 	if yp.pl.live != nil {
 		yp.pl.live.SetSpeed(speed)
@@ -553,6 +564,9 @@ func (a *app) ytSeekRelative(delta time.Duration) {
 		return
 	}
 	yp := a.yt.player
+	if yp.isLive() {
+		return
+	}
 	dur := yp.duration()
 	target := max(0, yp.at()+delta)
 	if dur > 0 && target > dur {
@@ -846,11 +860,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			yp.curFPS = selFPS
 			yp.errMsg = ""
 			yp.finished = false
-			speed := a.speed
-			if speed <= 0 {
-				speed = 1
-			}
-			yp.applySpeed(speed)
+			yp.applySpeed(a.rate())
 			if resume > 0 {
 				yp.seekMedia(resume)
 			}
@@ -1492,6 +1502,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		}
 		yp.hud.overlayHovered = a.ytStagePopovers(c, yp)
 		a.stageIndicator(c)
+		a.boostBadge(c)
 	})
 }
 

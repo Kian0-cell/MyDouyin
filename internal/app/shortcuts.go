@@ -577,7 +577,7 @@ func (a *app) seekBy() func(d time.Duration) {
 			return a.biliSeekRelative
 		}
 	case modeYouTube:
-		if a.ytPlaying() && a.yt.player != nil {
+		if a.ytPlaying() && a.yt.player != nil && !a.yt.player.isLive() {
 			return func(d time.Duration) { a.ytSeekRelative(d) }
 		}
 	case modeRenren:
@@ -725,7 +725,7 @@ func (a *app) liveShowing() bool {
 	if s := a.shownVideo(); s != nil && s.v.Live != nil {
 		return true
 	}
-	return a.biliLivePlaying() || a.tvLivePlaying()
+	return a.biliLivePlaying() || a.tvLivePlaying() || a.ytLivePlaying()
 }
 
 // albumShowing reports whether the player showing shows a 图文 post,

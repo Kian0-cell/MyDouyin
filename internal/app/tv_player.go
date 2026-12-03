@@ -1047,7 +1047,7 @@ func (a *app) tvFinishStream(tp *tvPlayer, gen int, ctx context.Context, cancel 
 	}
 	tp.pl = pl
 	tp.errMsg, tp.finished, tp.lineTries = "", false, 0
-	tp.applySpeed(a.playSpeed())
+	tp.applySpeed(a.rate())
 	tp.lastAt, tp.resume = 0, 0
 	tp.startAt, tp.startPending = max(0, resume), !tp.live
 	if !a.tvApplyStart(tp, tp.duration()) && resume > 0 && !tp.live {
@@ -1717,6 +1717,7 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		a.tvSubtitleOverlay(c, tp, at, onOff(wantControls, float32(76), 28), bounds.H)
 		a.tvStageStatus(c, tp)
 		a.stageIndicator(c)
+		a.boostBadge(c)
 
 		if a.theater && !a.fullScreen() {
 			ui.Box(c.Key("tv-theater-drag")).Absolute().Top(0).Left(0).Right(0).Height(theaterDragH).DragWindow()

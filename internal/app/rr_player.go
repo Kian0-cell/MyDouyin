@@ -1225,8 +1225,7 @@ func (a *app) rrFinishStreamLoad(
 	if dur := rp.duration(); dur > 2*time.Second && startPos >= dur-time.Second {
 		startPos = 0
 	}
-	speed := a.playSpeed()
-	rp.applySpeed(speed)
+	rp.applySpeed(a.rate())
 	if startPos > 0 {
 		rp.seekMedia(startPos)
 	} else {
@@ -1871,6 +1870,7 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 
 		a.rrStageStatusOverlay(c, rp)
 		a.stageIndicator(c)
+		a.boostBadge(c)
 
 		if a.theater && !a.fullScreen() {
 			ui.Box(c.Key("rr-theater-drag")).Absolute().Top(0).Left(0).Right(0).Height(theaterDragH).DragWindow()

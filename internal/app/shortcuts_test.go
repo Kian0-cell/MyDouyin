@@ -8,9 +8,12 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/bili"
 	"douyin/internal/dy"
 	"douyin/internal/media"
+	"douyin/internal/rr"
 	"douyin/internal/tvbox"
+	"douyin/internal/yt"
 )
 
 // The player's keys are Douyin's web player's: → or D tapped goes on 5 s;
@@ -283,5 +286,138 @@ func TestWASDSteps(t *testing.T) {
 	tt.Frame()
 	if p.idx != 0 || a.query != "ws" {
 		t.Fatalf("typing ws in the search box: at video %d, query %q; want 0 and ws", p.idx, a.query)
+	}
+}
+
+func TestBoostBadgeRendersAcrossModes(t *testing.T) {
+	t.Run("bili", func(t *testing.T) {
+		fp := &fakeHGVideoPlayer{dur: time.Minute}
+		a := withRoots(&app{
+			pages: []*page{stub("推荐", 1)},
+			mode:  modeBili,
+			bili: &biliApp{
+				stack: []*biliPage{{kind: biliPagePlayer}},
+				player: &biliPlayer{
+					video: bili.Video{BVID: "BV1xx", Title: "B站测试"},
+					pl:    players{vp: fp},
+				},
+			},
+		})
+		a.fwd.boosted = true
+		tt := newTester(a)
+		tt.Frame()
+		if !tt.HasText("2 倍速播放中 ▸▸") {
+			t.Fatalf("bili stage missing boost badge; texts = %q", tt.Texts())
+		}
+	})
+
+	t.Run("youtube", func(t *testing.T) {
+		fp := &fakeHGVideoPlayer{dur: time.Minute}
+		a := withRoots(&app{
+			pages: []*page{stub("推荐", 1)},
+			mode:  modeYouTube,
+			yt: &ytApp{
+				stack: []*ytPage{{kind: ytPagePlayer}},
+				player: &ytPlayer{
+					video: yt.Video{ID: "yt1", Title: "YT测试"},
+					pl:    players{vp: fp},
+				},
+			},
+		})
+		a.fwd.boosted = true
+		tt := newTester(a)
+		tt.Frame()
+		if !tt.HasText("2 倍速播放中 ▸▸") {
+			t.Fatalf("youtube stage missing boost badge; texts = %q", tt.Texts())
+		}
+	})
+
+	t.Run("renren", func(t *testing.T) {
+		fp := &fakeHGVideoPlayer{dur: time.Minute}
+		a := withRoots(&app{
+			pages: []*page{stub("推荐", 1)},
+			mode:  modeRenren,
+			rr: &rrApp{
+				stack: []*rrPage{{kind: rrPagePlayer}},
+				player: &rrPlayer{
+					drama: rr.Drama{ID: "rr1", Title: "人人测试"},
+					pl:    players{vp: fp},
+				},
+			},
+		})
+		a.fwd.boosted = true
+		tt := newTester(a)
+		tt.Frame()
+		if !tt.HasText("2 倍速播放中 ▸▸") {
+			t.Fatalf("renren stage missing boost badge; texts = %q", tt.Texts())
+		}
+	})
+
+	t.Run("tvbox", func(t *testing.T) {
+		fp := &fakeHGVideoPlayer{dur: time.Minute}
+		a := withRoots(&app{
+			pages: []*page{stub("推荐", 1)},
+			mode:  modeTVBox,
+			tv: &tvApp{
+				stack: []*tvPage{{kind: tvPagePlayer}},
+				player: &tvPlayer{
+					vod: tvbox.Vod{SiteKey: "s1", ID: "v1", Title: "TV测试"},
+					pl:  players{vp: fp},
+				},
+			},
+		})
+		a.fwd.boosted = true
+		tt := newTester(a)
+		tt.Frame()
+		if !tt.HasText("2 倍速播放中 ▸▸") {
+			t.Fatalf("tvbox stage missing boost badge; texts = %q", tt.Texts())
+		}
+	})
+}
+
+func TestYouTubeLiveGuardsSpeedAndSeek(t *testing.T) {
+	fp := &fakeHGVideoPlayer{pos: 10 * time.Second}
+	yp := &ytPlayer{
+		video: yt.Video{ID: "live1", Title: "YT直播", IsLive: true},
+		pl:    players{vp: fp},
+	}
+	a := withRoots(&app{
+		pages: []*page{stub("推荐", 1)},
+		mode:  modeYouTube,
+		speed: 1.5,
+		yt: &ytApp{
+			stack:  []*ytPage{{kind: ytPagePlayer}},
+			player: yp,
+		},
+	})
+
+	if !a.liveShowing() {
+		t.Fatal("liveShowing() = false for YouTube live stream")
+	}
+	if a.seekBy() != nil {
+		t.Fatal("seekBy() != nil for YouTube live stream")
+	}
+
+	yp.applySpeed(2)
+	fp.mu.Lock()
+	gotSpeed := fp.speed
+	fp.mu.Unlock()
+	if gotSpeed != 1 {
+		t.Fatalf("applySpeed(2) on YouTube live set speed %g, want 1", gotSpeed)
+	}
+
+	a.ytSeekRelative(5 * time.Second)
+	if yp.seeking || fp.Position() != 10*time.Second {
+		t.Fatalf("ytSeekRelative moved YouTube live: seeking=%v pos=%v", yp.seeking, fp.Position())
+	}
+
+	tt := newTester(a)
+	tt.Frame()
+	for _, key := range []ui.Key{ui.KeyBracketLeft, ui.KeyBracketRight, ui.KeyBackslash} {
+		tt.Key(0, key)
+		tt.Frame()
+		if a.speed != 1.5 || !tt.HasText("直播不能调倍速") {
+			t.Fatalf("key %v on YouTube live: speed=%g texts=%q", key, a.speed, tt.Texts())
+		}
 	}
 }

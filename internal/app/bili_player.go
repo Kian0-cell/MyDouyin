@@ -889,11 +889,7 @@ func (a *app) biliLoadStream(bp *biliPlayer, cid int64, resume time.Duration) {
 			if dur := bp.duration(); dur > 2*time.Second && startPos >= dur-time.Second {
 				startPos = 0
 			}
-			speed := a.speed
-			if speed <= 0 {
-				speed = 1
-			}
-			bp.applySpeed(speed)
+			bp.applySpeed(a.rate())
 			if startPos > 0 {
 				bp.seekMedia(startPos)
 			} else {
@@ -1220,7 +1216,7 @@ func (a *app) biliTryFallbackDASH(bp *biliPlayer) {
 	}
 	nextPB := bp.pb
 	var (
-		cand *bili.DASHStream
+		cand    *bili.DASHStream
 		useDurl bool
 	)
 	if len(nextPB.FallbackDASH) > 0 {
@@ -1292,11 +1288,7 @@ func (a *app) biliTryFallbackDASH(bp *biliPlayer) {
 			bp.pl = pl
 			bp.errMsg = ""
 			bp.finished = false
-			speed := a.speed
-			if speed <= 0 {
-				speed = 1
-			}
-			bp.applySpeed(speed)
+			bp.applySpeed(a.rate())
 			if resume > 0 {
 				bp.seekMedia(resume)
 			}
@@ -1603,6 +1595,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 
 		a.biliStageStatusOverlay(c, bp)
 		a.stageIndicator(c)
+		a.boostBadge(c)
 		a.biliSubtitleOverlay(c, bp, at, wantControls, bounds.H)
 
 		// 网页全屏 draws no top bar: the stage's top edge moves the window,
