@@ -92,7 +92,12 @@ func validateExternalStreamURL(raw string) (string, error) {
 		return "", fmt.Errorf("tvbox: invalid stream URL")
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("tvbox: unsupported external player URL scheme")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "rtmp", "rtmps":
+	default:
 		return "", fmt.Errorf("tvbox: unsupported external player URL scheme")
 	}
 	return s, nil

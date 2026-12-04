@@ -32,7 +32,16 @@ func TestBuildExternalPlayerArgsRejectsUnsafeURLsAndHeaders(t *testing.T) {
 		}
 	}
 
-	// Valid HTTP URL succeeds; VLC gets "--" separator; CRLF/NUL in title/headers are sanitized/dropped.
+	// Valid HTTP/HTTPS/RTMP URLs succeed; VLC gets "--" separator; CRLF/NUL in title/headers are sanitized/dropped.
+	if _, rtmpArgs, err := BuildExternalPlayerArgs(
+		ExternalPlayer{ID: "mpv", Path: "/usr/bin/mpv"},
+		"rtmp://live.example.com/app/stream1",
+		"直播",
+		nil,
+	); err != nil || !slices.Contains(rtmpArgs, "rtmp://live.example.com/app/stream1") {
+		t.Fatalf("mpv RTMP failed: args=%q err=%v", rtmpArgs, err)
+	}
+
 	bin, args, err := BuildExternalPlayerArgs(
 		ExternalPlayer{ID: "vlc", Path: "/usr/bin/vlc"},
 		"https://cdn.example.com/live.m3u8",

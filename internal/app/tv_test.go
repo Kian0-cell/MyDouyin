@@ -2878,3 +2878,42 @@ func TestTVExplainErrWindowsWinsock(t *testing.T) {
 		t.Fatalf("WSAENETUNREACH = %q", got)
 	}
 }
+
+func TestTVManualExternalPlayerFailureKeepsPlaying(t *testing.T) {
+	svc := newFakeTVService()
+	a, tt, opened := newTVTestApp(t, svc)
+	launchAttempted := make(chan struct{}, 1)
+	a.launchExternalPlayer = func(_ tvbox.ExternalPlayer, _, _ string, _ map[string]string) error {
+		launchAttempted <- struct{}{}
+		return errors.New("boom")
+	}
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}
+	a.tvSetExternalPlayer("mpv")
+
+	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1", Title: "测试"})
+	waitTV(t, a, tt, "playing", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
+	_, _, _, fp := opened.last()
+
+	a.tvHandoff(a.tv.player, false)
+	select {
+	case <-launchAttempted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("external player was not launched")
+	}
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(a.toast, "外部播放器启动失败") {
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-deadline:
+			t.Fatalf("handoff failure was not reported: toast=%q", a.toast)
+		}
+	}
+
+	if a.tv.player.paused || !fp.Playing() {
+		t.Fatalf("manual handoff failure paused playback: paused=%v playing=%v", a.tv.player.paused, fp.Playing())
+	}
+}
