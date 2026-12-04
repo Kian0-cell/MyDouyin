@@ -751,6 +751,9 @@ func TestRemoteConfigRejectsLocalAndUNCReads(t *testing.T) {
 	mux.HandleFunc("/good.json", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"sites":[{"key":"ok","name":"OK","type":1,"api":"https://ok.example/api"}]}`)
 	})
+	mux.HandleFunc("/live.txt", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "央视频道,%s#https://cdn.example/cctv1.m3u8#\\\\attacker\\share\\bad.ts\n", secretLiveURI)
+	})
 	mux.HandleFunc("/lives-evil.json", func(w http.ResponseWriter, r *http.Request) {
 		legacyFileExt := base64.RawStdEncoding.EncodeToString([]byte(secretLiveURI))
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -761,6 +764,7 @@ func TestRemoteConfigRejectsLocalAndUNCReads(t *testing.T) {
 				{"name": "unc", "url": `\\attacker\share\live.txt`},
 				{"group": "redirect", "channels": []map[string]any{
 					{"name": "legacy-file", "urls": []string{"proxy://do=live&type=txt&ext=" + legacyFileExt}},
+					{"name": "inline-mixed", "urls": []string{secretLiveURI, `\\attacker\share\x.ts`, "rtmp://live.example/app/ch1"}},
 				}},
 				{"name": "remote-ok", "url": "./live.txt"},
 			},
@@ -786,18 +790,37 @@ func TestRemoteConfigRejectsLocalAndUNCReads(t *testing.T) {
 		if len(cfg.Depots) != 1 || cfg.Depots[0].Name != "good" {
 			t.Fatalf("evil depot was not filtered out: %+v", cfg.Depots)
 		}
-		if cfg, err := c.LoadConfig(ctx, srv.URL+"/depot-mixed.json", secretCfgURI); err == nil {
-			t.Fatalf("explicit local depotURL on remote sub succeeded unexpectedly: %+v", cfg)
+		// Saved stale depotURL that was filtered out falls back to the first valid depot.
+		cfg, err = c.LoadConfig(ctx, srv.URL+"/depot-mixed.json", secretCfgURI)
+		if err != nil {
+			t.Fatalf("stale depotURL fallback failed: %v", err)
+		}
+		if cfg.ActiveDepot != srv.URL+"/good.json" {
+			t.Fatalf("ActiveDepot = %q, want %q", cfg.ActiveDepot, srv.URL+"/good.json")
 		}
 	})
 
-	t.Run("remote config ignores non-HTTP lives", func(t *testing.T) {
+	t.Run("remote config ignores non-HTTP lives and filters channel URLs", func(t *testing.T) {
 		cfg, err := c.LoadConfig(ctx, srv.URL+"/lives-evil.json", "")
 		if err != nil {
 			t.Fatalf("LoadConfig(/lives-evil.json): %v", err)
 		}
-		if len(cfg.Lives) != 1 || cfg.Lives[0].Name != "remote-ok" || cfg.Lives[0].URL != srv.URL+"/live.txt" {
-			t.Fatalf("lives = %+v, want only remote-ok", cfg.Lives)
+		if len(cfg.Lives) != 2 || cfg.Lives[0].Name != "remote-ok" || cfg.Lives[0].URL != srv.URL+"/live.txt" {
+			t.Fatalf("lives = %+v, want remote-ok + inline", cfg.Lives)
+		}
+		inlineGroups, err := c.LoadLive(ctx, cfg.Lives[1])
+		if err != nil || len(inlineGroups) != 1 || len(inlineGroups[0].Channels) != 1 {
+			t.Fatalf("inline LoadLive = %+v, %v", inlineGroups, err)
+		}
+		if got := inlineGroups[0].Channels[0].URLs; len(got) != 1 || got[0] != "rtmp://live.example/app/ch1" {
+			t.Fatalf("inline channel URLs = %v, want only rtmp://live.example/app/ch1", got)
+		}
+		remoteGroups, err := c.LoadLive(ctx, cfg.Lives[0])
+		if err != nil || len(remoteGroups) != 1 || len(remoteGroups[0].Channels) != 1 {
+			t.Fatalf("remote LoadLive = %+v, %v", remoteGroups, err)
+		}
+		if got := remoteGroups[0].Channels[0].URLs; len(got) != 1 || got[0] != "https://cdn.example/cctv1.m3u8" {
+			t.Fatalf("remote channel URLs = %v, want only https://cdn.example/cctv1.m3u8", got)
 		}
 	})
 

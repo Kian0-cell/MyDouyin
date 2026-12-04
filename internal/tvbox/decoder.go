@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -103,7 +104,7 @@ func (c *Client) parseConfig(ctx context.Context, text, subURL, finalURL, depotU
 		name := firstNonEmpty(pathBase(finalURL), "直播")
 		return &LoadedConfig{
 			SourceURL: finalURL,
-			Lives:     []LiveSource{{Name: name, URL: finalURL, Channels: parsePlaylist(text, nil)}},
+			Lives:     []LiveSource{{Name: name, URL: finalURL, Channels: parsePlaylist(text, nil, allowLocal)}},
 		}, nil
 	}
 
@@ -149,7 +150,7 @@ func (c *Client) parseConfig(ctx context.Context, text, subURL, finalURL, depotU
 			return nil, fmt.Errorf("tvbox: multi-repo nesting deeper than %d", maxDepotDepth)
 		}
 		active := depots[0].URL
-		if depotURL != "" {
+		if depotURL != "" && slices.ContainsFunc(depots, func(d Depot) bool { return d.URL == depotURL }) {
 			active = depotURL
 		}
 		child, err := c.loadConfig(ctx, active, "", depth+1, childAllowLocal)
@@ -514,7 +515,7 @@ func parseLives(items []json.RawMessage, base string, allowLocal bool) []LiveSou
 			}
 			out = append(out, LiveSource{
 				Name: firstNonEmpty(string(l.Name), string(l.Group), "直播"), URL: resolved,
-				Type: l.Type.v, EPG: string(l.EPG), Headers: headers,
+				Type: l.Type.v, EPG: string(l.EPG), Headers: headers, Remote: !allowLocal,
 			})
 			continue
 		}
@@ -529,9 +530,9 @@ func parseLives(items []json.RawMessage, base string, allowLocal bool) []LiveSou
 					if isUNCPath(target) || isUNCPath(resolved) || (!allowLocal && !isHTTP(resolved)) {
 						continue
 					}
-					out = append(out, LiveSource{Name: firstNonEmpty(string(ch.Name), group), URL: resolved, Headers: headers})
-				} else if u != "" {
-					direct = append(direct, u)
+					out = append(out, LiveSource{Name: firstNonEmpty(string(ch.Name), group), URL: resolved, Headers: headers, Remote: !allowLocal})
+				} else if u != "" && allowLiveChannelURL(u, allowLocal) {
+					direct = append(direct, safeMediaURL(u))
 				}
 			}
 			if len(direct) > 0 {
