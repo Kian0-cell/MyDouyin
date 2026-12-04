@@ -795,9 +795,6 @@ func TestTVExternalPlayerHandoff(t *testing.T) {
 		t.Fatalf("label = %q", a.tvHandoffLabel())
 	}
 	a.tvHandoff(tp, false)
-	if !tp.paused {
-		t.Fatal("built-in player kept playing during handoff")
-	}
 	var got launch
 	select {
 	case got = <-launched:
@@ -816,6 +813,9 @@ func TestTVExternalPlayerHandoff(t *testing.T) {
 		t.Fatalf("loopback proxy status = %d", resp.StatusCode)
 	}
 	waitTV(t, a, tt, "proxy kept", func() bool { return a.tv.extProxyRelease != nil })
+	if !tp.paused {
+		t.Fatal("built-in player kept playing after the external player opened")
+	}
 }
 
 // With 默认使用外部播放器打开 on, a VOD episode goes straight to the external
