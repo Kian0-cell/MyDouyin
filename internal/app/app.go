@@ -371,6 +371,8 @@ type app struct {
 
 	quality     string  // the definition chosen, "" or "智能" for Douyin's pick
 	liveQuality string  // the live room definition chosen, "" or "智能" for live default
+	ytQuality   int     // MyYouTube's 固定画质: the height each video starts at, 0 for 自动 (#128)
+	ytTheater   bool    // MyYouTube opens videos in 剧场, as its 剧场 button last left it (#130)
 	volume      float64 // 0 to 1
 	muted       bool
 	clear       bool    // 清屏: the video alone, without its text, rail or bullet comments
@@ -442,11 +444,12 @@ type app struct {
 	// setLiked, setSaved, and setFollowed write to Douyin; a test puts its own.
 	// setSaved takes the whole item: Douyin wants its AwemeType (68 for a 图文
 	// post), TikTok its author's secUid.
-	setLiked    func(id string, on bool) error
-	setSaved    func(v dy.Video, on bool) error
-	setFollowed func(uid, secUID string, on bool) (int, error)
-	followState map[string]int  // latest follow_status by sec_uid (0, 1, 2)
-	followBusy  map[string]bool // follow/unfollow request in flight by sec_uid
+	setLiked           func(id string, on bool) error
+	setSaved           func(v dy.Video, on bool) error
+	setFollowed        func(uid, secUID string, on bool) (int, error)
+	followState        map[string]int  // latest follow_status by sec_uid (0, 1, 2)
+	followBusy         map[string]bool // follow/unfollow request in flight by sec_uid
+	followConfirmation followConfirmation
 	// likeComment likes a comment or a reply of a video, or takes it back; a test puts its own.
 	likeComment func(videoID, cid string, reply, on bool) error
 	// publishComment posts a comment or reply; a test puts its own.
@@ -484,9 +487,10 @@ type app struct {
 	saved        settings     // latest settings queued for disk
 	settingsSave settingsWriter
 
-	hub    *hub.Log   // the cross-mode watch timeline and recent searches (hub_ui.go)
-	hubUI  hubUIState // its 历史 / 全部来源搜索 panel
-	hubRev int        // counts what was recorded, so the panel reloads after one
+	hub     *hub.Log   // the cross-mode watch timeline and recent searches (hub_ui.go)
+	hubUI   hubUIState // its 历史 / 全部来源搜索 panel
+	hubRev  int        // counts what was recorded, so the panel reloads after one
+	hubLast hub.Item   // the item recorded last, which a relaunch for an update opens again (#131)
 
 	mode          appMode
 	brandMenuOpen bool
@@ -523,6 +527,7 @@ type app struct {
 	hgSignerToken        string
 	hgFeedScope          string // what 红果刷剧 plays, one of hgFeedScopes' values (#62)
 	hgFeedEpisodes       bool   // 刷剧's wheel and ↑/↓ go to another episode before another drama (#62)
+	hgSourceReader       bool   // Media Engine here rejected 红果's HEVC: open episodes with Source Reader (#52)
 	hgSignerURLBox       ui.Handle
 	hgSignerTokenBox     ui.Handle
 	hgSignerURLFocused   bool
@@ -785,6 +790,13 @@ func (a *app) followStatus(secUID string, fallback int) int {
 	return fallback
 }
 
+const followConfirmationTime = 800 * time.Millisecond
+
+type followConfirmation struct {
+	slot  *slot
+	until time.Time
+}
+
 // toggleFollow follows or unfollows a user from a video or their profile page,
 // syncing the result across all views referencing the same secUID.
 func (a *app) toggleFollow(secUID, uid, name string, fallback int) {
@@ -825,6 +837,11 @@ func (a *app) toggleFollow(secUID, uid, name string, fallback int) {
 
 	isTT := a.isTikTok()
 	ttClient := a.tt
+	var video *slot
+	nav := a.lastNav
+	if want && a.mode == modeDouyin {
+		video = a.shownVideo()
+	}
 	go func() {
 		targetUID := uid
 		if targetUID == "" {
@@ -863,6 +880,9 @@ func (a *app) toggleFollow(secUID, uid, name string, fallback int) {
 				a.me.Following += step
 			}
 			if want {
+				if video != nil && video.v.AuthorID == secUID && a.mode == modeDouyin && a.shownVideo() == video && a.lastNav == nav {
+					a.followConfirmation = followConfirmation{video, a.clockNow().Add(followConfirmationTime)}
+				}
 				if name != "" {
 					a.toast = "已关注 " + name
 				} else {
@@ -2991,6 +3011,7 @@ func (a *app) openLiveCandidate(ctx context.Context, url string, native bool) (p
 		pl.close()
 		return players{}, err
 	}
+	vp.room = true
 	pl.vp.Pause()
 	if !native {
 		stream.Pause()
@@ -3095,19 +3116,28 @@ func vodPlayers(ctx context.Context, stream *media.Live, native bool, resume tim
 	return pl, nil
 }
 
-// switchStream has a live room that shows no picture play the next of its
-// streams, once this frame is built: one whose player failed before its
-// first picture, or took over 8 s for it while others are left. It
-// reports whether it switches, so the failure does not show meanwhile.
+// A room that never produced a picture tries the next candidate. Once it
+// has played, reopen at the live edge with the room's current stream URLs.
 func (a *app) switchStream(s *slot) bool {
-	if s.v.Live == nil || s.vp == nil || videoPictureReady(s.vp) ||
-		s.vp.Err() == nil && !(s.more && pictureWait(s.vp) > 8*time.Second) {
+	if s.v.Live == nil || s.vp == nil || a.paused {
 		return false
 	}
 	vp := s.vp
+	ready, cause := videoPictureReady(vp), vp.Err()
+	if cause == nil && (ready || !s.more || pictureWait(vp) <= 8*time.Second) {
+		return false
+	}
 	a.post(func() {
-		if s.vp == vp {
-			s.liveFrom = s.stream + 1
+		if s.vp == vp && !a.paused {
+			if ready {
+				if vp.Err() == nil {
+					return
+				}
+				log.Printf("douyin: reconnect live room %s: %v", s.v.Live.WebRID, cause)
+				s.liveFreshAt, s.liveFrom = time.Time{}, 0
+			} else {
+				s.liveFrom = s.stream + 1
+			}
 			a.release(s)
 			a.prepare(s)
 		}
@@ -3173,6 +3203,7 @@ func (a *app) sync() {
 		}
 	}
 	a.syncClip()
+	a.syncPhotos(p)
 }
 
 // syncAwake keeps the computer from sleeping while the video shown plays,
@@ -3823,6 +3854,7 @@ func Run() error {
 		if launchNotice != "" {
 			a.hgOpenReleaseNotice(launchNotice)
 		}
+		a.resumeLaunch(os.Args[1:])
 		a.watchUpdates()
 		if f := stallFile(); f != "" {
 			go watchMainThread(context.Background(), func(fn func()) { go mygo.RunOnMain(fn) }, f, mainStallAfter)
