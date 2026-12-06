@@ -788,7 +788,7 @@ func (a *app) albumProgress(c *ui.Context, s *slot) {
 // number and the music's name, 连播, 清屏, the pictures whole, 小窗, the
 // volume and the fills. A slideshow has no definition, speed, bullet
 // comments or captions.
-func (a *app) albumControls(c *ui.Context, s *slot, w, alpha float32, active bool) {
+func (a *app) albumControls(c *ui.Context, s *slot, w, insetX, alpha float32, active bool) {
 	ph, _ := s.photoAt()
 	const base = 20 + 32 + 120 + 33 + 32 + 32 + 4*6 + 24
 	fit := a.fitSize(c, ph.W, ph.H, w, base, a.commentsPanel(c))
@@ -800,7 +800,7 @@ func (a *app) albumControls(c *ui.Context, s *slot, w, alpha float32, active boo
 		room -= need
 		return true
 	}
-	col := ui.Column(c.Key("controls")).Absolute().Left(0).Right(0).Bottom(0).
+	col := ui.Column(c.Key("controls")).Absolute().Left(insetX).Right(insetX).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
 		Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.5), 180)
 	if !active {
