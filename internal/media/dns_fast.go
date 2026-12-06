@@ -74,7 +74,14 @@ func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 	ordered := append(v4, v6...)
 	mediaDNSMu.Lock()
 	if len(mediaDNSCache) > 256 {
-		mediaDNSCache = map[string]cachedDNS{}
+		for k, v := range mediaDNSCache {
+			if !now.Before(v.expiresAt) {
+				delete(mediaDNSCache, k)
+			}
+		}
+		if len(mediaDNSCache) > 256 {
+			mediaDNSCache = map[string]cachedDNS{}
+		}
 	}
 	mediaDNSCache[host] = cachedDNS{ips: ordered, expiresAt: now.Add(mediaDNSTTL)}
 	mediaDNSMu.Unlock()

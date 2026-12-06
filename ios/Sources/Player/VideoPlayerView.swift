@@ -16,6 +16,8 @@ final class ActiveAudioPlayerRegistry {
             prev.pause()
         }
         current = player
+        player.isMuted = false
+        player.volume = 1.0
     }
 
     func release(_ player: AVPlayer) {
@@ -257,6 +259,7 @@ struct VideoPlayerView: View {
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.danmakuDedup") private var danmakuDedup = true
     @AppStorage("ios.danmakuBlockWords") private var danmakuBlockWords = ""
     @AppStorage("ios.danmakuDensity") private var danmakuDensity = 1.0
     @AppStorage("ios.autoNextEpisode") private var autoNextEpisode = true
@@ -333,9 +336,14 @@ struct VideoPlayerView: View {
                 Color.black.ignoresSafeArea()
 
                 AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size), pipBox: pipBox) { ready in
-                    if ready && !hasFirstFrame {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            hasFirstFrame = true
+                    if ready {
+                        if !hasFirstFrame {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                hasFirstFrame = true
+                            }
+                        }
+                        if isActive && !isPaused {
+                            ActiveAudioPlayerRegistry.shared.claim(player)
                         }
                     }
                 }
@@ -381,7 +389,8 @@ struct VideoPlayerView: View {
                         isPaused: isPaused || !isActive,
                         opacity: danmakuOpacity,
                         areaFraction: danmakuArea,
-                        fontSize: danmakuFontSize
+                        fontSize: danmakuFontSize,
+                        dedupEnabled: danmakuDedup
                     )
                     .padding(.top, isEmbedded ? 96 : 56)
                 }
@@ -1166,11 +1175,24 @@ struct VideoPlayerView: View {
     private var commentComposerBar: some View {
         VStack(spacing: 6) {
             if let notice = postNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
+                HStack(spacing: 8) {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if notice.contains("验证") || notice.contains("登录") {
+                        Button("去完成验证") {
+                            showComments = false
+                            showLoginForVerify = true
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.douyinAccent, in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 14)
             }
             if let target = replyTarget {
                 HStack {
@@ -1377,11 +1399,8 @@ struct VideoPlayerView: View {
         let epIdx = episodeIndex ?? currentEpisodeIndex
         let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)
         do {
-            if backgroundAudio {
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            } else {
-                try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .moviePlayback)
-            }
+            // Always use .playback category so iPhone hardware silent switch never mutes video or live audio
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, forceRefresh: forceRefresh)
             session = s
@@ -1412,8 +1431,11 @@ struct VideoPlayerView: View {
             if isActive {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
+                player.volume = 1.0
                 player.play()
-                player.rate = playbackRate
+                if !s.isLive {
+                    player.rate = playbackRate
+                }
                 isPaused = false
             } else {
                 ActiveAudioPlayerRegistry.shared.release(player)
@@ -1564,8 +1586,11 @@ struct VideoPlayerView: View {
             queue: .main
         ) { _ in
             if isActive && !isPaused {
+                ActiveAudioPlayerRegistry.shared.claim(player)
                 player.play()
-                player.rate = playbackRate
+                if !isLiveSession {
+                    player.rate = playbackRate
+                }
             }
         }
     }

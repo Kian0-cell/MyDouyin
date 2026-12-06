@@ -22,6 +22,7 @@ struct SettingsView: View {
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.danmakuDedup") private var danmakuDedup = true
     @AppStorage("ios.danmakuBlockWords") private var danmakuBlockWords = ""
     @AppStorage("ios.danmakuDensity") private var danmakuDensity = 1.0
     @AppStorage("ios.autoNextEpisode") private var autoNextEpisode = true
@@ -109,7 +110,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.105")
+                    Text("v0.2.106")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -353,6 +354,7 @@ struct SettingsView: View {
 
             Toggle("开启 60fps 彩色滚动弹幕", isOn: $danmakuEnabled).tint(.douyinAccent)
             if danmakuEnabled {
+                Toggle("弹幕智能去重（过滤刷屏重复弹幕）", isOn: $danmakuDedup).tint(.douyinAccent)
                 HStack {
                     Text("弹幕字号")
                         .font(.subheadline)
