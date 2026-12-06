@@ -89,7 +89,7 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
             do {
                 // Go core wraps `js` as `(async () => { ... })().then(...)`, so await it via callAsyncJavaScript.
                 let asyncBody = "return await (\(js));"
-                let res = try await wv.callAsyncJavaScript(asyncBody, arguments: [:], in: nil, in: .page)
+                let res = try await wv.callAsyncJavaScript(asyncBody, arguments: [:], in: nil, contentWorld: .page)
                 if let s = res as? String {
                     valueObj = s
                 } else if let obj = res, JSONSerialization.isValidJSONObject(obj),
