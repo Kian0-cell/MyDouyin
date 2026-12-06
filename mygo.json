@@ -2,9 +2,5 @@
   "name": "MyDouyin",
   "identifier": "dev.margbug.mydouyin",
   "version": "0.2.88",
-  "out": "build.noindex",
-  "updates": {
-    "url": "https://github.com/Kian0-cell/MyDouyin/releases/latest/download",
-    "deltas": 1
-  }
+  "out": "build.noindex"
 }
