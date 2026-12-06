@@ -1,5 +1,11 @@
 import SwiftUI
 
+private struct ChannelSnapshot {
+    let cards: [MediaCard]
+    let nextCursor: String
+    let verticalIndex: String?
+}
+
 struct FeedView: View {
     let client: CoreClient
     let mode: ModeInfo
@@ -16,6 +22,9 @@ struct FeedView: View {
     @State private var verticalIndex: String?
     @State private var authState: AuthState?
     @State private var showLoginSheet = false
+    @State private var channelCache: [String: ChannelSnapshot] = [:]
+    @State private var feedTask: Task<Void, Never>?
+    @State private var activeRequestID = UUID()
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -39,19 +48,25 @@ struct FeedView: View {
         }
         .sheet(isPresented: $showLoginSheet) {
             LoginSheetView(client: client, initialMode: mode.id) {
+                channelCache.removeAll()
                 Task {
                     await refreshAuth()
-                    await loadFeed(reset: true)
+                    startFeedLoad(reset: true)
                 }
             }
         }
         .task(id: mode.id) {
+            feedTask?.cancel()
+            channelCache.removeAll()
             await refreshAuth()
             await loadChannelsAndFeed()
         }
+        .onDisappear {
+            feedTask?.cancel()
+        }
     }
 
-    /// Minimal, unobstructed top channel strip with active underline + compact login button.
+    /// Minimal, unobstructed top channel strip with instant cached switching.
     private var topAiryHeader: some View {
         HStack(spacing: 10) {
             if !channels.isEmpty {
@@ -60,15 +75,7 @@ struct FeedView: View {
                         ForEach(channels) { ch in
                             let selected = ch.id == selectedChannel
                             Button {
-                                guard selectedChannel != ch.id else { return }
-                                withAnimation(.snappy) {
-                                    selectedChannel = ch.id
-                                    cards = []
-                                    verticalIndex = nil
-                                    nextCursor = ""
-                                    errorMsg = nil
-                                }
-                                Task { await loadFeed(reset: true) }
+                                switchChannel(to: ch.id)
                             } label: {
                                 VStack(spacing: 4) {
                                     Text(ch.title)
@@ -119,6 +126,40 @@ struct FeedView: View {
         .padding(.top, 6)
     }
 
+    private func switchChannel(to targetID: String) {
+        guard selectedChannel != targetID else { return }
+
+        // Snapshot current channel before switching away so switching back is 0ms instant
+        if !selectedChannel.isEmpty && !cards.isEmpty {
+            channelCache[selectedChannel] = ChannelSnapshot(
+                cards: cards,
+                nextCursor: nextCursor,
+                verticalIndex: verticalIndex
+            )
+        }
+
+        feedTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            selectedChannel = targetID
+        }
+
+        // Restore cached channel immediately without animating ScrollView teardown
+        if let snap = channelCache[targetID], !snap.cards.isEmpty {
+            errorMsg = nil
+            isLoading = false
+            cards = snap.cards
+            nextCursor = snap.nextCursor
+            verticalIndex = snap.verticalIndex ?? snap.cards.first?.uniqueKey
+            prefetchNextCard(after: verticalIndex)
+        } else {
+            cards = []
+            verticalIndex = nil
+            nextCursor = ""
+            errorMsg = nil
+            startFeedLoad(reset: true)
+        }
+    }
+
     private var shortAccountName: String {
         if let name = authState?.account, !name.isEmpty {
             return String(name.prefix(5))
@@ -139,7 +180,7 @@ struct FeedView: View {
                                 verticalIndex = card.uniqueKey
                             }
                             if card.id == cards.last?.id, !nextCursor.isEmpty {
-                                Task { await loadFeed(reset: false) }
+                                startFeedLoad(reset: false)
                             }
                         }
                 }
@@ -171,7 +212,7 @@ struct FeedView: View {
                 ProgressView("载入中…")
                     .tint(.white)
                     .foregroundStyle(.white.opacity(0.8))
-                    .padding(.top, 140)
+                    .padding(.top, 160)
             } else if let errorMsg, cards.isEmpty {
                 VStack(spacing: 12) {
                     Text(errorMsg)
@@ -180,7 +221,7 @@ struct FeedView: View {
                         .multilineTextAlignment(.center)
                     HStack(spacing: 10) {
                         Button("重新加载") {
-                            Task { await loadFeed(reset: true) }
+                            startFeedLoad(reset: true)
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
@@ -200,7 +241,7 @@ struct FeedView: View {
                 }
                 .padding(24)
                 .liquidGlassCard(cornerRadius: 20)
-                .padding(.top, 120)
+                .padding(.top, 130)
                 .padding(.horizontal, 24)
             } else {
                 LazyVGrid(columns: columns, spacing: 14) {
@@ -213,7 +254,7 @@ struct FeedView: View {
                         .buttonStyle(.plain)
                         .onAppear {
                             if card.id == cards.last?.id, !nextCursor.isEmpty {
-                                Task { await loadFeed(reset: false) }
+                                startFeedLoad(reset: false)
                             }
                         }
                     }
@@ -225,7 +266,8 @@ struct FeedView: View {
         }
         .refreshable {
             await refreshAuth()
-            await loadFeed(reset: true)
+            channelCache.removeValue(forKey: selectedChannel)
+            await loadFeed(reset: true, channelID: selectedChannel, reqID: UUID())
         }
     }
 
@@ -247,16 +289,28 @@ struct FeedView: View {
         } catch {
             // Some modes work with empty channel fallback
         }
-        await loadFeed(reset: true)
+        startFeedLoad(reset: true)
     }
 
-    private func loadFeed(reset: Bool) async {
-        if isLoading { return }
+    private func startFeedLoad(reset: Bool) {
+        if !reset && isLoading { return }
+        if reset {
+            feedTask?.cancel()
+        }
+        let targetChannel = selectedChannel
+        let reqID = UUID()
+        activeRequestID = reqID
+        feedTask = Task {
+            await loadFeed(reset: reset, channelID: targetChannel, reqID: reqID)
+        }
+    }
+
+    private func loadFeed(reset: Bool, channelID: String, reqID: UUID) async {
         isLoading = true
-        defer { isLoading = false }
         if reset { errorMsg = nil }
         do {
-            let page = try await client.feed(mode: mode.id, channel: selectedChannel, cursor: reset ? "" : nextCursor)
+            let page = try await client.feed(mode: mode.id, channel: channelID, cursor: reset ? "" : nextCursor)
+            guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
             let incoming = page.allCards
             if reset {
                 cards = incoming
@@ -273,8 +327,19 @@ struct FeedView: View {
                 cards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
             }
             nextCursor = page.nextCursor ?? ""
+            if !cards.isEmpty {
+                channelCache[channelID] = ChannelSnapshot(
+                    cards: cards,
+                    nextCursor: nextCursor,
+                    verticalIndex: verticalIndex
+                )
+            }
         } catch {
+            guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
             if reset { errorMsg = error.localizedDescription }
+        }
+        if reqID == activeRequestID {
+            isLoading = false
         }
     }
 }

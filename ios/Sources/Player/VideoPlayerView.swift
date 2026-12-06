@@ -5,21 +5,41 @@ import UIKit
 final class PlayerContainerView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    private var readyObservation: NSKeyValueObservation?
+    var onReadyForDisplay: ((Bool) -> Void)?
+
+    func observeReadyForDisplay() {
+        readyObservation?.invalidate()
+        readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            let ready = layer.isReadyForDisplay
+            DispatchQueue.main.async {
+                self?.onReadyForDisplay?(ready)
+            }
+        }
+    }
+
+    deinit {
+        readyObservation?.invalidate()
+    }
 }
 
 struct AVPlayerSurface: UIViewRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
+    let onReadyForDisplay: (Bool) -> Void
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
+        view.onReadyForDisplay = onReadyForDisplay
+        view.observeReadyForDisplay()
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.onReadyForDisplay = onReadyForDisplay
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
@@ -174,13 +194,41 @@ struct VideoPlayerView: View {
     @State private var danmakuLines: [String] = []
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
+    @State private var stallObserver: NSObjectProtocol?
+    @State private var itemStatusObs: NSKeyValueObservation?
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                // Instant poster cover while AVPlayer decodes the first keyframe
+                AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size)) { ready in
+                    if ready && !hasFirstFrame {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            hasFirstFrame = true
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    if doubleTapLike { triggerLike(forceOn: true) }
+                }
+                .onTapGesture(count: 1) {
+                    togglePlayPause()
+                }
+                .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
+                    if pressing && !isBoosting {
+                        isBoosting = true
+                        player.rate = max(2.0, playbackRate * 2.0)
+                        triggerHaptic(.light)
+                    } else if !pressing && isBoosting {
+                        isBoosting = false
+                        player.rate = isPaused ? 0 : playbackRate
+                    }
+                }, perform: {})
+
+                // Cover poster placed cleanly on top of AVPlayerSurface until first frame composites
                 if !hasFirstFrame, let coverStr = session?.cover ?? card.cover, let coverURL = URL(string: coverStr) {
                     AsyncImage(url: coverURL) { phase in
                         if case .success(let image) = phase {
@@ -193,45 +241,26 @@ struct VideoPlayerView: View {
                     }
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
-
-                AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size))
-                    .opacity(hasFirstFrame ? 1 : 0.01)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        if doubleTapLike { triggerLike(forceOn: true) }
-                    }
-                    .onTapGesture(count: 1) {
-                        togglePlayPause()
-                    }
-                    .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
-                        if pressing && !isBoosting {
-                            isBoosting = true
-                            player.rate = max(2.0, playbackRate * 2.0)
-                            triggerHaptic(.light)
-                        } else if !pressing && isBoosting {
-                            isBoosting = false
-                            player.rate = isPaused ? 0 : playbackRate
-                        }
-                    }, perform: {})
 
                 // Native 60fps scrolling danmaku layer in the upper viewport
                 if danmakuEnabled && !isClear && !danmakuLines.isEmpty {
                     DanmakuOverlayView(
                         lines: danmakuLines,
-                        isPaused: isPaused,
+                        isPaused: isPaused || !isActive,
                         opacity: danmakuOpacity,
                         areaFraction: danmakuArea
                     )
                     .padding(.top, isEmbedded ? 96 : 56)
                 }
 
-                if isLoading || (!hasFirstFrame && loadError == nil && isActive) {
+                if (isLoading || !hasFirstFrame) && loadError == nil && isActive {
                     ProgressView()
                         .tint(.white)
                         .padding(14)
                         .liquidGlassCircle(interactive: false)
+                        .allowsHitTesting(false)
                 }
 
                 if let loadError {
@@ -332,7 +361,7 @@ struct VideoPlayerView: View {
                                     .liquidGlassCircle()
                             }
                             .padding(.trailing, 14)
-                            .padding(.bottom, isEmbedded ? 76 : 24)
+                            .padding(.bottom, isEmbedded ? 96 : 24)
                         }
                     }
                 }
@@ -370,6 +399,7 @@ struct VideoPlayerView: View {
                         }
                     }
                 } else if !isPaused {
+                    player.play()
                     player.rate = playbackRate
                 }
             } else {
@@ -410,11 +440,11 @@ struct VideoPlayerView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Airy, shadow-only right action rail (unobtrusive over video)
+                    // Airy, shadow-only right action rail
                     VStack(spacing: 16) {
                         if !hideRailLike {
                             railIconButton(
-                                icon: (session?.actions.liked ?? false) ? "heart.fill" : "heart.fill",
+                                icon: "heart.fill",
                                 tint: (session?.actions.liked ?? false) ? .douyinAccent : .white,
                                 label: formatCount(session?.actions.likeCount ?? 0)
                             ) {
@@ -433,7 +463,7 @@ struct VideoPlayerView: View {
                         }
                         if !hideRailCollect {
                             railIconButton(
-                                icon: (session?.actions.collected ?? false) ? "star.fill" : "star.fill",
+                                icon: "star.fill",
                                 tint: (session?.actions.collected ?? false) ? .yellow : .white,
                                 label: "收藏"
                             ) {
@@ -575,7 +605,6 @@ struct VideoPlayerView: View {
         guard smartCover, let ratio = session?.aspectRatio, size.height > 0 else {
             return .resizeAspect
         }
-        // Full-bleed portrait videos on portrait screens so video refracts behind the Liquid Glass dock
         if ratio < 0.72 && size.height > size.width {
             return .resizeAspectFill
         }
@@ -612,15 +641,17 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 3.0
+            item.preferredForwardBufferDuration = 2.0
             player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = false
+            // Keep automatic stall recovery ON so cold loopback streams never freeze at 0:00
+            player.automaticallyWaitsToMinimizeStalling = true
             if s.resumePositionSec > 2 {
                 await player.seek(to: CMTime(seconds: Double(s.resumePositionSec), preferredTimescale: 600))
             }
             if isActive {
                 player.isMuted = false
-                player.playImmediately(atRate: playbackRate)
+                player.play()
+                player.rate = playbackRate
                 isPaused = false
             } else {
                 player.isMuted = true
@@ -647,13 +678,14 @@ struct VideoPlayerView: View {
     }
 
     private func attachObservers(for item: AVPlayerItem) {
-        if let obs = timeObserver {
-            player.removeTimeObserver(obs)
-            timeObserver = nil
-        }
-        if let endObs = endObserver {
-            NotificationCenter.default.removeObserver(endObs)
-            endObserver = nil
+        clearObservers()
+        itemStatusObs = item.observe(\.status, options: [.new]) { item, _ in
+            DispatchQueue.main.async {
+                if item.status == .failed {
+                    loadError = item.error?.localizedDescription ?? "视频流加载失败，请点击重试"
+                    isLoading = false
+                }
+            }
         }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
@@ -661,7 +693,7 @@ struct VideoPlayerView: View {
         ) { time in
             if time.seconds.isFinite {
                 currentTime = time.seconds
-                if !hasFirstFrame && (time.seconds > 0.02 || player.currentItem?.status == .readyToPlay) {
+                if !hasFirstFrame && time.seconds > 0.02 {
                     withAnimation(.easeOut(duration: 0.15)) {
                         hasFirstFrame = true
                     }
@@ -678,12 +710,25 @@ struct VideoPlayerView: View {
         ) { _ in
             if autoLoop && isActive {
                 player.seek(to: .zero)
+                player.play()
+                player.rate = playbackRate
+            }
+        }
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { _ in
+            if isActive && !isPaused {
+                player.play()
                 player.rate = playbackRate
             }
         }
     }
 
-    private func cleanupPlayer() {
+    private func clearObservers() {
+        itemStatusObs?.invalidate()
+        itemStatusObs = nil
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -692,13 +737,26 @@ struct VideoPlayerView: View {
             NotificationCenter.default.removeObserver(endObs)
             endObserver = nil
         }
+        if let stallObs = stallObserver {
+            NotificationCenter.default.removeObserver(stallObs)
+            stallObserver = nil
+        }
+    }
+
+    private func cleanupPlayer() {
+        clearObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
 
     private func togglePlayPause() {
         isPaused.toggle()
-        player.rate = isPaused ? 0 : playbackRate
+        if isPaused {
+            player.pause()
+        } else {
+            player.play()
+            player.rate = playbackRate
+        }
     }
 
     private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {

@@ -11,9 +11,6 @@ struct MyDouyinApp: App {
                 .preferredColorScheme(.dark)
                 .task {
                     await runtime.start()
-                    if let info = runtime.info {
-                        bridge.start(info: info)
-                    }
                 }
         }
     }
@@ -41,18 +38,26 @@ struct RootShellView: View {
     @State private var modes: [ModeInfo] = []
     @State private var selectedModeID = "douyin"
     @State private var selectedTab: AppTab = .feed
+    @State private var bootError: String?
 
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
 
-            if let err = runtime.startError {
+            if let err = runtime.startError ?? bootError {
                 VStack(spacing: 12) {
                     Image(systemName: "bolt.slash.fill").font(.largeTitle).foregroundStyle(.red)
-                    Text("内核启动失败").font(.headline).foregroundStyle(.white)
+                    Text("内核启动异常").font(.headline).foregroundStyle(.white)
                     Text(err).font(.caption).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
                     Button("重试启动") {
-                        Task { await runtime.start() }
+                        bootError = nil
+                        Task {
+                            if runtime.info == nil {
+                                await runtime.start()
+                            } else if let info = runtime.info {
+                                await bootstrap(info: info)
+                            }
+                        }
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 18)
@@ -87,19 +92,36 @@ struct RootShellView: View {
                 .liquidGlassCard(cornerRadius: 22)
             }
         }
-        .onChange(of: runtime.info) { _, newInfo in
-            guard let newInfo else { return }
-            let c = CoreClient(info: newInfo)
-            client = c
-            Task {
-                if let list = try? await c.listModes(), !list.isEmpty {
+        .task(id: runtime.info) {
+            guard let info = runtime.info else { return }
+            await bootstrap(info: info)
+        }
+    }
+
+    private func bootstrap(info: CoreInfo) async {
+        bootError = nil
+        bridge.start(info: info)
+        let c = CoreClient(info: info)
+        client = c
+        var lastErr: Error?
+        for attempt in 0..<4 {
+            do {
+                let list = try await c.listModes()
+                if !list.isEmpty {
                     modes = list
                     if !list.contains(where: { $0.id == selectedModeID }) {
                         selectedModeID = list.first(where: { $0.id == "douyin" })?.id ?? list[0].id
                     }
+                    return
                 }
+            } catch {
+                lastErr = error
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
+        bootError = lastErr?.localizedDescription ?? "无法连接到本地内核，请重试"
     }
 
     /// True floating iOS 26 Liquid Glass capsule dock + companion platform-switcher glass circle.

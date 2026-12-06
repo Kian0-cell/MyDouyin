@@ -1,18 +1,44 @@
 import Foundation
+import UIKit
 import WebKit
 
 /// Connects to Go core's WS `/api/v1/native/bridge` and services `webview.eval`
-/// requests using a hidden desktop-mode `WKWebView` so Douyin QR login,
-/// signing, and cookie flows work natively on iOS.
+/// requests using a hidden desktop-mode `WKWebView` with automatic reconnect
+/// after iOS background suspension.
 @MainActor
 final class NativeWebBridge: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var wsTask: URLSessionWebSocketTask?
+    private var currentInfo: CoreInfo?
     private var isRunning = false
     private var pendingNav: CheckedContinuation<Void, Never>?
+    private var foregroundObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.reconnectIfNeeded()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     func start(info: CoreInfo) {
+        if isRunning && currentInfo == info && wsTask != nil {
+            return
+        }
         stop()
+        currentInfo = info
         isRunning = true
 
         let config = WKWebViewConfiguration()
@@ -23,16 +49,7 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
         wv.navigationDelegate = self
         self.webView = wv
 
-        let wsURLString = info.apiBaseUrl
-            .replacingOccurrences(of: "http://", with: "ws://")
-            .replacingOccurrences(of: "https://", with: "wss://")
-            + "/api/v1/native/bridge?token=" + (info.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? info.token)
-        guard let wsURL = URL(string: wsURLString) else { return }
-
-        let task = URLSession.shared.webSocketTask(with: wsURL)
-        self.wsTask = task
-        task.resume()
-        Task { await receiveLoop(task: task) }
+        connectSocket(info: info)
     }
 
     func stop() {
@@ -43,8 +60,28 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
         webView = nil
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
-        while isRunning {
+    private func reconnectIfNeeded() {
+        guard isRunning, let info = currentInfo, wsTask == nil else { return }
+        connectSocket(info: info)
+    }
+
+    private func connectSocket(info: CoreInfo) {
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        let wsURLString = info.apiBaseUrl
+            .replacingOccurrences(of: "http://", with: "ws://")
+            .replacingOccurrences(of: "https://", with: "wss://")
+            + "/api/v1/native/bridge?token=" + (info.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? info.token)
+        guard let wsURL = URL(string: wsURLString) else { return }
+
+        let task = URLSession.shared.webSocketTask(with: wsURL)
+        self.wsTask = task
+        task.resume()
+        Task { await receiveLoop(task: task, info: info) }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask, info: CoreInfo) async {
+        while isRunning && wsTask === task {
             do {
                 let message = try await task.receive()
                 guard case .string(let text) = message,
@@ -61,6 +98,15 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
                     try? await task.send(.string(outStr))
                 }
             } catch {
+                if wsTask === task {
+                    wsTask = nil
+                }
+                if isRunning {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if isRunning && wsTask == nil, let latest = currentInfo {
+                        connectSocket(info: latest)
+                    }
+                }
                 break
             }
         }
@@ -80,14 +126,12 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
             }
         } else if !targetURL.isEmpty, let url = URL(string: targetURL), wv.url?.absoluteString != targetURL {
             await loadURL(wv, url: url)
-            // Brief settle for SPA hydration (e.g. creator.douyin.com QR render)
             try? await Task.sleep(nanoseconds: 600_000_000)
         }
 
         var valueObj: Any = "null"
         if !js.isEmpty {
             do {
-                // Go core wraps `js` as `(async () => { ... })().then(...)`, so await it via callAsyncJavaScript.
                 let asyncBody = "return await (\(js));"
                 let res = try await wv.callAsyncJavaScript(asyncBody, arguments: [:], in: nil, contentWorld: .page)
                 if let s = res as? String {
