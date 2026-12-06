@@ -1,53 +1,97 @@
 import SwiftUI
+import WebKit
 
 struct SettingsView: View {
     let client: CoreClient
     @ObservedObject var runtime: CoreRuntime
 
+    // Local iOS playback & UI preferences
     @AppStorage("ios.smartCover") private var smartCover = true
     @AppStorage("ios.doubleTapLike") private var doubleTapLike = true
+    @AppStorage("ios.autoLoop") private var autoLoop = true
+    @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
+    @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
+    @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
+    @AppStorage("ios.hideRailSpeed") private var hideRailSpeed = false
 
+    // Core-synced settings & auth
     @State private var authStates: [String: AuthState] = [:]
-    @State private var cookieMode = "douyin"
-    @State private var cookieInput = ""
+    @State private var coreSettings = CoreSettings()
+    @State private var proxyInput = ""
     @State private var statusBanner: String?
+    @State private var loginTargetMode: String?
+
+    private let accountPlatforms: [(id: String, name: String, icon: String)] = [
+        ("douyin", "抖音", "music.note"),
+        ("bili", "B站", "tv"),
+        ("tiktok", "TikTok", "globe"),
+        ("hongguo", "红果短剧", "film")
+    ]
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
                     headerCard
+                    if let statusBanner {
+                        Text(statusBanner)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .liquidGlassCard(cornerRadius: 14)
+                    }
+                    accountCenterCard
                     playbackCard
+                    coreFeaturesCard
+                    networkProxyCard
                     railButtonsCard
-                    cookieImportCard
                     maintenanceCard
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 110)
+                .padding(.top, 12)
+                .padding(.bottom, 100)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { loginTargetMode != nil },
+            set: { if !$0 { loginTargetMode = nil } }
+        )) {
+            LoginSheetView(client: client, initialMode: loginTargetMode ?? "douyin") {
+                Task { await reloadAll() }
             }
         }
         .task {
-            authStates = (try? await client.authStatus()) ?? [:]
+            await reloadAll()
         }
     }
 
     private var headerCard: some View {
         HStack(spacing: 14) {
             Image(systemName: "play.rectangle.on.rectangle.fill")
-                .font(.title)
+                .font(.title2)
                 .foregroundStyle(Color.douyinAccent)
                 .frame(width: 50, height: 50)
                 .liquidGlassCircle(interactive: false)
             VStack(alignment: .leading, spacing: 3) {
-                Text("MyDouyin iOS")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                Text("原生 SwiftUI · iOS 26 Liquid Glass · 内嵌 Go 4K 内核")
+                HStack(spacing: 6) {
+                    Text("MyDouyin iOS")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text("v0.2.94")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .liquidGlassCapsule(interactive: false, tint: .douyinAccent)
+                }
+                Text("原生 SwiftUI · Apple Liquid Glass · 内嵌 Go 4K 内核")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.68))
             }
@@ -57,15 +101,219 @@ struct SettingsView: View {
         .liquidGlassCard(cornerRadius: 22)
     }
 
+    private var accountCenterCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("账号与登录（支持手机号 / 扫码 / Cookie）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                Spacer()
+                Button("刷新") {
+                    Task { await reloadAll() }
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.8))
+            }
+
+            ForEach(accountPlatforms, id: \.id) { platform in
+                let st = authStates[platform.id]
+                let signedIn = st?.signedIn == true
+                HStack(spacing: 12) {
+                    Image(systemName: platform.icon)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(signedIn ? .green : .white.opacity(0.8))
+                        .frame(width: 34, height: 34)
+                        .liquidGlassCircle(interactive: false)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(platform.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Text(signedIn ? (st?.account?.isEmpty == false ? st!.account! : "已登录") : "未登录")
+                            .font(.caption2)
+                            .foregroundStyle(signedIn ? .green : .white.opacity(0.55))
+                    }
+                    Spacer()
+
+                    if signedIn {
+                        Button("退出") {
+                            Task {
+                                try? await client.logout(mode: platform.id)
+                                await reloadAll()
+                                statusBanner = "已退出 \(platform.name) 账号"
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .liquidGlassCapsule()
+                    } else {
+                        Button("手机号登录") {
+                            loginTargetMode = platform.id
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .liquidGlassCapsule(tint: .douyinAccent)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
+    }
+
     private var playbackCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("播放与观感")
+            Text("播放与画质")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.6))
-            Toggle("16:9 横屏智能无黑边铺满", isOn: $smartCover)
+                .foregroundStyle(.white.opacity(0.65))
+
+            HStack {
+                Text("首选画质")
+                    .font(.subheadline)
+                Spacer()
+                Picker("首选画质", selection: $preferredQuality) {
+                    Text("自动最高").tag("")
+                    Text("4K 超清").tag("4k")
+                    Text("1080P 高清").tag("1080p")
+                    Text("720P 流畅").tag("720p")
+                }
+                .pickerStyle(.menu)
                 .tint(.douyinAccent)
-            Toggle("双击画面点赞", isOn: $doubleTapLike)
+            }
+
+            HStack {
+                Text("默认播放倍速")
+                    .font(.subheadline)
+                Spacer()
+                Picker("默认倍速", selection: $defaultSpeed) {
+                    Text("0.75×").tag(0.75)
+                    Text("1.0×").tag(1.0)
+                    Text("1.25×").tag(1.25)
+                    Text("1.5×").tag(1.5)
+                    Text("2.0×").tag(2.0)
+                }
+                .pickerStyle(.menu)
                 .tint(.douyinAccent)
+            }
+
+            Toggle("16:9 横屏智能无黑边铺满", isOn: $smartCover).tint(.douyinAccent)
+            Toggle("单视频自动循环播放", isOn: $autoLoop).tint(.douyinAccent)
+            Toggle("后台 / 锁屏继续播放音频", isOn: $backgroundAudio).tint(.douyinAccent)
+            Toggle("双击画面点赞", isOn: $doubleTapLike).tint(.douyinAccent)
+            Toggle("操作触感反馈", isOn: $hapticsEnabled).tint(.douyinAccent)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
+    }
+
+    private var coreFeaturesCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("内容与内核偏好")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.65))
+
+            Toggle("刷视频自动跳过直播间", isOn: Binding(
+                get: { coreSettings.skipLive ?? false },
+                set: { val in
+                    coreSettings.skipLive = val
+                    patchCoreSetting(["skipLive": val])
+                }
+            )).tint(.douyinAccent)
+
+            Toggle("自动跳过片头 / 片尾", isOn: Binding(
+                get: { coreSettings.skipIntroOutro ?? true },
+                set: { val in
+                    coreSettings.skipIntroOutro = val
+                    patchCoreSetting(["skipIntroOutro": val])
+                }
+            )).tint(.douyinAccent)
+
+            Toggle("开启字幕", isOn: Binding(
+                get: { coreSettings.subtitles ?? true },
+                set: { val in
+                    coreSettings.subtitles = val
+                    patchCoreSetting(["subtitles": val])
+                }
+            )).tint(.douyinAccent)
+
+            Toggle("双语对照字幕", isOn: Binding(
+                get: { coreSettings.subtitleBilingual ?? true },
+                set: { val in
+                    coreSettings.subtitleBilingual = val
+                    patchCoreSetting(["subtitleBilingual": val])
+                }
+            )).tint(.douyinAccent)
+
+            HStack {
+                Text("TikTok 内容地区")
+                    .font(.subheadline)
+                Spacer()
+                Picker("TikTok 地区", selection: Binding(
+                    get: { coreSettings.tiktokRegion ?? "US" },
+                    set: { val in
+                        coreSettings.tiktokRegion = val
+                        patchCoreSetting(["tiktokRegion": val])
+                    }
+                )) {
+                    Text("美国 (US)").tag("US")
+                    Text("日本 (JP)").tag("JP")
+                    Text("韩国 (KR)").tag("KR")
+                    Text("台湾 (TW)").tag("TW")
+                    Text("新加坡 (SG)").tag("SG")
+                    Text("英国 (GB)").tag("GB")
+                }
+                .pickerStyle(.menu)
+                .tint(.douyinAccent)
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
+    }
+
+    private var networkProxyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("网络代理（用于 TikTok / YouTube 等）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.65))
+
+            TextField("例如 http://127.0.0.1:7890 或 socks5://...", text: $proxyInput)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .font(.footnote.monospaced())
+                .foregroundStyle(.white)
+                .padding(10)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 10) {
+                Button("保存代理") {
+                    let trimmed = proxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    patchCoreSetting(["proxyUrl": trimmed], message: trimmed.isEmpty ? "已关闭代理" : "代理已保存")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(tint: .douyinAccent)
+
+                if !proxyInput.isEmpty {
+                    Button("清除") {
+                        proxyInput = ""
+                        patchCoreSetting(["proxyUrl": ""], message: "已清除代理设置")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                }
+            }
         }
         .foregroundStyle(.white)
         .padding(16)
@@ -74,67 +322,13 @@ struct SettingsView: View {
 
     private var railButtonsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("右侧操作栏精简（开启即隐藏对应图标）")
+            Text("右侧液态玻璃操作栏定制（开启即隐藏对应图标）")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(.white.opacity(0.65))
             Toggle("隐藏点赞按钮", isOn: $hideRailLike).tint(.douyinAccent)
             Toggle("隐藏评论按钮", isOn: $hideRailComments).tint(.douyinAccent)
             Toggle("隐藏收藏按钮", isOn: $hideRailCollect).tint(.douyinAccent)
-        }
-        .foregroundStyle(.white)
-        .padding(16)
-        .liquidGlassCard(cornerRadius: 20)
-    }
-
-    private var cookieImportCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("账号 Cookie 导入")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.6))
-
-            Picker("平台", selection: $cookieMode) {
-                Text("抖音").tag("douyin")
-                Text("B站").tag("bili")
-                Text("红果").tag("hongguo")
-                Text("TikTok").tag("tiktok")
-            }
-            .pickerStyle(.segmented)
-
-            if let st = authStates[cookieMode], st.signedIn {
-                Text("已登录：\(st.account ?? "当前账号")")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            }
-
-            TextField("粘贴 Cookie 字符串", text: $cookieInput)
-                .textFieldStyle(.plain)
-                .foregroundStyle(.white)
-                .padding(10)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-
-            Button("导入 Cookie") {
-                Task {
-                    do {
-                        try await client.importCookies(mode: cookieMode, raw: cookieInput)
-                        cookieInput = ""
-                        authStates = (try? await client.authStatus()) ?? authStates
-                        statusBanner = "Cookie 导入成功"
-                    } catch {
-                        statusBanner = "导入失败：\(error.localizedDescription)"
-                    }
-                }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .liquidGlassCapsule(tint: .douyinAccent)
-
-            if let statusBanner {
-                Text(statusBanner)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.8))
-            }
+            Toggle("隐藏倍速按钮", isOn: $hideRailSpeed).tint(.douyinAccent)
         }
         .foregroundStyle(.white)
         .padding(16)
@@ -143,17 +337,30 @@ struct SettingsView: View {
 
     private var maintenanceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("性能与版本")
+            Text("缓存、性能与版本")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(.white.opacity(0.65))
+
+            if let info = runtime.info {
+                HStack {
+                    Text("内嵌内核状态")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                    Text("运行中 · \(info.apiBaseUrl.replacingOccurrences(of: "http://", with: ""))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.green)
+                }
+            }
+
             HStack {
-                Text("立即释放 Go 内核与缓存内存")
+                Text("释放 Go 内核空闲内存")
                     .font(.subheadline)
                     .foregroundStyle(.white)
                 Spacer()
-                Button("释放内存") {
+                Button("立即释放") {
                     runtime.trimMemory(level: 2)
-                    statusBanner = "已释放内核空闲内存"
+                    statusBanner = "已释放 Go 内核空闲内存"
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
@@ -161,6 +368,23 @@ struct SettingsView: View {
                 .padding(.vertical, 7)
                 .liquidGlassCapsule()
             }
+
+            HStack {
+                Text("清理网络与图片缓存")
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("清理缓存") {
+                    URLCache.shared.removeAllCachedResponses()
+                    statusBanner = "已清理图片与网络缓存"
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .liquidGlassCapsule()
+            }
+
             Link(destination: URL(string: "https://github.com/Kian0-cell/MyDouyin/releases")!) {
                 HStack {
                     Text("检查新版本（Kian0-cell/MyDouyin）")
@@ -169,9 +393,30 @@ struct SettingsView: View {
                     Image(systemName: "arrow.up.right")
                 }
                 .foregroundStyle(.white.opacity(0.85))
+                .padding(.top, 4)
             }
         }
         .padding(16)
         .liquidGlassCard(cornerRadius: 20)
+    }
+
+    private func reloadAll() async {
+        authStates = (try? await client.authStatus()) ?? authStates
+        if let s = try? await client.getSettings() {
+            coreSettings = s
+            proxyInput = s.proxyUrl ?? ""
+        }
+    }
+
+    private func patchCoreSetting(_ patch: [String: Any], message: String? = nil) {
+        Task {
+            do {
+                let updated = try await client.updateSettings(patch)
+                coreSettings = updated
+                if let message { statusBanner = message }
+            } catch {
+                statusBanner = "保存失败：\(error.localizedDescription)"
+            }
+        }
     }
 }

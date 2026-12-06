@@ -29,6 +29,99 @@ struct AVPlayerSurface: UIViewRepresentable {
     }
 }
 
+/// Sleek, low-profile scrub bar that avoids the oversized iOS 26 native Slider thumb.
+struct ThinScrubBar: View {
+    @Binding var currentTime: Double
+    let duration: Double
+    let onSeek: (Double) -> Void
+
+    @State private var isDragging = false
+    @State private var dragProgress: Double = 0
+
+    private var progress: Double {
+        if isDragging { return dragProgress }
+        guard duration > 0 else { return 0 }
+        return min(max(currentTime / duration, 0), 1)
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            if isDragging {
+                HStack(spacing: 4) {
+                    Text(formatSeconds(dragProgress * duration))
+                        .foregroundStyle(.white)
+                    Text("/")
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(formatSeconds(duration))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .liquidGlassCapsule(interactive: false)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                let trackHeight: CGFloat = isDragging ? 6 : 3
+                let thumbSize: CGFloat = isDragging ? 14 : 6
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.26))
+                        .frame(height: trackHeight)
+
+                    Capsule()
+                        .fill(Color.douyinAccent)
+                        .frame(width: width * progress, height: trackHeight)
+
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: thumbSize, height: thumbSize)
+                        .shadow(color: Color.douyinAccent.opacity(0.6), radius: isDragging ? 6 : 2)
+                        .offset(x: max(0, min(width - thumbSize, width * progress - thumbSize / 2)))
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let ratio = min(max(Double(value.location.x / width), 0), 1)
+                            if !isDragging {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    isDragging = true
+                                }
+                            }
+                            dragProgress = ratio
+                        }
+                        .onEnded { value in
+                            let ratio = min(max(Double(value.location.x / width), 0), 1)
+                            let target = ratio * duration
+                            currentTime = target
+                            onSeek(target)
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                isDragging = false
+                            }
+                        }
+                )
+            }
+            .frame(height: 22)
+        }
+    }
+
+    private func formatSeconds(_ sec: Double) -> String {
+        let s = max(0, Int(sec))
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let r = s % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, r)
+        }
+        return String(format: "%02d:%02d", m, r)
+    }
+}
+
 struct VideoPlayerView: View {
     let client: CoreClient
     let card: MediaCard
@@ -37,9 +130,15 @@ struct VideoPlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("ios.smartCover") private var smartCover = true
     @AppStorage("ios.doubleTapLike") private var doubleTapLike = true
+    @AppStorage("ios.autoLoop") private var autoLoop = true
+    @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
+    @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
+    @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
+    @AppStorage("ios.hideRailSpeed") private var hideRailSpeed = false
 
     @State private var player = AVPlayer()
     @State private var session: PlaySession?
@@ -56,6 +155,7 @@ struct VideoPlayerView: View {
     @State private var comments: [Comment] = []
     @State private var loadingComments = false
     @State private var timeObserver: Any?
+    @State private var endObserver: NSObjectProtocol?
 
     var body: some View {
         GeometryReader { geo in
@@ -75,7 +175,7 @@ struct VideoPlayerView: View {
                         if pressing && !isBoosting {
                             isBoosting = true
                             player.rate = max(2.0, playbackRate * 2.0)
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            triggerHaptic(.light)
                         } else if !pressing && isBoosting {
                             isBoosting = false
                             player.rate = isPaused ? 0 : playbackRate
@@ -85,7 +185,7 @@ struct VideoPlayerView: View {
                 if isLoading {
                     ProgressView()
                         .tint(.white)
-                        .padding(18)
+                        .padding(16)
                         .liquidGlassCircle(interactive: false)
                 }
 
@@ -114,23 +214,23 @@ struct VideoPlayerView: View {
 
                 if isPaused && !isLoading && loadError == nil {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 38))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(22)
+                        .font(.system(size: 36))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(20)
                         .liquidGlassCircle(interactive: false)
                         .allowsHitTesting(false)
                 }
 
                 if showHeartBurst {
                     Image(systemName: "heart.fill")
-                        .font(.system(size: 86))
+                        .font(.system(size: 84))
                         .foregroundStyle(Color.douyinAccent)
                         .shadow(color: Color.douyinAccent.opacity(0.6), radius: 20)
                         .transition(.scale.combined(with: .opacity))
                         .allowsHitTesting(false)
                 }
 
-                // Top floating Liquid Glass bar
+                // Top floating status bar (back button in full-screen + 2x boost badge)
                 VStack {
                     HStack {
                         if !isEmbedded {
@@ -140,7 +240,7 @@ struct VideoPlayerView: View {
                                 Image(systemName: "chevron.left")
                                     .font(.headline.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 40, height: 40)
+                                    .frame(width: 38, height: 38)
                                     .liquidGlassCircle()
                             }
                         }
@@ -150,27 +250,48 @@ struct VideoPlayerView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 7)
                                 .liquidGlassCapsule(interactive: false, tint: .douyinAccent)
                         }
                         Spacer()
-                        Button {
-                            withAnimation(.snappy) { isClear.toggle() }
-                        } label: {
-                            Image(systemName: isClear ? "eye.slash.fill" : "sparkles")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .liquidGlassCircle()
+                        if !isEmbedded {
+                            Button {
+                                withAnimation(.snappy) { isClear.toggle() }
+                            } label: {
+                                Image(systemName: isClear ? "eye.slash.fill" : "sparkles")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .liquidGlassCircle()
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, isEmbedded ? 54 : 12)
+                    .padding(.top, isEmbedded ? 56 : 10)
                     Spacer()
                 }
 
                 if !isClear {
                     overlayHUD
+                } else {
+                    // Subtle restore button in clear-screen mode
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button {
+                                withAnimation(.snappy) { isClear = false }
+                            } label: {
+                                Image(systemName: "eye.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .frame(width: 36, height: 36)
+                                    .liquidGlassCircle()
+                            }
+                            .padding(.trailing, 14)
+                            .padding(.bottom, isEmbedded ? 88 : 26)
+                        }
+                    }
                 }
             }
         }
@@ -178,6 +299,7 @@ struct VideoPlayerView: View {
             commentsSheet
         }
         .task(id: card.uniqueKey) {
+            playbackRate = Float(defaultSpeed > 0 ? defaultSpeed : 1.0)
             await loadPlaySession()
         }
         .onDisappear {
@@ -186,119 +308,128 @@ struct VideoPlayerView: View {
     }
 
     private var overlayHUD: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            HStack(alignment: .bottom, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let author = session?.author ?? card.author, !author.isEmpty {
-                        Text("@\(author)")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.5), radius: 3)
-                    }
-                    Text(session?.title ?? card.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(2)
-                        .shadow(color: .black.opacity(0.5), radius: 3)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+        ZStack(alignment: .bottom) {
+            // Subtle bottom readability gradient
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.35), .black.opacity(0.72)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 220)
+            .allowsHitTesting(false)
 
-                // Floating Liquid Glass right action rail
-                LiquidGlassGroup(spacing: 12) {
-                    VStack(spacing: 12) {
-                        if !hideRailLike {
-                            railButton(
-                                icon: (session?.actions.liked ?? false) ? "heart.fill" : "heart",
-                                tint: (session?.actions.liked ?? false) ? .douyinAccent : .white,
-                                label: formatCount(session?.actions.likeCount ?? 0)
-                            ) {
-                                triggerLike(forceOn: nil)
-                            }
+            VStack(spacing: 6) {
+                Spacer()
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let author = session?.author ?? card.author, !author.isEmpty {
+                            Text("@\(author)")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.6), radius: 2)
                         }
-                        if !hideRailComments {
-                            railButton(
-                                icon: "bubble.right.fill",
-                                tint: .white,
-                                label: formatCount(session?.actions.commentCount ?? 0)
-                            ) {
-                                showComments = true
-                                Task { await loadComments() }
-                            }
+                        Text(session?.title ?? card.title)
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(2)
+                            .shadow(color: .black.opacity(0.6), radius: 2)
+
+                        if duration > 0 {
+                            Text("\(formatSeconds(currentTime)) / \(formatSeconds(duration))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.65))
+                                .padding(.top, 1)
                         }
-                        if !hideRailCollect {
-                            railButton(
-                                icon: (session?.actions.collected ?? false) ? "star.fill" : "star",
-                                tint: (session?.actions.collected ?? false) ? .yellow : .white,
-                                label: "收藏"
-                            ) {
-                                toggleCollect()
-                            }
-                        }
-                        Menu {
-                            ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                                Button("\(String(format: "%.2g", rate))×") {
-                                    playbackRate = rate
-                                    if !isPaused { player.rate = rate }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // Compact Liquid Glass right action rail
+                    LiquidGlassGroup(spacing: 10) {
+                        VStack(spacing: 10) {
+                            if !hideRailLike {
+                                railButton(
+                                    icon: (session?.actions.liked ?? false) ? "heart.fill" : "heart",
+                                    tint: (session?.actions.liked ?? false) ? .douyinAccent : .white,
+                                    label: formatCount(session?.actions.likeCount ?? 0)
+                                ) {
+                                    triggerLike(forceOn: nil)
                                 }
                             }
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("\(String(format: "%.2g", playbackRate))×")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.white)
+                            if !hideRailComments {
+                                railButton(
+                                    icon: "bubble.right.fill",
+                                    tint: .white,
+                                    label: formatCount(session?.actions.commentCount ?? 0)
+                                ) {
+                                    showComments = true
+                                    Task { await loadComments() }
+                                }
                             }
-                            .frame(width: 46, height: 46)
-                            .liquidGlassCircle()
+                            if !hideRailCollect {
+                                railButton(
+                                    icon: (session?.actions.collected ?? false) ? "star.fill" : "star",
+                                    tint: (session?.actions.collected ?? false) ? .yellow : .white,
+                                    label: "收藏"
+                                ) {
+                                    toggleCollect()
+                                }
+                            }
+                            if !hideRailSpeed {
+                                Menu {
+                                    ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                        Button("\(String(format: "%.2g", rate))×") {
+                                            playbackRate = rate
+                                            if !isPaused { player.rate = rate }
+                                        }
+                                    }
+                                } label: {
+                                    Text("\(String(format: "%.2g", playbackRate))×")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 42, height: 42)
+                                        .liquidGlassCircle()
+                                }
+                            }
+                            if isEmbedded {
+                                Button {
+                                    withAnimation(.snappy) { isClear.toggle() }
+                                } label: {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                        .frame(width: 42, height: 42)
+                                        .liquidGlassCircle()
+                                }
+                            }
                         }
                     }
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
+                .padding(.horizontal, 14)
 
-            if duration > 0 {
-                HStack(spacing: 10) {
-                    Text(formatSeconds(currentTime))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.85))
-                    Slider(
-                        value: Binding(
-                            get: { currentTime },
-                            set: { val in
-                                currentTime = val
-                                player.seek(to: CMTime(seconds: val, preferredTimescale: 600))
-                            }
-                        ),
-                        in: 0...max(duration, 1)
-                    )
-                    .tint(.douyinAccent)
-                    Text(formatSeconds(duration))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.7))
+                if duration > 0 {
+                    ThinScrubBar(currentTime: $currentTime, duration: duration) { target in
+                        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                    }
+                    .padding(.horizontal, 14)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .liquidGlassCapsule(interactive: true)
-                .padding(.horizontal, 14)
-                .padding(.bottom, isEmbedded ? 96 : 24)
             }
+            .padding(.bottom, isEmbedded ? 74 : 18)
         }
     }
 
     private func railButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 2) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(tint)
-                    .frame(width: 46, height: 46)
+                    .frame(width: 42, height: 42)
                     .liquidGlassCircle()
                 if !label.isEmpty {
                     Text(label)
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.6), radius: 2)
+                        .shadow(color: .black.opacity(0.7), radius: 2)
                 }
             }
         }
@@ -356,9 +487,13 @@ struct VideoPlayerView: View {
         isLoading = true
         loadError = nil
         do {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            if backgroundAudio {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            } else {
+                try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .moviePlayback)
+            }
             try? AVAudioSession.sharedInstance().setActive(true)
-            let s = try await client.play(source: card.source, id: card.id)
+            let s = try await client.play(source: card.source, id: card.id, quality: preferredQuality)
             session = s
             guard let url = URL(string: s.streamUrl) else {
                 loadError = "无效播放地址"
@@ -380,25 +515,39 @@ struct VideoPlayerView: View {
             player.rate = playbackRate
             isPaused = false
             duration = Double(s.durationSec)
-            attachTimeObserver()
+            attachObservers(for: item)
         } catch {
             loadError = error.localizedDescription
         }
         isLoading = false
     }
 
-    private func attachTimeObserver() {
+    private func attachObservers(for item: AVPlayerItem) {
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
         }
+        if let endObs = endObserver {
+            NotificationCenter.default.removeObserver(endObs)
+            endObserver = nil
+        }
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.4, preferredTimescale: 600),
             queue: .main
         ) { time in
             if time.seconds.isFinite { currentTime = time.seconds }
             if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 {
                 duration = d
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            if autoLoop {
+                player.seek(to: .zero)
+                player.rate = playbackRate
             }
         }
     }
@@ -407,6 +556,10 @@ struct VideoPlayerView: View {
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
+        }
+        if let endObs = endObserver {
+            NotificationCenter.default.removeObserver(endObs)
+            endObserver = nil
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -417,13 +570,18 @@ struct VideoPlayerView: View {
         player.rate = isPaused ? 0 : playbackRate
     }
 
+    private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard hapticsEnabled else { return }
+        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    }
+
     private func triggerLike(forceOn: Bool?) {
         guard var s = session else { return }
         let target = forceOn ?? !s.actions.liked
         s.actions.liked = target
         s.actions.likeCount += target ? 1 : -1
         session = s
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        triggerHaptic(.medium)
         if target {
             withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) {
                 showHeartBurst = true
@@ -449,7 +607,7 @@ struct VideoPlayerView: View {
         let target = !s.actions.collected
         s.actions.collected = target
         session = s
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        triggerHaptic(.light)
         Task {
             try? await client.interact(
                 source: card.source,
@@ -477,6 +635,12 @@ struct VideoPlayerView: View {
 
     private func formatSeconds(_ sec: Double) -> String {
         let s = max(0, Int(sec))
-        return String(format: "%02d:%02d", s / 60, s % 60)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let r = s % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, r)
+        }
+        return String(format: "%02d:%02d", m, r)
     }
 }

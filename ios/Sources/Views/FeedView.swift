@@ -12,6 +12,8 @@ struct FeedView: View {
     @State private var errorMsg: String?
     @State private var activeCard: MediaCard?
     @State private var verticalIndex: String?
+    @State private var authState: AuthState?
+    @State private var showLoginSheet = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -28,44 +30,94 @@ struct FeedView: View {
                 gridFeed
             }
 
-            if !channels.isEmpty {
-                channelStrip
-            }
+            topGlassHeader
         }
         .fullScreenCover(item: $activeCard) { card in
             VideoPlayerView(client: client, card: card, isEmbedded: false)
         }
+        .sheet(isPresented: $showLoginSheet) {
+            LoginSheetView(client: client, initialMode: mode.id) {
+                Task {
+                    await refreshAuth()
+                    await loadFeed(reset: true)
+                }
+            }
+        }
         .task(id: mode.id) {
+            await refreshAuth()
             await loadChannelsAndFeed()
         }
     }
 
-    private var channelStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LiquidGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach(channels) { ch in
-                        let selected = ch.id == selectedChannel
-                        Button {
-                            selectedChannel = ch.id
-                            Task { await loadFeed(reset: true) }
-                        } label: {
-                            Text(ch.title)
-                                .font(.subheadline.weight(selected ? .bold : .medium))
-                                .foregroundStyle(selected ? .white : .white.opacity(0.75))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .liquidGlassCapsule(
-                                    interactive: true,
-                                    tint: selected ? Color(hex: mode.accentColor) : nil
-                                )
+    private var topGlassHeader: some View {
+        HStack(spacing: 8) {
+            if !channels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LiquidGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(channels) { ch in
+                                let selected = ch.id == selectedChannel
+                                Button {
+                                    selectedChannel = ch.id
+                                    Task { await loadFeed(reset: true) }
+                                } label: {
+                                    Text(ch.title)
+                                        .font(.subheadline.weight(selected ? .bold : .medium))
+                                        .foregroundStyle(selected ? .white : .white.opacity(0.78))
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 7)
+                                        .liquidGlassCapsule(
+                                            interactive: true,
+                                            tint: selected ? Color(hex: mode.accentColor) : nil
+                                        )
+                                }
+                            }
                         }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+            } else {
+                Spacer()
             }
+
+            // Direct Login / Account pill on top-right
+            Button {
+                showLoginSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    if authState?.signedIn == true {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                        Text(shortAccountName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.caption.weight(.bold))
+                        Text("登录")
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .liquidGlassCapsule(
+                    interactive: true,
+                    tint: (authState?.signedIn == true) ? nil : Color(hex: mode.accentColor)
+                )
+            }
+            .padding(.trailing, 14)
         }
+        .padding(.top, 6)
+    }
+
+    private var shortAccountName: String {
+        if let name = authState?.account, !name.isEmpty {
+            return String(name.prefix(6))
+        }
+        return "已登录"
     }
 
     private var verticalFeed: some View {
@@ -102,13 +154,25 @@ struct FeedView: View {
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
-                    Button("重新加载") {
-                        Task { await loadFeed(reset: true) }
+                    HStack(spacing: 10) {
+                        Button("重新加载") {
+                            Task { await loadFeed(reset: true) }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(tint: Color(hex: mode.accentColor))
+
+                        if authState?.signedIn != true {
+                            Button("去登录") {
+                                showLoginSheet = true
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule()
+                        }
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule(tint: Color(hex: mode.accentColor))
                 }
                 .padding(24)
                 .liquidGlassCard(cornerRadius: 20)
@@ -131,12 +195,19 @@ struct FeedView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, channels.isEmpty ? 16 : 64)
-                .padding(.bottom, 108)
+                .padding(.top, 58)
+                .padding(.bottom, 96)
             }
         }
         .refreshable {
+            await refreshAuth()
             await loadFeed(reset: true)
+        }
+    }
+
+    private func refreshAuth() async {
+        if let states = try? await client.authStatus() {
+            authState = states[mode.id]
         }
     }
 

@@ -1,6 +1,7 @@
-## MyDouyin v0.2.93 更新说明
+## MyDouyin v0.2.94 更新说明
 
-- 新增原生 iOS SwiftUI 客户端（支持 iOS 17+，在 iOS 26 自动启用苹果原生 Liquid Glass 液态玻璃 .glassEffect 与 GlassEffectContainer，iOS 17~18 自动回退高通透毛玻璃）
-- iOS 端内置完整 Go 4K 内核（cmd/ioscore 静态库）与 WKWebView 原生签名桥，独立运行即可刷抖音、红果短剧、B 站、TikTok、YouTube、人人与网盘，无需连接电脑
-- iOS 播放器支持硬件 4K HEVC/HDR 解码、16:9 横屏智能无黑边铺满、双击点赞、长按 2 倍速液态玻璃提示、可隐藏右侧按钮、液态玻璃评论抽屉与后台自动释放内存
-- 新增 GitHub Actions 自动打包无签名 IPA（MyDouyin-v0.2.93-ios-arm64-unsigned.ipa），直接支持巨魔 TrollStore、AltStore、SideStore、Sideloadly 及个人证书自签安装
+- 修复 iOS 端在全面屏 iPhone 上因 LaunchScreen 被覆盖导致的上下大片黑边问题，恢复真全面屏原生分辨率显示
+- 重做 iOS 播放器底部进度条为极简细长拖曳条（ThinScrubBar），彻底消除 iOS 26 原生粗大滑块遮挡字幕的问题，并收紧右侧液态玻璃操作栏与底部渐隐层排版
+- 新增首页顶部液态玻璃登录按钮与三合一登录中心：支持抖音、B 站、TikTok、红果直接手机号验证码/官方网页一键登录并自动捕获同步 Cookie，同时支持原生二维码扫码登录与手动 Cookie 导入
+- 全面丰富 iOS 设置页：新增多平台账号管理、画质偏好（4K/1080P/720P）、默认倍速、单视频循环、后台音频、跳过直播、跳过片头片尾、双语字幕、TikTok 地区、自定义代理地址、操作栏定制与缓存清理
+- 为 iOS 无签名 IPA 打包加入官方 1024x1024 AppIcon 图标资源，安装到桌面后正常显示 MyDouyin 图标

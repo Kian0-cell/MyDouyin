@@ -18,7 +18,9 @@ actor CoreClient {
         method: String = "GET",
         path: String,
         query: [URLQueryItem] = [],
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil,
+        rawBody: Data? = nil,
+        contentType: String = "application/json"
     ) async throws -> T {
         guard var comp = URLComponents(string: info.apiBaseUrl + path) else {
             throw CoreAPIError(message: "无效接口地址：\(path)")
@@ -32,7 +34,10 @@ actor CoreClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer \(info.token)", forHTTPHeaderField: "Authorization")
-        if let body {
+        if let rawBody {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.httpBody = rawBody
+        } else if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
@@ -115,17 +120,54 @@ actor CoreClient {
         return resp.modes
     }
 
-    func importCookies(mode: String, raw: String) async throws {
-        struct Empty: Codable {}
-        let _: Empty = try await request(
-            method: "POST",
-            path: "/api/v1/auth/\(mode)/import",
-            body: ["cookies": raw]
+    func qrStart(mode: String) async throws -> QRStart {
+        try await request(method: "POST", path: "/api/v1/auth/\(mode)/qr/start")
+    }
+
+    func qrPoll(mode: String, sessionId: String) async throws -> QRPoll {
+        try await request(
+            path: "/api/v1/auth/\(mode)/qr/poll",
+            query: [URLQueryItem(name: "sessionId", value: sessionId)]
         )
+    }
+
+    @discardableResult
+    func importCookies(mode: String, raw: String) async throws -> AuthState {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case "bili":
+            return try await request(
+                method: "POST",
+                path: "/api/v1/auth/\(mode)/import",
+                body: ["cookie": trimmed]
+            )
+        case "renren":
+            return try await request(
+                method: "POST",
+                path: "/api/v1/auth/\(mode)/import",
+                body: ["token": trimmed]
+            )
+        default:
+            return try await request(
+                method: "POST",
+                path: "/api/v1/auth/\(mode)/import",
+                rawBody: Data(trimmed.utf8),
+                contentType: "text/plain; charset=utf-8"
+            )
+        }
     }
 
     func logout(mode: String) async throws {
         struct Empty: Codable {}
         let _: Empty = try await request(method: "POST", path: "/api/v1/auth/\(mode)/logout")
+    }
+
+    func getSettings() async throws -> CoreSettings {
+        try await request(path: "/api/v1/settings")
+    }
+
+    @discardableResult
+    func updateSettings(_ patch: [String: Any]) async throws -> CoreSettings {
+        try await request(method: "PUT", path: "/api/v1/settings", body: patch)
     }
 }

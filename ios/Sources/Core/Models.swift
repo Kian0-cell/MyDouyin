@@ -186,6 +186,18 @@ struct QRPoll: Codable {
     let message: String?
 }
 
+struct CoreSettings: Codable, Equatable {
+    var theme: String?
+    var proxyUrl: String?
+    var skipLive: Bool?
+    var autoNext: Bool?
+    var danmaku: Bool?
+    var subtitles: Bool?
+    var subtitleBilingual: Bool?
+    var skipIntroOutro: Bool?
+    var tiktokRegion: String?
+}
+
 struct CoreAPIError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
