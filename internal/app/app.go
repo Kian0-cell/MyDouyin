@@ -600,7 +600,8 @@ type app struct {
 	acctBusy bool    // the client's login is being read or changed
 	acctGen  int     // counts the accounts used: what one before asked for lands nowhere
 
-	feedSeen map[string][]string // per account session, the IDs 推荐 showed (feed_seen.go); nil until read
+	feedSeen     map[string][]string // per account session, the IDs 推荐 showed (feed_seen.go); nil until read
+	feedSeenSave feedSeenWriter
 }
 
 // notes is the notifications, loaded a page at a time.
@@ -4126,6 +4127,7 @@ func Run() error {
 			}
 			a.closeAISubSession()
 			a.setPip(false)
+			a.flushFeedSeen()
 			if err := a.flushSettings(); err != nil {
 				log.Printf("settings: %v", err)
 			}

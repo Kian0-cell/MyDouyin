@@ -64,6 +64,7 @@ func TestRecommendLeavesOutWhatItShowed(t *testing.T) {
 	if got := ids(feed); !slices.Equal(got, []string{"v4"}) {
 		t.Fatalf("after refresh: %v", got)
 	}
+	a.flushFeedSeen()
 
 	b, feed := run("acc-a", []string{"v3", "v5"}) // the next run
 	b.more(feed)
@@ -71,6 +72,7 @@ func TestRecommendLeavesOutWhatItShowed(t *testing.T) {
 	if got := ids(feed); !slices.Equal(got, []string{"v5"}) {
 		t.Fatalf("after restart: %v", got)
 	}
+	b.flushFeedSeen()
 	author, _ := feedOf([]string{"v1"})
 	author.title, author.authorID = "作者", "u1"
 	b.more(author)
@@ -82,6 +84,7 @@ func TestRecommendLeavesOutWhatItShowed(t *testing.T) {
 	c, feed := run("acc-b", []string{"v1", "v6"}) // another account
 	c.more(feed)
 	settled(c, feed)
+	c.flushFeedSeen()
 	if got := ids(feed); !slices.Equal(got, []string{"v1", "v6"}) {
 		t.Fatalf("another account: %v", got)
 	}
@@ -116,12 +119,36 @@ func TestRecommendForgetsTheOldestShown(t *testing.T) {
 	a := withRoots(&app{pages: []*page{feed}, settingsFile: file, posted: make(chan func(), 64)})
 	a.more(feed)
 	waitPosted(t, a, func() bool { return len(feed.list) == len(first) })
+	a.flushFeedSeen()
 
 	feed, _ = feedOf([]string{"v0", "v1"})
 	b := withRoots(&app{pages: []*page{feed}, settingsFile: file, posted: make(chan func(), 64)})
 	b.more(feed)
 	waitPosted(t, b, func() bool { return feed.done && !feed.fetching })
+	b.flushFeedSeen()
 	if got := ids(feed); !slices.Equal(got, []string{"v0"}) {
 		t.Fatalf("after %d more: %v", feedSeenKeep, got)
 	}
+}
+
+func BenchmarkKeepShownInFeed(b *testing.B) {
+	file := filepath.Join(b.TempDir(), "settings.json")
+	a := &app{settingsFile: file}
+	a.accounts.Current = "acc-bench"
+	seed := make([]string, feedSeenKeep)
+	for i := range seed {
+		seed[i] = fmt.Sprintf("741234567890123%04d", i)
+	}
+	a.feedSeen = map[string][]string{"acc-bench": seed}
+	batch := make([]string, 12)
+	for i := range batch {
+		batch[i] = fmt.Sprintf("749999999999999%04d", i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		a.keepShownInFeed(batch)
+	}
+	b.StopTimer()
+	a.flushFeedSeen()
 }
