@@ -1,0 +1,131 @@
+import Foundation
+
+actor CoreClient {
+    let info: CoreInfo
+    private let session: URLSession
+    private let decoder = JSONDecoder()
+
+    init(info: CoreInfo) {
+        self.info = info
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 60
+        cfg.waitsForConnectivity = true
+        self.session = URLSession(configuration: cfg)
+    }
+
+    private func request<T: Decodable>(
+        method: String = "GET",
+        path: String,
+        query: [URLQueryItem] = [],
+        body: [String: Any]? = nil
+    ) async throws -> T {
+        guard var comp = URLComponents(string: info.apiBaseUrl + path) else {
+            throw CoreAPIError(message: "无效接口地址：\(path)")
+        }
+        if !query.isEmpty {
+            comp.queryItems = query
+        }
+        guard let url = comp.url else {
+            throw CoreAPIError(message: "无法构建请求 URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(info.token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errObj = obj["error"] as? [String: Any],
+               let msg = errObj["message"] as? String {
+                throw CoreAPIError(message: msg)
+            }
+            throw CoreAPIError(message: "HTTP \(http.statusCode)")
+        }
+        return try decoder.decode(T.self, from: data)
+    }
+
+    func listModes() async throws -> [ModeInfo] {
+        let resp: ModesResponse = try await request(path: "/api/v1/modes")
+        return resp.modes
+    }
+
+    func channels(mode: String) async throws -> [ChannelTab] {
+        let resp: ChannelsResponse = try await request(path: "/api/v1/modes/\(mode)/channels")
+        return resp.channels
+    }
+
+    func feed(mode: String, channel: String, cursor: String = "") async throws -> FeedPage {
+        var q = [URLQueryItem(name: "channel", value: channel)]
+        if !cursor.isEmpty {
+            q.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        return try await request(path: "/api/v1/modes/\(mode)/feed", query: q)
+    }
+
+    func comments(mode: String, id: String, cursor: String = "") async throws -> CommentPage {
+        var q = [URLQueryItem(name: "id", value: id)]
+        if !cursor.isEmpty {
+            q.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        return try await request(path: "/api/v1/modes/\(mode)/comments", query: q)
+    }
+
+    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "") async throws -> PlaySession {
+        var payload: [String: Any] = [
+            "source": source,
+            "id": id,
+            "episodeIndex": episodeIndex
+        ]
+        if !quality.isEmpty {
+            payload["quality"] = quality
+        }
+        return try await request(method: "POST", path: "/api/v1/play", body: payload)
+    }
+
+    func interact(source: String, id: String, authorId: String, action: String, on: Bool) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "POST",
+            path: "/api/v1/play/interact",
+            body: [
+                "source": source,
+                "id": id,
+                "authorId": authorId,
+                "action": action,
+                "on": on
+            ]
+        )
+    }
+
+    func search(keyword: String, mode: String = "") async throws -> [SearchSection] {
+        var q = [URLQueryItem(name: "q", value: keyword)]
+        if !mode.isEmpty {
+            q.append(URLQueryItem(name: "mode", value: mode))
+        }
+        let resp: SearchResponse = try await request(path: "/api/v1/search", query: q)
+        return resp.sections ?? []
+    }
+
+    func authStatus() async throws -> [String: AuthState] {
+        let resp: AuthStatusResponse = try await request(path: "/api/v1/auth/status")
+        return resp.modes
+    }
+
+    func importCookies(mode: String, raw: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "POST",
+            path: "/api/v1/auth/\(mode)/import",
+            body: ["cookies": raw]
+        )
+    }
+
+    func logout(mode: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(method: "POST", path: "/api/v1/auth/\(mode)/logout")
+    }
+}

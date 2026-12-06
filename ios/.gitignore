@@ -1,0 +1,4 @@
+build/
+MyDouyin.xcodeproj/
+Vendor/Core/*.a
+Vendor/Core/*.h

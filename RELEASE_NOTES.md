@@ -1,8 +1,6 @@
-## MyDouyin v0.2.92 更新说明
+## MyDouyin v0.2.93 更新说明
 
-- 16:9 横屏智能无黑边铺满：16:9 视频在宽屏窗口下自动使用 Smart Cover 铺满舞台，消除左右细黑边；竖屏 9:16 与 4:3 视频保持完整显示不裁剪
-- 4K / 2K 直链播放提速：为直链 MP4 代理新增 4 MiB × 2 块滑动预读缓存与 128 KiB 零分配缓冲池，显著减少高码率视频切段和网络抖动卡顿
-- DASH 与 MP4 分离音频拖动进度条取消旧预取：Seek 离开后立即取消无人等待的旧位置后台预取，带宽全部留给新位置
-- B 站与抖音客户端补齐 HTTP/2 Ping 探活：休眠唤醒或网络切换后 2~5 秒自动重建连接，避免假死干等
-- 内存占用深度压降：精选宽图解码上限调至 1280（单张内存降 47%）、划走视频同步释放字幕与翻译缓存、缩到托盘主动释放弹幕精灵图与空闲堆内存并设置 512 MiB 软上限
-- 安装版自更新权限加固：安装目录不可写（如 Program Files）时自动下载安装程序到临时目录并拉起 UAC 安装，绿色版与安装版均可客户端内直接更新
+- 新增原生 iOS SwiftUI 客户端（支持 iOS 17+，在 iOS 26 自动启用苹果原生 Liquid Glass 液态玻璃 .glassEffect 与 GlassEffectContainer，iOS 17~18 自动回退高通透毛玻璃）
+- iOS 端内置完整 Go 4K 内核（cmd/ioscore 静态库）与 WKWebView 原生签名桥，独立运行即可刷抖音、红果短剧、B 站、TikTok、YouTube、人人与网盘，无需连接电脑
+- iOS 播放器支持硬件 4K HEVC/HDR 解码、16:9 横屏智能无黑边铺满、双击点赞、长按 2 倍速液态玻璃提示、可隐藏右侧按钮、液态玻璃评论抽屉与后台自动释放内存
+- 新增 GitHub Actions 自动打包无签名 IPA（MyDouyin-v0.2.93-ios-arm64-unsigned.ipa），直接支持巨魔 TrollStore、AltStore、SideStore、Sideloadly 及个人证书自签安装

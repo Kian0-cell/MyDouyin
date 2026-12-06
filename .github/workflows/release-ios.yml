@@ -1,0 +1,87 @@
+name: Build & Release iOS Unsigned IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '版本标签（如 v0.2.93），填写后会直接附带 IPA 发布到 GitHub Releases'
+        required: false
+        default: 'v0.2.93'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    name: Build iOS arm64 Unsigned IPA (Liquid Glass)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Go core static library (ios/arm64)
+        run: |
+          mkdir -p ios/Vendor/Core
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC_BIN="$(xcrun --sdk iphoneos --find clang)"
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+            CC="$CC_BIN" \
+            CGO_CFLAGS="-isysroot $SDK_PATH -arch arm64 -miphoneos-version-min=17.0" \
+            CGO_LDFLAGS="-isysroot $SDK_PATH -arch arm64 -miphoneos-version-min=17.0" \
+            go build -buildmode=c-archive -trimpath -o ios/Vendor/Core/libmydouyincore.a ./cmd/ioscore
+          ls -lh ios/Vendor/Core/
+
+      - name: Generate Xcode project & build unsigned MyDouyin.app
+        run: |
+          cd ios
+          xcodegen generate
+          xcodebuild \
+            -project MyDouyin.xcodeproj \
+            -scheme MyDouyin \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
+
+      - name: Package unsigned IPA for self-signing / TrollStore
+        run: |
+          TAG="${GITHUB_REF_NAME:-${{ inputs.release_tag }}}"
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
+            TAG="v0.2.93"
+          fi
+          mkdir -p dist Payload
+          cp -R ios/build/MyDouyin.app Payload/MyDouyin.app
+          IPA_NAME="MyDouyin-${TAG}-ios-arm64-unsigned.ipa"
+          zip -qry "dist/${IPA_NAME}" Payload
+          rm -rf Payload
+          ls -lh dist/
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mydouyin-ios-arm64-unsigned-ipa
+          path: dist/*.ipa
+
+      - name: Attach IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: MyDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          body_path: RELEASE_NOTES.md
+          files: dist/*.ipa
