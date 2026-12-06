@@ -3,6 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -155,5 +160,55 @@ func TestUpdateDownloadsBehindTheVideo(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("v9.9.9 已下载好") || !tt.HasText("立即重启") || !tt.HasText("稍后重启") {
 		t.Fatalf("the dialog should offer the relaunch: %q", tt.Texts())
+	}
+}
+
+func TestGitHubReleaseInAppDownloadAndReplace(t *testing.T) {
+	t.Parallel()
+	newBin := []byte("MZ-new-mydouyin-binary-0.2.90")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{
+				"tag_name":"v0.2.90",
+				"body":"- 客户端内直连下载更新",
+				"html_url":"%s/releases/v0.2.90",
+				"assets":[{"name":"MyDouyin.exe","browser_download_url":"%s/MyDouyin.exe","size":%d}]
+			}`, srv.URL, srv.URL, len(newBin))
+		case "/MyDouyin.exe":
+			w.Header().Set("Content-Length", fmt.Sprint(len(newBin)))
+			_, _ = w.Write(newBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rel, err := checkGitHubLatestRelease(context.Background(), srv.Client(), srv.URL+"/latest", "0.2.89")
+	if err != nil || rel == nil || rel.Version != "0.2.90" {
+		t.Fatalf("checkGitHubLatestRelease = %+v, %v", rel, err)
+	}
+
+	target := filepath.Join(t.TempDir(), "MyDouyin.exe")
+	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var lastDone, lastTotal int64
+	if err := downloadAndReplaceFile(context.Background(), srv.Client(), srv.URL+"/MyDouyin.exe", int64(len(newBin)), target, func(done, total int64) {
+		lastDone, lastTotal = done, total
+	}); err != nil {
+		t.Fatalf("downloadAndReplaceFile: %v", err)
+	}
+	if lastDone != int64(len(newBin)) || lastTotal != int64(len(newBin)) {
+		t.Fatalf("progress = (%d, %d), want (%d, %d)", lastDone, lastTotal, len(newBin), len(newBin))
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != string(newBin) {
+		t.Fatalf("replaced binary = %q, %v", got, err)
+	}
+	if old, err := os.ReadFile(target + ".old"); err != nil || string(old) != "old-binary" {
+		t.Fatalf("backup .old = %q, %v", old, err)
 	}
 }

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,6 +68,7 @@ const forkLatestReleaseAPI = "https://api.github.com/repos/Kian0-cell/MyDouyin/r
 // builds use mygo.Updater; unsigned builds (e.g. GitHub Actions artifacts)
 // fall back to checking Kian0-cell/MyDouyin's GitHub Releases API.
 func (a *app) watchUpdates() {
+	cleanupOldExecutable()
 	client := &http.Client{Transport: netproxy.WithReleaseMirror(mygonetproxy.Transport().Clone())}
 	if mygo.Updater.Enabled() {
 		mygo.Updater.SetHTTPClient(client)
@@ -114,6 +118,11 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 		TagName string `json:"tag_name"`
 		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Size               int64  `json:"size"`
+		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, err
@@ -122,11 +131,115 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 	if latest == "" || compareSemver(latest, strings.TrimPrefix(strings.TrimSpace(currentVer), "v")) <= 0 {
 		return nil, nil
 	}
-	return &release{
+	rel := &release{
 		Version: latest,
 		Notes:   strings.TrimSpace(payload.Body),
 		URL:     strings.TrimSpace(payload.HTMLURL),
-	}, nil
+	}
+	if runtime.GOOS == "windows" {
+		for _, asset := range payload.Assets {
+			if strings.EqualFold(asset.Name, "MyDouyin.exe") && asset.BrowserDownloadURL != "" {
+				dlURL, wantSize := asset.BrowserDownloadURL, asset.Size
+				dlClient := &http.Client{Transport: client.Transport}
+				rel.install = func(ctx context.Context, progress func(done, total int64)) error {
+					exe, err := os.Executable()
+					if err != nil {
+						return err
+					}
+					if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+						exe = resolved
+					}
+					return downloadAndReplaceFile(ctx, dlClient, dlURL, wantSize, exe, progress)
+				}
+				break
+			}
+		}
+	}
+	return rel, nil
+}
+
+func cleanupOldExecutable() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	_ = os.Remove(exe + ".old")
+}
+
+func downloadAndReplaceFile(ctx context.Context, client *http.Client, url string, expectedSize int64, targetPath string, progress func(done, total int64)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	total := resp.ContentLength
+	if total <= 0 {
+		total = expectedSize
+	}
+
+	tmpPath := targetPath + ".new"
+	_ = os.Remove(tmpPath)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		_ = f.Close()
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	buf := make([]byte, 64<<10)
+	var done int64
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			done += int64(n)
+			if progress != nil {
+				progress(done, total)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if progress != nil && total > 0 {
+		progress(total, total)
+	}
+
+	oldPath := targetPath + ".old"
+	_ = os.Remove(oldPath)
+	if err := os.Rename(targetPath, oldPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Rename(oldPath, targetPath)
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func compareSemver(a, b string) int {
