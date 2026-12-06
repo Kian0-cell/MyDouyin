@@ -71,6 +71,11 @@ const (
 	actHGFavorite
 	actHGEpisodes
 	actHGSeason
+	actHGDanmaku
+	actMute
+	actPip
+	actShare
+	actListen
 	actCycleMode
 	actCount
 	actNone keyActionID = -1
@@ -154,6 +159,22 @@ var keyActions = [actCount]keyAction{
 
 	actRotateVideo:   {"rotateVideo", scopePlayer, "顺时针旋转画面 90°", key1(ui.KeyR), func(a *app, _ *slot) { a.videoRotation.rotate(false) }},
 	actResetRotation: {"resetRotation", scopePlayer, "画面回正", []keyCombo{{ui.Shift, ui.KeyR}}, func(a *app, _ *slot) { a.videoRotation.rotate(true) }},
+	actMute: {"mute", scopePlayer, "静音 / 取消静音", nil, func(a *app, _ *slot) {
+		a.setVolume(a.volume, !a.muted)
+		a.toast = onOff(a.muted, "已静音", "已取消静音")
+	}},
+	actPip: {"pip", scopePlayer, "小窗播放", nil, nil},
+	actShare: {"share", scopeDouyin, "分享 / 复制链接", nil, func(a *app, s *slot) {
+		if s.v.Live != nil || a.isTikTok() {
+			a.copyLink(s.v)
+			return
+		}
+		a.shareOpen, a.shareQuery = !a.shareOpen, ""
+		if a.shareOpen {
+			a.openShare(s.v)
+		}
+	}},
+	actListen: {"listen", scopeDouyin, "听抖音 / 听音频", nil, func(a *app, _ *slot) { a.listen = !a.listen }},
 
 	actHGComments:  {"hgComments", scopeHG, "打开/关闭评论", key1(ui.KeyX), func(a *app, _ *slot) { a.hgToggleComments(a.hg.player) }},
 	actHGNextDrama: {"hgNextDrama", scopeHG, "换一部（刷剧里的下一部，别处进入刷剧）", key1(ui.KeyN), func(a *app, _ *slot) { a.hgNextDrama() }},
@@ -164,6 +185,10 @@ var keyActions = [actCount]keyAction{
 	}},
 	actHGEpisodes: {"hgEpisodes", scopeHG, "选集：方向键挑、回车播放、Esc 关闭", key1(ui.KeyE), func(a *app, _ *slot) { a.hg.player.togglePicker() }},
 	actHGSeason:   {"hgSeason", scopeHG, "选季：换到下一季", []keyCombo{{ui.Shift, ui.KeyE}}, func(a *app, _ *slot) { a.hgNextSeason(a.hg.player) }},
+	actHGDanmaku: {"hgDanmaku", scopeHG, "开启/关闭弹幕", key1(ui.KeyB), func(a *app, _ *slot) {
+		a.dmOff = !a.dmOff
+		a.toast = onOff(a.dmOff, "已关闭弹幕", "已开启弹幕")
+	}},
 
 	actCycleMode: {"cycleMode", scopeWindow, "循环切换模式", key1(ui.KeyM), nil},
 
@@ -224,9 +249,9 @@ var keyGroups = []struct {
 	{"播放", []fixedKey{
 		{"↑ / ↓  或  W / S", "上一个/下一个（红果：上一集/下一集，刷剧里换一部或换一集）"},
 		{"?", "快捷键列表"},
-	}, []keyActionID{actPlayPause, actSeekBack, actSeekForward, actClear, actFullscreen, actTheater, actVolumeUp, actVolumeDown, actSpeedUp, actSpeedDown, actSpeedReset, actRotateVideo, actResetRotation}},
-	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actAuthor, actFollow, actLater, actAutoNext, actDanmaku, actNotInterested, actRecommend}},
-	{"红果短剧", nil, []keyActionID{actHGComments, actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason}},
+	}, []keyActionID{actPlayPause, actSeekBack, actSeekForward, actClear, actFullscreen, actTheater, actMute, actVolumeUp, actVolumeDown, actSpeedUp, actSpeedDown, actSpeedReset, actPip, actRotateVideo, actResetRotation}},
+	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actShare, actListen, actAuthor, actFollow, actLater, actAutoNext, actDanmaku, actNotInterested, actRecommend}},
+	{"红果短剧", nil, []keyActionID{actHGComments, actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason, actHGDanmaku}},
 	{"窗口", []fixedKey{
 		{onOff(runtime.GOOS == "darwin", "⌘1 / ⌘2 / ⌘3 / ⌘4 / ⌘5 / ⌘6 / ⌘7", "Ctrl + 1 / 2 / 3 / 4 / 5 / 6 / 7"), "切换抖音 / 红果短剧 / TikTok / 哔哩哔哩 / YouTube / 人人视频 / MyTV"},
 		{pinKeyName, "窗口置顶"},
@@ -691,6 +716,13 @@ func (a *app) playerKeys(c *ui.Context, blocked bool) {
 			})
 		}
 	}
+	for _, k := range a.bound(actPip).combos {
+		c.OnShortcut(k.mods, k.key, func() {
+			if !c.ShortcutRepeated() {
+				a.setPip(!a.pipOn)
+			}
+		})
+	}
 	if seek == nil {
 		return
 	}
@@ -718,29 +750,71 @@ func (a *app) playerKeys(c *ui.Context, blocked bool) {
 	}
 }
 
+const doubleSpaceLikeWindow = 280 * time.Millisecond
+
+// likeActive triggers like/favorite for the active player when double-tapping
+// Space; returns false if the current mode has no like action.
+func (a *app) likeActive() bool {
+	switch {
+	case a.isShortVideo():
+		if s := a.shownVideo(); s != nil && s.v.Live == nil && !s.liking {
+			a.like(s)
+			return true
+		}
+	case a.hgPlaying():
+		if a.hg != nil && a.hg.player != nil && a.hg.player.series.ID != "" {
+			a.hgToggleFavorite(a.hg.player.series)
+			return true
+		}
+	case a.biliPlaying():
+		if a.bili != nil && a.bili.player != nil {
+			a.biliToggleLike(a.bili.player)
+			return true
+		}
+	}
+	return false
+}
+
 // playPause is what the 播放/暂停 keys do in the player showing, nil without
-// one that takes them now.
+// one that takes them now. When double-space-like is enabled, a second press
+// within doubleSpaceLikeWindow restores the prior play/pause state and likes
+// the active video with zero single-tap latency.
 func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
+	var toggle func()
 	switch {
 	case a.isShortVideo():
 		if !shortVideoBlocked {
-			return a.toggle
+			toggle = a.toggle
 		}
 	case blocked:
 	case a.hgPlaying():
-		return a.hgTogglePlay
+		toggle = a.hgTogglePlay
 	case a.biliPlaying():
-		return a.biliTogglePlay
+		toggle = a.biliTogglePlay
 	case a.biliLivePlaying():
-		return a.biliToggleLivePlay
+		toggle = a.biliToggleLivePlay
 	case a.ytPlaying():
-		return a.ytTogglePlay
+		toggle = a.ytTogglePlay
 	case a.rrPlaying():
-		return a.rrTogglePlay
+		toggle = a.rrTogglePlay
 	case a.tvPlaying() || a.tvLivePlaying():
-		return a.tvTogglePlay
+		toggle = a.tvTogglePlay
 	}
-	return nil
+	if toggle == nil {
+		return nil
+	}
+	return func() {
+		now := a.clockNow()
+		if !a.doubleSpaceLikeOff && a.spaceTapArmed && now.Sub(a.spaceTapAt) <= doubleSpaceLikeWindow {
+			a.spaceTapArmed = false
+			toggle() // restore play/pause state before liking
+			a.likeActive()
+			return
+		}
+		a.spaceTapAt = now
+		a.spaceTapArmed = !a.doubleSpaceLikeOff
+		toggle()
+	}
 }
 
 // boostBadge shows over the video while a held → plays it at boostRate.

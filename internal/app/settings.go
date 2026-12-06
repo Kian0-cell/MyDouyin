@@ -83,6 +83,10 @@ type settings struct {
 	// by keyAction id, as "speedUp": "Shift+Period"; "" for none.
 	KeyBindings map[string]string `json:"keyBindings,omitempty"`
 
+	// DoubleSpaceLike lets two rapid Space presses within 280ms restore
+	// play/pause and like the current video; nil defaults to true.
+	DoubleSpaceLike *bool `json:"doubleSpaceLike,omitempty"`
+
 	// ModeSpeeds are each mode's speed by appMode.String, 1x left out (#217).
 	// nil, as written before, plays every mode at PlaybackSpeed.
 	ModeSpeeds map[string]float64 `json:"modeSpeeds,omitempty"`
@@ -168,6 +172,7 @@ func (s settings) equal(other settings) bool {
 		s.YTTheater == other.YTTheater &&
 		eqAISub(s.AISub, other.AISub) &&
 		s.AISubAuto == other.AISubAuto &&
+		eqBoolPtr(s.DoubleSpaceLike, other.DoubleSpaceLike, true) &&
 		maps.Equal(s.KeyBindings, other.KeyBindings)
 }
 
@@ -239,6 +244,7 @@ func (a *app) loadSettings(file string) {
 	}
 	a.applyRate()
 	a.speedStep = s.SpeedStep
+	a.doubleSpaceLikeOff = s.DoubleSpaceLike != nil && !*s.DoubleSpaceLike
 	a.setKeyBindings(resolveKeys(s.KeyBindings))
 	a.subtitlesOff = s.Subtitles != nil && !*s.Subtitles
 	a.subTranslateOff = s.SubTranslate != nil && !*s.SubTranslate
@@ -303,62 +309,68 @@ func (a *app) current() settings {
 		aiSubCfg = &norm
 	}
 	modeOrder, hiddenModes := a.modes.names()
+	var dblLike *bool
+	if a.doubleSpaceLikeOff {
+		v := false
+		dblLike = &v
+	}
 	return settings{
-		AutoNext:       a.autoNext,
-		SkipLive:       a.skipLive,
-		SkipAds:        a.skipAds,
-		LoudnessNorm:   a.loudnessNorm,
-		Danmaku:        !a.dmOff,
-		DanmakuSpeed:   dm.Speed,
-		DanmakuSize:    dm.Size,
-		DanmakuWeight:  dm.Weight,
-		DanmakuStroke:  dm.Stroke,
-		DanmakuOpacity: dm.Opacity,
-		DanmakuArea:    dm.Area,
-		DanmakuMerge:   dmMerge,
-		DanmakuBlock:   a.dmBlock,
-		Quality:        a.quality,
-		LiveQuality:    a.liveQuality,
-		Volume:         a.volume,
-		PlaybackSpeed:  a.playSpeed(),
-		ModeSpeeds:     a.modeSpeeds(),
-		SpeedStep:      a.playSpeedStep(),
-		Muted:          a.muted,
-		AutoUpdate:     a.upd.auto,
-		Theme:          a.orbit.theme,
-		Mode:           a.mode.String(),
-		ModeOrder:      modeOrder,
-		HiddenModes:    hiddenModes,
-		EdgeDockOff:    a.dockOff,
-		HGDirect:       &hgDirect,
-		HGSignerURL:    strings.TrimSpace(a.hgSignerURL),
-		HGSignerToken:  strings.TrimSpace(a.hgSignerToken),
-		HGFeedScope:    a.hgFeedScope,
-		HGFeedEpisodes: a.hgFeedEpisodes,
-		HGNextSeason:   nextSeason,
-		HGSourceReader: a.hgSourceReader,
-		HGDenseGrid:    a.hgDenseGrid,
-		ExtPlayer:      a.ext.id,
-		ExtPlayerPath:  a.ext.path,
-		ExtPlayerArgs:  a.ext.args,
-		ProxyURL:       a.proxyURL,
-		TikTokRegion:   region,
-		Subtitles:      subs,
-		SubTranslate:   subTr,
-		SubtitleSize:   a.subSize,
-		SeeThrough:     a.seeThrough,
-		CloseToTray:    a.closeToTray,
-		KeepOverlays:   a.keepOverlay,
-		CommentsBelow:  a.commentsBelow,
-		CommentsHeight: a.commentsH,
-		DockLabels:     a.dockLabels,
-		Companion:      a.comp.on,
-		UIScale:        onOff(a.uiScale == 1, 0, a.uiScale),
-		YTQuality:      a.ytQuality,
-		YTTheater:      a.ytTheater,
-		AISub:          aiSubCfg,
-		AISubAuto:      a.aiSub.autoEnable,
-		KeyBindings:    a.keyOverrides,
+		AutoNext:        a.autoNext,
+		SkipLive:        a.skipLive,
+		SkipAds:         a.skipAds,
+		LoudnessNorm:    a.loudnessNorm,
+		Danmaku:         !a.dmOff,
+		DanmakuSpeed:    dm.Speed,
+		DanmakuSize:     dm.Size,
+		DanmakuWeight:   dm.Weight,
+		DanmakuStroke:   dm.Stroke,
+		DanmakuOpacity:  dm.Opacity,
+		DanmakuArea:     dm.Area,
+		DanmakuMerge:    dmMerge,
+		DanmakuBlock:    a.dmBlock,
+		Quality:         a.quality,
+		LiveQuality:     a.liveQuality,
+		Volume:          a.volume,
+		PlaybackSpeed:   a.playSpeed(),
+		ModeSpeeds:      a.modeSpeeds(),
+		SpeedStep:       a.playSpeedStep(),
+		Muted:           a.muted,
+		AutoUpdate:      a.upd.auto,
+		Theme:           a.orbit.theme,
+		Mode:            a.mode.String(),
+		ModeOrder:       modeOrder,
+		HiddenModes:     hiddenModes,
+		EdgeDockOff:     a.dockOff,
+		HGDirect:        &hgDirect,
+		HGSignerURL:     strings.TrimSpace(a.hgSignerURL),
+		HGSignerToken:   strings.TrimSpace(a.hgSignerToken),
+		HGFeedScope:     a.hgFeedScope,
+		HGFeedEpisodes:  a.hgFeedEpisodes,
+		HGNextSeason:    nextSeason,
+		HGSourceReader:  a.hgSourceReader,
+		HGDenseGrid:     a.hgDenseGrid,
+		ExtPlayer:       a.ext.id,
+		ExtPlayerPath:   a.ext.path,
+		ExtPlayerArgs:   a.ext.args,
+		ProxyURL:        a.proxyURL,
+		TikTokRegion:    region,
+		Subtitles:       subs,
+		SubTranslate:    subTr,
+		SubtitleSize:    a.subSize,
+		SeeThrough:      a.seeThrough,
+		CloseToTray:     a.closeToTray,
+		KeepOverlays:    a.keepOverlay,
+		CommentsBelow:   a.commentsBelow,
+		CommentsHeight:  a.commentsH,
+		DockLabels:      a.dockLabels,
+		Companion:       a.comp.on,
+		UIScale:         onOff(a.uiScale == 1, 0, a.uiScale),
+		YTQuality:       a.ytQuality,
+		YTTheater:       a.ytTheater,
+		AISub:           aiSubCfg,
+		AISubAuto:       a.aiSub.autoEnable,
+		DoubleSpaceLike: dblLike,
+		KeyBindings:     a.keyOverrides,
 	}
 }
 
@@ -869,6 +881,15 @@ func (a *app) settingsBody(c *ui.Context) {
 				ui.Text(c, name).FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
 			})
 		}
+		group("快捷手势", func() {
+			row("连按两次空格点赞", "280ms 内快速连按两次空格恢复播放状态并点赞（抖音 / TikTok / 红果 / B 站），单按零延迟", func() {
+				on := !a.doubleSpaceLikeOff
+				if ui.Switch(c.Key("doubleSpaceLike"), &on).Label("连按两次空格点赞开关").Changed() {
+					a.doubleSpaceLikeOff = !on
+					a.spaceTapArmed = false
+				}
+			})
+		})
 		for _, g := range keyGroups {
 			group(g.title, func() {
 				for _, k := range g.fixed {

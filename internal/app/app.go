@@ -601,6 +601,10 @@ type app struct {
 	acctGen  int     // counts the accounts used: what one before asked for lands nowhere
 
 	feedSeen map[string][]string // per account session, the IDs 推荐 showed (feed_seen.go); nil until read
+
+	doubleSpaceLikeOff bool
+	spaceTapAt         time.Time
+	spaceTapArmed      bool
 }
 
 // notes is the notifications, loaded a page at a time.
