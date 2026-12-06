@@ -1488,11 +1488,12 @@ func (a *app) stage(c *ui.Context, p *page) {
 			} else if s.v.IsAlbum() {
 				a.albumPicture(c, s, &a.mainVideo, 12)
 			} else {
+				fit := a.stageMediaFit(s, bounds)
 				if s.vp != nil {
-					a.mainVideo.video(c, s.vp, false, ui.Element{}, 12).Fill().Fit(ui.Contain)
+					a.mainVideo.video(c, s.vp, false, ui.Element{}, 12).Fill().Fit(fit)
 				}
 				if !videoPictureReady(s.vp) {
-					a.playbackCover(c, a.img.get(s.v.Poster), ui.Contain)
+					a.playbackCover(c, a.img.get(s.v.Poster), fit)
 				}
 			}
 			a.slideIn(c, s, s.v.Poster, a.img, bounds.H)
@@ -1609,34 +1610,62 @@ func (a *app) stage(c *ui.Context, p *page) {
 	})
 }
 
-// stageMediaInsets returns the horizontal and vertical margins of the
-// Contain-fitted video or photo inside the stage box.
-func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32) {
+// stageMediaDims returns the intrinsic pixel dimensions of the slot's active
+// video or photo.
+func (a *app) stageMediaDims(s *slot) (w, h int) {
 	if s == nil {
 		return 0, 0
 	}
-	var w, h int
 	if s.v.IsAlbum() {
 		ph, _ := s.photoAt()
-		w, h = ph.W, ph.H
-	} else {
-		if s.vp != nil {
-			w, h = s.vp.Size()
-		}
-		if w <= 0 || h <= 0 {
-			w, h = s.v.W, s.v.H
-		}
+		return ph.W, ph.H
 	}
+	if s.vp != nil {
+		w, h = s.vp.Size()
+	}
+	if w <= 0 || h <= 0 {
+		w, h = s.v.W, s.v.H
+	}
+	return w, h
+}
+
+// stageMediaFit uses ui.Cover for near-matching widescreen landscape videos
+// (e.g. 16:9 in a maximized 16:9 window whose stage is ~1.88:1 after the top
+// bar) so narrow side pillarbox bars disappear completely, while keeping 9:16
+// portrait and 4:3 videos in ui.Contain so nothing important is cropped.
+func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
+	w, h := a.stageMediaDims(s)
+	return stageVideoFit(bounds, w, h)
+}
+
+func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
+	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 || vidW <= vidH {
+		return ui.Contain
+	}
+	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
+	fitW := float32(vidW) * scale
+	if fitW >= bounds.W*0.86 && bounds.W-fitW > 2 {
+		return ui.Cover
+	}
+	return ui.Contain
+}
+
+// stageMediaInsets returns the horizontal and vertical margins of the
+// media frame inside the stage box (0, 0 when Smart Cover fills the stage).
+func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32) {
+	w, h := a.stageMediaDims(s)
 	return stageVideoInsets(bounds, w, h)
 }
 
-// stageVideoInsets computes the pillarbox/letterbox margins of a Contain-fitted
-// media frame inside bounds. Horizontal inset is computed for landscape frames
-// (vidW > vidH) so danmaku stays strictly inside the video picture instead of
-// bleeding into left/right black bars, while portrait/square videos keep full
-// stage width for danmaku.
+// stageVideoInsets computes the pillarbox/letterbox margins of a fitted media
+// frame inside bounds. Near-matching widescreen videos use ui.Cover (0, 0);
+// wider-margin landscape frames (e.g. 4:3) return exact horizontal inset so
+// danmaku stays inside the video picture.
 func stageVideoInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
 	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
+		return 0, 0
+	}
+	if stageVideoFit(bounds, vidW, vidH) == ui.Cover {
 		return 0, 0
 	}
 	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))

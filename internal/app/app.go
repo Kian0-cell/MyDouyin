@@ -3454,6 +3454,9 @@ func (a *app) release(s *slot) {
 	if s.comments != nil && a.sheet != s.comments {
 		s.comments = nil
 	}
+	s.subRawCues, s.subTransCues = nil, nil
+	s.descTrans, s.subLoadedURL = "", ""
+	s.subLoading, s.subTranslating, s.descTranslating = false, false, false
 	s.dmLoading, s.seeking = false, false
 	s.dmTo = max(0, s.resume-a.dmVideoFlight()) / (32 * time.Second) * (32 * time.Second)
 	s.dmGen++

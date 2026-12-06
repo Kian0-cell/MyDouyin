@@ -9,7 +9,7 @@ on:
       release_tag:
         description: '版本标签（如 v0.2.88），填写后会直接发布到 GitHub Releases'
         required: false
-        default: 'v0.2.91'
+        default: 'v0.2.92'
 
 permissions:
   contents: write

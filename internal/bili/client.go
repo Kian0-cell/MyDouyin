@@ -26,7 +26,7 @@ import (
 const (
 	// DefaultUA intentionally uses pure Chrome without an "Edg/" brand suffix,
 	// which triggers elevated -352 risk-control responses on Bilibili Web APIs.
-	DefaultUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	DefaultUA          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	defaultBaseURL     = "https://api.bilibili.com"
 	defaultLiveBaseURL = "https://api.live.bilibili.com"
 	defaultSugURL      = "https://s.search.bilibili.com"
@@ -84,7 +84,11 @@ func New(cfg Config) *Client {
 				Timeout:   10 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			ForceAttemptHTTP2:     true,
+			ForceAttemptHTTP2: true,
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: 10 * time.Second,
+				PingTimeout:     5 * time.Second,
+			},
 			ResponseHeaderTimeout: 15 * time.Second,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,

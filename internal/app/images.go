@@ -52,7 +52,7 @@ const (
 	keepPictures    = 48
 	pictureBudget   = 12 << 20 // decoded pixels; GPU textures may hold another copy
 	commentFullEdge = 1600
-	wideCoverEdge   = 1760 // 精选's 16:9 cover, whole, for its big card
+	wideCoverEdge   = 1280 // 精选's 16:9 cover capped at 720p (-47% RGBA/GPU memory vs 1760)
 	pictureEdge     = 720
 	coverEdge       = 640 // 精选's and 直播's covers whole: a card 2x wide needs about as much
 	thumbEdge       = 320

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -137,25 +138,120 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 		URL:     strings.TrimSpace(payload.HTMLURL),
 	}
 	if runtime.GOOS == "windows" {
+		var exeURL, setupURL, setupName string
+		var exeSize, setupSize int64
 		for _, asset := range payload.Assets {
-			if strings.EqualFold(asset.Name, "MyDouyin.exe") && asset.BrowserDownloadURL != "" {
-				dlURL, wantSize := asset.BrowserDownloadURL, asset.Size
-				dlClient := &http.Client{Transport: client.Transport}
-				rel.install = func(ctx context.Context, progress func(done, total int64)) error {
-					exe, err := os.Executable()
-					if err != nil {
-						return err
-					}
-					if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-						exe = resolved
-					}
-					return downloadAndReplaceFile(ctx, dlClient, dlURL, wantSize, exe, progress)
+			nameLower := strings.ToLower(asset.Name)
+			switch {
+			case nameLower == "mydouyin.exe" && asset.BrowserDownloadURL != "":
+				exeURL, exeSize = asset.BrowserDownloadURL, asset.Size
+			case strings.HasPrefix(nameLower, "mydouyin-setup-") && strings.HasSuffix(nameLower, ".exe") && asset.BrowserDownloadURL != "":
+				setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+			}
+		}
+		if exeURL != "" || setupURL != "" {
+			dlClient := &http.Client{Transport: client.Transport}
+			rel.install = func(ctx context.Context, progress func(done, total int64)) error {
+				exe, err := os.Executable()
+				if err != nil {
+					return err
 				}
-				break
+				if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+					exe = resolved
+				}
+				if exeURL != "" && canWriteDir(filepath.Dir(exe)) {
+					return downloadAndReplaceFile(ctx, dlClient, exeURL, exeSize, exe, progress)
+				}
+				if setupURL != "" {
+					return downloadAndRunInstaller(ctx, dlClient, setupURL, setupName, setupSize, progress)
+				}
+				return downloadAndReplaceFile(ctx, dlClient, exeURL, exeSize, exe, progress)
 			}
 		}
 	}
 	return rel, nil
+}
+
+func canWriteDir(dir string) bool {
+	f, err := os.CreateTemp(dir, ".mydouyin-write-check-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func downloadAndRunInstaller(ctx context.Context, client *http.Client, url, name string, expectedSize int64, progress func(done, total int64)) error {
+	if name == "" {
+		name = "mydouyin-setup.exe"
+	}
+	dst := filepath.Join(os.TempDir(), name)
+	if err := downloadToFile(ctx, client, url, expectedSize, dst, progress); err != nil {
+		return err
+	}
+	return exec.Command(dst).Start()
+}
+
+func downloadToFile(ctx context.Context, client *http.Client, url string, expectedSize int64, dst string, progress func(done, total int64)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	total := resp.ContentLength
+	if total <= 0 {
+		total = expectedSize
+	}
+	_ = os.Remove(dst)
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		_ = f.Close()
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
+	buf := make([]byte, 64<<10)
+	var done int64
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			done += int64(n)
+			if progress != nil {
+				progress(done, total)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if progress != nil && total > 0 {
+		progress(total, total)
+	}
+	cleanup = false
+	return nil
 }
 
 func cleanupOldExecutable() {

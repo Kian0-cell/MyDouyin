@@ -119,6 +119,7 @@ type proxyRoute struct {
 	// Optional one-shot cached playlist from preflight probe so the first
 	// Media Foundation request does not fetch the .m3u8 a second time.
 	mu                 sync.Mutex
+	directRange        *directRangeCache
 	hevcRemux          *tsFMP4Plan
 	avcVariants        map[string]bool
 	avcProbeGeneration map[string]string
@@ -154,6 +155,15 @@ func (r *proxyRoute) logMFPlaybackFailure(message string) {
 	// Once a failure, so always: the app's log, which 复制诊断信息 brings,
 	// has it without MYDOUYIN_VIDEO_DIAG (#52).
 	log.Print(line)
+}
+
+func (r *proxyRoute) getDirectRange() *directRangeCache {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.directRange == nil {
+		r.directRange = newDirectRangeCache(r)
+	}
+	return r.directRange
 }
 
 func (r *proxyRoute) takeHeadRest() io.ReadCloser {
@@ -1038,6 +1048,16 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" && route.headRanges && route.headTotal > directRangeBlockSize && route.mp4 == nil && !route.renamesHEV1(r.URL.Path, route.headType) {
+			reqCtx, cancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(route.ctx, cancel)
+			served := route.getDirectRange().serve(reqCtx, w, r)
+			stop()
+			cancel()
+			if served {
+				return
+			}
+		}
 		VideoDiagf("proxy %s range=%q cachedHead=false", r.Method, r.Header.Get("Range"))
 		target = route.source
 		if r.Method == http.MethodGet {
@@ -1231,11 +1251,11 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if method == http.MethodGet {
 		if route.renamesHEV1(r.URL.Path, ct) {
 			pw := &hev1PatchWriter{dst: w}
-			_, _ = io.Copy(pw, body)
+			_, _ = copyPooled(pw, body)
 			_ = pw.Flush()
 			return
 		}
-		_, _ = io.Copy(w, body)
+		_, _ = copyPooled(w, body)
 	}
 }
 

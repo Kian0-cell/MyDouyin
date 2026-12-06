@@ -40,10 +40,12 @@ type mp4Split struct {
 }
 
 type mp4Block struct {
-	mu        sync.Mutex
-	data      []byte
-	available int           // published prefix, immutable once a reader can see it
-	changed   chan struct{} // nil when the fetch has finished
+	mu         sync.Mutex
+	data       []byte
+	available  int                // published prefix, immutable once a reader can see it
+	changed    chan struct{}      // nil when the fetch has finished
+	prefetched bool               // true until a real reader consumes this block
+	cancel     context.CancelFunc // cancels an unconsumed background prefetch on seek
 }
 
 func (b *mp4Block) bytesAt(ctx context.Context, offset int) []byte {
@@ -325,11 +327,23 @@ func (s *mp4Split) serve(w http.ResponseWriter, r *http.Request, leaf string) bo
 
 func (s *mp4Split) block(index, from, end int64) *mp4Block {
 	s.mu.Lock()
+	// Cancel any unconsumed background prefetch when the player seeks outside
+	// the active video/audio read-ahead window.
+	for k, b := range s.blocks {
+		if b.prefetched && b.cancel != nil && (k < index-1 || k > index+mp4SplitKeep) {
+			b.cancel()
+			b.cancel = nil
+			delete(s.blocks, k)
+			s.recent = slices.DeleteFunc(s.recent, func(i int64) bool { return i == k })
+		}
+	}
 	block := s.blocks[index]
 	if block == nil && !s.failed.Load() {
 		block = &mp4Block{data: make([]byte, end-from+1), changed: make(chan struct{})}
 		s.blocks[index] = block
-		go s.fetchBlock(block, from, end)
+		go s.fetchBlock(s.route.ctx, nil, block, from, end)
+	} else if block != nil {
+		block.prefetched = false
 	}
 	if block != nil {
 		s.recent = append(slices.DeleteFunc(s.recent, func(i int64) bool { return i == index }), index)
@@ -352,19 +366,23 @@ func (s *mp4Split) prefetchBlock(index, from, end int64) {
 	}
 	s.mu.Lock()
 	if s.blocks[index] == nil {
-		block := &mp4Block{data: make([]byte, end-from+1), changed: make(chan struct{})}
+		pctx, cancel := context.WithCancel(s.route.ctx)
+		block := &mp4Block{data: make([]byte, end-from+1), changed: make(chan struct{}), prefetched: true, cancel: cancel}
 		s.blocks[index] = block
 		s.recent = append(s.recent, index)
 		if len(s.recent) > mp4SplitKeep {
 			delete(s.blocks, s.recent[0])
 			s.recent = s.recent[1:]
 		}
-		go s.fetchBlock(block, from, end)
+		go s.fetchBlock(pctx, cancel, block, from, end)
 	}
 	s.mu.Unlock()
 }
 
-func (s *mp4Split) fetchBlock(block *mp4Block, from, end int64) {
+func (s *mp4Split) fetchBlock(parentCtx context.Context, prefetchCancel context.CancelFunc, block *mp4Block, from, end int64) {
+	if prefetchCancel != nil {
+		defer prefetchCancel()
+	}
 	defer func() {
 		block.mu.Lock()
 		close(block.changed)
@@ -383,7 +401,7 @@ func (s *mp4Split) fetchBlock(block *mp4Block, from, end int64) {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(s.route.ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 	defer cancel()
 	body, err := s.route.openMP4Range(ctx, from+int64(offset), end)
 	if err == nil {
@@ -391,6 +409,10 @@ func (s *mp4Split) fetchBlock(block *mp4Block, from, end int64) {
 		body.Close()
 	}
 	if err != nil {
+		if prefetchCancel != nil && parentCtx.Err() != nil && s.route.ctx.Err() == nil {
+			// Stale prefetch canceled by seek; not a stream failure.
+			return
+		}
 		s.failed.Store(true)
 		VideoDiagf("split MP4 range: %v", err)
 	}

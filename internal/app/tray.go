@@ -3,6 +3,7 @@ package app
 import (
 	_ "embed"
 	"log"
+	"runtime/debug"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -21,7 +22,19 @@ func (a *app) keepInTray() bool {
 		return false
 	}
 	a.pausePlayback()
+	a.trimIdleMemory()
 	return true
+}
+
+// trimIdleMemory releases transient UI caches (danmaku sprites, inactive mode
+// images, album photos) and returns idle heap pages to the OS when hidden.
+func (a *app) trimIdleMemory() {
+	a.clearDanmakuCanvases()
+	a.sweepModeImages(false)
+	if a.photos != nil {
+		a.photos.clear()
+	}
+	go debug.FreeOSMemory()
 }
 
 // pausePlayback pauses the player showing, if it plays, and returns what

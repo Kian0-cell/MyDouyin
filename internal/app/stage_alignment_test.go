@@ -11,11 +11,24 @@ import (
 func TestStageVideoInsetsCalculation(t *testing.T) {
 	t.Parallel()
 
-	// 16:9 landscape video in a wide stage leaves pillarbox bars on left/right.
+	// 16:9 landscape video in a near-matching wide stage (1400x700 -> fitW=1244.4 >= 86% of 1400)
+	// uses Smart Cover so narrow left/right black bars disappear completely (inset=0,0).
+	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1920, 1080); got != ui.Cover {
+		t.Fatalf("near-matching 16:9 landscape: got fit=%v, want ui.Cover", got)
+	}
 	ix, iy := stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1920, 1080)
-	wantX := float32((1400 - 700*16.0/9.0) / 2)
+	if ix != 0 || iy != 0 {
+		t.Fatalf("Smart Cover 16:9 landscape: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+	}
+
+	// 4:3 landscape video in a wide stage stays ui.Contain and returns exact horizontal inset for danmaku.
+	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1440, 1080); got != ui.Contain {
+		t.Fatalf("4:3 landscape: got fit=%v, want ui.Contain", got)
+	}
+	ix, iy = stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1440, 1080)
+	wantX := float32((1400 - 700*4.0/3.0) / 2)
 	if math.Abs(float64(ix-wantX)) > 0.5 || iy != 0 {
-		t.Fatalf("wide landscape: got inset=(%.2f, %.2f), want (%.2f, 0)", ix, iy, wantX)
+		t.Fatalf("4:3 landscape: got inset=(%.2f, %.2f), want (%.2f, 0)", ix, iy, wantX)
 	}
 
 	// 9:16 portrait and 1:1 square videos stay full-width so the bottom bar isn't cramped.
@@ -67,27 +80,26 @@ func TestStageOverlaysAlignToVideoBounds(t *testing.T) {
 	ttWide.Frame()
 	ttWide.Frame()
 
-	wantInsetX, _ := stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1920, 1080)
 	authorRect, ok := ttWide.Find("@测试作者")
 	if !ok {
 		t.Fatalf("missing author caption in wide stage: %q", ttWide.Texts())
 	}
-	if authorRect.X >= wantInsetX {
-		t.Errorf("caption should stay flush to stage left edge: author.X=%.1f, insetX=%.1f", authorRect.X, wantInsetX)
+	if authorRect.X > 40 {
+		t.Errorf("caption should stay flush to stage left edge: author.X=%.1f", authorRect.X)
 	}
 	progRect, ok := ttWide.Find("进度")
 	if !ok {
 		t.Fatalf("missing progress bar in wide stage")
 	}
-	if progRect.X >= wantInsetX {
-		t.Errorf("progress bar should stay flush to stage left edge: prog.X=%.1f, insetX=%.1f", progRect.X, wantInsetX)
+	if progRect.X > 40 {
+		t.Errorf("progress bar should stay flush to stage left edge: prog.X=%.1f", progRect.X)
 	}
 	likeRect, ok := ttWide.Find("点赞")
 	if !ok {
 		t.Fatalf("missing right rail like button in wide stage")
 	}
-	if likeRect.X+likeRect.W <= 1400-wantInsetX {
-		t.Errorf("right rail should stay flush to stage right edge: like.Right=%.1f, video right=%.1f", likeRect.X+likeRect.W, 1400-wantInsetX)
+	if likeRect.X+likeRect.W < 1340 {
+		t.Errorf("right rail should stay flush to stage right edge: like.Right=%.1f", likeRect.X+likeRect.W)
 	}
 
 	// Narrow stage (comment drawer open): fitted 16:9 height is 450 (< 680), so rail switches to compact icons.

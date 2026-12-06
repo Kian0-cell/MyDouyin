@@ -108,9 +108,11 @@ type dashCachedSeg struct {
 }
 
 type dashSegJob struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done    chan struct{}
+	data    []byte
+	err     error
+	waiters int                // active player requests awaiting this job (0 = background prefetch only)
+	cancel  context.CancelFunc // cancels an unawaited background prefetch on seek
 }
 
 type dashPlan struct {
@@ -729,7 +731,7 @@ func (p *dashPlan) serveM4S(ctx context.Context, w http.ResponseWriter, r *http.
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(resp.StatusCode)
 		if method == http.MethodGet {
-			_, _ = io.Copy(w, resp.Body)
+			_, _ = copyPooled(w, resp.Body)
 		}
 		return
 	}
@@ -914,6 +916,7 @@ func dashCacheKey(segIdx int, withAudio bool) int {
 func (p *dashPlan) getMuxedFMP4Segment(ctx context.Context, segIdx int, withAudio bool) ([]byte, error) {
 	key := dashCacheKey(segIdx, withAudio)
 	p.muxMu.Lock()
+	p.cancelStaleMuxPrefetchLocked(segIdx, withAudio)
 	for i, f := range p.muxCache {
 		if f.idx == key {
 			copy(p.muxCache[i:], p.muxCache[i+1:])
@@ -927,21 +930,40 @@ func (p *dashPlan) getMuxedFMP4Segment(ctx context.Context, segIdx int, withAudi
 		if p.muxPending == nil {
 			p.muxPending = make(map[int]*dashSegJob)
 		}
-		job = &dashSegJob{done: make(chan struct{})}
+		job = &dashSegJob{done: make(chan struct{}), waiters: 1}
 		p.muxPending[key] = job
 		runCtx := p.life
 		if runCtx == nil {
 			runCtx = ctx
 		}
-		go p.runMuxedFMP4Segment(runCtx, segIdx, withAudio, key, job)
+		go p.runMuxedFMP4Segment(runCtx, nil, segIdx, withAudio, key, job)
+	} else {
+		job.waiters++
 	}
 	p.muxMu.Unlock()
+	defer func() {
+		p.muxMu.Lock()
+		job.waiters--
+		p.muxMu.Unlock()
+	}()
 
 	select {
 	case <-job.done:
 		return job.data, job.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+func (p *dashPlan) cancelStaleMuxPrefetchLocked(reqIdx int, withAudio bool) {
+	reqKey := dashCacheKey(reqIdx, withAudio)
+	prevKey := dashCacheKey(reqIdx+1, withAudio)
+	for k, j := range p.muxPending {
+		if j.waiters == 0 && j.cancel != nil && k != reqKey && k != prevKey {
+			j.cancel()
+			j.cancel = nil
+			delete(p.muxPending, k)
+		}
 	}
 }
 
@@ -969,12 +991,16 @@ func (p *dashPlan) prefetchMuxedFMP4Segment(segIdx int, withAudio bool) {
 	if p.muxPending == nil {
 		p.muxPending = make(map[int]*dashSegJob)
 	}
-	job := &dashSegJob{done: make(chan struct{})}
+	pctx, cancel := context.WithCancel(p.life)
+	job := &dashSegJob{done: make(chan struct{}), cancel: cancel}
 	p.muxPending[key] = job
-	go p.runMuxedFMP4Segment(p.life, segIdx, withAudio, key, job)
+	go p.runMuxedFMP4Segment(pctx, cancel, segIdx, withAudio, key, job)
 }
 
-func (p *dashPlan) runMuxedFMP4Segment(ctx context.Context, segIdx int, withAudio bool, key int, job *dashSegJob) {
+func (p *dashPlan) runMuxedFMP4Segment(ctx context.Context, cancel context.CancelFunc, segIdx int, withAudio bool, key int, job *dashSegJob) {
+	if cancel != nil {
+		defer cancel()
+	}
 	vSamples, aSamples, err := p.loadSegmentSamples(ctx, segIdx, withAudio)
 	if err == nil {
 		var aMeta *InitTrackMeta
@@ -987,7 +1013,9 @@ func (p *dashPlan) runMuxedFMP4Segment(ctx context.Context, segIdx int, withAudi
 
 	p.muxMu.Lock()
 	defer p.muxMu.Unlock()
-	delete(p.muxPending, key)
+	if p.muxPending[key] == job {
+		delete(p.muxPending, key)
+	}
 	defer close(job.done)
 	if err != nil {
 		return
