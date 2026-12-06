@@ -339,3 +339,35 @@ func TestEachModeKeepsItsOwnSpeed(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitYouTubeWebViewIdleTimeout(t *testing.T) {
+	t.Parallel()
+	a := &app{mode: modeDouyin}
+	a.ytWeb.a = a
+	a.split = splitState{on: true, side: modeYouTube}
+
+	if got := a.ytWeb.idleTimeout(); got != ytWebIdleInYT {
+		t.Fatalf("YouTube in split side idleTimeout = %v, want %v", got, ytWebIdleInYT)
+	}
+
+	genBefore := a.ytWeb.idleGen
+	a.splitClose()
+	if a.ytWeb.idleGen == genBefore {
+		t.Fatal("splitClose did not reschedule ytWeb idle timer")
+	}
+	if got := a.ytWeb.idleTimeout(); got != ytWebIdleAway {
+		t.Fatalf("after splitClose idleTimeout = %v, want %v", got, ytWebIdleAway)
+	}
+
+	// Switching the side pane away from YouTube also shortens idle timeout.
+	a.split = splitState{on: true, side: modeYouTube}
+	a.hg = &hgApp{}
+	genBefore = a.ytWeb.idleGen
+	a.splitSetSide(modeHongguo)
+	if a.ytWeb.idleGen == genBefore {
+		t.Fatal("splitSetSide did not reschedule ytWeb idle timer")
+	}
+	if got := a.ytWeb.idleTimeout(); got != ytWebIdleAway {
+		t.Fatalf("after splitSetSide idleTimeout = %v, want %v", got, ytWebIdleAway)
+	}
+}

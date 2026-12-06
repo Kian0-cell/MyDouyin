@@ -148,10 +148,15 @@ func (a *app) splitPin() {
 		a.toast = modeTitle(pin) + " 现在没有在播：先在这里打开视频，再点「固定到分屏」"
 		return
 	}
+	leftYT := false
 	if old := a.split.side; old != modeNone && old != pin {
 		a.suspendMode(old)
+		leftYT = old == modeYouTube
 	}
 	a.split.side, a.split.sideMuted = pin, a.muted
+	if leftYT {
+		a.ytWeb.touch()
+	}
 	back := a.split.prev
 	if back == pin || back == modeNone {
 		back = modeDouyin
@@ -164,10 +169,15 @@ func (a *app) splitSetSide(m appMode) {
 	if !a.split.on || !sideable(m) || m == a.mode || m == a.split.side {
 		return
 	}
+	leftYT := false
 	if old := a.split.side; old != modeNone {
 		a.suspendMode(old)
+		leftYT = old == modeYouTube
 	}
 	a.split.side = m
+	if leftYT {
+		a.ytWeb.touch()
+	}
 	a.enterMode(m)
 	a.setVolume(a.volume, a.muted)
 }
@@ -189,10 +199,14 @@ func (a *app) splitClose() {
 	if !a.split.on {
 		return
 	}
-	if side := a.split.side; side != modeNone {
+	side := a.split.side
+	if side != modeNone {
 		a.suspendMode(side) // while it is the side, so its picture goes from the side pane
 	}
 	a.split.on, a.split.zoomed, a.split.side = false, false, modeNone
+	if side == modeYouTube && a.mode != modeYouTube {
+		a.ytWeb.touch()
+	}
 	a.splitVideo.hide()
 	a.splitVideo.player = nil
 	a.setVolume(a.volume, a.muted)
