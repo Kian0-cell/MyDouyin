@@ -192,6 +192,11 @@ var localProxy = &streamProxy{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
+			ForceAttemptHTTP2: true,
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: 10 * time.Second,
+				PingTimeout:     5 * time.Second,
+			},
 			ResponseHeaderTimeout: 20 * time.Second,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,
