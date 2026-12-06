@@ -80,19 +80,23 @@ func New(cfg Config) *Client {
 	var mediaHC *http.Client
 	if hc == nil {
 		tr := &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
+			DialContext: media.FastDialContext(&net.Dialer{
+				Timeout:   6 * time.Second,
 				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			}),
 			ForceAttemptHTTP2: true,
 			HTTP2: &http.HTTP2Config{
 				SendPingTimeout: 10 * time.Second,
 				PingTimeout:     5 * time.Second,
 			},
 			ResponseHeaderTimeout: 15 * time.Second,
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   6 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   24,
+			IdleConnTimeout:       90 * time.Second,
+			ReadBufferSize:        64 << 10,
+			WriteBufferSize:       64 << 10,
 		}
 		if !cfg.Direct {
 			tr.Proxy = http.ProxyFromEnvironment

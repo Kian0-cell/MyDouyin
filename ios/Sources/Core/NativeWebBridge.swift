@@ -45,7 +45,7 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.preferredContentMode = .desktop
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        wv.customUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
         wv.navigationDelegate = self
         self.webView = wv
 
@@ -124,9 +124,16 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
             if let blankURL = URL(string: "about:blank"), wv.url?.absoluteString != "about:blank" {
                 await loadURL(wv, url: blankURL)
             }
-        } else if !targetURL.isEmpty, let url = URL(string: targetURL), wv.url?.absoluteString != targetURL {
-            await loadURL(wv, url: url)
-            try? await Task.sleep(nanoseconds: 600_000_000)
+        } else if !targetURL.isEmpty, let url = URL(string: targetURL) {
+            let curURL = wv.url
+            let isRootHomeRequest = (url.path.isEmpty || url.path == "/") && (url.query == nil || url.query?.isEmpty == true)
+            let sameOriginLoaded = isRootHomeRequest
+                && curURL?.host?.lowercased() == url.host?.lowercased()
+                && curURL?.scheme?.lowercased() == url.scheme?.lowercased()
+            if !sameOriginLoaded && curURL?.absoluteString != targetURL {
+                await loadURL(wv, url: url)
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
         }
 
         var valueObj: Any = "null"
@@ -173,7 +180,9 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
     }
 
     private func readCookies(for rawURL: String) async -> [[String: String]] {
-        guard let host = URL(string: rawURL)?.host?.lowercased(), let wv = webView else { return [] }
+        guard let wv = webView else { return [] }
+        let host = (URL(string: rawURL)?.host ?? wv.url?.host)?.lowercased()
+        guard let host, !host.isEmpty else { return [] }
         let all = await wv.configuration.websiteDataStore.httpCookieStore.allCookies()
         let matched = all.filter { cookie in
             let d = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))

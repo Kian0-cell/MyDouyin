@@ -1,5 +1,34 @@
 import Foundation
 
+/// Shared in-memory pool of recently loaded feed cards across all platforms,
+/// giving Gravity Field (引力场) instant 0ms orbiting covers even before a fresh fetch completes.
+@MainActor
+final class FeedCardPool {
+    static let shared = FeedCardPool()
+    private var cards: [MediaCard] = []
+    private var seen = Set<String>()
+
+    func record(_ incoming: [MediaCard]) {
+        for c in incoming where !c.title.isEmpty {
+            if seen.insert(c.uniqueKey).inserted {
+                cards.append(c)
+            }
+        }
+        if cards.count > 160 {
+            let overflow = cards.count - 160
+            for old in cards.prefix(overflow) {
+                seen.remove(old.uniqueKey)
+            }
+            cards.removeFirst(overflow)
+        }
+    }
+
+    func sample(count: Int) -> [MediaCard] {
+        guard !cards.isEmpty else { return [] }
+        return Array(cards.shuffled().prefix(count))
+    }
+}
+
 actor CoreClient {
     let info: CoreInfo
     private let session: URLSession
@@ -100,7 +129,25 @@ actor CoreClient {
         if !cursor.isEmpty {
             q.append(URLQueryItem(name: "cursor", value: cursor))
         }
-        return try await request(path: "/api/v1/modes/\(mode)/feed", query: q)
+        let page: FeedPage = try await request(path: "/api/v1/modes/\(mode)/feed", query: q)
+        let cards = page.allCards
+        if !cards.isEmpty {
+            await MainActor.run {
+                FeedCardPool.shared.record(cards)
+            }
+        }
+        return page
+    }
+
+    func authorVideos(mode: String, authorId: String, name: String = "", cursor: String = "") async throws -> AuthorPage {
+        var q = [URLQueryItem(name: "id", value: authorId)]
+        if !name.isEmpty {
+            q.append(URLQueryItem(name: "name", value: name))
+        }
+        if !cursor.isEmpty {
+            q.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        return try await request(path: "/api/v1/modes/\(mode)/author", query: q)
     }
 
     /// Fetches comments with short-term in-memory caching so reopening comments or

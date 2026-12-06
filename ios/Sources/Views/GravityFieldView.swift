@@ -74,7 +74,16 @@ struct GravityFieldView: View {
                                             case .success(let image):
                                                 image.resizable().scaledToFill()
                                             default:
-                                                Color.white.opacity(0.10)
+                                                LinearGradient(
+                                                    colors: [Color.douyinAccent.opacity(0.35), Color.blue.opacity(0.28)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                                .overlay(
+                                                    Image(systemName: "play.fill")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.white.opacity(0.75))
+                                                )
                                             }
                                         }
                                         .frame(width: isInner ? 66 : 74, height: isInner ? 88 : 98)

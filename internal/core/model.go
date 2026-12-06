@@ -278,6 +278,28 @@ type SearchSection struct {
 	NextCursor string `json:"nextCursor,omitempty"`
 }
 
+type AuthorProfile struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Avatar    string `json:"avatar"`
+	Signature string `json:"signature"`
+	Handle    string `json:"handle"`
+	Place     string `json:"place"`
+	Followers int    `json:"followers"`
+	Following int    `json:"following"`
+	Liked     int    `json:"liked"`
+	Works     int    `json:"works"`
+	Followed  bool   `json:"followed"`
+	CanFollow bool   `json:"canFollow"`
+}
+
+type AuthorPage struct {
+	Author     AuthorProfile `json:"author"`
+	Items      []MediaCard   `json:"items"`
+	NextCursor string        `json:"nextCursor"`
+	HasMore    bool          `json:"hasMore"`
+}
+
 type QRStart struct {
 	SessionID       string `json:"sessionId"`
 	QRURL           string `json:"qrUrl"`

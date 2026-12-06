@@ -199,6 +199,47 @@ func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 	return shortComments(m.e, ModeDouyin, cs, next), nil
 }
 
+func (m *dyMode) AuthorVideos(ctx context.Context, authorID, name, cursor string) (AuthorPage, error) {
+	if authorID == "" {
+		return AuthorPage{}, errBadRequest("缺少作者 ID")
+	}
+	var prof AuthorProfile
+	prof.ID = authorID
+	prof.Name = name
+	if cursor == "" {
+		if u, err := m.c.Profile(authorID); err == nil {
+			prof = AuthorProfile{
+				ID:        firstNonEmptyString(u.ID, authorID),
+				Name:      firstNonEmptyString(u.Name, name),
+				Avatar:    m.e.ImageURL(ModeDouyin, u.Avatar),
+				Signature: u.Signature,
+				Handle:    u.Handle,
+				Place:     u.Place,
+				Followers: u.Followers,
+				Following: u.Following,
+				Liked:     u.Liked,
+				Works:     u.Works,
+				Followed:  u.FollowStatus > 0,
+				CanFollow: m.signedIn(),
+			}
+		}
+	}
+	vs, next, err := m.pages.page(ctx, "author:"+authorID, cursor, func() dy.Pager[dy.Video] { return m.c.Posts(authorID) })
+	if err != nil {
+		return AuthorPage{}, dyErr(err)
+	}
+	items := shortCards(m.e, ModeDouyin, m.videos, vs, false)
+	if prof.Name == "" && len(items) > 0 {
+		prof.Name = items[0].Author
+	}
+	return AuthorPage{
+		Author:     prof,
+		Items:      items,
+		NextCursor: next,
+		HasMore:    next != "",
+	}, nil
+}
+
 func (m *dyMode) CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error) {
 	if videoID == "" || commentID == "" {
 		return CommentPage{}, errBadRequest("缺少视频或评论 ID")
@@ -468,6 +509,8 @@ func (m *dyMode) QRPoll(ctx context.Context, id string) (QRPoll, error) {
 				return QRPoll{Status: QRFailed, Message: "无法保存抖音登录态：" + err.Error()}, nil
 			}
 			m.qrSession, m.account = "", ""
+			m.c.KeepReplyPage()
+			go func() { _ = m.c.RefreshGuard() }()
 			return QRPoll{Status: QRConfirmed, Message: "抖音登录成功"}, nil
 		}
 	}
@@ -502,6 +545,11 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
+	// Mirror desktop post-login / post-verify session sync:
+	// keep replies routed through the verified page session during cooldown
+	// and refresh official ticket_guard material asynchronously.
+	m.c.KeepReplyPage()
+	go func() { _ = m.c.RefreshGuard() }()
 	acc := ""
 	if u, err := m.c.Self(); err == nil {
 		acc = u.Name

@@ -493,6 +493,49 @@ func (b *biliMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	return d, nil
 }
 
+func (b *biliMode) AuthorVideos(ctx context.Context, authorID, name, cursor string) (AuthorPage, error) {
+	mid, err := strconv.ParseInt(strings.TrimSpace(authorID), 10, 64)
+	if err != nil || mid <= 0 {
+		return AuthorPage{}, errBadRequest("无效的 UP 主 ID")
+	}
+	page := 1
+	if cursor != "" {
+		if n, err := strconv.Atoi(cursor); err == nil && n > 1 {
+			page = n
+		}
+	}
+	svc := b.service()
+	vs, hasMore, _, err := svc.SpaceVideos(ctx, mid, page, "pubdate", name)
+	if err != nil {
+		return AuthorPage{}, err
+	}
+	cards := make([]MediaCard, 0, len(vs))
+	for _, v := range vs {
+		cards = append(cards, b.videoCard(v))
+	}
+	prof := AuthorProfile{
+		ID:        authorID,
+		Name:      name,
+		CanFollow: svc.LoggedIn(),
+	}
+	if prof.Name == "" && len(cards) > 0 {
+		prof.Name = cards[0].Author
+	}
+	if page == 1 && svc.LoggedIn() {
+		prof.Followed, _ = svc.AuthorRelation(ctx, mid)
+	}
+	next := ""
+	if hasMore {
+		next = strconv.Itoa(page + 1)
+	}
+	return AuthorPage{
+		Author:     prof,
+		Items:      cards,
+		NextCursor: next,
+		HasMore:    hasMore,
+	}, nil
+}
+
 func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
 	t, err := parseBiliID(id)
 	if err != nil {

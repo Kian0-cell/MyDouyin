@@ -145,7 +145,21 @@ struct SearchView: View {
             }
             .padding(.top, 8)
         }
+        .onAppear {
+            if orbitCards.isEmpty {
+                let cached = FeedCardPool.shared.sample(count: 10)
+                if !cached.isEmpty {
+                    orbitCards = cached
+                }
+            }
+        }
         .task {
+            if orbitCards.isEmpty {
+                let cached = FeedCardPool.shared.sample(count: 10)
+                if !cached.isEmpty {
+                    orbitCards = cached
+                }
+            }
             async let sugJob: Void = loadInitialSuggest()
             await loadOrbitCards()
             await sugJob
@@ -310,11 +324,11 @@ struct SearchView: View {
         if advanceSource {
             orbitSourceIdx = (orbitSourceIdx + 1) % 3
         }
-        // Try Bilibili (default channel ""), Hongguo (default channel ""), and Douyin (advancing cursor)
+        // Prefer Douyin (already warm & logged in), then Bilibili, then Hongguo.
         let sources: [(mode: String, channel: String, cursor: String)] = [
+            ("douyin", "recommend", orbitCursor),
             ("bili", "", ""),
-            ("hongguo", "", ""),
-            ("douyin", "recommend", orbitCursor)
+            ("hongguo", "", "")
         ]
         for offset in 0..<sources.count {
             let pick = sources[(orbitSourceIdx + offset) % sources.count]
@@ -330,6 +344,11 @@ struct SearchView: View {
                     return
                 }
             }
+        }
+        // Final fallback: sample from shared FeedCardPool so Gravity Field is never empty
+        let fallback = FeedCardPool.shared.sample(count: 10)
+        if !fallback.isEmpty {
+            orbitCards = fallback
         }
     }
 

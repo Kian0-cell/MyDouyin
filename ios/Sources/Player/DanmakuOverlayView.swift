@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private struct ScheduledDanmaku: Identifiable {
     let id: Int
@@ -6,11 +7,12 @@ private struct ScheduledDanmaku: Identifiable {
     let lane: Int
     let startTime: Double
     let speed: Double
-    let estWidth: CGFloat
+    let measuredWidth: CGFloat
     let colorIndex: Int
 }
 
-/// Collision-free 60fps scrolling danmaku layer with desktop-parity deduplication.
+/// Collision-free 60fps scrolling danmaku layer with exact UIFont width measurement
+/// and desktop-parity text deduplication (exact + normalized + repeated-char spam).
 struct DanmakuOverlayView: View {
     let lines: [String]
     let isPaused: Bool
@@ -31,11 +33,12 @@ struct DanmakuOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let viewW = max(geo.size.width, 320)
             let maxH = max(88, geo.size.height * min(max(areaFraction, 0.2), 0.55))
-            let laneHeight = CGFloat(fontSize) + 14.0
+            let laneHeight = CGFloat(fontSize) + 15.0
             let laneCount = max(2, min(6, Int(maxH / laneHeight)))
-            let schedule = buildSchedule(from: lines, laneCount: laneCount, viewWidth: geo.size.width)
-            let totalCycle = max(schedule.cycleDuration, 10.0)
+            let schedule = buildSchedule(from: lines, laneCount: laneCount, viewWidth: viewW)
+            let totalCycle = max(schedule.cycleDuration, 12.0)
 
             if !schedule.items.isEmpty {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
@@ -43,14 +46,14 @@ struct DanmakuOverlayView: View {
 
                     ZStack(alignment: .topLeading) {
                         ForEach(schedule.items) { item in
-                            let travel = Double(geo.size.width + item.estWidth)
+                            let travel = Double(viewW + item.measuredWidth + 24)
                             let duration = travel / item.speed
                             let rawT = elapsed - item.startTime
                             let localT = rawT >= 0 ? rawT.truncatingRemainder(dividingBy: totalCycle) : -1
                             let active = localT >= 0 && localT <= duration
 
                             if active {
-                                let x = geo.size.width - CGFloat(localT * item.speed)
+                                let x = viewW - CGFloat(localT * item.speed)
                                 let y = CGFloat(item.lane) * laneHeight + 4
                                 Text(item.text)
                                     .font(.system(size: CGFloat(fontSize), weight: .semibold))
@@ -62,7 +65,7 @@ struct DanmakuOverlayView: View {
                             }
                         }
                     }
-                    .frame(width: geo.size.width, height: maxH, alignment: .topLeading)
+                    .frame(width: viewW, height: maxH, alignment: .topLeading)
                     .clipped()
                 }
             }
@@ -75,46 +78,68 @@ struct DanmakuOverlayView: View {
 
     private func buildSchedule(from rawLines: [String], laneCount: Int, viewWidth: CGFloat) -> (items: [ScheduledDanmaku], cycleDuration: Double) {
         var filtered: [String] = []
-        var seen = Set<String>()
+        var seenNorm = Set<String>()
+        var seenPrefix = Set<String>()
+
         for raw in rawLines {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = raw
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+
+            // Cleanly truncate ultra-long comments so they stay readable on mobile
+            let displayText: String
+            if trimmed.count > 36 {
+                displayText = String(trimmed.prefix(36)) + "…"
+            } else {
+                displayText = trimmed
+            }
+
             if dedupEnabled {
                 let norm = normalizeForDedup(trimmed)
-                if norm.isEmpty || seen.contains(norm) { continue }
-                seen.insert(norm)
+                if norm.isEmpty || seenNorm.contains(norm) { continue }
+                // Also deduplicate near-identical spam sharing the same 10-char normalized core
+                if norm.count >= 10 {
+                    let core = String(norm.prefix(10))
+                    if seenPrefix.contains(core) { continue }
+                    seenPrefix.insert(core)
+                }
+                seenNorm.insert(norm)
             }
-            filtered.append(trimmed)
+
+            filtered.append(displayText)
             if filtered.count >= 28 { break }
         }
 
-        // Strict zero-overlap lane scheduler: each lane tracks when the previous
-        // danmaku's tail has cleared the right edge + safety gap.
+        // Exact UIFont pixel width measurement prevents long CJK / emoji strings
+        // from ever overlapping the next danmaku in the same lane.
+        let uiFont = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: uiFont]
+
         var laneNextFree = Array(repeating: 0.0, count: laneCount)
         for i in 0..<laneCount {
-            laneNextFree[i] = Double(i) * 0.85
+            laneNextFree[i] = Double(i) * 0.95
         }
 
         var items: [ScheduledDanmaku] = []
         var maxFinish = 0.0
-        let charW = CGFloat(fontSize) * 1.02
 
         for (idx, text) in filtered.enumerated() {
-            // Pick the lane that becomes free earliest
             var bestLane = 0
             for l in 1..<laneCount {
                 if laneNextFree[l] < laneNextFree[bestLane] {
                     bestLane = l
                 }
             }
-            // Uniform speed per lane prevents faster danmaku from overtaking slower ones!
-            let speed: Double = 72.0 + Double((bestLane % 3) * 6)
-            let estWidth = CGFloat(min(max(text.count, 3), 34)) * charW + 24.0
+            // Uniform speed per lane guarantees zero overtaking within a lane.
+            let speed: Double = 70.0 + Double((bestLane % 3) * 6)
+            let measuredW = ceil((text as NSString).size(withAttributes: attrs).width) + 12.0
             let start = laneNextFree[bestLane]
-            let tailClearTime = Double(estWidth + 56.0) / speed
-            laneNextFree[bestLane] = start + max(tailClearTime, 1.8)
+            // Generous 76pt horizontal breathing gap between consecutive items in the same lane.
+            let tailClearTime = Double(measuredW + 76.0) / speed
+            laneNextFree[bestLane] = start + max(tailClearTime, 2.0)
 
-            let finish = start + Double(viewWidth + estWidth) / speed
+            let finish = start + Double(viewWidth + measuredW + 24.0) / speed
             if finish > maxFinish { maxFinish = finish }
 
             items.append(ScheduledDanmaku(
@@ -123,19 +148,40 @@ struct DanmakuOverlayView: View {
                 lane: bestLane,
                 startTime: start,
                 speed: speed,
-                estWidth: estWidth,
+                measuredWidth: measuredW,
                 colorIndex: idx
             ))
         }
-        return (items, maxFinish + 1.5)
+        return (items, maxFinish + 2.0)
     }
 
     private func normalizeForDedup(_ text: String) -> String {
-        let lower = text.lowercased()
-        let stripped = lower.unicodeScalars.filter { scalar in
-            !CharacterSet.whitespacesAndNewlines.contains(scalar)
-                && !CharacterSet.punctuationCharacters.contains(scalar)
+        // Strip bracketed emoji tokens like [捂脸], [呲牙], etc. before normalizing
+        var cleaned = text.lowercased()
+        while let l = cleaned.firstIndex(of: "["), let r = cleaned[l...].firstIndex(of: "]") {
+            cleaned.removeSubrange(l...r)
         }
-        return String(String.UnicodeScalarView(stripped))
+        var out = ""
+        out.reserveCapacity(cleaned.count)
+        var prevChar: Character?
+        var runLen = 0
+        for ch in cleaned {
+            guard let scalar = ch.unicodeScalars.first else { continue }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.punctuationCharacters.contains(scalar)
+                || CharacterSet.symbols.contains(scalar) {
+                continue
+            }
+            // Collapse repeated consecutive characters ("哈哈哈哈哈" == "哈哈")
+            if ch == prevChar {
+                runLen += 1
+                if runLen > 2 { continue }
+            } else {
+                prevChar = ch
+                runLen = 1
+            }
+            out.append(ch)
+        }
+        return out
     }
 }

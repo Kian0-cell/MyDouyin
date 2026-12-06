@@ -57,6 +57,7 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/modes/{mode}/comments/replies", c.commentReplies)
 	mode("POST /api/v1/modes/{mode}/comments/like", c.commentLike)
 	mode("POST /api/v1/modes/{mode}/comments/post", c.commentPost)
+	mode("GET /api/v1/modes/{mode}/author", c.authorPage)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -256,6 +257,23 @@ func (c *Core) comments(r *http.Request) (any, error) {
 		return nil, errBadRequest("缺少 id")
 	}
 	return a.Comments(r.Context(), q.Get("id"), q.Get("cursor"))
+}
+
+type authorAdapter interface {
+	AuthorVideos(ctx context.Context, authorID, name, cursor string) (AuthorPage, error)
+}
+
+func (c *Core) authorPage(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	aa, ok := a.(authorAdapter)
+	if !ok {
+		return nil, ErrUnsupported("当前平台暂不支持查看作者主页")
+	}
+	q := r.URL.Query()
+	return aa.AuthorVideos(r.Context(), q.Get("id"), q.Get("name"), q.Get("cursor"))
 }
 
 type commentActionsAdapter interface {

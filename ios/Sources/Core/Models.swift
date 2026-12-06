@@ -247,6 +247,28 @@ struct CoreSettings: Codable, Equatable {
     var tiktokRegion: String?
 }
 
+struct AuthorProfile: Codable {
+    let id: String
+    let name: String
+    let avatar: String?
+    let signature: String?
+    let handle: String?
+    let place: String?
+    let followers: Int?
+    let following: Int?
+    let liked: Int?
+    let works: Int?
+    var followed: Bool?
+    let canFollow: Bool?
+}
+
+struct AuthorPage: Codable {
+    let author: AuthorProfile
+    let items: [MediaCard]?
+    let nextCursor: String?
+    let hasMore: Bool?
+}
+
 struct CoreAPIError: LocalizedError {
     let message: String
     var errorDescription: String? { message }

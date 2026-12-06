@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -18,6 +19,51 @@ var (
 )
 
 const mediaDNSTTL = 5 * time.Minute
+
+// FastDialContext resolves hostnames with a 5-minute in-memory cache and prefers
+// IPv4 first to avoid multi-second hangs on broken dual-stack IPv6 routes.
+func FastDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return fastDialContext(base)
+}
+
+// TuneDefaultTransport upgrades http.DefaultTransport across desktop and mobile
+// with IPv4-first cached DNS, larger per-host connection pools, and 64 KiB
+// socket buffers so covers, feeds, comments, and streams reuse warm sockets.
+func TuneDefaultTransport() {
+	dt, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || dt == nil {
+		return
+	}
+	dt.DialContext = fastDialContext(&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
+	dt.ForceAttemptHTTP2 = true
+	dt.MaxIdleConns = 128
+	dt.MaxIdleConnsPerHost = 32
+	dt.MaxConnsPerHost = 64
+	dt.IdleConnTimeout = 90 * time.Second
+	dt.TLSHandshakeTimeout = 6 * time.Second
+	dt.ExpectContinueTimeout = 1 * time.Second
+	dt.ReadBufferSize = 64 << 10
+	dt.WriteBufferSize = 64 << 10
+}
+
+// PrewarmDNS asynchronously populates the in-memory DNS cache for core API and
+// CDN hosts at app launch so the first feed/video/cover load incurs zero DNS wait.
+func PrewarmDNS(hosts ...string) {
+	for _, h := range hosts {
+		host := h
+		if host == "" {
+			continue
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cancel()
+			_ = lookupMediaIPs(ctx, host)
+		}()
+	}
+}
 
 // fastDialContext resolves hostnames with a 5-minute in-memory cache and prefers
 // IPv4 first to avoid multi-second hangs on broken mobile dual-stack IPv6 routes.

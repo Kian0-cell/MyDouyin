@@ -296,6 +296,7 @@ struct VideoPlayerView: View {
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var showLoginForVerify = false
+    @State private var showAuthorProfile = false
 
     // VOD Comments + Replies + Composer
     @State private var comments: [Comment] = []
@@ -553,6 +554,14 @@ struct VideoPlayerView: View {
                 Task { await loadComments(forceRefresh: true) }
             }
         }
+        .fullScreenCover(isPresented: $showAuthorProfile) {
+            AuthorProfileView(
+                client: client,
+                source: card.source,
+                authorId: card.authorId ?? "",
+                authorName: session?.author ?? card.author ?? ""
+            )
+        }
         .task(id: card.uniqueKey) {
             // If player already has this video loaded (e.g. returning from Settings/Follow), just resume!
             if player.currentItem != nil && session?.id == card.id {
@@ -633,10 +642,25 @@ struct VideoPlayerView: View {
 
                         if let author = session?.author ?? card.author, !author.isEmpty {
                             HStack(spacing: 8) {
-                                Text("@\(author)")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(.white)
+                                Button {
+                                    if !(card.authorId ?? "").isEmpty {
+                                        ActiveAudioPlayerRegistry.shared.pauseAll()
+                                        showAuthorProfile = true
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("@\(author)")
+                                            .font(.system(size: 16, weight: .bold))
+                                            .foregroundStyle(.white)
+                                        if !(card.authorId ?? "").isEmpty {
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(.white.opacity(0.75))
+                                        }
+                                    }
                                     .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+                                }
+                                .buttonStyle(.plain)
 
                                 if session?.actions.canFollow == true {
                                     let followed = session?.actions.followed == true
