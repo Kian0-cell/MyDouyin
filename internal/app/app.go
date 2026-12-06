@@ -240,11 +240,15 @@ type stageHUD struct {
 }
 
 // want updates stage pointer activity for s and reports whether the HUD should
-// be visible and how long until it should auto-hide.
-func (h *stageHUD) want(s *slot, now time.Time, px, py float32, over, pinned bool) (show bool, hideIn time.Duration) {
+// be visible and how long until it should auto-hide. In clear screen mode (#247),
+// switching videos does not wake the bottom controls bar so browsing stays
+// picture-only until the user moves the pointer or hovers the bar.
+func (h *stageHUD) want(s *slot, now time.Time, px, py float32, over, pinned, clear bool) (show bool, hideIn time.Duration) {
 	if h.slot != s {
 		h.slot = s
-		h.activeAt = now
+		if !clear {
+			h.activeAt = now
+		}
 	}
 	switch {
 	case over && (!h.wasOver || px != h.pointerX || py != h.pointerY):
@@ -265,6 +269,16 @@ func (h *stageHUD) want(s *slot, now time.Time, px, py float32, over, pinned boo
 		return true, controlsHideAfter - elapsed
 	}
 	return false, 0
+}
+
+// setClear switches 清屏 (#247): hides captions, rail, and danmaku, and drops
+// the idle controls timer so enabling it via J or settings immediately leaves
+// only the video (while hovering the bottom bar or pausing still shows it).
+func (a *app) setClear(on bool) {
+	a.clear = on
+	if on {
+		a.stageHUD.activeAt = time.Time{}
+	}
 }
 
 // app is read and changed on the main thread: by the view, and by goroutines through post.
@@ -1369,7 +1383,7 @@ func (a *app) setPip(on bool) {
 		return
 	}
 	a.pip = mygo.NewWindow(mygo.WindowOptions{
-		Title:           "MyDouyin 小窗",
+		Title:           tl("MyDouyin 小窗"),
 		Width:           480,
 		Height:          270,
 		MinWidth:        240,
@@ -3050,7 +3064,7 @@ func (a *app) save(s *slot) {
 		download = a.tt.Download
 	}
 	id := "save:" + dst
-	a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: "下载中…", Timeout: -1})
+	a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: tl("下载中…"), Timeout: -1})
 	go func() {
 		shown := ""
 		err := download(u, dst, func(done, total int64) {
@@ -3058,7 +3072,7 @@ func (a *app) save(s *slot) {
 				shown = title
 				a.post(func() {
 					if s.saved == "保存中…" {
-						a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: title, Timeout: -1})
+						a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: tl(title), Timeout: -1})
 					}
 				})
 			}
@@ -3069,7 +3083,7 @@ func (a *app) save(s *slot) {
 			} else {
 				s.saved = "已存到 下载/" + filepath.Base(dst)
 			}
-			a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: s.saved})
+			a.saveToasts = append(a.saveToasts, ui.Toast{ID: id, Title: tl(s.saved)})
 		})
 	}()
 }
@@ -4120,7 +4134,7 @@ func Run() error {
 	})
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:     a.windowTitle(),
+			Title:     tl(a.windowTitle()),
 			Hidden:    os.Getenv("DY_LIVE_WRITE") != "",
 			Width:     1280,
 			Height:    820,

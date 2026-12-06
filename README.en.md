@@ -267,6 +267,10 @@ go test ./...
 
 ## FAQ
 
+### Can I use MyDouyin in English?
+
+Yes. Open **Settings** (the gear at the top right of the window) and pick **English** under **Language · 界面语言** at the top of its side list. The whole window switches at once: sidebar, tabs, every settings page, player controls, menus, and messages. Your choice is kept for the next launch. Videos, titles, comments, and names stay as their authors wrote them.
+
 ### Is there a desktop client for Hongguo Short Dramas without using an Android emulator?
 
 Yes. MyDouyin includes a native **MyHongguo** mode that runs directly on macOS (Apple Silicon / Intel) and Windows 10/11 (x64) without Android emulators or screen mirroring. Click the top-left brand pill or press `Cmd+2` / `Ctrl+2` to browse Dual-Wing Orbit, Discover, Rankings, Filters, New Releases, Search, series details, danmaku, comments, and local episode resume.

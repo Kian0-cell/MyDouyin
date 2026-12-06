@@ -2318,7 +2318,7 @@ func (a *app) tvPickCompanionPackage() {
 		return
 	}
 	t.compFilePicking = true
-	opts := mygo.OpenDialogOptions{Parent: a.win, Title: "选择安卓源引擎安装包", Filters: []mygo.FileFilter{{Name: "引擎 ZIP 安装包", Extensions: []string{"zip"}}}}
+	opts := mygo.OpenDialogOptions{Parent: a.win, Title: tl("选择安卓源引擎安装包"), Filters: []mygo.FileFilter{{Name: "引擎 ZIP 安装包", Extensions: []string{"zip"}}}}
 	go func() {
 		paths, err := mygo.Dialog.Open(opts)
 		a.post(func() {
@@ -2524,7 +2524,7 @@ func (a *app) tvPickExternalPlayer() {
 		return
 	}
 	t.playerPicking = true
-	opts := mygo.OpenDialogOptions{Parent: a.win, Title: "选择外部播放器"}
+	opts := mygo.OpenDialogOptions{Parent: a.win, Title: tl("选择外部播放器")}
 	if runtime.GOOS == "windows" {
 		opts.Filters = []mygo.FileFilter{{Name: "播放器程序", Extensions: []string{"exe"}}}
 	} else if runtime.GOOS == "darwin" {

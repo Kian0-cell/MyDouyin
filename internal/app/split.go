@@ -375,7 +375,7 @@ func (a *app) splitView(c *ui.Context, main func()) {
 		split = ui.SplitVerticalPercent
 	}
 	split(c, &a.split.percent, mainPane, sidePane).SplitReset(50).
-		SplitLimits(ui.SplitLimits{FirstMin: 320, SecondMin: 240}).Label("分屏分隔条").Fill()
+		SplitLimits(ui.SplitLimits{FirstMin: 320, SecondMin: 240}).Label(tl("分屏分隔条")).Fill()
 }
 
 // sidePane is the side mode's player: whose it is, its title and buttons
@@ -387,7 +387,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool) {
 	surface.off = a.settingsOpen || a.upd.dialogOpen || a.brandMenuOpen || a.hubUI.open || a.picViewer.open || a.loginOpen
 	side := a.split.side
 	button := func(icon *ui.SVG, label string) bool {
-		return iconButton(c, icon, 16, vid.text, label).Tooltip(label).Clicked()
+		return iconButton(c, icon, 16, vid.text, label).Tooltip(tl(label)).Clicked()
 	}
 	// The window's own buttons sit over the pane's top where it reaches the
 	// window's top corners: Windows' at the right beside the main pane, and
@@ -406,9 +406,9 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool) {
 		ui.Row(c.Key("split-side-bar")).Height(44).PaddingX(10).Gap(4).AlignItems(ui.Center).Background(ui.RGB(16, 16, 20)).Children(func() {
 			if side != modeNone {
 				ui.Image(c, modeLogo(side)).Size(20, 20)
-				ui.Text(c, modeTitle(side)).FontSize(13).FontWeight(700).TextColor(vid.text).SingleLine().Margin(0, 4)
+				ui.Text(c, tl(modeTitle(side))).FontSize(13).FontWeight(700).TextColor(vid.text).SingleLine().Margin(0, 4)
 			}
-			ui.Text(c, sp.title).FontSize(12.5).TextColor(vid.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			ui.Text(c, tl(sp.title)).FontSize(12.5).TextColor(vid.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 			if side != modeNone {
 				if button(iconSearch, "副栏搜索") {
 					a.splitSearch()
@@ -431,7 +431,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool) {
 				a.splitClose()
 			}
 		})
-		stage := ui.ButtonBase(c.Key("split-side-stage")).Grow(1).Clip().FocusRing(false).Label("副栏画面")
+		stage := ui.ButtonBase(c.Key("split-side-stage")).Grow(1).Clip().FocusRing(false).Label(tl("副栏画面"))
 		stage.Children(func() {
 			surface.background(c, ui.RGB(0, 0, 0))
 			switch {
@@ -446,7 +446,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool) {
 				a.sideEmpty(c, sp, playing)
 			}
 			if sp.err != "" {
-				ui.Text(c, "播放出错："+sp.err).FontSize(12).TextColor(white).Absolute().Left(12).Right(12).Bottom(12)
+				ui.Text(c, tl("播放出错："+sp.err)).FontSize(12).TextColor(white).Absolute().Left(12).Right(12).Bottom(12)
 			}
 		})
 		if stage.Clicked() && sp.toggle != nil && sp.vp != nil {
@@ -469,7 +469,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool) {
 			}
 			ui.Box(c).Grow(1)
 			if sp.dur > 0 {
-				ui.Text(c, clock(sp.at)+" / "+clock(sp.dur)).FontSize(12).TextColor(vid.muted).SingleLine()
+				ui.Text(c, tl(clock(sp.at)+" / "+clock(sp.dur))).FontSize(12).TextColor(vid.muted).SingleLine()
 			}
 		})
 		if !sp.paused {
@@ -484,21 +484,21 @@ func (a *app) sideEmpty(c *ui.Context, sp sidePlay, playing bool) {
 	ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(12).Padding(20).Children(func() {
 		switch {
 		case playing && (sp.loading || sp.vp == nil):
-			ui.Text(c, "正在打开…").FontSize(13).TextColor(vid.muted)
+			ui.Text(c, tl("正在打开…")).FontSize(13).TextColor(vid.muted)
 			return
 		case a.split.side == modeNone:
-			ui.Text(c, "副栏还没有内容").FontSize(15).FontWeight(600).TextColor(white)
+			ui.Text(c, tl("副栏还没有内容")).FontSize(15).FontWeight(600).TextColor(white)
 		default:
-			ui.Text(c, modeTitle(a.split.side)+" 现在没有在播").FontSize(15).FontWeight(600).TextColor(white)
+			ui.Text(c, tl(modeTitle(a.split.side)+" 现在没有在播")).FontSize(15).FontWeight(600).TextColor(white)
 		}
-		ui.Text(c, "在主栏打开红果、B站、YouTube、人人或影视的视频，点左上角菜单里的「固定到分屏」放到这里").
+		ui.Text(c, tl("在主栏打开红果、B站、YouTube、人人或影视的视频，点左上角菜单里的「固定到分屏」放到这里")).
 			FontSize(12).TextColor(vid.muted).TextAlign(ui.Center)
 		ui.Row(c).Gap(8).Wrap().Justify(ui.Center).Children(func() {
 			for _, m := range []appMode{modeHongguo, modeBili, modeYouTube, modeRenren, modeTVBox} {
 				if m == a.mode || m == a.split.side {
 					continue
 				}
-				if ui.Button(c.Key("split-side:"+m.String()), "副栏看 "+modeTitle(m)).Clicked() {
+				if ui.Button(c.Key("split-side:"+m.String()), tl("副栏看 "+modeTitle(m))).Clicked() {
 					a.splitSetSide(m)
 				}
 			}

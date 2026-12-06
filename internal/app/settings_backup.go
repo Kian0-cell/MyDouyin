@@ -422,7 +422,7 @@ func (a *app) exportSettings() {
 	go func() {
 		dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent:      win,
-			Title:       "导出设置",
+			Title:       tl("导出设置"),
 			DefaultPath: "MyDouyin-设置备份-" + now.Format("20060102-1504") + ".json",
 			Filters:     backupFilters,
 		})
@@ -444,7 +444,7 @@ func (a *app) exportSettings() {
 func (a *app) importSettings() {
 	win := a.win
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "导入设置", Filters: backupFilters})
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: tl("导入设置"), Filters: backupFilters})
 		var data []byte
 		if err == nil && len(paths) > 0 {
 			data, err = os.ReadFile(paths[0])
@@ -516,7 +516,7 @@ func (a *app) webdavRestore() {
 		r, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent:       win,
 			Type:         mygo.MessageWarning,
-			Message:      "用云端的备份替换现在的设置？",
+			Message:      tl("用云端的备份替换现在的设置？"),
 			Detail:       "登录信息、密钥、代理和这台电脑专属的设置不会变。",
 			Buttons:      []string{"恢复", "取消"},
 			CancelButton: 1,
@@ -547,7 +547,7 @@ func (a *app) webdavRestore() {
 func (a *app) backupSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
 	b := &a.backup
 	button := func(key, label, doing string, run func()) {
-		btn := ui.Button(c.Key(key), onOff(b.busy == key, doing, label))
+		btn := ui.Button(c.Key(key), tl(onOff(b.busy == key, doing, label)))
 		if b.busy != "" {
 			btn.Disabled(true)
 		} else if btn.Clicked() {
@@ -558,7 +558,7 @@ func (a *app) backupSettings(c *ui.Context, group func(string, func()), row func
 	input := func(key string, box *ui.Handle, text *string, placeholder, label string, password bool) {
 		ui.Row(c.Key(key+"-wrap")).Width(230).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
 			Background(pal.searchTint).Border(1, onOff(c.Focused(*box), pal.focusBorder, pal.searchBorder)).Children(func() {
-			in := ui.TextInputBase(c.Key(key), text).Bind(box).Grow(1).Placeholder(placeholder).FontSize(12.5).Label(label)
+			in := ui.TextInputBase(c.Key(key), text).Bind(box).Grow(1).Placeholder(tl(placeholder)).FontSize(12.5).Label(tl(label))
 			if password {
 				in.Password()
 			}

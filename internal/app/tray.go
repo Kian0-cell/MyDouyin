@@ -208,9 +208,9 @@ func (a *app) hideToTray() {
 	tray.OnClick(a.showFromTray)
 	tray.OnRightClick(func() {
 		tray.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Label: "打开 MyDouyin", Click: func(*mygo.MenuItem, *mygo.Window) { a.showFromTray() }},
+			{Label: tl("打开 MyDouyin"), Click: func(*mygo.MenuItem, *mygo.Window) { a.showFromTray() }},
 			mygo.Separator(),
-			{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+			{Label: tl("退出"), Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 		}))
 		defer tray.SetMenu(nil)
 		tray.PopUpMenu()
