@@ -158,6 +158,7 @@ struct VideoPlayerView: View {
     @State private var session: PlaySession?
     @State private var loadError: String?
     @State private var isLoading = true
+    @State private var hasFirstFrame = false
     @State private var isPaused = false
     @State private var isClear = false
     @State private var isBoosting = false
@@ -179,7 +180,23 @@ struct VideoPlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
+                // Instant poster cover while AVPlayer decodes the first keyframe
+                if !hasFirstFrame, let coverStr = session?.cover ?? card.cover, let coverURL = URL(string: coverStr) {
+                    AsyncImage(url: coverURL) { phase in
+                        if case .success(let image) = phase {
+                            image
+                                .resizable()
+                                .aspectRatio(contentMode: resolvedGravity(size: geo.size) == .resizeAspectFill ? .fill : .fit)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+
                 AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size))
+                    .opacity(hasFirstFrame ? 1 : 0.01)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
@@ -210,10 +227,10 @@ struct VideoPlayerView: View {
                     .padding(.top, isEmbedded ? 96 : 56)
                 }
 
-                if isLoading {
+                if isLoading || (!hasFirstFrame && loadError == nil && isActive) {
                     ProgressView()
                         .tint(.white)
-                        .padding(16)
+                        .padding(14)
                         .liquidGlassCircle(interactive: false)
                 }
 
@@ -227,7 +244,7 @@ struct VideoPlayerView: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                         Button("重试") {
-                            Task { await loadPlaySession() }
+                            Task { await loadPlaySession(forceRefresh: true) }
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
@@ -465,7 +482,7 @@ struct VideoPlayerView: View {
                     .padding(.horizontal, 12)
                 }
             }
-            .padding(.bottom, isEmbedded ? 64 : 16)
+            .padding(.bottom, isEmbedded ? 98 : 22)
         }
     }
 
@@ -571,8 +588,9 @@ struct VideoPlayerView: View {
         return .resizeAspect
     }
 
-    private func loadPlaySession() async {
+    private func loadPlaySession(forceRefresh: Bool = false) async {
         isLoading = true
+        hasFirstFrame = false
         loadError = nil
         do {
             if backgroundAudio {
@@ -581,7 +599,7 @@ struct VideoPlayerView: View {
                 try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .moviePlayback)
             }
             try? AVAudioSession.sharedInstance().setActive(true)
-            let s = try await client.play(source: card.source, id: card.id, quality: preferredQuality)
+            let s = try await client.play(source: card.source, id: card.id, quality: preferredQuality, forceRefresh: forceRefresh)
             session = s
             guard let url = URL(string: s.streamUrl) else {
                 loadError = "无效播放地址"
@@ -594,15 +612,15 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 12
+            item.preferredForwardBufferDuration = 3.0
             player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = true
+            player.automaticallyWaitsToMinimizeStalling = false
             if s.resumePositionSec > 2 {
                 await player.seek(to: CMTime(seconds: Double(s.resumePositionSec), preferredTimescale: 600))
             }
             if isActive {
                 player.isMuted = false
-                player.rate = playbackRate
+                player.playImmediately(atRate: playbackRate)
                 isPaused = false
             } else {
                 player.isMuted = true
@@ -638,10 +656,17 @@ struct VideoPlayerView: View {
             endObserver = nil
         }
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.4, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { time in
-            if time.seconds.isFinite { currentTime = time.seconds }
+            if time.seconds.isFinite {
+                currentTime = time.seconds
+                if !hasFirstFrame && (time.seconds > 0.02 || player.currentItem?.status == .readyToPlay) {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        hasFirstFrame = true
+                    }
+                }
+            }
             if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 {
                 duration = d
             }

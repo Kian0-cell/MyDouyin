@@ -15,10 +15,17 @@ actor CoreClient {
         let fetchedAt: Date
     }
 
+    private struct CachedPlay {
+        let session: PlaySession
+        let fetchedAt: Date
+    }
+
     private var commentCache: [String: CachedComments] = [:]
     private var searchCache: [String: CachedSearch] = [:]
+    private var playCache: [String: CachedPlay] = [:]
     private let commentTTL: TimeInterval = 180
     private let searchTTL: TimeInterval = 120
+    private let playTTL: TimeInterval = 90
 
     init(info: CoreInfo) {
         self.info = info
@@ -34,6 +41,7 @@ actor CoreClient {
     func clearCaches() {
         commentCache.removeAll()
         searchCache.removeAll()
+        playCache.removeAll()
     }
 
     private func request<T: Decodable>(
@@ -120,7 +128,11 @@ actor CoreClient {
         return nil
     }
 
-    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "") async throws -> PlaySession {
+    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
+        let key = "\(source):\(id):\(episodeIndex):\(quality)"
+        if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
+            return hit.session
+        }
         var payload: [String: Any] = [
             "source": source,
             "id": id,
@@ -129,7 +141,20 @@ actor CoreClient {
         if !quality.isEmpty {
             payload["quality"] = quality
         }
-        return try await request(method: "POST", path: "/api/v1/play", body: payload)
+        let session: PlaySession = try await request(method: "POST", path: "/api/v1/play", body: payload)
+        if playCache.count >= 12, let oldest = playCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            playCache.removeValue(forKey: oldest)
+        }
+        playCache[key] = CachedPlay(session: session, fetchedAt: Date())
+        return session
+    }
+
+    func prefetchPlay(source: String, id: String, quality: String = "") async {
+        let key = "\(source):\(id):0:\(quality)"
+        if let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
+            return
+        }
+        _ = try? await play(source: source, id: id, episodeIndex: 0, quality: quality, forceRefresh: false)
     }
 
     func interact(source: String, id: String, authorId: String, action: String, on: Bool) async throws {

@@ -76,9 +76,8 @@ func trimCore(level int) {
 	coreMu.Lock()
 	c := running
 	coreMu.Unlock()
-	if c != nil {
+	if c != nil && level >= 2 {
 		c.Trim(level)
-	} else {
-		debug.FreeOSMemory()
 	}
+	debug.FreeOSMemory()
 }

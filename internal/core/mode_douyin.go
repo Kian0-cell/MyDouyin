@@ -475,7 +475,8 @@ func (m *dyMode) Recent(context.Context) ([]hub.Item, error) {
 func (m *dyMode) Trim() {
 	m.pages.clear()
 	m.notes.clear()
-	m.videos.clear()
+	// Keep m.videos metadata intact so swiping back to already-fetched cards
+	// does not miss cache and trigger /aweme/v1/web/aweme/detail/ 403.
 }
 
 func (m *dyMode) Close() {

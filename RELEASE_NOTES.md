@@ -1,5 +1,5 @@
-## MyDouyin v0.2.96 更新说明
+## MyDouyin v0.2.97 更新说明
 
-- 修复 iOS 竖屏刷视频滑走后仍残留上一个视频声音的问题：严格按当前活跃视频页（isActive）与 Tab 状态即时静音并暂停非当前播放器，切到搜索/设置或打开登录页时自动暂停播放
-- 修复 iOS 扫码登录获取不到抖音二维码的问题：修正 NativeWebBridge 的 webview.eval 参数键（js）并改用 callAsyncJavaScript 正确等待异步 Promise，同时支持直接解码 qrPoll 返回的 Base64 二维码图像
-- 修复抖音手机号网页登录提示「请到手机端登录」的问题：默认使用桌面视口（preferredContentMode = .desktop）打开抖音官方创作者登录页（creator.douyin.com），支持直接输入手机号验证码或扫码登录并自动捕获同步会话
+- 根治 iOS 端频繁出现 dy: /aweme/v1/web/aweme/detail/ 403 Forbidden：切后台释放内存时不再清空已拉取的视频元数据缓存，并修复切换频道（如点「关注」）时残留旧频道视频列表的问题
+- 大幅提升 iOS 视频起播速度并消除黑屏等待：新增封面图首帧瞬显占位、自动预加载下一条视频播放会话（playCache 0ms 命中），并将 AVPlayer 起播缓冲下调为 3 秒且启用 playImmediately 秒开
+- 修复底部 2pt 超细进度条与简介微压底部液态玻璃 Dock 上沿的问题，留足安全区与呼吸间距

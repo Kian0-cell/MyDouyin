@@ -5,6 +5,7 @@ struct FeedView: View {
     let mode: ModeInfo
     var isTabActive: Bool = true
 
+    @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @State private var channels: [ChannelTab] = []
     @State private var selectedChannel = ""
     @State private var cards: [MediaCard] = []
@@ -59,7 +60,14 @@ struct FeedView: View {
                         ForEach(channels) { ch in
                             let selected = ch.id == selectedChannel
                             Button {
-                                withAnimation(.snappy) { selectedChannel = ch.id }
+                                guard selectedChannel != ch.id else { return }
+                                withAnimation(.snappy) {
+                                    selectedChannel = ch.id
+                                    cards = []
+                                    verticalIndex = nil
+                                    nextCursor = ""
+                                    errorMsg = nil
+                                }
                                 Task { await loadFeed(reset: true) }
                             } label: {
                                 VStack(spacing: 4) {
@@ -141,6 +149,20 @@ struct FeedView: View {
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $verticalIndex)
         .ignoresSafeArea()
+        .onChange(of: verticalIndex) { _, newKey in
+            prefetchNextCard(after: newKey)
+        }
+    }
+
+    private func prefetchNextCard(after currentKey: String?) {
+        guard let currentKey,
+              let idx = cards.firstIndex(where: { $0.uniqueKey == currentKey }),
+              idx + 1 < cards.count else { return }
+        let next = cards[idx + 1]
+        let q = preferredQuality
+        Task(priority: .utility) {
+            await client.prefetchPlay(source: next.source, id: next.id, quality: q)
+        }
     }
 
     private var gridFeed: some View {
@@ -239,6 +261,13 @@ struct FeedView: View {
             if reset {
                 cards = incoming
                 verticalIndex = incoming.first?.uniqueKey
+                if incoming.count > 1 {
+                    let second = incoming[1]
+                    let q = preferredQuality
+                    Task(priority: .utility) {
+                        await client.prefetchPlay(source: second.source, id: second.id, quality: q)
+                    }
+                }
             } else {
                 let seen = Set(cards.map(\.uniqueKey))
                 cards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
