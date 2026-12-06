@@ -59,7 +59,7 @@ func TestStageOverlaysAlignToVideoBounds(t *testing.T) {
 		return a, p
 	}
 
-	// Wide stage: caption, progress bar, and right rail align to the 16:9 video frame.
+	// Wide stage: caption, progress bar, and right rail stay flush to stage outer edges (never jumping inward).
 	aWide, pWide := makeApp()
 	ttWide := ui.NewTester(func(c *ui.Context) {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() { aWide.stage(c, pWide) })
@@ -72,25 +72,22 @@ func TestStageOverlaysAlignToVideoBounds(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing author caption in wide stage: %q", ttWide.Texts())
 	}
-	if authorRect.X < wantInsetX {
-		t.Errorf("caption overhangs left pillarbox: author.X=%.1f, video left=%.1f", authorRect.X, wantInsetX)
+	if authorRect.X >= wantInsetX {
+		t.Errorf("caption should stay flush to stage left edge: author.X=%.1f, insetX=%.1f", authorRect.X, wantInsetX)
 	}
 	progRect, ok := ttWide.Find("进度")
 	if !ok {
 		t.Fatalf("missing progress bar in wide stage")
 	}
-	if progRect.X < wantInsetX {
-		t.Errorf("progress bar overhangs left pillarbox: prog.X=%.1f, video left=%.1f", progRect.X, wantInsetX)
-	}
-	if progRect.X+progRect.W > 1400-wantInsetX+1 {
-		t.Errorf("progress bar overhangs right pillarbox: prog.Right=%.1f, video right=%.1f", progRect.X+progRect.W, 1400-wantInsetX)
+	if progRect.X >= wantInsetX {
+		t.Errorf("progress bar should stay flush to stage left edge: prog.X=%.1f, insetX=%.1f", progRect.X, wantInsetX)
 	}
 	likeRect, ok := ttWide.Find("点赞")
 	if !ok {
 		t.Fatalf("missing right rail like button in wide stage")
 	}
-	if likeRect.X+likeRect.W > 1400-wantInsetX {
-		t.Errorf("right rail overhangs right pillarbox: like.Right=%.1f, video right=%.1f", likeRect.X+likeRect.W, 1400-wantInsetX)
+	if likeRect.X+likeRect.W <= 1400-wantInsetX {
+		t.Errorf("right rail should stay flush to stage right edge: like.Right=%.1f, video right=%.1f", likeRect.X+likeRect.W, 1400-wantInsetX)
 	}
 
 	// Narrow stage (comment drawer open): fitted 16:9 height is 450 (< 680), so rail switches to compact icons.

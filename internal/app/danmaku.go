@@ -1143,6 +1143,10 @@ func (a *app) danmakuText(text string) *dmShaped {
 // During a pending seek, fly skips layout because the player clock can still
 // report the old position and fill the lanes that the seek just reset.
 func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
+	a.danmakuLayerInset(c, key, moving, 0, 0, fly)
+}
+
+func (a *app) danmakuLayerInset(c *ui.Context, key string, moving bool, insetX, insetY float32, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
 	if a.dmOff {
 		a.clearDanmakuCanvases()
 		return
@@ -1200,7 +1204,7 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 			p.After(next)
 		}
 	}
-	canvas = ui.Box(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(draw)
+	canvas = ui.Box(c.Key(key)).Absolute().Top(insetY).Left(insetX).Right(insetX).Bottom(insetY).Clip().PassThrough().Draw(draw)
 }
 
 // danmakuSettingsButton draws the compact gear trigger beside the 弹幕 chip

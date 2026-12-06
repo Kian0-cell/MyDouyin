@@ -1545,6 +1545,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 				}
 			}
 		}
+		insetX, insetY := a.stageMediaInsets(s, bounds)
 		if !a.clear && !a.pipOn && !s.v.IsAlbum() && (s.v.Live == nil || !a.paused) { // 小窗 flies them meanwhile
 			isLive := s.v.Live != nil && a.liveChat != nil
 			clock := func(late time.Duration) time.Duration { // as at: the player's, read again as each frame paints, at the frame's time
@@ -1557,7 +1558,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 				started := a.liveChat.started
 				clock = func(late time.Duration) time.Duration { return time.Since(started) - late }
 			}
-			a.danmakuLayer(c, "danmaku-layer", !a.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+			a.danmakuLayerInset(c, "danmaku-layer", !a.paused, insetX, insetY, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 				if overBar || a.stageHUD.overlayHovered { // the bar, the rail and the caption over the comments take the pointer
 					pt = dmPointer{}
 				}
@@ -1582,21 +1583,16 @@ func (a *app) stage(c *ui.Context, p *page) {
 		if a.theater && !a.fullScreen() {
 			ui.Box(c.Key("theater-drag")).Absolute().Top(0).Left(0).Right(0).Height(theaterDragH).DragWindow()
 		}
-		insetX, insetY := a.stageMediaInsets(s, bounds)
 		railH := bounds.H
 		if insetY > 0 && bounds.H-2*insetY > 0 {
 			railH = bounds.H - 2*insetY
 		}
-		controlsW := bounds.W
-		if insetX > 0 && bounds.W-2*insetX > 0 {
-			controlsW = bounds.W - 2*insetX
-		}
 		overlayHovered := albumNavHovered
 		if !a.clear { // 清屏: the video alone, the bar left to bring the rest back
-			if a.caption(c, p, s, insetX, alpha, wantControls) {
+			if a.caption(c, p, s, 0, alpha, wantControls) {
 				overlayHovered = true
 			}
-			if a.rail(c, p, s, railH, insetX, alpha, wantControls) {
+			if a.rail(c, p, s, railH, 0, alpha, wantControls) {
 				overlayHovered = true
 			}
 			if s.v.Live != nil && a.liveChat != nil {
@@ -1607,7 +1603,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 		if overOverlay && !overlayHovered {
 			c.After(controlsHideAfter)
 		}
-		a.controls(c, s, at, controlsW, insetX, alpha, wantControls)
+		a.controls(c, s, at, bounds.W, 0, alpha, wantControls)
 		a.boostBadge(c)
 		a.stageIndicator(c)
 	})
@@ -1635,11 +1631,10 @@ func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32)
 }
 
 // stageVideoInsets computes the pillarbox/letterbox margins of a Contain-fitted
-// media frame inside bounds. Horizontal inset is only applied for landscape
-// frames (vidW > vidH) whose fitted width can comfortably hold the full control
-// bar (>= min(bounds.W, 900)), so portrait/square media keep full-width controls
-// while widescreen videos align overlays to the actual video edges instead of
-// overhanging into black pillarbox bars.
+// media frame inside bounds. Horizontal inset is computed for landscape frames
+// (vidW > vidH) so danmaku stays strictly inside the video picture instead of
+// bleeding into left/right black bars, while portrait/square videos keep full
+// stage width for danmaku.
 func stageVideoInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
 	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
 		return 0, 0
@@ -1647,7 +1642,7 @@ func stageVideoInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
 	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
 	fitW := float32(vidW) * scale
 	fitH := float32(vidH) * scale
-	if vidW > vidH && fitW >= min(bounds.W, 900) && bounds.W-fitW > 2 {
+	if vidW > vidH && bounds.W-fitW > 2 {
 		insetX = (bounds.W - fitW) / 2
 	}
 	if bounds.H-fitH > 2 {
