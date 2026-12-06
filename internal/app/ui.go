@@ -297,7 +297,7 @@ func (a *app) view(c *ui.Context) {
 			})
 		}
 		a.mainVideo.background(c, pal.bg)
-		if a.theater && p.plays() { // 网页全屏: the video filling the window, its comments beside it once opened
+		if (a.theater || a.fullScreen()) && p.plays() { // 网页全屏 / 全屏: the video filling the window, its comments beside it once opened
 			if a.sheet != nil && a.commentsBelow {
 				w, _ := a.roomSize(c)
 				a.belowSplit(c, "theater-comments", theaterMinH, func() { a.stage(c, p) }, func() {
@@ -1582,12 +1582,21 @@ func (a *app) stage(c *ui.Context, p *page) {
 		if a.theater && !a.fullScreen() {
 			ui.Box(c.Key("theater-drag")).Absolute().Top(0).Left(0).Right(0).Height(theaterDragH).DragWindow()
 		}
+		insetX, insetY := a.stageMediaInsets(s, bounds)
+		railH := bounds.H
+		if insetY > 0 && bounds.H-2*insetY > 0 {
+			railH = bounds.H - 2*insetY
+		}
+		controlsW := bounds.W
+		if insetX > 0 && bounds.W-2*insetX > 0 {
+			controlsW = bounds.W - 2*insetX
+		}
 		overlayHovered := albumNavHovered
 		if !a.clear { // 清屏: the video alone, the bar left to bring the rest back
-			if a.caption(c, p, s, alpha, wantControls) {
+			if a.caption(c, p, s, insetX, alpha, wantControls) {
 				overlayHovered = true
 			}
-			if a.rail(c, p, s, bounds.H, alpha, wantControls) {
+			if a.rail(c, p, s, railH, insetX, alpha, wantControls) {
 				overlayHovered = true
 			}
 			if s.v.Live != nil && a.liveChat != nil {
@@ -1598,10 +1607,53 @@ func (a *app) stage(c *ui.Context, p *page) {
 		if overOverlay && !overlayHovered {
 			c.After(controlsHideAfter)
 		}
-		a.controls(c, s, at, bounds.W, alpha, wantControls)
+		a.controls(c, s, at, controlsW, insetX, alpha, wantControls)
 		a.boostBadge(c)
 		a.stageIndicator(c)
 	})
+}
+
+// stageMediaInsets returns the horizontal and vertical margins of the
+// Contain-fitted video or photo inside the stage box.
+func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32) {
+	if s == nil {
+		return 0, 0
+	}
+	var w, h int
+	if s.v.IsAlbum() {
+		ph, _ := s.photoAt()
+		w, h = ph.W, ph.H
+	} else {
+		if s.vp != nil {
+			w, h = s.vp.Size()
+		}
+		if w <= 0 || h <= 0 {
+			w, h = s.v.W, s.v.H
+		}
+	}
+	return stageVideoInsets(bounds, w, h)
+}
+
+// stageVideoInsets computes the pillarbox/letterbox margins of a Contain-fitted
+// media frame inside bounds. Horizontal inset is only applied for landscape
+// frames (vidW > vidH) whose fitted width can comfortably hold the full control
+// bar (>= min(bounds.W, 900)), so portrait/square media keep full-width controls
+// while widescreen videos align overlays to the actual video edges instead of
+// overhanging into black pillarbox bars.
+func stageVideoInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
+	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
+		return 0, 0
+	}
+	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
+	fitW := float32(vidW) * scale
+	fitH := float32(vidH) * scale
+	if vidW > vidH && fitW >= min(bounds.W, 900) && bounds.W-fitW > 2 {
+		insetX = (bounds.W - fitW) / 2
+	}
+	if bounds.H-fitH > 2 {
+		insetY = (bounds.H - fitH) / 2
+	}
+	return insetX, insetY
 }
 
 func (a *app) playbackCover(c *ui.Context, bmp *ui.Bitmap, fit ui.Fit) {
@@ -1710,13 +1762,13 @@ func (s *slot) clearDanmaku() {
 // caption is the author, the day and the text, over the foot of the video;
 // the fade keeps it readable over a bright frame. It fades with the controls
 // and reports whether an interactive button inside it is hovered.
-func (a *app) caption(c *ui.Context, p *page, s *slot, alpha float32, active bool) bool {
+func (a *app) caption(c *ui.Context, p *page, s *slot, insetX, alpha float32, active bool) bool {
 	if alpha <= 0.01 && !active {
 		return false
 	}
-	col := ui.Column(c.Key("caption")).Absolute().Left(0).Right(0).Bottom(0).Padding(64, 96, 44+18+6, 18).Gap(6). // clear of the bar and its progress
-															Opacity(alpha).Translate(0, (1-alpha)*8).
-															Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180)
+	col := ui.Column(c.Key("caption")).Absolute().Left(insetX).Right(insetX).Bottom(0).Padding(64, 96, 44+18+6, 18).Gap(6). // clear of the bar and its progress
+																Opacity(alpha).Translate(0, (1-alpha)*8).
+																Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180)
 	if !active {
 		col.PassThrough()
 	}
@@ -1807,12 +1859,12 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, alpha float32, active boo
 // volume, filling the window and the screen on the right; above it the
 // progress, which a press or a drag moves the video to. It fades away during
 // playback when idle and reappears on pointer hover/movement.
-func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float32, active bool) {
+func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, insetX, alpha float32, active bool) {
 	if alpha <= 0.01 && !active {
 		return
 	}
 	if s.v.IsAlbum() {
-		a.albumControls(c, s, w, alpha, active)
+		a.albumControls(c, s, w, insetX, alpha, active)
 		return
 	}
 	live := s.v.Live != nil
@@ -1827,7 +1879,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 	if of <= 0 {
 		of = s.v.Duration
 	}
-	col := ui.Column(c.Key("controls")).Absolute().Left(0).Right(0).Bottom(0).
+	col := ui.Column(c.Key("controls")).Absolute().Left(insetX).Right(insetX).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
 		Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.5), 180)
 	if !active {
@@ -2937,7 +2989,7 @@ func (a *app) setRailHidden(id string, hidden bool) {
 	a.hiddenRail[id] = true
 }
 
-func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, active bool) bool {
+func (a *app) rail(c *ui.Context, p *page, s *slot, height, insetX, alpha float32, active bool) bool {
 	if alpha <= 0.01 && !active {
 		return false
 	}
@@ -2946,7 +2998,7 @@ func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, activ
 		icon, gap = 28, 8
 	}
 	shadow := ui.RGBA(0, 0, 0, 0.45)
-	col := ui.Column(c.Key("rail")).Absolute().Right(14).Bottom(64).Gap(gap).AlignItems(ui.Center).Opacity(alpha)
+	col := ui.Column(c.Key("rail")).Absolute().Right(insetX + 14).Bottom(64).Gap(gap).AlignItems(ui.Center).Opacity(alpha)
 	if !active {
 		col.PassThrough()
 	}

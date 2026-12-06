@@ -172,7 +172,7 @@ func TestRecommendedLiveShowsHostFollowStatus(t *testing.T) {
 	}
 	p := stub("推荐", 1)
 	a := withRoots(&app{pages: []*page{p}, signedIn: true, me: dy.User{ID: "sec-me"}})
-	tt := ui.NewTester(func(c *ui.Context) { a.rail(c, p, p.list[0], 760, 1, true) }, 1100, 760)
+	tt := ui.NewTester(func(c *ui.Context) { a.rail(c, p, p.list[0], 760, 0, 1, true) }, 1100, 760)
 	p.list[0].v = vs[1]
 	tt.Frame()
 	if _, ok := tt.Find("取消关注作者"); ok {
