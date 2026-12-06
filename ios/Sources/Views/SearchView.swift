@@ -10,6 +10,7 @@ struct SearchView: View {
     @State private var recentSearches: [String] = []
     @State private var hotSearches: [String] = []
     @State private var orbitCards: [MediaCard] = []
+    @State private var orbitCursor = ""
     @State private var searching = false
     @State private var activeCard: MediaCard?
     @State private var debounceTask: Task<Void, Never>?
@@ -299,10 +300,17 @@ struct SearchView: View {
     }
 
     private func loadOrbitCards() async {
-        if let page = try? await client.feed(mode: "douyin", channel: "recommend", cursor: "") {
-            let items = page.allCards
-            if !items.isEmpty {
-                orbitCards = Array(items.shuffled().prefix(10))
+        // Use Bilibili/Hongguo or advancing cursor so Gravity Field never resets Douyin's main recommend pager!
+        let modeToUse = orbitCards.isEmpty ? "bili" : "douyin"
+        let chToUse = (modeToUse == "bili") ? "recommend" : "recommend"
+        if let page = try? await client.feed(mode: modeToUse, channel: chToUse, cursor: modeToUse == "douyin" ? orbitCursor : "") {
+            let unseen = page.allCards.filter { !RecommendDeduper.shared.contains($0.uniqueKey) }
+            let pool = unseen.isEmpty ? page.allCards : unseen
+            if !pool.isEmpty {
+                orbitCards = Array(pool.shuffled().prefix(10))
+                if modeToUse == "douyin", let next = page.nextCursor, !next.isEmpty {
+                    orbitCursor = next
+                }
             }
         }
     }

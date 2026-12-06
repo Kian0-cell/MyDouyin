@@ -321,6 +321,7 @@ struct VideoPlayerView: View {
     @State private var itemStatusObs: NSKeyValueObservation?
     @State private var sizeObs: NSKeyValueObservation?
     @State private var videoNaturalSize: CGSize = .zero
+    @State private var hasReportedWatched = false
 
     private var isLiveSession: Bool {
         session?.isLive == true || card.isLive == true
@@ -1525,6 +1526,16 @@ struct VideoPlayerView: View {
                 if !hasFirstFrame && time.seconds > 0.02 {
                     withAnimation(.easeOut(duration: 0.15)) {
                         hasFirstFrame = true
+                    }
+                }
+                // Notify Douyin Watched + persistent local deduper once watched >= 1.5s
+                if !hasReportedWatched && isActive && time.seconds >= 1.5 {
+                    hasReportedWatched = true
+                    RecommendDeduper.shared.markSeen(card.uniqueKey)
+                    let pos = Int(time.seconds)
+                    let dur = Int(duration)
+                    Task(priority: .utility) {
+                        await client.reportProgress(card: card, positionSec: pos, durationSec: dur)
                     }
                 }
             }

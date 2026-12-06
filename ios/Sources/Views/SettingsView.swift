@@ -13,6 +13,8 @@ struct SettingsView: View {
     @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
     @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
     @AppStorage("ios.prefetchNextEnabled") private var prefetchNextEnabled = true
+    @AppStorage("ios.dedupRecommend") private var dedupRecommend = true
+    @ObservedObject private var deduper = RecommendDeduper.shared
     @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
     @AppStorage("ios.boostSpeed") private var boostSpeed = 2.0
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
@@ -107,7 +109,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.104")
+                    Text("v0.2.105")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -311,6 +313,26 @@ struct SettingsView: View {
             }
 
             Toggle("下一条视频 512KB 预热秒开", isOn: $prefetchNextEnabled).tint(.douyinAccent)
+            Toggle("推荐流智能去重（过滤已看视频）", isOn: $dedupRecommend).tint(.douyinAccent)
+            if dedupRecommend {
+                HStack {
+                    Text("已过滤 \(deduper.count) 条已看视频")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                    Spacer()
+                    if deduper.count > 0 {
+                        Button("重置去重") {
+                            deduper.clear()
+                            statusBanner = "已重置推荐去重记录"
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .liquidGlassCapsule()
+                    }
+                }
+            }
             Toggle("横竖屏智能无黑边铺满（Smart Cover）", isOn: $smartCover).tint(.douyinAccent)
             Toggle("单视频自动循环播放", isOn: $autoLoop).tint(.douyinAccent)
             Toggle("剧集播完自动连播下一集", isOn: $autoNextEpisode).tint(.douyinAccent)

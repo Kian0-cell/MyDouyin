@@ -14,6 +14,7 @@ struct FeedView: View {
 
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.prefetchNextEnabled") private var prefetchNextEnabled = true
+    @AppStorage("ios.dedupRecommend") private var dedupRecommend = true
 
     @State private var channels: [ChannelTab] = []
     @State private var selectedChannel = ""
@@ -241,7 +242,9 @@ struct FeedView: View {
                             if verticalIndex == nil {
                                 verticalIndex = card.uniqueKey
                             }
-                            if card.id == verticalCards.last?.id, !verticalCursor.isEmpty {
+                            if let idx = verticalCards.firstIndex(where: { $0.uniqueKey == card.uniqueKey }),
+                               idx >= max(0, verticalCards.count - 3),
+                               !verticalCursor.isEmpty {
                                 startFeedLoad(reset: false)
                             }
                         }
@@ -409,34 +412,63 @@ struct FeedView: View {
         isLoading = true
         if reset { errorMsg = nil }
         let verticalTarget = isVerticalFeedChannel
-        let curCursor = reset ? "" : (verticalTarget ? verticalCursor : gridCursor)
+        var curCursor = reset ? "" : (verticalTarget ? verticalCursor : gridCursor)
         do {
-            let page = try await client.feed(mode: mode.id, channel: channelID, cursor: curCursor)
-            guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
-            let incoming = page.allCards
             if verticalTarget {
+                var collected: [MediaCard] = []
+                var fallback: [MediaCard] = []
+                let existingKeys = reset ? Set<String>() : Set(verticalCards.map(\.uniqueKey))
+                var batchSeen = existingKeys
+                var nextCur = curCursor
+
+                // Auto-advance up to 3 pages if upstream returns already-watched duplicates
+                let maxPages = dedupRecommend ? 3 : 1
+                for _ in 0..<maxPages {
+                    let page = try await client.feed(mode: mode.id, channel: channelID, cursor: nextCur)
+                    guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
+                    let incoming = page.allCards
+                    nextCur = page.nextCursor ?? ""
+
+                    for item in incoming {
+                        if batchSeen.contains(item.uniqueKey) { continue }
+                        batchSeen.insert(item.uniqueKey)
+                        if !dedupRecommend || !RecommendDeduper.shared.contains(item.uniqueKey) {
+                            collected.append(item)
+                        } else {
+                            fallback.append(item)
+                        }
+                    }
+                    if collected.count >= 4 || nextCur.isEmpty {
+                        break
+                    }
+                }
+
+                // If every single item across 3 pages was already seen, fall back gracefully so screen is never empty
+                let finalItems = collected.isEmpty ? fallback : collected
                 if reset {
-                    verticalCards = incoming
-                    verticalIndex = incoming.first?.uniqueKey
-                    if prefetchNextEnabled && !incoming.isEmpty {
+                    verticalCards = finalItems
+                    verticalIndex = finalItems.first?.uniqueKey
+                    if prefetchNextEnabled && !finalItems.isEmpty {
                         let q = preferredQuality
-                        let first = incoming[0]
+                        let first = finalItems[0]
                         Task(priority: .userInitiated) {
                             await client.prefetchPlay(source: first.source, id: first.id, quality: q)
                         }
-                        if incoming.count > 1 {
-                            let second = incoming[1]
+                        if finalItems.count > 1 {
+                            let second = finalItems[1]
                             Task(priority: .utility) {
                                 await client.prefetchPlay(source: second.source, id: second.id, quality: q)
                             }
                         }
                     }
                 } else {
-                    let seen = Set(verticalCards.map(\.uniqueKey))
-                    verticalCards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
+                    verticalCards.append(contentsOf: finalItems)
                 }
-                verticalCursor = page.nextCursor ?? ""
+                verticalCursor = nextCur
             } else {
+                let page = try await client.feed(mode: mode.id, channel: channelID, cursor: curCursor)
+                guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
+                let incoming = page.allCards
                 if reset {
                     gridCards = incoming
                 } else {
