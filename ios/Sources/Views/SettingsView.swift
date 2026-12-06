@@ -6,16 +6,21 @@ struct SettingsView: View {
     @ObservedObject var runtime: CoreRuntime
 
     // Local iOS playback & UI preferences
+    @AppStorage("ios.defaultStartMode") private var defaultStartMode = "douyin"
     @AppStorage("ios.smartCover") private var smartCover = true
     @AppStorage("ios.doubleTapLike") private var doubleTapLike = true
     @AppStorage("ios.autoLoop") private var autoLoop = true
     @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
     @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
+    @AppStorage("ios.prefetchNextEnabled") private var prefetchNextEnabled = true
     @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
+    @AppStorage("ios.boostSpeed") private var boostSpeed = 2.0
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.danmakuEnabled") private var danmakuEnabled = true
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
+    @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.liveChatEnabled") private var liveChatEnabled = true
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
@@ -27,6 +32,7 @@ struct SettingsView: View {
     @State private var proxyInput = ""
     @State private var statusBanner: String?
     @State private var loginTargetMode: String?
+    @State private var showHistorySheet = false
 
     private let accountPlatforms: [(id: String, name: String, icon: String, loginLabel: String)] = [
         ("douyin", "抖音", "music.note", "手机号登录"),
@@ -51,8 +57,10 @@ struct SettingsView: View {
                             .padding(.vertical, 10)
                             .liquidGlassCard(cornerRadius: 14)
                     }
+                    historyQuickCard
                     accountCenterCard
                     playbackCard
+                    danmakuLiveCard
                     coreFeaturesCard
                     networkProxyCard
                     railButtonsCard
@@ -71,6 +79,9 @@ struct SettingsView: View {
                 Task { await reloadAll() }
             }
         }
+        .sheet(isPresented: $showHistorySheet) {
+            HistorySheetView(client: client)
+        }
         .task {
             await reloadAll()
         }
@@ -88,14 +99,14 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.102")
+                    Text("v0.2.103")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .liquidGlassCapsule(interactive: false, tint: .douyinAccent)
                 }
-                Text("原生 SwiftUI · Apple Liquid Glass · 内嵌 Go 4K 内核")
+                Text("原生 SwiftUI · iOS 26 Liquid Glass · 内嵌 Go 4K 内核")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.68))
             }
@@ -105,10 +116,39 @@ struct SettingsView: View {
         .liquidGlassCard(cornerRadius: 22)
     }
 
+    private var historyQuickCard: some View {
+        Button {
+            showHistorySheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Color.douyinAccent)
+                    .frame(width: 40, height: 40)
+                    .liquidGlassCircle(interactive: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全平台观看历史与续播")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("跨平台汇总抖音、B站、红果、油管等播放进度，点开直接续播")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.62))
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(14)
+            .liquidGlassCard(cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var accountCenterCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("账号与登录（支持手机号 / 扫码 / Cookie）")
+                Text("账号与登录（支持手机号 / 扫码 / 授权码 / Cookie）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.65))
                 Spacer()
@@ -171,9 +211,25 @@ struct SettingsView: View {
 
     private var playbackCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("播放与画质")
+            Text("启动、播放与画质")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.65))
+
+            HStack {
+                Text("启动默认平台")
+                    .font(.subheadline)
+                Spacer()
+                Picker("默认平台", selection: $defaultStartMode) {
+                    Text("抖音").tag("douyin")
+                    Text("B站").tag("bili")
+                    Text("红果短剧").tag("hongguo")
+                    Text("YouTube").tag("youtube")
+                    Text("TikTok").tag("tiktok")
+                    Text("影视").tag("tvbox")
+                }
+                .pickerStyle(.menu)
+                .tint(.douyinAccent)
+            }
 
             HStack {
                 Text("首选画质")
@@ -204,16 +260,51 @@ struct SettingsView: View {
                 .tint(.douyinAccent)
             }
 
-            Toggle("16:9 横屏智能无黑边铺满", isOn: $smartCover).tint(.douyinAccent)
+            HStack {
+                Text("长按屏幕加速倍率")
+                    .font(.subheadline)
+                Spacer()
+                Picker("长按倍速", selection: $boostSpeed) {
+                    Text("1.5×").tag(1.5)
+                    Text("2.0×").tag(2.0)
+                    Text("3.0×").tag(3.0)
+                }
+                .pickerStyle(.menu)
+                .tint(.douyinAccent)
+            }
+
+            Toggle("下一条视频 512KB 预热秒开", isOn: $prefetchNextEnabled).tint(.douyinAccent)
+            Toggle("横竖屏智能无黑边铺满（Smart Cover）", isOn: $smartCover).tint(.douyinAccent)
             Toggle("单视频自动循环播放", isOn: $autoLoop).tint(.douyinAccent)
             Toggle("后台 / 锁屏继续播放音频", isOn: $backgroundAudio).tint(.douyinAccent)
             Toggle("双击画面点赞", isOn: $doubleTapLike).tint(.douyinAccent)
             Toggle("操作触感反馈", isOn: $hapticsEnabled).tint(.douyinAccent)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
+    }
 
-            Divider().overlay(Color.white.opacity(0.12))
+    private var danmakuLiveCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("弹幕与直播间")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.65))
 
             Toggle("开启 60fps 彩色滚动弹幕", isOn: $danmakuEnabled).tint(.douyinAccent)
             if danmakuEnabled {
+                HStack {
+                    Text("弹幕字号")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("弹幕字号", selection: $danmakuFontSize) {
+                        Text("小 (12pt)").tag(12.0)
+                        Text("标准 (14pt)").tag(14.0)
+                        Text("大 (17pt)").tag(17.0)
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.douyinAccent)
+                }
                 HStack {
                     Text("弹幕显示区域")
                         .font(.subheadline)
@@ -236,6 +327,8 @@ struct SettingsView: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
             }
+            Divider().overlay(Color.white.opacity(0.12))
+            Toggle("直播间默认显示实时公屏聊天", isOn: $liveChatEnabled).tint(.douyinAccent)
         }
         .foregroundStyle(.white)
         .padding(16)
@@ -353,11 +446,11 @@ struct SettingsView: View {
 
     private var railButtonsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("右侧液态玻璃操作栏定制（开启即隐藏对应图标）")
+            Text("右侧操作栏定制（开启即隐藏对应图标）")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.65))
             Toggle("隐藏点赞按钮", isOn: $hideRailLike).tint(.douyinAccent)
-            Toggle("隐藏评论按钮", isOn: $hideRailComments).tint(.douyinAccent)
+            Toggle("隐藏评论 / 公屏按钮", isOn: $hideRailComments).tint(.douyinAccent)
             Toggle("隐藏收藏按钮", isOn: $hideRailCollect).tint(.douyinAccent)
             Toggle("隐藏倍速按钮", isOn: $hideRailSpeed).tint(.douyinAccent)
         }
@@ -368,7 +461,7 @@ struct SettingsView: View {
 
     private var maintenanceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("缓存、性能与版本")
+            Text("缓存、性能与维护")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.65))
 
@@ -401,7 +494,7 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("清理网络与图片缓存")
+                Text("清理网络、图片与评论缓存")
                     .font(.subheadline)
                     .foregroundStyle(.white)
                 Spacer()
@@ -414,6 +507,40 @@ struct SettingsView: View {
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .liquidGlassCapsule()
+            }
+
+            HStack {
+                Text("恢复默认播放与界面偏好")
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("重置设置") {
+                    defaultStartMode = "douyin"
+                    smartCover = true
+                    doubleTapLike = true
+                    autoLoop = true
+                    hapticsEnabled = true
+                    backgroundAudio = true
+                    prefetchNextEnabled = true
+                    defaultSpeed = 1.0
+                    boostSpeed = 2.0
+                    preferredQuality = ""
+                    danmakuEnabled = true
+                    danmakuOpacity = 0.85
+                    danmakuArea = 0.30
+                    danmakuFontSize = 14.0
+                    liveChatEnabled = true
+                    hideRailLike = false
+                    hideRailComments = false
+                    hideRailCollect = false
+                    hideRailSpeed = false
+                    statusBanner = "已恢复全部默认设置"
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
                 .liquidGlassCapsule()
@@ -452,5 +579,85 @@ struct SettingsView: View {
                 statusBanner = "保存失败：\(error.localizedDescription)"
             }
         }
+    }
+}
+
+/// Cross-platform watch history sheet with resume progress bars and one-tap clear.
+struct HistorySheetView: View {
+    let client: CoreClient
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var items: [MediaCard] = []
+    @State private var loading = true
+    @State private var activeCard: MediaCard?
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if loading && items.isEmpty {
+                    ProgressView("加载观看历史…").tint(.white)
+                } else if items.isEmpty {
+                    ContentUnavailableView(
+                        "暂无观看历史",
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text("刷过的抖音、B 站、红果和油管视频会自动记录在这里")
+                    )
+                    .foregroundStyle(.white.opacity(0.8))
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 14) {
+                            ForEach(items) { card in
+                                Button {
+                                    activeCard = card
+                                } label: {
+                                    MediaCardTile(card: card)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .refreshable {
+                        await loadHistory()
+                    }
+                }
+            }
+            .navigationTitle("观看历史")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !items.isEmpty {
+                        Button("清空", role: .destructive) {
+                            Task {
+                                try? await client.clearHubHistory()
+                                items = []
+                            }
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .fullScreenCover(item: $activeCard) { card in
+            VideoPlayerView(client: client, card: card, isEmbedded: false, isActive: true)
+        }
+        .task {
+            await loadHistory()
+        }
+    }
+
+    private func loadHistory() async {
+        loading = true
+        defer { loading = false }
+        items = (try? await client.hubHistory()) ?? []
     }
 }

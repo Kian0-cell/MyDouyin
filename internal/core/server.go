@@ -54,6 +54,9 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/modes/{mode}/feed", c.feed)
 	mode("GET /api/v1/modes/{mode}/detail", c.detail)
 	mode("GET /api/v1/modes/{mode}/comments", c.comments)
+	mode("GET /api/v1/modes/{mode}/comments/replies", c.commentReplies)
+	mode("POST /api/v1/modes/{mode}/comments/like", c.commentLike)
+	mode("POST /api/v1/modes/{mode}/comments/post", c.commentPost)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -252,6 +255,70 @@ func (c *Core) comments(r *http.Request) (any, error) {
 		return nil, errBadRequest("缺少 id")
 	}
 	return a.Comments(r.Context(), q.Get("id"), q.Get("cursor"))
+}
+
+type commentActionsAdapter interface {
+	CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error)
+	LikeComment(ctx context.Context, videoID, commentID string, isReply, on bool) error
+	PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error)
+}
+
+func (c *Core) commentReplies(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	ca, ok := a.(commentActionsAdapter)
+	if !ok {
+		return nil, ErrUnsupported("当前平台暂不支持查看评论回复")
+	}
+	q := r.URL.Query()
+	return ca.CommentReplies(r.Context(), q.Get("id"), q.Get("commentId"), q.Get("cursor"))
+}
+
+func (c *Core) commentLike(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	ca, ok := a.(commentActionsAdapter)
+	if !ok {
+		return nil, ErrUnsupported("当前平台暂不支持评论点赞")
+	}
+	var req struct {
+		VideoID   string `json:"videoId"`
+		CommentID string `json:"commentId"`
+		IsReply   bool   `json:"isReply"`
+		On        bool   `json:"on"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	if err := ca.LikeComment(r.Context(), req.VideoID, req.CommentID, req.IsReply, req.On); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (c *Core) commentPost(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	ca, ok := a.(commentActionsAdapter)
+	if !ok {
+		return nil, ErrUnsupported("当前平台暂不支持发表评论")
+	}
+	var req struct {
+		VideoID        string `json:"videoId"`
+		Text           string `json:"text"`
+		ReplyID        string `json:"replyId"`
+		ReplyToReplyID string `json:"replyToReplyId"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	return ca.PostComment(r.Context(), req.VideoID, req.Text, req.ReplyID, req.ReplyToReplyID)
 }
 
 const searchTimeout = 12 * time.Second

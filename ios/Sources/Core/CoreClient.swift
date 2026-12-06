@@ -128,6 +128,81 @@ actor CoreClient {
         return nil
     }
 
+    func commentReplies(mode: String, videoId: String, commentId: String, cursor: String = "") async throws -> CommentPage {
+        var q = [
+            URLQueryItem(name: "id", value: videoId),
+            URLQueryItem(name: "commentId", value: commentId)
+        ]
+        if !cursor.isEmpty {
+            q.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        return try await request(path: "/api/v1/modes/\(mode)/comments/replies", query: q)
+    }
+
+    func likeComment(mode: String, videoId: String, commentId: String, isReply: Bool, on: Bool) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "POST",
+            path: "/api/v1/modes/\(mode)/comments/like",
+            body: [
+                "videoId": videoId,
+                "commentId": commentId,
+                "isReply": isReply,
+                "on": on
+            ]
+        )
+    }
+
+    func postComment(mode: String, videoId: String, text: String, replyId: String = "", replyToReplyId: String = "") async throws -> Comment {
+        try await request(
+            method: "POST",
+            path: "/api/v1/modes/\(mode)/comments/post",
+            body: [
+                "videoId": videoId,
+                "text": text,
+                "replyId": replyId,
+                "replyToReplyId": replyToReplyId
+            ]
+        )
+    }
+
+    func reportProgress(card: MediaCard, positionSec: Int, durationSec: Int) async {
+        struct Empty: Codable {}
+        var cardDict: [String: Any] = [
+            "source": card.source,
+            "id": card.id,
+            "title": card.title,
+            "isLive": card.isLive ?? false
+        ]
+        if let a = card.author { cardDict["author"] = a }
+        if let aid = card.authorId { cardDict["authorId"] = aid }
+        if let c = card.cover { cardDict["cover"] = c }
+        let _: Empty? = try? await request(
+            method: "POST",
+            path: "/api/v1/play/progress",
+            body: [
+                "source": card.source,
+                "id": card.id,
+                "positionSec": max(0, positionSec),
+                "durationSec": max(0, durationSec),
+                "card": cardDict
+            ]
+        )
+    }
+
+    func hubHistory(limit: Int = 60) async throws -> [MediaCard] {
+        let resp: HistoryResponse = try await request(
+            path: "/api/v1/hub/history",
+            query: [URLQueryItem(name: "limit", value: "\(limit)")]
+        )
+        return resp.items ?? []
+    }
+
+    func clearHubHistory() async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(method: "DELETE", path: "/api/v1/hub/history")
+    }
+
     func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
         let key = "\(source):\(id):\(episodeIndex):\(quality)"
         if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {

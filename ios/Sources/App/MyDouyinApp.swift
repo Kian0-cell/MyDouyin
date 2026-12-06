@@ -27,6 +27,9 @@ struct RootShellView: View {
     @ObservedObject var runtime: CoreRuntime
     let bridge: NativeWebBridge
 
+    @AppStorage("ios.defaultStartMode") private var defaultStartMode = "douyin"
+    @AppStorage("ios.cachedModesJSON") private var cachedModesJSON = ""
+
     @State private var client: CoreClient?
     @State private var modes: [ModeInfo] = []
     @State private var selectedModeID = "douyin"
@@ -84,9 +87,6 @@ struct RootShellView: View {
         }
     }
 
-    /// Uses Apple's genuine native SwiftUI TabView so iOS 26 renders the authentic
-    /// chromatic-refraction Liquid Glass floating tab bar with press-and-drag lens magnification
-    /// and a detached circular search button on the right.
     @ViewBuilder
     private func nativeTabShell(client: CoreClient) -> some View {
         if #available(iOS 18.0, *) {
@@ -145,6 +145,17 @@ struct RootShellView: View {
         bridge.start(info: info)
         let c = CoreClient(info: info)
         client = c
+
+        // Mount cached modes immediately (0ms) on cold start so FeedView begins fetching ASAP
+        if modes.isEmpty,
+           !cachedModesJSON.isEmpty,
+           let data = cachedModesJSON.data(using: .utf8),
+           let cached = try? JSONDecoder().decode([ModeInfo].self, from: data),
+           !cached.isEmpty {
+            modes = cached
+            selectedModeID = cached.contains(where: { $0.id == defaultStartMode }) ? defaultStartMode : cached[0].id
+        }
+
         var lastErr: Error?
         for attempt in 0..<4 {
             do {
@@ -152,7 +163,13 @@ struct RootShellView: View {
                 if !list.isEmpty {
                     modes = list
                     if !list.contains(where: { $0.id == selectedModeID }) {
-                        selectedModeID = list.first(where: { $0.id == "douyin" })?.id ?? list[0].id
+                        selectedModeID = list.first(where: { $0.id == defaultStartMode })?.id
+                            ?? list.first(where: { $0.id == "douyin" })?.id
+                            ?? list[0].id
+                    }
+                    if let encoded = try? JSONEncoder().encode(list),
+                       let str = String(data: encoded, encoding: .utf8) {
+                        cachedModesJSON = str
                     }
                     return
                 }
@@ -160,9 +177,11 @@ struct RootShellView: View {
                 lastErr = error
             }
             if attempt < 3 {
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
             }
         }
-        bootError = lastErr?.localizedDescription ?? "无法连接到本地内核，请重试"
+        if modes.isEmpty {
+            bootError = lastErr?.localizedDescription ?? "无法连接到本地内核，请重试"
+        }
     }
 }

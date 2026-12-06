@@ -14,6 +14,7 @@ struct FeedView: View {
     var isTabActive: Bool = true
 
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
+    @AppStorage("ios.prefetchNextEnabled") private var prefetchNextEnabled = true
     @State private var channels: [ChannelTab] = []
     @State private var selectedChannel = ""
     @State private var cards: [MediaCard] = []
@@ -238,7 +239,8 @@ struct FeedView: View {
     }
 
     private func prefetchNextCard(after currentKey: String?) {
-        guard let currentKey,
+        guard prefetchNextEnabled,
+              let currentKey,
               let idx = cards.firstIndex(where: { $0.uniqueKey == currentKey }),
               idx + 1 < cards.count else { return }
         let next = cards[idx + 1]
@@ -345,8 +347,22 @@ struct FeedView: View {
     private func loadChannelsAndFeed() async {
         channels = []
         cards = []
-        selectedChannel = ""
         errorMsg = nil
+        // For Douyin cold start, kick off "recommend" feed in parallel with channels() to save an entire RTT!
+        let optimisticChannel = (mode.id == "douyin") ? "recommend" : ""
+        if !optimisticChannel.isEmpty {
+            selectedChannel = optimisticChannel
+            startFeedLoad(reset: true)
+            if let list = try? await client.channels(mode: mode.id) {
+                channels = list
+                if !list.contains(where: { $0.id == selectedChannel }), let first = list.first {
+                    selectedChannel = first.id
+                    startFeedLoad(reset: true)
+                }
+            }
+            return
+        }
+        selectedChannel = ""
         do {
             let list = try await client.channels(mode: mode.id)
             channels = list
@@ -426,7 +442,18 @@ struct MediaCardTile: View {
                 .frame(height: (card.isVertical ?? false) ? 210 : 120)
                 .clipped()
 
-                if let badge = card.badge, !badge.isEmpty {
+                if card.isLive == true {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.red).frame(width: 6, height: 6)
+                        Text("LIVE")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                    .padding(6)
+                } else if let badge = card.badge, !badge.isEmpty {
                     Text(badge)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white)
@@ -434,6 +461,19 @@ struct MediaCardTile: View {
                         .padding(.vertical, 3)
                         .liquidGlassCapsule(interactive: false)
                         .padding(6)
+                }
+
+                if let prog = card.progressSec, let dur = card.durationSec, prog > 0, dur > 0 {
+                    let ratio = min(max(Double(prog) / Double(dur), 0.04), 1.0)
+                    GeometryReader { g in
+                        VStack {
+                            Spacer()
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.white.opacity(0.28)).frame(height: 3)
+                                Rectangle().fill(Color.douyinAccent).frame(width: g.size.width * ratio, height: 3)
+                            }
+                        }
+                    }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

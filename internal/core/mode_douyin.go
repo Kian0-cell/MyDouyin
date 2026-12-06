@@ -195,6 +195,49 @@ func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 	return shortComments(m.e, ModeDouyin, cs, next), nil
 }
 
+func (m *dyMode) CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error) {
+	if videoID == "" || commentID == "" {
+		return CommentPage{}, errBadRequest("缺少视频或评论 ID")
+	}
+	cs, next, err := m.notes.page(ctx, "replies:"+videoID+":"+commentID, cursor, func() dy.Pager[dy.Comment] {
+		return m.c.Replies(videoID, commentID)
+	})
+	if err != nil {
+		return CommentPage{}, dyErr(err)
+	}
+	return shortComments(m.e, ModeDouyin, cs, next), nil
+}
+
+func (m *dyMode) LikeComment(_ context.Context, videoID, commentID string, isReply, on bool) error {
+	if !m.signedIn() {
+		return ErrNeedLogin("请先登录抖音后再点赞评论")
+	}
+	if err := m.c.SetCommentLiked(videoID, commentID, isReply, on); err != nil {
+		return dyErr(err)
+	}
+	return nil
+}
+
+func (m *dyMode) PostComment(_ context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
+	if !m.signedIn() {
+		return Comment{}, ErrNeedLogin("请先登录抖音后再发表评论")
+	}
+	c, err := m.c.PublishComment(dy.PublishCommentReq{
+		VideoID:        videoID,
+		Text:           text,
+		ReplyID:        replyID,
+		ReplyToReplyID: replyToReplyID,
+	})
+	if err != nil {
+		return Comment{}, dyErr(err)
+	}
+	page := shortComments(m.e, ModeDouyin, []dy.Comment{c}, "")
+	if len(page.Items) > 0 {
+		return page.Items[0], nil
+	}
+	return Comment{ID: c.ID, Author: c.Author, Text: c.Text, TimeText: "刚刚"}, nil
+}
+
 func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
 	v, err := m.video(ctx, req.ID)
 	if err != nil {

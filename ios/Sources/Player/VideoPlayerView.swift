@@ -2,12 +2,12 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Global single-audio coordinator guaranteeing that at most ONE AVPlayer
-/// across the entire app can play audio at any instant (eliminates dual audio).
+/// Global single-audio coordinator + playback position memory across tab switches.
 @MainActor
 final class ActiveAudioPlayerRegistry {
     static let shared = ActiveAudioPlayerRegistry()
     private weak var current: AVPlayer?
+    private var savedPositions: [String: Double] = [:]
 
     func claim(_ player: AVPlayer) {
         if let prev = current, prev !== player {
@@ -30,6 +30,18 @@ final class ActiveAudioPlayerRegistry {
             prev.isMuted = true
             prev.pause()
         }
+    }
+
+    func savePosition(for key: String, seconds: Double) {
+        guard seconds.isFinite && seconds > 1.0 else { return }
+        if savedPositions.count > 60 {
+            savedPositions.removeAll()
+        }
+        savedPositions[key] = seconds
+    }
+
+    func savedPosition(for key: String) -> Double? {
+        savedPositions[key]
     }
 }
 
@@ -183,6 +195,14 @@ struct ThinScrubBar: View {
     }
 }
 
+private struct ReplyThreadState {
+    var items: [Comment] = []
+    var cursor: String = ""
+    var hasMore: Bool = false
+    var isLoading: Bool = false
+    var expanded: Bool = false
+}
+
 struct VideoPlayerView: View {
     let client: CoreClient
     let card: MediaCard
@@ -196,10 +216,13 @@ struct VideoPlayerView: View {
     @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
     @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
     @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
+    @AppStorage("ios.boostSpeed") private var boostSpeed = 2.0
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.danmakuEnabled") private var danmakuEnabled = true
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
+    @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.liveChatEnabled") private var liveChatEnabled = true
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
@@ -219,19 +242,40 @@ struct VideoPlayerView: View {
     @State private var showHeartBurst = false
     @State private var showComments = false
     @State private var showLoginForVerify = false
+
+    // VOD Comments + Replies + Composer
     @State private var comments: [Comment] = []
     @State private var commentCursor = ""
     @State private var commentHasMore = false
     @State private var loadingMoreComments = false
     @State private var commentError: String?
     @State private var loadingComments = false
+    @State private var likedCommentIDs: Set<String> = []
+    @State private var commentLikeDelta: [String: Int64] = [:]
+    @State private var replyThreads: [String: ReplyThreadState] = [:]
+    @State private var commentDraft = ""
+    @State private var replyTarget: Comment?
+    @State private var replyParentID = ""
+    @State private var postingComment = false
+    @State private var postNotice: String?
+
+    // Danmaku & Live Room Chat
     @State private var danmakuLines: [String] = []
+    @State private var liveMessages: [LiveDanmakuMessage] = []
+    @State private var showLiveChatPanel = true
+    @State private var liveWSTask: URLSessionWebSocketTask?
+    @State private var liveReceiveTask: Task<Void, Never>?
+
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var stallObserver: NSObjectProtocol?
     @State private var itemStatusObs: NSKeyValueObservation?
     @State private var sizeObs: NSKeyValueObservation?
     @State private var videoNaturalSize: CGSize = .zero
+
+    private var isLiveSession: Bool {
+        session?.isLive == true || card.isLive == true
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -254,9 +298,10 @@ struct VideoPlayerView: View {
                     togglePlayPause()
                 }
                 .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
+                    guard !isLiveSession else { return }
                     if pressing && !isBoosting {
                         isBoosting = true
-                        player.rate = max(2.0, playbackRate * 2.0)
+                        player.rate = max(Float(boostSpeed), playbackRate * 1.5)
                         triggerHaptic(.light)
                     } else if !pressing && isBoosting {
                         isBoosting = false
@@ -264,7 +309,6 @@ struct VideoPlayerView: View {
                     }
                 }, perform: {})
 
-                // Cover poster placed cleanly on top of AVPlayerSurface until first frame composites
                 if !hasFirstFrame, let coverStr = session?.cover ?? card.cover, let coverURL = URL(string: coverStr) {
                     AsyncImage(url: coverURL) { phase in
                         if case .success(let image) = phase {
@@ -280,13 +324,14 @@ struct VideoPlayerView: View {
                     .transition(.opacity)
                 }
 
-                // Native 60fps scrolling danmaku layer in the upper viewport
+                // Native 60fps scrolling danmaku layer
                 if danmakuEnabled && !isClear && !danmakuLines.isEmpty {
                     DanmakuOverlayView(
                         lines: danmakuLines,
                         isPaused: isPaused || !isActive,
                         opacity: danmakuOpacity,
-                        areaFraction: danmakuArea
+                        areaFraction: danmakuArea,
+                        fontSize: danmakuFontSize
                     )
                     .padding(.top, isEmbedded ? 96 : 56)
                 }
@@ -339,9 +384,9 @@ struct VideoPlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Top floating status bar (back button in full-screen + 2x boost badge)
+                // Top bar: back button, LIVE badge, 2x boost badge, clear button
                 VStack {
-                    HStack {
+                    HStack(spacing: 10) {
                         if !isEmbedded {
                             Button {
                                 dismiss()
@@ -353,9 +398,25 @@ struct VideoPlayerView: View {
                                     .liquidGlassCircle()
                             }
                         }
+
+                        if isLiveSession {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                                    .shadow(color: .red, radius: 4)
+                                Text("LIVE 直播中")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule(interactive: false, tint: .red)
+                        }
+
                         Spacer()
                         if isBoosting {
-                            Label("2.0× 倍速播放中", systemImage: "forward.fill")
+                            Label("\(String(format: "%.1f", boostSpeed))× 倍速播放中", systemImage: "forward.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
@@ -414,9 +475,11 @@ struct VideoPlayerView: View {
         .task(id: card.uniqueKey) {
             playbackRate = Float(defaultSpeed > 0 ? defaultSpeed : 1.0)
             danmakuLines = []
+            liveMessages = []
+            showLiveChatPanel = liveChatEnabled
             if isActive {
                 await loadPlaySession()
-                if danmakuEnabled {
+                if !isLiveSession && danmakuEnabled {
                     await loadDanmakuFromCacheOrAPI()
                 }
             } else {
@@ -431,7 +494,7 @@ struct VideoPlayerView: View {
                 if player.currentItem == nil {
                     Task {
                         await loadPlaySession()
-                        if danmakuEnabled {
+                        if !isLiveSession && danmakuEnabled {
                             await loadDanmakuFromCacheOrAPI()
                         }
                     }
@@ -440,10 +503,13 @@ struct VideoPlayerView: View {
                     player.rate = playbackRate
                 }
             } else {
+                saveAndReportProgress()
                 ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
         .onDisappear {
+            saveAndReportProgress()
+            stopLiveDanmakuWS()
             cleanupPlayer()
         }
     }
@@ -451,17 +517,22 @@ struct VideoPlayerView: View {
     private var overlayHUD: some View {
         ZStack(alignment: .bottom) {
             LinearGradient(
-                colors: [.clear, .black.opacity(0.28), .black.opacity(0.68)],
+                colors: [.clear, .black.opacity(0.28), .black.opacity(0.72)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 220)
+            .frame(height: isLiveSession ? 290 : 220)
             .allowsHitTesting(false)
 
             VStack(spacing: 8) {
                 Spacer()
                 HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        // Live room real-time viewer chat stream
+                        if isLiveSession && showLiveChatPanel {
+                            liveChatPanel
+                        }
+
                         if let author = session?.author ?? card.author, !author.isEmpty {
                             Text("@\(author)")
                                 .font(.system(size: 16, weight: .bold))
@@ -476,7 +547,7 @@ struct VideoPlayerView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Airy, shadow-only right action rail
+                    // Airy right action rail
                     VStack(spacing: 16) {
                         if !hideRailLike {
                             railIconButton(
@@ -488,13 +559,23 @@ struct VideoPlayerView: View {
                             }
                         }
                         if !hideRailComments {
-                            railIconButton(
-                                icon: "ellipsis.message.fill",
-                                tint: .white,
-                                label: formatCount(session?.actions.commentCount ?? 0)
-                            ) {
-                                showComments = true
-                                Task { await loadComments(forceRefresh: false) }
+                            if isLiveSession {
+                                railIconButton(
+                                    icon: showLiveChatPanel ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right",
+                                    tint: showLiveChatPanel ? .white : .white.opacity(0.55),
+                                    label: liveMessages.isEmpty ? "公屏" : "\(liveMessages.count)"
+                                ) {
+                                    withAnimation(.snappy) { showLiveChatPanel.toggle() }
+                                }
+                            } else {
+                                railIconButton(
+                                    icon: "ellipsis.message.fill",
+                                    tint: .white,
+                                    label: formatCount(session?.actions.commentCount ?? 0)
+                                ) {
+                                    showComments = true
+                                    Task { await loadComments(forceRefresh: false) }
+                                }
                             }
                         }
                         if !hideRailCollect {
@@ -506,7 +587,7 @@ struct VideoPlayerView: View {
                                 toggleCollect()
                             }
                         }
-                        if !hideRailSpeed {
+                        if !hideRailSpeed && !isLiveSession {
                             Menu {
                                 ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                                     Button("\(String(format: "%.2g", rate))×") {
@@ -541,7 +622,7 @@ struct VideoPlayerView: View {
                 }
                 .padding(.horizontal, 14)
 
-                if duration > 0 {
+                if !isLiveSession && duration > 0 {
                     ThinScrubBar(currentTime: $currentTime, duration: duration) { target in
                         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
                     }
@@ -550,6 +631,51 @@ struct VideoPlayerView: View {
             }
             .padding(.bottom, isEmbedded ? 98 : 22)
         }
+    }
+
+    private var liveChatPanel: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if liveMessages.isEmpty {
+                Text("已连接直播间公屏，等待弹幕…")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 5) {
+                            ForEach(liveMessages) { msg in
+                                HStack(alignment: .top, spacing: 4) {
+                                    if let author = msg.author, !author.isEmpty {
+                                        Text("\(author)：")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(Color(red: 0.58, green: 0.88, blue: 1.0))
+                                    }
+                                    Text(msg.text)
+                                        .font(.caption)
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .id(msg.id)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 150)
+                    .onChange(of: liveMessages.last?.id) { _, lastID in
+                        if let lastID {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 4)
     }
 
     private func railIconButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
@@ -571,101 +697,91 @@ struct VideoPlayerView: View {
 
     private var commentsSheet: some View {
         NavigationStack {
-            Group {
-                if loadingComments && comments.isEmpty {
-                    ProgressView("加载评论中…")
-                } else if let commentError, comments.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.largeTitle)
-                            .foregroundStyle(.orange)
-                        Text(commentError)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 10) {
-                            Button("去登录 / 完成验证") {
-                                showComments = false
-                                showLoginForVerify = true
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.douyinAccent)
+            VStack(spacing: 0) {
+                Group {
+                    if loadingComments && comments.isEmpty {
+                        Spacer()
+                        ProgressView("加载评论中…")
+                        Spacer()
+                    } else if let commentError, comments.isEmpty {
+                        Spacer()
+                        VStack(spacing: 14) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.largeTitle)
+                                .foregroundStyle(.orange)
+                            Text(commentError)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            HStack(spacing: 10) {
+                                Button("去登录 / 完成验证") {
+                                    showComments = false
+                                    showLoginForVerify = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.douyinAccent)
 
-                            Button("重试") {
-                                Task { await loadComments(forceRefresh: true) }
+                                Button("重试") {
+                                    Task { await loadComments(forceRefresh: true) }
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
                         }
-                    }
-                    .padding(24)
-                } else if comments.isEmpty {
-                    ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
-                } else {
-                    List {
-                        ForEach(comments) { c in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(c.author)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    if let likes = c.likeCount, likes > 0 {
-                                        HStack(spacing: 3) {
-                                            Image(systemName: "heart")
-                                                .font(.caption2)
-                                            Text(formatCount(likes))
-                                                .font(.caption2)
+                        .padding(24)
+                        Spacer()
+                    } else if comments.isEmpty {
+                        Spacer()
+                        ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
+                        Spacer()
+                    } else {
+                        List {
+                            ForEach(comments) { c in
+                                commentRow(c, isReply: false, parentID: c.id)
+                                    .onAppear {
+                                        if c.id == comments.last?.id && commentHasMore && !loadingMoreComments {
+                                            Task { await loadMoreComments() }
                                         }
-                                        .foregroundStyle(.secondary)
                                     }
-                                    if let t = c.timeText, !t.isEmpty {
-                                        Text(t).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Text(c.text).font(.subheadline)
                             }
-                            .padding(.vertical, 4)
-                            .onAppear {
-                                if c.id == comments.last?.id && commentHasMore && !loadingMoreComments {
-                                    Task { await loadMoreComments() }
-                                }
-                            }
-                        }
 
-                        if commentHasMore {
-                            HStack {
-                                Spacer()
-                                if loadingMoreComments {
-                                    HStack(spacing: 8) {
-                                        ProgressView()
-                                        Text("加载更多评论中…")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                            if commentHasMore {
+                                HStack {
+                                    Spacer()
+                                    if loadingMoreComments {
+                                        HStack(spacing: 8) {
+                                            ProgressView()
+                                            Text("加载更多评论中…")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else {
+                                        Button("加载更多评论") {
+                                            Task { await loadMoreComments() }
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.douyinAccent)
                                     }
-                                } else {
-                                    Button("加载更多评论") {
-                                        Task { await loadMoreComments() }
-                                    }
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.douyinAccent)
+                                    Spacer()
                                 }
-                                Spacer()
+                                .padding(.vertical, 10)
+                                .listRowSeparator(.hidden)
+                            } else {
+                                HStack {
+                                    Spacer()
+                                    Text("已显示全部评论")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                                .listRowSeparator(.hidden)
                             }
-                            .padding(.vertical, 10)
-                            .listRowSeparator(.hidden)
-                        } else {
-                            HStack {
-                                Spacer()
-                                Text("已显示全部评论")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.vertical, 8)
-                            .listRowSeparator(.hidden)
                         }
+                        .listStyle(.plain)
                     }
-                    .listStyle(.plain)
                 }
+
+                commentComposerBar
             }
             .navigationTitle(commentTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -686,16 +802,173 @@ struct VideoPlayerView: View {
         .presentationBackground(.ultraThinMaterial)
     }
 
+    @ViewBuilder
+    private func commentRow(_ c: Comment, isReply: Bool, parentID: String) -> some View {
+        let isLiked = likedCommentIDs.contains(c.id)
+        let displayLikes = max(0, (c.likeCount ?? 0) + (commentLikeDelta[c.id] ?? 0))
+        let thread = replyThreads[c.id]
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(c.author)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if let t = c.timeText, !t.isEmpty {
+                            Text(t)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Text(c.text)
+                        .font(isReply ? .footnote : .subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 16) {
+                        Button {
+                            replyTarget = c
+                            replyParentID = parentID
+                        } label: {
+                            Text("回复")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if !isReply, let rc = c.replyCount, rc > 0 {
+                            Button {
+                                toggleReplies(for: c)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text((thread?.expanded == true) ? "收起回复" : "展开 \(rc) 条回复")
+                                        .font(.caption.weight(.semibold))
+                                    Image(systemName: (thread?.expanded == true) ? "chevron.up" : "chevron.down")
+                                        .font(.caption2)
+                                }
+                                .foregroundStyle(Color.douyinAccent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    toggleCommentLike(c, isReply: isReply)
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: isLiked ? "heart.fill" : "heart")
+                            .font(.subheadline)
+                            .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                        if displayLikes > 0 {
+                            Text(formatCount(displayLikes))
+                                .font(.caption2)
+                                .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Expanded nested replies
+            if !isReply, let thread, thread.expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if thread.isLoading && thread.items.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("加载回复中…").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, 14)
+                    } else {
+                        ForEach(thread.items) { rep in
+                            commentRow(rep, isReply: true, parentID: c.id)
+                                .padding(.leading, 16)
+                        }
+                        if thread.hasMore {
+                            Button(thread.isLoading ? "加载中…" : "展开更多回复") {
+                                Task { await loadMoreReplies(for: c.id) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.douyinAccent)
+                            .padding(.leading, 16)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(.vertical, isReply ? 2 : 4)
+    }
+
+    private var commentComposerBar: some View {
+        VStack(spacing: 6) {
+            if let notice = postNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+            }
+            if let target = replyTarget {
+                HStack {
+                    Text("回复 @\(target.author)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") {
+                        replyTarget = nil
+                        replyParentID = ""
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Color.douyinAccent)
+                }
+                .padding(.horizontal, 14)
+            }
+            HStack(spacing: 10) {
+                TextField(replyTarget == nil ? "发一条友善的评论…" : "回复 @\(replyTarget!.author)…", text: $commentDraft)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.10), in: Capsule())
+
+                Button {
+                    Task { await submitComment() }
+                } label: {
+                    if postingComment {
+                        ProgressView().tint(.white).controlSize(.small)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                    } else {
+                        Text("发送")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .background(Color.douyinAccent, in: Capsule())
+                .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .background(.ultraThinMaterial)
+    }
+
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
         guard smartCover, size.height > 0 else {
             return .resizeAspect
         }
-        // Prefer actual decoded presentationSize over guessed metadata (critical for Live streams!)
         let ratio: Double?
         if videoNaturalSize.width > 0 && videoNaturalSize.height > 0 {
             ratio = Double(videoNaturalSize.width / videoNaturalSize.height)
-        } else if session?.isLive == true {
-            // Never force-crop live streams before knowing their real resolution
+        } else if isLiveSession {
             return .resizeAspect
         } else {
             ratio = session?.aspectRatio
@@ -717,6 +990,7 @@ struct VideoPlayerView: View {
         isLoading = true
         hasFirstFrame = false
         loadError = nil
+        stopLiveDanmakuWS()
         do {
             if backgroundAudio {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -737,13 +1011,18 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 2.0
+            item.preferredForwardBufferDuration = 1.5
             player.replaceCurrentItem(with: item)
-            // Keep automatic stall recovery ON so cold loopback streams never freeze at 0:00
             player.automaticallyWaitsToMinimizeStalling = true
-            if s.resumePositionSec > 2 {
-                await player.seek(to: CMTime(seconds: Double(s.resumePositionSec), preferredTimescale: 600))
+
+            // Restore local position across tab switches (or server resumePositionSec)
+            let localSaved = ActiveAudioPlayerRegistry.shared.savedPosition(for: card.uniqueKey)
+            let targetSec = localSaved ?? (s.resumePositionSec > 2 ? Double(s.resumePositionSec) : 0)
+            if !s.isLive && targetSec > 1.0 {
+                await player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
+                currentTime = targetSec
             }
+
             if isActive {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
@@ -755,10 +1034,71 @@ struct VideoPlayerView: View {
             }
             duration = Double(s.durationSec)
             attachObservers(for: item)
+
+            if s.isLive, let wsPath = s.danmaku?.wsEndpoint, !wsPath.isEmpty {
+                startLiveDanmakuWS(path: wsPath)
+            }
         } catch {
             loadError = error.localizedDescription
         }
         isLoading = false
+    }
+
+    private func startLiveDanmakuWS(path: String) {
+        stopLiveDanmakuWS()
+        let base = client.info.apiBaseUrl
+            .replacingOccurrences(of: "http://", with: "ws://")
+            .replacingOccurrences(of: "https://", with: "wss://")
+        let sep = path.contains("?") ? "&" : "?"
+        let tokenEnc = client.info.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? client.info.token
+        guard let url = URL(string: "\(base)\(path)\(sep)token=\(tokenEnc)") else { return }
+
+        let task = URLSession.shared.webSocketTask(with: url)
+        liveWSTask = task
+        task.resume()
+        liveReceiveTask = Task {
+            while !Task.isCancelled {
+                do {
+                    let msg = try await task.receive()
+                    if case .string(let text) = msg,
+                       let data = text.data(using: .utf8),
+                       let item = try? JSONDecoder().decode(LiveDanmakuMessage.self, from: data),
+                       !item.text.isEmpty {
+                        await MainActor.run {
+                            liveMessages.append(item)
+                            if liveMessages.count > 40 {
+                                liveMessages.removeFirst(liveMessages.count - 40)
+                            }
+                            if danmakuEnabled {
+                                danmakuLines.append(item.text)
+                                if danmakuLines.count > 24 {
+                                    danmakuLines.removeFirst(danmakuLines.count - 24)
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopLiveDanmakuWS() {
+        liveReceiveTask?.cancel()
+        liveReceiveTask = nil
+        liveWSTask?.cancel(with: .normalClosure, reason: nil)
+        liveWSTask = nil
+    }
+
+    private func saveAndReportProgress() {
+        guard !isLiveSession, currentTime > 1.0 else { return }
+        ActiveAudioPlayerRegistry.shared.savePosition(for: card.uniqueKey, seconds: currentTime)
+        let pos = Int(currentTime)
+        let dur = Int(duration)
+        Task(priority: .utility) {
+            await client.reportProgress(card: card, positionSec: pos, durationSec: dur)
+        }
     }
 
     private func loadDanmakuFromCacheOrAPI() async {
@@ -860,6 +1200,8 @@ struct VideoPlayerView: View {
         if isPaused {
             player.pause()
         } else {
+            ActiveAudioPlayerRegistry.shared.claim(player)
+            player.isMuted = false
             player.play()
             player.rate = playbackRate
         }
@@ -955,6 +1297,101 @@ struct VideoPlayerView: View {
             commentHasMore = ((page.hasMore ?? false) || !next.isEmpty) && !fresh.isEmpty
         } catch {
             commentHasMore = false
+        }
+    }
+
+    private func toggleReplies(for comment: Comment) {
+        var st = replyThreads[comment.id] ?? ReplyThreadState()
+        st.expanded.toggle()
+        replyThreads[comment.id] = st
+        if st.expanded && st.items.isEmpty && !st.isLoading {
+            Task { await loadMoreReplies(for: comment.id) }
+        }
+    }
+
+    private func loadMoreReplies(for commentID: String) async {
+        var st = replyThreads[commentID] ?? ReplyThreadState(expanded: true)
+        if st.isLoading { return }
+        st.isLoading = true
+        st.expanded = true
+        replyThreads[commentID] = st
+
+        do {
+            let page = try await client.commentReplies(
+                mode: card.source,
+                videoId: card.id,
+                commentId: commentID,
+                cursor: st.cursor
+            )
+            let incoming = page.items ?? []
+            let seen = Set(st.items.map(\.id))
+            let fresh = incoming.filter { !seen.contains($0.id) }
+            st.items.append(contentsOf: fresh)
+            st.cursor = page.nextCursor ?? ""
+            st.hasMore = ((page.hasMore ?? false) || !st.cursor.isEmpty) && !fresh.isEmpty
+        } catch {
+            postNotice = "加载回复失败：\(error.localizedDescription)"
+            st.hasMore = false
+        }
+        st.isLoading = false
+        replyThreads[commentID] = st
+    }
+
+    private func toggleCommentLike(_ c: Comment, isReply: Bool) {
+        let willLike = !likedCommentIDs.contains(c.id)
+        if willLike {
+            likedCommentIDs.insert(c.id)
+            commentLikeDelta[c.id, default: 0] += 1
+        } else {
+            likedCommentIDs.remove(c.id)
+            commentLikeDelta[c.id, default: 0] -= 1
+        }
+        triggerHaptic(.light)
+        Task {
+            do {
+                try await client.likeComment(
+                    mode: card.source,
+                    videoId: card.id,
+                    commentId: c.id,
+                    isReply: isReply,
+                    on: willLike
+                )
+            } catch {
+                postNotice = error.localizedDescription
+            }
+        }
+    }
+
+    private func submitComment() async {
+        let text = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        postingComment = true
+        postNotice = nil
+        defer { postingComment = false }
+        let parent = replyParentID
+        let replyToReply = (replyTarget?.id != nil && replyTarget?.id != parent) ? (replyTarget?.id ?? "") : ""
+        do {
+            let posted = try await client.postComment(
+                mode: card.source,
+                videoId: card.id,
+                text: text,
+                replyId: parent,
+                replyToReplyId: replyToReply
+            )
+            commentDraft = ""
+            if parent.isEmpty {
+                comments.insert(posted, at: 0)
+            } else {
+                var st = replyThreads[parent] ?? ReplyThreadState(expanded: true)
+                st.expanded = true
+                st.items.insert(posted, at: 0)
+                replyThreads[parent] = st
+            }
+            replyTarget = nil
+            replyParentID = ""
+            triggerHaptic(.medium)
+        } catch {
+            postNotice = "发送失败：\(error.localizedDescription)"
         }
     }
 

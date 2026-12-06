@@ -107,6 +107,28 @@ struct PlayActions: Codable, Equatable {
     var commentCount: Int64
 }
 
+struct DanmakuInfo: Codable, Equatable {
+    let supported: Bool?
+    let mode: String?
+    let endpoint: String?
+    let wsEndpoint: String?
+}
+
+struct LiveDanmakuMessage: Codable, Identifiable, Equatable {
+    let id = UUID()
+    let author: String?
+    let text: String
+    let color: String?
+
+    enum CodingKeys: String, CodingKey {
+        case author, text, color
+    }
+}
+
+struct HistoryResponse: Codable {
+    let items: [MediaCard]?
+}
+
 struct PlaySession: Codable, Equatable {
     let sessionId: String
     let source: String
@@ -127,6 +149,7 @@ struct PlaySession: Codable, Equatable {
     let qualities: [Quality]?
     let episodes: [Episode]?
     let currentEpisodeIndex: Int?
+    let danmaku: DanmakuInfo?
     var actions: PlayActions
 }
 

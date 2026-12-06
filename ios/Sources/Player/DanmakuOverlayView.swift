@@ -6,6 +6,7 @@ struct DanmakuOverlayView: View {
     let isPaused: Bool
     let opacity: Double
     let areaFraction: Double
+    var fontSize: Double = 14.0
 
     @State private var startDate = Date()
 
@@ -44,7 +45,7 @@ struct DanmakuOverlayView: View {
                                 let x = geo.size.width - CGFloat(localT * speed)
                                 let y = CGFloat(lane) * laneHeight + 4
                                 Text(text)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: CGFloat(fontSize), weight: .semibold))
                                     .foregroundStyle(palette[idx % palette.count].opacity(opacity))
                                     .shadow(color: .black.opacity(0.82), radius: 1.5, x: 0, y: 1)
                                     .lineLimit(1)
