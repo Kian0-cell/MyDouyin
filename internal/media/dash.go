@@ -97,7 +97,24 @@ type dashTrackState struct {
 	segCache map[int][]fMP4Sample
 }
 
+const (
+	dashSegCacheLen   = 2
+	dashSegCacheBytes = 32 << 20 // 32 MiB cap for muxed fMP4 segment prefetch/cache
+)
+
+type dashCachedSeg struct {
+	idx  int
+	data []byte
+}
+
+type dashSegJob struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
 type dashPlan struct {
+	life    context.Context // route lifetime context for background prefetch; nil falls back to request ctx
 	client  *http.Client
 	headers map[string]string
 	mode    dashMuxMode
@@ -109,6 +126,10 @@ type dashPlan struct {
 	masterM3U8 string
 	videoM3U8  string
 	audioM3U8  string
+
+	muxMu      sync.Mutex
+	muxCache   []dashCachedSeg
+	muxPending map[int]*dashSegJob
 }
 
 func newDASHPlan(ctx context.Context, client *http.Client, src *DASHSource, headers map[string]string) (*dashPlan, error) {
@@ -840,23 +861,107 @@ func (p *dashPlan) loadSegmentSamples(ctx context.Context, segIdx int) (vSamples
 }
 
 func (p *dashPlan) serveMuxedFMP4Segment(ctx context.Context, w http.ResponseWriter, r *http.Request, segIdx int) {
-	vSamples, aSamples, err := p.loadSegmentSamples(ctx, segIdx)
+	fragBytes, err := p.getMuxedFMP4Segment(ctx, segIdx)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-
-	var aMeta *InitTrackMeta
-	if p.audio != nil {
-		aMeta = p.audio.meta
+	if r.Method == http.MethodGet {
+		p.prefetchMuxedFMP4Segment(segIdx + 1)
 	}
-	fragBytes, err := muxDASHSegmentToFMP4(uint32(segIdx+1), p.video.meta, vSamples, aMeta, aSamples)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	serveBytesWithRange(w, r, "video/iso.segment", fragBytes)
+}
+
+func (p *dashPlan) getMuxedFMP4Segment(ctx context.Context, segIdx int) ([]byte, error) {
+	p.muxMu.Lock()
+	for i, f := range p.muxCache {
+		if f.idx == segIdx {
+			copy(p.muxCache[i:], p.muxCache[i+1:])
+			p.muxCache[len(p.muxCache)-1] = f
+			p.muxMu.Unlock()
+			return f.data, nil
+		}
+	}
+	job := p.muxPending[segIdx]
+	if job == nil {
+		if p.muxPending == nil {
+			p.muxPending = make(map[int]*dashSegJob)
+		}
+		job = &dashSegJob{done: make(chan struct{})}
+		p.muxPending[segIdx] = job
+		runCtx := p.life
+		if runCtx == nil {
+			runCtx = ctx
+		}
+		go p.runMuxedFMP4Segment(runCtx, segIdx, job)
+	}
+	p.muxMu.Unlock()
+
+	select {
+	case <-job.done:
+		return job.data, job.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *dashPlan) prefetchMuxedFMP4Segment(segIdx int) {
+	if p.life == nil || p.life.Err() != nil || p.video == nil || p.video.sidx == nil {
 		return
 	}
+	if segIdx < 0 || segIdx >= len(p.video.sidx.Refs) {
+		return
+	}
+	if int64(p.video.sidx.Refs[segIdx].Size) > dashSegCacheBytes {
+		return
+	}
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	for _, f := range p.muxCache {
+		if f.idx == segIdx {
+			return
+		}
+	}
+	if p.muxPending[segIdx] != nil || len(p.muxPending) > 0 {
+		return
+	}
+	if p.muxPending == nil {
+		p.muxPending = make(map[int]*dashSegJob)
+	}
+	job := &dashSegJob{done: make(chan struct{})}
+	p.muxPending[segIdx] = job
+	go p.runMuxedFMP4Segment(p.life, segIdx, job)
+}
 
-	serveBytesWithRange(w, r, "video/iso.segment", fragBytes)
+func (p *dashPlan) runMuxedFMP4Segment(ctx context.Context, segIdx int, job *dashSegJob) {
+	vSamples, aSamples, err := p.loadSegmentSamples(ctx, segIdx)
+	if err == nil {
+		var aMeta *InitTrackMeta
+		if p.audio != nil {
+			aMeta = p.audio.meta
+		}
+		job.data, err = muxDASHSegmentToFMP4(uint32(segIdx+1), p.video.meta, vSamples, aMeta, aSamples)
+	}
+	job.err = err
+
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	delete(p.muxPending, segIdx)
+	defer close(job.done)
+	if err != nil {
+		return
+	}
+	p.muxCache = append(p.muxCache, dashCachedSeg{idx: segIdx, data: job.data})
+	size := 0
+	for _, f := range p.muxCache {
+		size += len(f.data)
+	}
+	for len(p.muxCache) > 1 && (len(p.muxCache) > dashSegCacheLen || size > dashSegCacheBytes) {
+		size -= len(p.muxCache[0].data)
+		copy(p.muxCache, p.muxCache[1:])
+		p.muxCache[len(p.muxCache)-1] = dashCachedSeg{}
+		p.muxCache = p.muxCache[:len(p.muxCache)-1]
+	}
 }
 
 // loadAudioSamplesForWindow fetches the overlapping audio sidx subsegments

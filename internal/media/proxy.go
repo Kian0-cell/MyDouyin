@@ -605,6 +605,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 			routeCancel()
 			return "", nil, derr
 		}
+		dp.life = routeCtx
 		route.dash = dp
 		p.mu.Lock()
 		p.routes[token] = route
@@ -764,6 +765,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 				routeCancel()
 				return "", nil, derr
 			}
+			dp.life = routeCtx
 			route.dash = dp
 			ext = ".m3u8"
 		} else if isPlaylistResponse(resp.Request.URL.String(), ct) {
