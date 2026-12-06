@@ -11,17 +11,43 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// DefaultEdgeBaseURL is the built-in Cloudflare Workers Edge Turbo v2 node.
-const DefaultEdgeBaseURL = "https://edge.661299.xyz"
+// Built-in Cloudflare Workers Edge Turbo v4 node & token.
+const (
+	DefaultEdgeBaseURL   = "https://edge.661299.xyz"
+	DefaultEdgeToken     = "xiaoxi1209"
+	DefaultEdgeVideoMode = "smart" // "off" | "smart" | "all"
+)
 
 var (
-	edgeMu      sync.RWMutex
-	edgeEnabled = true
-	edgeBaseURL = initEdgeBaseURL()
-	edgeHost    = parseHost(edgeBaseURL)
+	edgeMu        sync.RWMutex
+	edgeEnabled   = true
+	edgeBaseURL   = initEdgeBaseURL()
+	edgeToken     = initEdgeToken()
+	edgeVideoMode = DefaultEdgeVideoMode
+	edgeHost      = parseHost(edgeBaseURL)
+
+	edgeVideoHits    atomic.Int64
+	edgeFailoverHits atomic.Int64
+
+	// Whitelisted hosts matching Edge Turbo v4 /media allowlist.
+	edgeMediaSuffixes = []string{
+		"douyinvod.com", "douyincdn.com", "zjcdn.com", "bytecdn.cn", "snssdk.com", "ixigua.com",
+		"bilivideo.com", "bilivideo.cn", "akamaized.net", "hdslb.com",
+		"googlevideo.com",
+		"tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com",
+		"fqnovelvod.com", "fqnovel.com",
+	}
+
+	// Overseas / cross-ISP media hosts accelerated proactively in "smart" mode.
+	edgeOverseasMediaSuffixes = []string{
+		"googlevideo.com",
+		"tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com",
+		"akamaized.net",
+	}
 
 	// Dedicated transport using raw net.Dialer so calls to the edge node never
 	// recurse into lookupMediaIPs.
@@ -33,12 +59,19 @@ var (
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        16,
-			MaxIdleConnsPerHost: 8,
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     90 * time.Second,
 			TLSHandshakeTimeout: 4 * time.Second,
+			ReadBufferSize:      64 << 10,
+			WriteBufferSize:     64 << 10,
 		},
-		Timeout: 10 * time.Second,
+		Timeout: 12 * time.Second,
+	}
+
+	// Streaming client for /media without whole-request timeout (idleBody guards stalls).
+	edgeMediaClient = &http.Client{
+		Transport: edgeHTTPClient.Transport,
 	}
 )
 
@@ -49,6 +82,13 @@ func initEdgeBaseURL() string {
 	return DefaultEdgeBaseURL
 }
 
+func initEdgeToken() string {
+	if env, ok := os.LookupEnv("MYDOUYIN_EDGE_TOKEN"); ok {
+		return strings.TrimSpace(env)
+	}
+	return DefaultEdgeToken
+}
+
 func parseHost(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -57,25 +97,45 @@ func parseHost(raw string) string {
 	return strings.ToLower(u.Hostname())
 }
 
-// EdgeConfigSnapshot holds the active Edge Turbo runtime configuration.
+func hostMatchesSuffix(host string, suffixes []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	for _, s := range suffixes {
+		if h == s || strings.HasSuffix(h, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
+// EdgeConfigSnapshot holds the active Edge Turbo v4 runtime configuration.
 type EdgeConfigSnapshot struct {
-	Enabled     bool   `json:"enabled"`
-	BaseURL     string `json:"baseUrl"`
-	CachedHosts int    `json:"cachedHosts"`
+	Enabled      bool   `json:"enabled"`
+	BaseURL      string `json:"baseUrl"`
+	Token        string `json:"token"`
+	VideoMode    string `json:"videoMode"` // off | smart | all
+	CachedHosts  int    `json:"cachedHosts"`
+	VideoHits    int64  `json:"videoHits"`
+	FailoverHits int64  `json:"failoverHits"`
 }
 
 // EdgeStatusResult is returned by EdgePing.
 type EdgeStatusResult struct {
-	Enabled     bool   `json:"enabled"`
-	BaseURL     string `json:"baseUrl"`
-	OK          bool   `json:"ok"`
-	Colo        string `json:"colo"`
-	Country     string `json:"country"`
-	City        string `json:"city"`
-	ISP         string `json:"isp"`
-	LatencyMs   int64  `json:"latencyMs"`
-	CachedHosts int    `json:"cachedHosts"`
-	Error       string `json:"error,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	BaseURL      string `json:"baseUrl"`
+	VideoMode    string `json:"videoMode"`
+	OK           bool   `json:"ok"`
+	Colo         string `json:"colo"`
+	Country      string `json:"country"`
+	City         string `json:"city"`
+	ISP          string `json:"isp"`
+	LatencyMs    int64  `json:"latencyMs"`
+	CachedHosts  int    `json:"cachedHosts"`
+	VideoHits    int64  `json:"videoHits"`
+	FailoverHits int64  `json:"failoverHits"`
+	Error        string `json:"error,omitempty"`
 }
 
 // EdgeSpeedResult is returned by EdgeSpeedTest.
@@ -88,27 +148,71 @@ type EdgeSpeedResult struct {
 	Error     string  `json:"error,omitempty"`
 }
 
-// GetEdgeConfig returns the current Edge Turbo configuration.
+// EdgePlatformProbe is one platform health check entry.
+type EdgePlatformProbe struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Status int    `json:"status"`
+	Ms     int64  `json:"ms"`
+}
+
+// EdgePlatformsResult is returned by EdgePlatformsHealth.
+type EdgePlatformsResult struct {
+	OK        bool                `json:"ok"`
+	Colo      string              `json:"colo"`
+	Platforms []EdgePlatformProbe `json:"platforms"`
+	Error     string              `json:"error,omitempty"`
+}
+
+// EdgeExpandResult is returned by EdgeExpandShortLink.
+type EdgeExpandResult struct {
+	OK          bool   `json:"ok"`
+	Input       string `json:"input"`
+	Expanded    string `json:"expanded"`
+	ExtractedID string `json:"extractedId"`
+	Error       string `json:"error,omitempty"`
+}
+
+// GetEdgeConfig returns the current Edge Turbo v4 configuration.
 func GetEdgeConfig() EdgeConfigSnapshot {
 	edgeMu.RLock()
-	en, base := edgeEnabled, edgeBaseURL
+	en, base, tok, vm := edgeEnabled, edgeBaseURL, edgeToken, edgeVideoMode
 	edgeMu.RUnlock()
 	mediaDNSMu.RLock()
 	n := len(mediaDNSCache)
 	mediaDNSMu.RUnlock()
-	return EdgeConfigSnapshot{Enabled: en, BaseURL: base, CachedHosts: n}
+	return EdgeConfigSnapshot{
+		Enabled:      en,
+		BaseURL:      base,
+		Token:        tok,
+		VideoMode:    vm,
+		CachedHosts:  n,
+		VideoHits:    edgeVideoHits.Load(),
+		FailoverHits: edgeFailoverHits.Load(),
+	}
 }
 
-// SetEdgeConfig updates whether Edge Turbo is enabled and its base URL.
-func SetEdgeConfig(enabled bool, baseURL string) EdgeConfigSnapshot {
+// SetEdgeConfig updates Edge Turbo v4 settings at runtime.
+func SetEdgeConfig(enabled bool, baseURL, token, videoMode string) EdgeConfigSnapshot {
 	cleaned := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if cleaned == "" {
 		cleaned = DefaultEdgeBaseURL
+	}
+	vm := strings.ToLower(strings.TrimSpace(videoMode))
+	switch vm {
+	case "off", "smart", "all":
+	default:
+		vm = DefaultEdgeVideoMode
 	}
 	edgeMu.Lock()
 	edgeEnabled = enabled
 	edgeBaseURL = cleaned
 	edgeHost = parseHost(cleaned)
+	if token != "" {
+		edgeToken = strings.TrimSpace(token)
+	}
+	edgeVideoMode = vm
 	edgeMu.Unlock()
 	return GetEdgeConfig()
 }
@@ -119,9 +223,75 @@ func currentEdge() (bool, string, string) {
 	return edgeEnabled, edgeBaseURL, edgeHost
 }
 
+func currentEdgeFull() (enabled bool, base, host, token, videoMode string) {
+	edgeMu.RLock()
+	defer edgeMu.RUnlock()
+	return edgeEnabled, edgeBaseURL, edgeHost, edgeToken, edgeVideoMode
+}
+
+func attachEdgeToken(req *http.Request, token string) {
+	if token != "" {
+		req.Header.Set("X-Edge-Token", token)
+	}
+}
+
+// canEdgeAccelerateMedia checks whether req is eligible for Edge Turbo v4 /media.
+func canEdgeAccelerateMedia(req *http.Request) (proactive bool, allowFailover bool) {
+	if req == nil || req.URL == nil {
+		return false, false
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false, false
+	}
+	enabled, base, eHost, _, vm := currentEdgeFull()
+	if !enabled || base == "" || vm == "off" {
+		return false, false
+	}
+	h := strings.ToLower(req.URL.Hostname())
+	if h == "" || h == eHost || h == "localhost" || net.ParseIP(h) != nil {
+		return false, false
+	}
+	if !hostMatchesSuffix(h, edgeMediaSuffixes) {
+		return false, false
+	}
+	if vm == "all" {
+		return true, true
+	}
+	// "smart": proactive for overseas/cross-ISP hosts, automatic failover for all whitelisted CDNs
+	return hostMatchesSuffix(h, edgeOverseasMediaSuffixes), true
+}
+
+// doEdgeMediaFetch forwards a video Range/GET/HEAD request through Edge Turbo v4 /media.
+func doEdgeMediaFetch(ctx context.Context, orig *http.Request, isFailover bool) (*http.Response, error) {
+	_, base, _, tok, _ := currentEdgeFull()
+	edgeURL := base + "/media?url=" + url.QueryEscape(orig.URL.String())
+	eReq, err := http.NewRequestWithContext(ctx, orig.Method, edgeURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if rng := orig.Header.Get("Range"); rng != "" {
+		eReq.Header.Set("Range", rng)
+	}
+	attachEdgeToken(eReq, tok)
+	resp, err := edgeMediaClient.Do(eReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("edge media HTTP %d", resp.StatusCode)
+	}
+	if isFailover {
+		edgeFailoverHits.Add(1)
+	} else {
+		edgeVideoHits.Add(1)
+	}
+	return resp, nil
+}
+
 // lookupViaEdgeDoH resolves a single hostname via /dns?name=...&type=A.
 func lookupViaEdgeDoH(ctx context.Context, host string) []net.IP {
-	enabled, base, eHost := currentEdge()
+	enabled, base, eHost, tok, _ := currentEdgeFull()
 	if !enabled || base == "" || strings.EqualFold(host, eHost) {
 		return nil
 	}
@@ -133,6 +303,7 @@ func lookupViaEdgeDoH(ctx context.Context, host string) []net.IP {
 	if err != nil {
 		return nil
 	}
+	attachEdgeToken(req, tok)
 	resp, err := edgeHTTPClient.Do(req)
 	if err != nil {
 		return nil
@@ -159,7 +330,7 @@ func lookupViaEdgeDoH(ctx context.Context, host string) []net.IP {
 // PrewarmFromEdge fetches the core API & CDN DNS table in a single round-trip
 // via /dns/batch and populates the shared in-memory DNS cache.
 func PrewarmFromEdge(ctx context.Context) (count int, colo string, elapsedMs int64, err error) {
-	enabled, base, _ := currentEdge()
+	enabled, base, _, tok, _ := currentEdgeFull()
 	if !enabled || base == "" {
 		return 0, "", 0, nil
 	}
@@ -171,6 +342,7 @@ func PrewarmFromEdge(ctx context.Context) (count int, colo string, elapsedMs int
 	if err != nil {
 		return 0, "", 0, err
 	}
+	attachEdgeToken(req, tok)
 	resp, err := edgeHTTPClient.Do(req)
 	if err != nil {
 		return 0, "", time.Since(t0).Milliseconds(), err
@@ -217,13 +389,16 @@ func PrewarmFromEdgeAsync() {
 	}()
 }
 
-// EdgePing probes /ping on the configured Edge Turbo node and reports latency & colo.
+// EdgePing probes /ping on the configured Edge Turbo v4 node.
 func EdgePing(ctx context.Context) EdgeStatusResult {
 	cfg := GetEdgeConfig()
 	res := EdgeStatusResult{
-		Enabled:     cfg.Enabled,
-		BaseURL:     cfg.BaseURL,
-		CachedHosts: cfg.CachedHosts,
+		Enabled:      cfg.Enabled,
+		BaseURL:      cfg.BaseURL,
+		VideoMode:    cfg.VideoMode,
+		CachedHosts:  cfg.CachedHosts,
+		VideoHits:    cfg.VideoHits,
+		FailoverHits: cfg.FailoverHits,
 	}
 	if cfg.BaseURL == "" {
 		res.Error = "未配置边缘节点地址"
@@ -275,17 +450,18 @@ func EdgeSpeedTest(ctx context.Context, kb int) EdgeSpeedResult {
 	if kb > 2048 {
 		kb = 2048
 	}
-	cfg := GetEdgeConfig()
-	if cfg.BaseURL == "" {
+	_, base, _, tok, _ := currentEdgeFull()
+	if base == "" {
 		return EdgeSpeedResult{Error: "未配置边缘节点地址"}
 	}
 	t0 := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("%s/speed?kb=%d", cfg.BaseURL, kb), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("%s/speed?kb=%d", base, kb), nil)
 	if err != nil {
 		return EdgeSpeedResult{Error: err.Error()}
 	}
+	attachEdgeToken(req, tok)
 	resp, err := edgeHTTPClient.Do(req)
 	if err != nil {
 		return EdgeSpeedResult{Error: err.Error()}
@@ -303,12 +479,64 @@ func EdgeSpeedTest(ctx context.Context, kb int) EdgeSpeedResult {
 	if sec <= 0.001 {
 		sec = 0.001
 	}
-	mbps := (float64(n) / (1024.0 * 1024.0)) / sec
 	return EdgeSpeedResult{
 		OK:        true,
 		Bytes:     n,
 		ElapsedMs: elapsed.Milliseconds(),
-		MBps:      mbps,
+		MBps:      (float64(n) / (1024.0 * 1024.0)) / sec,
 		Colo:      resp.Header.Get("X-Edge-Colo"),
 	}
+}
+
+// EdgePlatformsHealth queries /platforms/health on the Edge Turbo v4 node.
+func EdgePlatformsHealth(ctx context.Context) EdgePlatformsResult {
+	_, base, _, tok, _ := currentEdgeFull()
+	if base == "" {
+		return EdgePlatformsResult{Error: "未配置边缘节点地址"}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/platforms/health", nil)
+	if err != nil {
+		return EdgePlatformsResult{Error: err.Error()}
+	}
+	attachEdgeToken(req, tok)
+	resp, err := edgeHTTPClient.Do(req)
+	if err != nil {
+		return EdgePlatformsResult{Error: err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return EdgePlatformsResult{Error: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	var out EdgePlatformsResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return EdgePlatformsResult{Error: err.Error()}
+	}
+	return out
+}
+
+// EdgeExpandShortLink expands a Douyin/Bili/YouTube/TikTok share link via /expand.
+func EdgeExpandShortLink(ctx context.Context, raw string) EdgeExpandResult {
+	_, base, _, tok, _ := currentEdgeFull()
+	if base == "" {
+		return EdgeExpandResult{Error: "未配置边缘节点地址"}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/expand?url="+url.QueryEscape(raw), nil)
+	if err != nil {
+		return EdgeExpandResult{Error: err.Error()}
+	}
+	attachEdgeToken(req, tok)
+	resp, err := edgeHTTPClient.Do(req)
+	if err != nil {
+		return EdgeExpandResult{Error: err.Error()}
+	}
+	defer resp.Body.Close()
+	var out EdgeExpandResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return EdgeExpandResult{Error: err.Error()}
+	}
+	return out
 }

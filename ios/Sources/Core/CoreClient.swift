@@ -457,12 +457,17 @@ actor CoreClient {
         try await request(path: "/api/v1/edge/status")
     }
 
-    func updateEdgeConfig(enabled: Bool, baseUrl: String) async throws {
+    func updateEdgeConfig(enabled: Bool, baseUrl: String, token: String = "", videoMode: String = "smart") async throws {
         struct Empty: Codable {}
         let _: Empty = try await request(
             method: "PUT",
             path: "/api/v1/edge/config",
-            body: ["enabled": enabled, "baseUrl": baseUrl]
+            body: [
+                "enabled": enabled,
+                "baseUrl": baseUrl,
+                "token": token,
+                "videoMode": videoMode
+            ]
         )
     }
 
@@ -472,5 +477,9 @@ actor CoreClient {
 
     func edgeSpeed(kb: Int = 1024) async throws -> EdgeSpeedResult {
         try await request(path: "/api/v1/edge/speed", query: [URLQueryItem(name: "kb", value: "\(kb)")])
+    }
+
+    func edgePlatforms() async throws -> EdgePlatformsResult {
+        try await request(path: "/api/v1/edge/platforms")
     }
 }

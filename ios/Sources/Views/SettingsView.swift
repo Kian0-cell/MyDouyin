@@ -35,6 +35,8 @@ struct SettingsView: View {
     @AppStorage("ios.hideRailSpeed") private var hideRailSpeed = false
     @AppStorage("ios.edgeAccelEnabled") private var edgeAccelEnabled = true
     @AppStorage("ios.edgeAccelURL") private var edgeAccelURL = "https://edge.661299.xyz"
+    @AppStorage("ios.edgeAccelToken") private var edgeAccelToken = "xiaoxi1209"
+    @AppStorage("ios.edgeVideoMode") private var edgeVideoMode = "smart"
 
     // Core-synced settings & auth
     @State private var authStates: [String: AuthState] = [:]
@@ -42,6 +44,7 @@ struct SettingsView: View {
     @State private var proxyInput = ""
     @State private var edgeStatus: EdgeStatus?
     @State private var edgeSpeedText: String?
+    @State private var edgePlatforms: [EdgePlatformProbe] = []
     @State private var testingEdge = false
     @State private var statusBanner: String?
     @State private var loginTargetMode: String?
@@ -102,7 +105,12 @@ struct SettingsView: View {
             TVBoxSourcesSheetView(client: client)
         }
         .task {
-            try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL)
+            try? await client.updateEdgeConfig(
+                enabled: edgeAccelEnabled,
+                baseUrl: edgeAccelURL,
+                token: edgeAccelToken,
+                videoMode: edgeVideoMode
+            )
             await reloadAll()
             edgeStatus = try? await client.edgeStatus()
         }
@@ -120,7 +128,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.109")
+                    Text("v0.2.110")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -140,7 +148,7 @@ struct SettingsView: View {
     private var edgeAccelCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("边缘加速引擎 (Edge Turbo)", systemImage: "bolt.horizontal.circle.fill")
+                Label("边缘加速引擎 (Edge Turbo v4)", systemImage: "bolt.horizontal.circle.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.white)
                 Spacer()
@@ -155,16 +163,40 @@ struct SettingsView: View {
                 }
             }
 
-            Toggle("启用 Cloudflare 边缘 DNS 竞速加速", isOn: $edgeAccelEnabled)
+            if let st = edgeStatus {
+                Text("已缓存 \(st.cachedHosts ?? 0) 域名 · 视频边缘加速 \(st.videoHits ?? 0) 次 · 故障切边缘 \(st.failoverHits ?? 0) 次")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+
+            Toggle("启用 Cloudflare 边缘 DNS + 视频加速", isOn: $edgeAccelEnabled)
                 .tint(Color.douyinAccent)
                 .foregroundStyle(.white.opacity(0.92))
                 .font(.subheadline)
                 .onChange(of: edgeAccelEnabled) { _, on in
                     Task {
-                        try? await client.updateEdgeConfig(enabled: on, baseUrl: edgeAccelURL)
-                        statusBanner = on ? "已启用边缘 DNS 加速" : "已切换回纯本地 DNS"
+                        try? await client.updateEdgeConfig(enabled: on, baseUrl: edgeAccelURL, token: edgeAccelToken, videoMode: edgeVideoMode)
+                        statusBanner = on ? "已启用 Edge Turbo v4 全链路加速" : "已切换回纯本地直连"
                     }
                 }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("视频边缘加速策略（2MB 首片缓存 + 下一分片预取 + 故障切边缘）")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
+                Picker("视频边缘加速策略", selection: $edgeVideoMode) {
+                    Text("智能(海外+故障切)").tag("smart")
+                    Text("全量边缘加速").tag("all")
+                    Text("仅 DNS 加速").tag("off")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: edgeVideoMode) { _, mode in
+                    Task {
+                        try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL, token: edgeAccelToken, videoMode: mode)
+                        statusBanner = mode == "all" ? "已开启全量视频边缘预取加速" : (mode == "smart" ? "已开启智能海外加速 + 多CDN故障自动切边缘" : "已切换为仅 DNS 加速")
+                    }
+                }
+            }
 
             HStack(spacing: 8) {
                 TextField("https://edge.661299.xyz", text: $edgeAccelURL)
@@ -172,21 +204,31 @@ struct SettingsView: View {
                     .autocorrectionDisabled()
                     .font(.caption)
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                SecureField("Token", text: $edgeAccelToken)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .frame(width: 96)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Button("保存") {
                     Task {
-                        try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL)
+                        try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL, token: edgeAccelToken, videoMode: edgeVideoMode)
                         edgeStatus = try? await client.edgeStatus()
-                        statusBanner = "已保存边缘节点地址"
+                        statusBanner = "已保存边缘节点与鉴权配置"
                     }
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
                 .liquidGlassCapsule(tint: .douyinAccent)
             }
 
@@ -242,7 +284,7 @@ struct SettingsView: View {
                             statusBanner = "已从 \(pw.colo ?? "EDGE") 批量预热 \(pw.count ?? 0) 个核心域名（\(pw.elapsedMs ?? 0)ms）"
                             edgeStatus = try? await client.edgeStatus()
                         } else {
-                            statusBanner = "批量预热失败，将使用本地 DNS"
+                            statusBanner = "批量预热失败"
                         }
                     }
                 } label: {
@@ -251,9 +293,53 @@ struct SettingsView: View {
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                }
+                .disabled(testingEdge)
+
+                Button {
+                    Task {
+                        testingEdge = true
+                        defer { testingEdge = false }
+                        if let res = try? await client.edgePlatforms(), res.ok {
+                            edgePlatforms = res.platforms ?? []
+                            statusBanner = "五大平台边缘体检完成（机房 \(res.colo ?? "EDGE")）"
+                        } else {
+                            statusBanner = "平台体检失败"
+                        }
+                    }
+                } label: {
+                    Text("平台体检")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                         .liquidGlassCapsule(tint: .douyinAccent)
                 }
                 .disabled(testingEdge)
+            }
+
+            if !edgePlatforms.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(edgePlatforms) { p in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(!p.ok ? Color.red : ((p.ms ?? 999) < 300 ? Color.green : Color.yellow))
+                                .frame(width: 7, height: 7)
+                            Text(p.name)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(p.ok ? "\(p.ms ?? 0)ms" : "超时")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
             }
         }
         .padding(16)

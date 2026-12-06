@@ -272,6 +272,7 @@ struct AuthorPage: Codable {
 struct EdgeStatus: Codable {
     let enabled: Bool
     let baseUrl: String
+    let videoMode: String?
     let ok: Bool
     let colo: String?
     let country: String?
@@ -279,6 +280,23 @@ struct EdgeStatus: Codable {
     let isp: String?
     let latencyMs: Int64?
     let cachedHosts: Int?
+    let videoHits: Int64?
+    let failoverHits: Int64?
+    let error: String?
+}
+
+struct EdgePlatformProbe: Codable, Identifiable {
+    let id: String
+    let name: String
+    let ok: Bool
+    let status: Int?
+    let ms: Int64?
+}
+
+struct EdgePlatformsResult: Codable {
+    let ok: Bool
+    let colo: String?
+    let platforms: [EdgePlatformProbe]?
     let error: String?
 }
 

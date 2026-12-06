@@ -88,6 +88,8 @@ func (c *Core) routes() http.Handler {
 	h("PUT /api/v1/edge/config", c.edgeConfig)
 	h("POST /api/v1/edge/prewarm", c.edgePrewarm)
 	h("GET /api/v1/edge/speed", c.edgeSpeed)
+	h("GET /api/v1/edge/platforms", c.edgePlatforms)
+	h("GET /api/v1/edge/expand", c.edgeExpand)
 	h("POST /api/v1/native/proxy", c.nativeProxy)
 	h("GET /api/v1/companion/discover", c.compDiscover)
 	h("POST /api/v1/companion/pair", c.compPair)
@@ -170,13 +172,23 @@ func (c *Core) edgeStatus(r *http.Request) (any, error) {
 
 func (c *Core) edgeConfig(r *http.Request) (any, error) {
 	var req struct {
-		Enabled bool   `json:"enabled"`
-		BaseURL string `json:"baseUrl"`
+		Enabled   bool   `json:"enabled"`
+		BaseURL   string `json:"baseUrl"`
+		Token     string `json:"token"`
+		VideoMode string `json:"videoMode"`
 	}
 	if err := decodeBody(r, &req); err != nil {
 		return nil, err
 	}
-	return media.SetEdgeConfig(req.Enabled, req.BaseURL), nil
+	return media.SetEdgeConfig(req.Enabled, req.BaseURL, req.Token, req.VideoMode), nil
+}
+
+func (c *Core) edgePlatforms(r *http.Request) (any, error) {
+	return media.EdgePlatformsHealth(r.Context()), nil
+}
+
+func (c *Core) edgeExpand(r *http.Request) (any, error) {
+	return media.EdgeExpandShortLink(r.Context(), r.URL.Query().Get("url")), nil
 }
 
 func (c *Core) edgePrewarm(r *http.Request) (any, error) {

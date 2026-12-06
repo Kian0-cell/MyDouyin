@@ -245,10 +245,32 @@ var upstreamIdle = 15 * time.Second
 var errUpstreamIdle = errors.New("media: the stream stopped sending")
 
 // fetch sends req through client; a read of the response's body fails
-// once it waited upstreamIdle for bytes.
+// once it waited upstreamIdle for bytes. When Edge Turbo v4 video acceleration
+// is active, overseas/all whitelisted media streams use Range-cached edge
+// lookahead, and direct CDN errors/403/5xx automatically fail over to edge.
 func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(req.Context())
-	resp, err := client.Do(req.WithContext(ctx))
+	proactive, allowFailover := canEdgeAccelerateMedia(req)
+
+	var resp *http.Response
+	var err error
+	if proactive {
+		resp, err = doEdgeMediaFetch(ctx, req, false)
+		if err != nil {
+			// Seamless fallback to direct upstream if edge is unreachable
+			resp, err = client.Do(req.WithContext(ctx))
+		}
+	} else {
+		resp, err = client.Do(req.WithContext(ctx))
+		if allowFailover && (err != nil || (resp != nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500))) {
+			if edgeResp, edgeErr := doEdgeMediaFetch(ctx, req, true); edgeErr == nil {
+				if resp != nil && resp.Body != nil {
+					resp.Body.Close()
+				}
+				resp, err = edgeResp, nil
+			}
+		}
+	}
 	if err != nil {
 		cancel()
 		return nil, err
