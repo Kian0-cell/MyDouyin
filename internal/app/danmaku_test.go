@@ -305,3 +305,91 @@ func TestLongVideoReplayResetsDanmakuLanes(t *testing.T) {
 		})
 	}
 }
+
+// Holding 2x (boost) and releasing back to 1x must keep on-screen comments at
+// continuous x positions in the same lanes, never resurrect already-crossed
+// comments when flightDur doubles, and never drop comments launched during 2x
+// when flightDur halves back.
+func TestDanmakuHoldAndRelease2xDoesNotJumpOrResurrect(t *testing.T) {
+	t.Parallel()
+	oldGone := dy.Danmaku{At: 6 * time.Second, Text: "早已飞走的旧弹幕"}
+	onScreen := dy.Danmaku{At: 16 * time.Second, Text: "正在屏中的弹幕"}
+	during2x := dy.Danmaku{At: 21 * time.Second, Text: "二倍速期间的新弹幕"}
+	list := []dy.Danmaku{oldGone, onScreen, during2x}
+
+	a := &app{speeds: [modeCount]float64{1}}
+	f := &dmField{}
+	const width = 800
+
+	// 1. Play at 1x up to 20s: oldGone (6s) has already crossed (20-6=14s > 8s);
+	// onScreen (16s) is halfway across the screen.
+	before2x, _ := flyDanmaku(a, f, list, sameDanmaku, 20*time.Second, width)
+	if len(before2x) != 1 || before2x[0].d != onScreen {
+		t.Fatalf("at 20s (1x): got %+v, want only %q", before2x, onScreen.Text)
+	}
+	xBefore2x, yBefore2x := before2x[0].x, before2x[0].y
+
+	// 2. User holds 2x (a.fwd.boosted = true): on the very next frame (20.016s),
+	// onScreen must stay in the same lane and move slightly left (not jump right),
+	// and oldGone must NOT be resurrected even though 20s-6s=14s < 16s.
+	a.fwd.boosted = true
+	atPress2x, _ := flyDanmaku(a, f, list, sameDanmaku, 20*time.Second+16*time.Millisecond, width)
+	if len(atPress2x) != 1 || atPress2x[0].d != onScreen {
+		t.Fatalf("on press 2x: got %+v, want only %q (oldGone must not resurrect)", atPress2x, onScreen.Text)
+	}
+	if atPress2x[0].y != yBefore2x {
+		t.Fatalf("on press 2x: lane y jumped from %.1f to %.1f", yBefore2x, atPress2x[0].y)
+	}
+	if dx := xBefore2x - atPress2x[0].x; dx < 0 || dx > 5 {
+		t.Fatalf("on press 2x: x jumped from %.2f to %.2f (dx=%.2f)", xBefore2x, atPress2x[0].x, dx)
+	}
+
+	// 3. Continue holding 2x to 26s (3 real seconds elapsed at 2x):
+	// during2x (21s) is now on screen; onScreen (16s) is at 4+3=7s of 8s flight.
+	beforeRelease, _ := flyDanmaku(a, f, list, sameDanmaku, 26*time.Second, width)
+	posBeforeRelease := map[dy.Danmaku]dmFlying{}
+	for _, fl := range beforeRelease {
+		posBeforeRelease[fl.d] = fl
+	}
+	if _, ok := posBeforeRelease[onScreen]; !ok {
+		t.Fatalf("at 26s (2x): expected %q still on screen, got %+v", onScreen.Text, beforeRelease)
+	}
+	if _, ok := posBeforeRelease[during2x]; !ok {
+		t.Fatalf("at 26s (2x): expected %q on screen, got %+v", during2x.Text, beforeRelease)
+	}
+
+	// 4. User releases 2x back to 1x at 26.016s: both comments must remain in
+	// their exact lanes with continuous x positions (no jump, no sudden vanish).
+	a.fwd.boosted = false
+	atRelease, _ := flyDanmaku(a, f, list, sameDanmaku, 26*time.Second+16*time.Millisecond, width)
+	posAtRelease := map[dy.Danmaku]dmFlying{}
+	for _, fl := range atRelease {
+		posAtRelease[fl.d] = fl
+	}
+	for _, d := range []dy.Danmaku{onScreen, during2x} {
+		prev := posBeforeRelease[d]
+		cur, ok := posAtRelease[d]
+		if !ok {
+			t.Fatalf("on release 2x: %q vanished prematurely (was at x=%.2f)", d.Text, prev.x)
+		}
+		if cur.y != prev.y {
+			t.Fatalf("on release 2x: %q lane y jumped from %.1f to %.1f", d.Text, prev.y, cur.y)
+		}
+		if dx := prev.x - cur.x; dx < 0 || dx > 5 {
+			t.Fatalf("on release 2x: %q x jumped from %.2f to %.2f (dx=%.2f)", d.Text, prev.x, cur.x, dx)
+		}
+	}
+
+	// 5. At 29.5s (1x, 8.5s after during2x.At=21s, but only 2.5s+3.5s=6s of real
+	// flight time elapsed), during2x must STILL be flying smoothly across screen.
+	atLater, _ := flyDanmaku(a, f, list, sameDanmaku, 29*time.Second+500*time.Millisecond, width)
+	foundDuring2x := false
+	for _, fl := range atLater {
+		if fl.d == during2x {
+			foundDuring2x = true
+		}
+	}
+	if !foundDuring2x {
+		t.Fatalf("at 29.5s (1x): %q dropped early before completing real-time flight; got %+v", during2x.Text, atLater)
+	}
+}
