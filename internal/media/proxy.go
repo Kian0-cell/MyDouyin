@@ -1078,7 +1078,11 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if route.split != nil && route.split.current() == splitOn && r.Method == http.MethodGet && leaf == "seg.ts" {
 		// The picture alone, cut from the segment audio.ts plays the sound of.
-		ts, err := route.split.segment(target, route.fetchTS)
+		consumer := splitConsumerNone
+		if r.Header.Get(subtitleAudioHeader) == "" && (r.Header.Get("Range") == "" || r.Header.Get("Range") == "bytes=0-") {
+			consumer = splitConsumerVideo
+		}
+		ts, err := route.split.segment(target, consumer, route.fetchTS)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

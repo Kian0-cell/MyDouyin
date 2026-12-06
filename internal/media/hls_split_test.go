@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,4 +137,69 @@ func TestSplitLeavesOtherStreams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHLSSplitEvictsAfterBothConsumersWithoutRedownload(t *testing.T) {
+	s := &hlsSplit{ctx: context.Background()}
+	const (
+		totalSegs  = 23
+		audioAhead = 3
+		segSize    = 11 << 20 // 11 MiB high-bitrate segment
+	)
+	var fetches int
+	var totalDownloaded int64
+	fetch := func(_ context.Context, _ string) ([]byte, error) {
+		fetches++
+		totalDownloaded += segSize
+		return make([]byte, segSize), nil
+	}
+
+	var peakSegs int
+	var peakBytes int64
+	measure := func() {
+		s.mu.Lock()
+		n := len(s.cache)
+		var bytes int64
+		for _, e := range s.cache {
+			bytes += int64(len(e.data))
+		}
+		s.mu.Unlock()
+		if n > peakSegs {
+			peakSegs = n
+		}
+		if bytes > peakBytes {
+			peakBytes = bytes
+		}
+	}
+
+	// Simulate audio leading video by 3 segments across 23 high-bitrate segments.
+	for i := 0; i < totalSegs+audioAhead; i++ {
+		if i < totalSegs {
+			if _, err := s.segment(fmt.Sprintf("http://cdn.example/seg%d.ts", i), splitConsumerAudio, fetch); err != nil {
+				t.Fatalf("audio seg %d: %v", i, err)
+			}
+			measure()
+		}
+		if v := i - audioAhead; v >= 0 && v < totalSegs {
+			if _, err := s.segment(fmt.Sprintf("http://cdn.example/seg%d.ts", v), splitConsumerVideo, fetch); err != nil {
+				t.Fatalf("video seg %d: %v", v, err)
+			}
+			measure()
+		}
+	}
+
+	if fetches != totalSegs {
+		t.Fatalf("upstream fetches = %d, want %d (no duplicate downloads)", fetches, totalSegs)
+	}
+	if peakSegs != audioAhead+1 {
+		t.Fatalf("peak cached segments = %d, want %d (audioAhead+1)", peakSegs, audioAhead+1)
+	}
+	s.mu.Lock()
+	remaining := len(s.cache)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("retained segments after both streams finished = %d, want 0", remaining)
+	}
+	t.Logf("23x11MiB audioAhead=3: fetches=%d downloaded=%dMiB peakSegs=%d peakBytes=%dMiB endCached=%d",
+		fetches, totalDownloaded>>20, peakSegs, peakBytes>>20, remaining)
 }
