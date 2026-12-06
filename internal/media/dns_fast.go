@@ -97,27 +97,24 @@ func fastDialContext(base *net.Dialer) func(ctx context.Context, network, addr s
 
 func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 	now := time.Now()
+	lowerHost := host
 	mediaDNSMu.RLock()
-	ent, ok := mediaDNSCache[host]
+	ent, ok := mediaDNSCache[lowerHost]
 	mediaDNSMu.RUnlock()
 	if ok && now.Before(ent.expiresAt) && len(ent.ips) > 0 {
 		return ent.ips
 	}
+
 	resolveCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
-	if err != nil || len(addrs) == 0 {
+
+	// Race local OS DNS and Cloudflare Edge Turbo DoH in parallel: whichever
+	// returns valid IPs first wins, giving zero regression when local DNS is fast
+	// and instant recovery when local ISP DNS is slow or polluted.
+	ordered := raceDNSLookup(resolveCtx, lowerHost)
+	if len(ordered) == 0 {
 		return nil
 	}
-	var v4, v6 []net.IP
-	for _, a := range addrs {
-		if a.IP.To4() != nil {
-			v4 = append(v4, a.IP)
-		} else {
-			v6 = append(v6, a.IP)
-		}
-	}
-	ordered := append(v4, v6...)
 	mediaDNSMu.Lock()
 	if len(mediaDNSCache) > 256 {
 		for k, v := range mediaDNSCache {
@@ -129,7 +126,44 @@ func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 			mediaDNSCache = map[string]cachedDNS{}
 		}
 	}
-	mediaDNSCache[host] = cachedDNS{ips: ordered, expiresAt: now.Add(mediaDNSTTL)}
+	mediaDNSCache[lowerHost] = cachedDNS{ips: ordered, expiresAt: now.Add(mediaDNSTTL)}
 	mediaDNSMu.Unlock()
 	return ordered
+}
+
+func raceDNSLookup(ctx context.Context, host string) []net.IP {
+	enabled, _, eHost := currentEdge()
+	useEdge := enabled && host != eHost
+
+	ch := make(chan []net.IP, 2)
+	go func() {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(addrs) == 0 {
+			ch <- nil
+			return
+		}
+		var v4, v6 []net.IP
+		for _, a := range addrs {
+			if a.IP.To4() != nil {
+				v4 = append(v4, a.IP)
+			} else {
+				v6 = append(v6, a.IP)
+			}
+		}
+		ch <- append(v4, v6...)
+	}()
+
+	if !useEdge {
+		return <-ch
+	}
+
+	go func() {
+		ch <- lookupViaEdgeDoH(ctx, host)
+	}()
+
+	first := <-ch
+	if len(first) > 0 {
+		return first
+	}
+	return <-ch
 }

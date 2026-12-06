@@ -452,4 +452,25 @@ actor CoreClient {
     func updateSettings(_ patch: [String: Any]) async throws -> CoreSettings {
         try await request(method: "PUT", path: "/api/v1/settings", body: patch)
     }
+
+    func edgeStatus() async throws -> EdgeStatus {
+        try await request(path: "/api/v1/edge/status")
+    }
+
+    func updateEdgeConfig(enabled: Bool, baseUrl: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "PUT",
+            path: "/api/v1/edge/config",
+            body: ["enabled": enabled, "baseUrl": baseUrl]
+        )
+    }
+
+    func edgePrewarm() async throws -> EdgePrewarmResult {
+        try await request(method: "POST", path: "/api/v1/edge/prewarm")
+    }
+
+    func edgeSpeed(kb: Int = 1024) async throws -> EdgeSpeedResult {
+        try await request(path: "/api/v1/edge/speed", query: [URLQueryItem(name: "kb", value: "\(kb)")])
+    }
 }

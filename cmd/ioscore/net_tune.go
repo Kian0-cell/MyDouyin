@@ -14,6 +14,7 @@ var netTuneOnce sync.Once
 func tuneIOSNetwork() {
 	netTuneOnce.Do(func() {
 		media.TuneDefaultTransport()
+		media.PrewarmFromEdgeAsync()
 		media.PrewarmDNS(
 			"www.douyin.com",
 			"live.douyin.com",

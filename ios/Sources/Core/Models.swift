@@ -269,6 +269,36 @@ struct AuthorPage: Codable {
     let hasMore: Bool?
 }
 
+struct EdgeStatus: Codable {
+    let enabled: Bool
+    let baseUrl: String
+    let ok: Bool
+    let colo: String?
+    let country: String?
+    let city: String?
+    let isp: String?
+    let latencyMs: Int64?
+    let cachedHosts: Int?
+    let error: String?
+}
+
+struct EdgePrewarmResult: Codable {
+    let ok: Bool
+    let count: Int?
+    let colo: String?
+    let elapsedMs: Int64?
+    let error: String?
+}
+
+struct EdgeSpeedResult: Codable {
+    let ok: Bool
+    let bytes: Int64?
+    let elapsedMs: Int64?
+    let mbps: Double?
+    let colo: String?
+    let error: String?
+}
+
 struct CoreAPIError: LocalizedError {
     let message: String
     var errorDescription: String? { message }

@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"douyin/internal/hub"
+	"douyin/internal/media"
 	"douyin/internal/netproxy"
 )
 
@@ -83,6 +84,10 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/auth/{mode}/logout", c.logout)
 	h("GET /api/v1/settings", c.getSettings)
 	mode("PUT /api/v1/settings", c.putSettings)
+	h("GET /api/v1/edge/status", c.edgeStatus)
+	h("PUT /api/v1/edge/config", c.edgeConfig)
+	h("POST /api/v1/edge/prewarm", c.edgePrewarm)
+	h("GET /api/v1/edge/speed", c.edgeSpeed)
 	h("POST /api/v1/native/proxy", c.nativeProxy)
 	h("GET /api/v1/companion/discover", c.compDiscover)
 	h("POST /api/v1/companion/pair", c.compPair)
@@ -157,6 +162,39 @@ func (c *Core) health(*http.Request) (any, error) {
 		"ok": true, "version": version, "remoteWebUrl": c.info.RemoteWebURL,
 		"companionOnline": c.env.companion() != nil,
 	}, nil
+}
+
+func (c *Core) edgeStatus(r *http.Request) (any, error) {
+	return media.EdgePing(r.Context()), nil
+}
+
+func (c *Core) edgeConfig(r *http.Request) (any, error) {
+	var req struct {
+		Enabled bool   `json:"enabled"`
+		BaseURL string `json:"baseUrl"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	return media.SetEdgeConfig(req.Enabled, req.BaseURL), nil
+}
+
+func (c *Core) edgePrewarm(r *http.Request) (any, error) {
+	count, colo, elapsedMs, err := media.PrewarmFromEdge(r.Context())
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error(), "elapsedMs": elapsedMs}, nil
+	}
+	return map[string]any{"ok": true, "count": count, "colo": colo, "elapsedMs": elapsedMs}, nil
+}
+
+func (c *Core) edgeSpeed(r *http.Request) (any, error) {
+	kb := 1024
+	if raw := r.URL.Query().Get("kb"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 64 && n <= 2048 {
+			kb = n
+		}
+	}
+	return media.EdgeSpeedTest(r.Context(), kb), nil
 }
 
 // modeInfo is m's card; its client tells whether it is signed in, so a mode

@@ -33,11 +33,16 @@ struct SettingsView: View {
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
     @AppStorage("ios.hideRailSpeed") private var hideRailSpeed = false
+    @AppStorage("ios.edgeAccelEnabled") private var edgeAccelEnabled = true
+    @AppStorage("ios.edgeAccelURL") private var edgeAccelURL = "https://edge.661299.xyz"
 
     // Core-synced settings & auth
     @State private var authStates: [String: AuthState] = [:]
     @State private var coreSettings = CoreSettings()
     @State private var proxyInput = ""
+    @State private var edgeStatus: EdgeStatus?
+    @State private var edgeSpeedText: String?
+    @State private var testingEdge = false
     @State private var statusBanner: String?
     @State private var loginTargetMode: String?
     @State private var showHistorySheet = false
@@ -72,6 +77,7 @@ struct SettingsView: View {
                     playbackCard
                     danmakuLiveCard
                     coreFeaturesCard
+                    edgeAccelCard
                     networkProxyCard
                     railButtonsCard
                     maintenanceCard
@@ -96,7 +102,9 @@ struct SettingsView: View {
             TVBoxSourcesSheetView(client: client)
         }
         .task {
+            try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL)
             await reloadAll()
+            edgeStatus = try? await client.edgeStatus()
         }
     }
 
@@ -112,7 +120,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.107")
+                    Text("v0.2.109")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -127,6 +135,129 @@ struct SettingsView: View {
         }
         .padding(16)
         .liquidGlassCard(cornerRadius: 22)
+    }
+
+    private var edgeAccelCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("边缘加速引擎 (Edge Turbo)", systemImage: "bolt.horizontal.circle.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if let st = edgeStatus, st.ok {
+                    Text("● \(st.colo ?? "EDGE") · \(st.latencyMs ?? 0)ms")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text(testingEdge ? "探测中…" : "待探测")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+
+            Toggle("启用 Cloudflare 边缘 DNS 竞速加速", isOn: $edgeAccelEnabled)
+                .tint(Color.douyinAccent)
+                .foregroundStyle(.white.opacity(0.92))
+                .font(.subheadline)
+                .onChange(of: edgeAccelEnabled) { _, on in
+                    Task {
+                        try? await client.updateEdgeConfig(enabled: on, baseUrl: edgeAccelURL)
+                        statusBanner = on ? "已启用边缘 DNS 加速" : "已切换回纯本地 DNS"
+                    }
+                }
+
+            HStack(spacing: 8) {
+                TextField("https://edge.661299.xyz", text: $edgeAccelURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Button("保存") {
+                    Task {
+                        try? await client.updateEdgeConfig(enabled: edgeAccelEnabled, baseUrl: edgeAccelURL)
+                        edgeStatus = try? await client.edgeStatus()
+                        statusBanner = "已保存边缘节点地址"
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .liquidGlassCapsule(tint: .douyinAccent)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        testingEdge = true
+                        defer { testingEdge = false }
+                        edgeStatus = try? await client.edgeStatus()
+                        if let st = edgeStatus, st.ok {
+                            statusBanner = "节点在线：\(st.colo ?? "EDGE") · 延迟 \(st.latencyMs ?? 0)ms · 缓存 \(st.cachedHosts ?? 0) 域名"
+                        } else {
+                            statusBanner = "边缘节点探活失败，已自动回退本地 DNS"
+                        }
+                    }
+                } label: {
+                    Text("测延迟")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                }
+                .disabled(testingEdge)
+
+                Button {
+                    Task {
+                        testingEdge = true
+                        defer { testingEdge = false }
+                        if let sp = try? await client.edgeSpeed(kb: 1024), sp.ok {
+                            let val = String(format: "%.2f MB/s", sp.mbps ?? 0)
+                            edgeSpeedText = val
+                            statusBanner = "边缘下行测速：\(val)（机房 \(sp.colo ?? "EDGE")）"
+                        } else {
+                            statusBanner = "下行测速失败"
+                        }
+                    }
+                } label: {
+                    Text(edgeSpeedText ?? "测下行")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                }
+                .disabled(testingEdge)
+
+                Button {
+                    Task {
+                        testingEdge = true
+                        defer { testingEdge = false }
+                        if let pw = try? await client.edgePrewarm(), pw.ok {
+                            statusBanner = "已从 \(pw.colo ?? "EDGE") 批量预热 \(pw.count ?? 0) 个核心域名（\(pw.elapsedMs ?? 0)ms）"
+                            edgeStatus = try? await client.edgeStatus()
+                        } else {
+                            statusBanner = "批量预热失败，将使用本地 DNS"
+                        }
+                    }
+                } label: {
+                    Text("预热 DNS")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(tint: .douyinAccent)
+                }
+                .disabled(testingEdge)
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
     }
 
     private var historyQuickCard: some View {

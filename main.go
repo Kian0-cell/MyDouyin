@@ -17,6 +17,7 @@ func main() {
 		debug.SetMemoryLimit(512 << 20)
 	}
 	media.TuneDefaultTransport()
+	media.PrewarmFromEdgeAsync()
 	media.PrewarmDNS("www.douyin.com", "api.bilibili.com", "live.douyin.com", "p3-pc-sign.douyinpic.com", "i0.hdslb.com")
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
