@@ -1488,11 +1488,12 @@ func (a *app) stage(c *ui.Context, p *page) {
 			} else if s.v.IsAlbum() {
 				a.albumPicture(c, s, &a.mainVideo, 12)
 			} else {
+				fit := a.stageMediaFit(s, bounds)
 				if s.vp != nil {
-					a.mainVideo.video(c, s.vp, false, ui.Element{}, 12).Fill().Fit(ui.Contain)
+					a.mainVideo.video(c, s.vp, false, ui.Element{}, 12).Fill().Fit(fit)
 				}
 				if !videoPictureReady(s.vp) {
-					a.playbackCover(c, a.img.get(s.v.Poster), ui.Contain)
+					a.playbackCover(c, a.img.get(s.v.Poster), fit)
 				}
 			}
 			a.slideIn(c, s, s.v.Poster, a.img, bounds.H)
@@ -1602,6 +1603,37 @@ func (a *app) stage(c *ui.Context, p *page) {
 		a.boostBadge(c)
 		a.stageIndicator(c)
 	})
+}
+
+// stageMediaFit chooses ui.Cover for near-matching widescreen landscape videos
+// (such as 16:9 in a maximized 16:9 window whose stage is slightly wider than
+// 16:9 due to the top bar) so narrow left/right pillarbox bars disappear and
+// overlays sit cleanly on the video frame, while keeping portrait (9:16),
+// square (1:1), 4:3, and letterboxed videos in ui.Contain without cropping.
+func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
+	if s == nil {
+		return ui.Contain
+	}
+	var w, h int
+	if s.vp != nil {
+		w, h = s.vp.Size()
+	}
+	if w <= 0 || h <= 0 {
+		w, h = s.v.W, s.v.H
+	}
+	return stageVideoFit(bounds, w, h)
+}
+
+func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
+	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 || vidW <= vidH {
+		return ui.Contain
+	}
+	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
+	fitW := float32(vidW) * scale
+	if fitW >= bounds.W*0.86 && bounds.W-fitW > 2 {
+		return ui.Cover
+	}
+	return ui.Contain
 }
 
 func (a *app) playbackCover(c *ui.Context, bmp *ui.Bitmap, fit ui.Fit) {
