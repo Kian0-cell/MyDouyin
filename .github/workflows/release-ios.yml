@@ -26,6 +26,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Select newest available Xcode
+        run: |
+          BEST="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$BEST" ]; then
+            sudo xcode-select -s "$BEST/Contents/Developer"
+          fi
+          xcodebuild -version
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

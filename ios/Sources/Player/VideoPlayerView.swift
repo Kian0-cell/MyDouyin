@@ -189,6 +189,9 @@ struct VideoPlayerView: View {
     @State private var showComments = false
     @State private var showLoginForVerify = false
     @State private var comments: [Comment] = []
+    @State private var commentCursor = ""
+    @State private var commentHasMore = false
+    @State private var loadingMoreComments = false
     @State private var commentError: String?
     @State private var loadingComments = false
     @State private var danmakuLines: [String] = []
@@ -565,24 +568,73 @@ struct VideoPlayerView: View {
                 } else if comments.isEmpty {
                     ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
                 } else {
-                    List(comments) { c in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(c.author)
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                if let t = c.timeText, !t.isEmpty {
-                                    Text(t).font(.caption).foregroundStyle(.secondary)
+                    List {
+                        ForEach(comments) { c in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(c.author)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    if let likes = c.likeCount, likes > 0 {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "heart")
+                                                .font(.caption2)
+                                            Text(formatCount(likes))
+                                                .font(.caption2)
+                                        }
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    if let t = c.timeText, !t.isEmpty {
+                                        Text(t).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(c.text).font(.subheadline)
+                            }
+                            .padding(.vertical, 4)
+                            .onAppear {
+                                if c.id == comments.last?.id && commentHasMore && !loadingMoreComments {
+                                    Task { await loadMoreComments() }
                                 }
                             }
-                            Text(c.text).font(.subheadline)
                         }
-                        .padding(.vertical, 4)
+
+                        if commentHasMore {
+                            HStack {
+                                Spacer()
+                                if loadingMoreComments {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                        Text("加载更多评论中…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Button("加载更多评论") {
+                                        Task { await loadMoreComments() }
+                                    }
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.douyinAccent)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 10)
+                            .listRowSeparator(.hidden)
+                        } else {
+                            HStack {
+                                Spacer()
+                                Text("已显示全部评论")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 8)
+                            .listRowSeparator(.hidden)
+                        }
                     }
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("评论")
+            .navigationTitle(commentTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -808,19 +860,47 @@ struct VideoPlayerView: View {
         }
     }
 
+    private var commentTitle: String {
+        let total = session?.actions.commentCount ?? 0
+        if total > 0 {
+            return "评论 (\(formatCount(total)))"
+        }
+        return comments.isEmpty ? "评论" : "评论 (\(comments.count))"
+    }
+
     private func loadComments(forceRefresh: Bool) async {
         loadingComments = true
         commentError = nil
         defer { loadingComments = false }
         do {
-            let page = try await client.comments(mode: card.source, id: card.id, forceRefresh: forceRefresh)
+            let page = try await client.comments(mode: card.source, id: card.id, cursor: "", forceRefresh: forceRefresh)
             let items = page.items ?? []
             comments = items
+            commentCursor = page.nextCursor ?? ""
+            commentHasMore = (page.hasMore ?? false) || !commentCursor.isEmpty
             if danmakuEnabled {
                 danmakuLines = items.map(\.text).filter { !$0.isEmpty }
             }
         } catch {
             commentError = error.localizedDescription
+        }
+    }
+
+    private func loadMoreComments() async {
+        guard commentHasMore, !commentCursor.isEmpty, !loadingMoreComments else { return }
+        loadingMoreComments = true
+        defer { loadingMoreComments = false }
+        do {
+            let page = try await client.comments(mode: card.source, id: card.id, cursor: commentCursor, forceRefresh: false)
+            let incoming = page.items ?? []
+            let seen = Set(comments.map(\.id))
+            let fresh = incoming.filter { !seen.contains($0.id) }
+            comments.append(contentsOf: fresh)
+            let next = page.nextCursor ?? ""
+            commentCursor = next
+            commentHasMore = ((page.hasMore ?? false) || !next.isEmpty) && !fresh.isEmpty
+        } catch {
+            commentHasMore = false
         }
     }
 
