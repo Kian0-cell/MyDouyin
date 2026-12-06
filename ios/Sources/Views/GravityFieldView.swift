@@ -4,6 +4,7 @@ import SwiftUI
 /// circling smoothly around the centered search portal.
 struct GravityFieldView: View {
     let cards: [MediaCard]
+    var isLoading: Bool = false
     let onSelect: (MediaCard) -> Void
     let onRefresh: () -> Void
 
@@ -106,20 +107,24 @@ struct GravityFieldView: View {
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(.white)
                         .shadow(color: Color.douyinAccent.opacity(0.55), radius: 12)
-                    Text("点击任意环绕封面直接播放")
+                    Text(isLoading && visible.isEmpty ? "正在汇聚星轨内容…" : "点击任意环绕封面直接播放")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.65))
-                    Button {
-                        onRefresh()
-                    } label: {
-                        Label("换一批", systemImage: "sparkles")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .liquidGlassCapsule(interactive: true)
+                    if isLoading && visible.isEmpty {
+                        ProgressView().tint(.white).controlSize(.small).padding(.top, 2)
+                    } else {
+                        Button {
+                            onRefresh()
+                        } label: {
+                            Label("换一批", systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .liquidGlassCapsule(interactive: true)
+                        }
+                        .padding(.top, 2)
                     }
-                    .padding(.top, 2)
                 }
                 .position(x: cx, y: cy)
             }

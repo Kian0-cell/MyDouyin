@@ -248,6 +248,8 @@ struct VideoPlayerView: View {
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("ios.smartCover") private var smartCover = true
+    @AppStorage("ios.videoFitMode") private var videoFitMode = "smart"
+    @AppStorage("ios.bufferSeconds") private var bufferSeconds = 1.5
     @AppStorage("ios.doubleTapLike") private var doubleTapLike = true
     @AppStorage("ios.autoLoop") private var autoLoop = true
     @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
@@ -547,7 +549,7 @@ struct VideoPlayerView: View {
             ShareSheet(items: shareItems)
         }
         .sheet(isPresented: $showLoginForVerify) {
-            LoginSheetView(client: client, initialMode: card.source) {
+            LoginSheetView(client: client, initialMode: card.source, openMainSiteForVerify: true) {
                 Task { await loadComments(forceRefresh: true) }
             }
         }
@@ -1242,6 +1244,12 @@ struct VideoPlayerView: View {
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
+        if videoFitMode == "contain" {
+            return .resizeAspect
+        }
+        if videoFitMode == "fill" && !isLiveSession {
+            return .resizeAspectFill
+        }
         guard smartCover, size.height > 0 else {
             return .resizeAspect
         }
@@ -1416,7 +1424,7 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 1.5
+            item.preferredForwardBufferDuration = max(1.0, bufferSeconds)
             player.replaceCurrentItem(with: item)
             player.automaticallyWaitsToMinimizeStalling = true
 

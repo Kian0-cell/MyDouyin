@@ -184,6 +184,7 @@ private struct LoginWebView: UIViewRepresentable {
 struct LoginSheetView: View {
     let client: CoreClient
     let initialMode: String
+    var openMainSiteForVerify: Bool = false
     var onAuthChanged: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -209,14 +210,22 @@ struct LoginSheetView: View {
     // Manual Cookie state
     @State private var manualCookie = ""
 
-    init(client: CoreClient, initialMode: String = "douyin", onAuthChanged: (() -> Void)? = nil) {
+    init(client: CoreClient, initialMode: String = "douyin", openMainSiteForVerify: Bool = false, onAuthChanged: (() -> Void)? = nil) {
         self.client = client
         self.initialMode = initialMode
+        self.openMainSiteForVerify = openMainSiteForVerify
         self.onAuthChanged = onAuthChanged
         let profile = loginProfiles.first { $0.id == initialMode } ?? loginProfiles[0]
         _selectedMode = State(initialValue: profile.id)
-        _method = State(initialValue: profile.defaultMethod)
-        _useDesktopUA = State(initialValue: profile.defaultDesktop)
+        _method = State(initialValue: openMainSiteForVerify ? .phoneWeb : profile.defaultMethod)
+        _useDesktopUA = State(initialValue: openMainSiteForVerify ? true : profile.defaultDesktop)
+    }
+
+    private var activeWebURL: String {
+        if openMainSiteForVerify && selectedMode == "douyin" {
+            return "https://www.douyin.com/"
+        }
+        return useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
     }
 
     private var currentProfile: PlatformLoginProfile {
@@ -391,9 +400,11 @@ struct LoginSheetView: View {
     private var phoneWebSection: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Text(currentProfile.hint)
+                Text(openMainSiteForVerify && selectedMode == "douyin"
+                     ? "请在下方抖音官方主站手动完成一次验证或浏览，完成后点「立即同步」即可恢复回复与搜索。"
+                     : currentProfile.hint)
                     .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(.white.opacity(0.78))
                     .lineLimit(2)
                 Spacer()
                 Button(useDesktopUA ? "切手机版" : "切桌面版") {
@@ -410,11 +421,11 @@ struct LoginSheetView: View {
             ZStack {
                 // Fresh WKWebView identity per platform so TikTok never shows a stale Douyin page
                 LoginWebView(
-                    urlString: useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL,
+                    urlString: activeWebURL,
                     desktopUA: useDesktopUA,
                     controller: webController
                 )
-                .id("\(selectedMode)-\(useDesktopUA)")
+                .id("\(selectedMode)-\(useDesktopUA)-\(openMainSiteForVerify)")
 
                 if webController.isLoadingPage {
                     ProgressView("正在打开 \(currentProfile.name) 登录页…")
@@ -434,8 +445,7 @@ struct LoginSheetView: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                         Button("重试加载") {
-                            let url = useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
-                            webController.reload(urlString: url, desktopUA: useDesktopUA)
+                            webController.reload(urlString: activeWebURL, desktopUA: useDesktopUA)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
@@ -465,8 +475,7 @@ struct LoginSheetView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    let url = useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
-                    webController.reload(urlString: url, desktopUA: useDesktopUA)
+                    webController.reload(urlString: activeWebURL, desktopUA: useDesktopUA)
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))

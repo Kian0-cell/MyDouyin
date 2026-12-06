@@ -19,6 +19,7 @@ struct MyDouyinApp: App {
 
 private enum AppTab: Hashable {
     case feed
+    case mine
     case settings
     case search
 }
@@ -103,6 +104,9 @@ struct RootShellView: View {
                         .id(mode.id)
                     }
                 }
+                Tab("我的", systemImage: "person.crop.circle.fill", value: AppTab.mine) {
+                    MineView(client: client)
+                }
                 Tab("设置", systemImage: "slider.horizontal.3", value: AppTab.settings) {
                     SettingsView(client: client, runtime: runtime)
                 }
@@ -127,6 +131,10 @@ struct RootShellView: View {
                 }
                 .tabItem { Label("首页", systemImage: "play.tv.fill") }
                 .tag(AppTab.feed)
+
+                MineView(client: client)
+                    .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
+                    .tag(AppTab.mine)
 
                 SettingsView(client: client, runtime: runtime)
                     .tabItem { Label("设置", systemImage: "slider.horizontal.3") }

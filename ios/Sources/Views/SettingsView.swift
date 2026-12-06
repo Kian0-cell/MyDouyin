@@ -8,6 +8,8 @@ struct SettingsView: View {
     // Local iOS playback & UI preferences
     @AppStorage("ios.defaultStartMode") private var defaultStartMode = "douyin"
     @AppStorage("ios.smartCover") private var smartCover = true
+    @AppStorage("ios.videoFitMode") private var videoFitMode = "smart"
+    @AppStorage("ios.bufferSeconds") private var bufferSeconds = 1.5
     @AppStorage("ios.doubleTapLike") private var doubleTapLike = true
     @AppStorage("ios.autoLoop") private var autoLoop = true
     @AppStorage("ios.hapticsEnabled") private var hapticsEnabled = true
@@ -110,7 +112,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.106")
+                    Text("v0.2.107")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -334,6 +336,32 @@ struct SettingsView: View {
                     }
                 }
             }
+            HStack {
+                Text("画面填充模式")
+                    .font(.subheadline)
+                Spacer()
+                Picker("画面模式", selection: $videoFitMode) {
+                    Text("智能无黑边").tag("smart")
+                    Text("始终完整居中").tag("contain")
+                    Text("始终全屏铺满").tag("fill")
+                }
+                .pickerStyle(.menu)
+                .tint(.douyinAccent)
+            }
+
+            HStack {
+                Text("起播缓冲档位")
+                    .font(.subheadline)
+                Spacer()
+                Picker("起播缓冲", selection: $bufferSeconds) {
+                    Text("极速起播 (1.5秒)").tag(1.5)
+                    Text("均衡流畅 (3.0秒)").tag(3.0)
+                    Text("弱网防卡 (6.0秒)").tag(6.0)
+                }
+                .pickerStyle(.menu)
+                .tint(.douyinAccent)
+            }
+
             Toggle("横竖屏智能无黑边铺满（Smart Cover）", isOn: $smartCover).tint(.douyinAccent)
             Toggle("单视频自动循环播放", isOn: $autoLoop).tint(.douyinAccent)
             Toggle("剧集播完自动连播下一集", isOn: $autoNextEpisode).tint(.douyinAccent)
@@ -576,9 +604,15 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("清理网络、图片与评论缓存")
-                    .font(.subheadline)
-                    .foregroundStyle(.white)
+                let cacheMB = Double(URLCache.shared.currentDiskUsage + URLCache.shared.currentMemoryUsage) / (1024.0 * 1024.0)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("清理网络、图片与评论缓存")
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                    Text(String(format: "当前已用约 %.1f MB", cacheMB))
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                }
                 Spacer()
                 Button("清理缓存") {
                     URLCache.shared.removeAllCachedResponses()

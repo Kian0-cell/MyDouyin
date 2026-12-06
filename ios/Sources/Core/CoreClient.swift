@@ -21,6 +21,7 @@ actor CoreClient {
     }
 
     private var commentCache: [String: CachedComments] = [:]
+    private var replyCache: [String: CachedComments] = [:]
     private var searchCache: [String: CachedSearch] = [:]
     private var playCache: [String: CachedPlay] = [:]
     private let commentTTL: TimeInterval = 180
@@ -40,6 +41,7 @@ actor CoreClient {
 
     func clearCaches() {
         commentCache.removeAll()
+        replyCache.removeAll()
         searchCache.removeAll()
         playCache.removeAll()
     }
@@ -128,7 +130,11 @@ actor CoreClient {
         return nil
     }
 
-    func commentReplies(mode: String, videoId: String, commentId: String, cursor: String = "") async throws -> CommentPage {
+    func commentReplies(mode: String, videoId: String, commentId: String, cursor: String = "", forceRefresh: Bool = false) async throws -> CommentPage {
+        let key = "\(mode):\(videoId):\(commentId):\(cursor)"
+        if !forceRefresh, let hit = replyCache[key], Date().timeIntervalSince(hit.fetchedAt) < commentTTL {
+            return hit.page
+        }
         var q = [
             URLQueryItem(name: "id", value: videoId),
             URLQueryItem(name: "commentId", value: commentId)
@@ -136,7 +142,12 @@ actor CoreClient {
         if !cursor.isEmpty {
             q.append(URLQueryItem(name: "cursor", value: cursor))
         }
-        return try await request(path: "/api/v1/modes/\(mode)/comments/replies", query: q)
+        let page: CommentPage = try await request(path: "/api/v1/modes/\(mode)/comments/replies", query: q)
+        if replyCache.count >= 60, let oldest = replyCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            replyCache.removeValue(forKey: oldest)
+        }
+        replyCache[key] = CachedComments(page: page, fetchedAt: Date())
+        return page
     }
 
     func likeComment(mode: String, videoId: String, commentId: String, isReply: Bool, on: Bool) async throws {

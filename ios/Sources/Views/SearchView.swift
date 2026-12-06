@@ -11,6 +11,8 @@ struct SearchView: View {
     @State private var hotSearches: [String] = []
     @State private var orbitCards: [MediaCard] = []
     @State private var orbitCursor = ""
+    @State private var loadingOrbit = false
+    @State private var orbitSourceIdx = 0
     @State private var searching = false
     @State private var activeCard: MediaCard?
     @State private var debounceTask: Task<Void, Never>?
@@ -37,8 +39,9 @@ struct SearchView: View {
                     Spacer().frame(height: 112)
                     GravityFieldView(
                         cards: orbitCards,
+                        isLoading: loadingOrbit,
                         onSelect: { card in activeCard = card },
-                        onRefresh: { Task { await loadOrbitCards() } }
+                        onRefresh: { Task { await loadOrbitCards(advanceSource: true) } }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -299,17 +302,32 @@ struct SearchView: View {
         }
     }
 
-    private func loadOrbitCards() async {
-        // Use Bilibili/Hongguo or advancing cursor so Gravity Field never resets Douyin's main recommend pager!
-        let modeToUse = orbitCards.isEmpty ? "bili" : "douyin"
-        let chToUse = (modeToUse == "bili") ? "recommend" : "recommend"
-        if let page = try? await client.feed(mode: modeToUse, channel: chToUse, cursor: modeToUse == "douyin" ? orbitCursor : "") {
-            let unseen = page.allCards.filter { !RecommendDeduper.shared.contains($0.uniqueKey) }
-            let pool = unseen.isEmpty ? page.allCards : unseen
-            if !pool.isEmpty {
-                orbitCards = Array(pool.shuffled().prefix(10))
-                if modeToUse == "douyin", let next = page.nextCursor, !next.isEmpty {
-                    orbitCursor = next
+    private func loadOrbitCards(advanceSource: Bool = false) async {
+        if loadingOrbit { return }
+        loadingOrbit = true
+        defer { loadingOrbit = false }
+
+        if advanceSource {
+            orbitSourceIdx = (orbitSourceIdx + 1) % 3
+        }
+        // Try Bilibili (default channel ""), Hongguo (default channel ""), and Douyin (advancing cursor)
+        let sources: [(mode: String, channel: String, cursor: String)] = [
+            ("bili", "", ""),
+            ("hongguo", "", ""),
+            ("douyin", "recommend", orbitCursor)
+        ]
+        for offset in 0..<sources.count {
+            let pick = sources[(orbitSourceIdx + offset) % sources.count]
+            if let page = try? await client.feed(mode: pick.mode, channel: pick.channel, cursor: pick.cursor) {
+                let raw = page.allCards
+                if !raw.isEmpty {
+                    let unseen = raw.filter { !RecommendDeduper.shared.contains($0.uniqueKey) }
+                    let pool = unseen.count >= 4 ? unseen : raw
+                    orbitCards = Array(pool.shuffled().prefix(10))
+                    if pick.mode == "douyin", let next = page.nextCursor, !next.isEmpty {
+                        orbitCursor = next
+                    }
+                    return
                 }
             }
         }
