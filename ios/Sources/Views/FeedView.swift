@@ -9,6 +9,8 @@ private struct ChannelSnapshot {
 struct FeedView: View {
     let client: CoreClient
     let mode: ModeInfo
+    let modes: [ModeInfo]
+    @Binding var selectedModeID: String
     var isTabActive: Bool = true
 
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
@@ -66,12 +68,34 @@ struct FeedView: View {
         }
     }
 
-    /// Minimal, unobstructed top channel strip with instant cached switching.
+    /// Minimal, unobstructed top bar: platform switcher on left, channels in center, login on right.
     private var topAiryHeader: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(modes) { m in
+                    Button {
+                        selectedModeID = m.id
+                    } label: {
+                        Label(m.label, systemImage: m.id == selectedModeID ? "checkmark" : "sparkles")
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(mode.label)
+                        .font(.system(size: 13, weight: .bold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .liquidGlassCapsule(interactive: true)
+            }
+            .padding(.leading, 12)
+
             if !channels.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 20) {
+                    HStack(spacing: 18) {
                         ForEach(channels) { ch in
                             let selected = ch.id == selectedChannel
                             Button {
@@ -79,7 +103,7 @@ struct FeedView: View {
                             } label: {
                                 VStack(spacing: 4) {
                                     Text(ch.title)
-                                        .font(.system(size: 16, weight: selected ? .bold : .medium))
+                                        .font(.system(size: 15, weight: selected ? .bold : .medium))
                                         .foregroundStyle(selected ? .white : .white.opacity(0.65))
                                         .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
                                     Capsule()
@@ -91,8 +115,7 @@ struct FeedView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.leading, 18)
-                    .padding(.trailing, 8)
+                    .padding(.horizontal, 6)
                 }
             } else {
                 Spacer()
@@ -118,7 +141,7 @@ struct FeedView: View {
                 }
                 .foregroundStyle(.white.opacity(0.92))
                 .shadow(color: .black.opacity(0.75), radius: 2, x: 0, y: 1)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
             .padding(.trailing, 10)

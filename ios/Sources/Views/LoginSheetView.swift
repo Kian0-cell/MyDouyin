@@ -4,8 +4,8 @@ import UIKit
 import WebKit
 
 private enum LoginMethod: String, CaseIterable {
-    case phoneWeb = "手机号/网页登录"
-    case qr = "扫码登录"
+    case phoneWeb = "手机号/网页"
+    case qr = "扫码/授权码"
     case cookie = "手动 Cookie"
 }
 
@@ -15,6 +15,9 @@ private struct PlatformLoginProfile {
     let mobileURL: String
     let desktopURL: String
     let defaultDesktop: Bool
+    let defaultMethod: LoginMethod
+    let supportsWebLogin: Bool
+    let supportsCookieImport: Bool
     let cookieDomains: [String]
     let requiredCookieKeys: [String]
     let hint: String
@@ -27,9 +30,12 @@ private let loginProfiles: [PlatformLoginProfile] = [
         mobileURL: "https://www.douyin.com/?recommend=1",
         desktopURL: "https://creator.douyin.com/",
         defaultDesktop: true,
+        defaultMethod: .phoneWeb,
+        supportsWebLogin: true,
+        supportsCookieImport: true,
         cookieDomains: ["douyin.com"],
         requiredCookieKeys: ["sessionid", "sessionid_ss"],
-        hint: "已默认使用桌面视口打开抖音创作者官方登录页，可直接切换「验证码登录」输入手机号，或切换到「扫码登录」标签页。"
+        hint: "桌面视口打开抖音官方创作者登录页，支持手机号验证码或扫码登录，完成后自动同步。"
     ),
     PlatformLoginProfile(
         id: "bili",
@@ -37,9 +43,25 @@ private let loginProfiles: [PlatformLoginProfile] = [
         mobileURL: "https://passport.bilibili.com/h5-app/passport/login",
         desktopURL: "https://passport.bilibili.com/login",
         defaultDesktop: false,
+        defaultMethod: .phoneWeb,
+        supportsWebLogin: true,
+        supportsCookieImport: true,
         cookieDomains: ["bilibili.com"],
         requiredCookieKeys: ["SESSDATA"],
-        hint: "直接输入手机号和短信验证码登录 B 站，登录完成后自动提取会话并同步到 4K 内核。"
+        hint: "直接输入手机号和短信验证码登录 B 站，登录完成后自动同步。"
+    ),
+    PlatformLoginProfile(
+        id: "youtube",
+        name: "YouTube",
+        mobileURL: "https://www.google.com/device",
+        desktopURL: "https://www.google.com/device",
+        defaultDesktop: false,
+        defaultMethod: .qr,
+        supportsWebLogin: false,
+        supportsCookieImport: false,
+        cookieDomains: ["youtube.com", "google.com"],
+        requiredCookieKeys: [],
+        hint: "YouTube 使用 Google 官方设备授权登录：点击下方生成授权码后，直接一键打开 Google 授权页粘贴代码即可。"
     ),
     PlatformLoginProfile(
         id: "tiktok",
@@ -47,28 +69,37 @@ private let loginProfiles: [PlatformLoginProfile] = [
         mobileURL: "https://www.tiktok.com/login/phone-or-email/phone",
         desktopURL: "https://www.tiktok.com/login/phone-or-email/phone",
         defaultDesktop: true,
+        defaultMethod: .phoneWeb,
+        supportsWebLogin: true,
+        supportsCookieImport: true,
         cookieDomains: ["tiktok.com"],
         requiredCookieKeys: ["sessionid", "sessionid_ss"],
-        hint: "使用手机号或邮箱登录 TikTok（需在设置中配置可用代理），登录完成后自动同步。"
+        hint: "使用手机号或邮箱登录 TikTok（如无法打开页面，请先开启系统代理或在设置中配置代理）。"
     ),
     PlatformLoginProfile(
         id: "hongguo",
         name: "红果",
-        mobileURL: "https://www.douyin.com/?recommend=1",
-        desktopURL: "https://creator.douyin.com/",
-        defaultDesktop: true,
-        cookieDomains: ["douyin.com"],
-        requiredCookieKeys: ["sessionid", "sessionid_ss"],
-        hint: "红果短剧支持使用抖音账号/扫码登录，登录成功后自动同步。"
+        mobileURL: "",
+        desktopURL: "",
+        defaultDesktop: false,
+        defaultMethod: .qr,
+        supportsWebLogin: false,
+        supportsCookieImport: false,
+        cookieDomains: [],
+        requiredCookieKeys: [],
+        hint: "红果短剧使用官方扫码登录，请直接使用下方红果短剧 App 扫码完成授权。"
     )
 ]
 
 final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate {
     weak var webView: WKWebView?
     var desktopMode: Bool = true
+    @Published var pageError: String?
+    @Published var isLoadingPage = false
 
     func reload(urlString: String, desktopUA: Bool) {
         self.desktopMode = desktopUA
+        self.pageError = nil
         guard let webView, let url = URL(string: urlString) else { return }
         webView.configuration.defaultWebpagePreferences.preferredContentMode = desktopUA ? .desktop : .mobile
         webView.customUserAgent = desktopUA
@@ -85,6 +116,28 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
     ) {
         preferences.preferredContentMode = desktopMode ? .desktop : .mobile
         decisionHandler(.allow, preferences)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        DispatchQueue.main.async {
+            self.isLoadingPage = true
+            self.pageError = nil
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        DispatchQueue.main.async {
+            self.isLoadingPage = false
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return }
+        DispatchQueue.main.async {
+            self.isLoadingPage = false
+            self.pageError = "页面加载失败：\(error.localizedDescription)"
+        }
     }
 
     func collectCookies(domains: [String]) async -> [HTTPCookie] {
@@ -134,18 +187,18 @@ struct LoginSheetView: View {
     var onAuthChanged: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var selectedMode: String
-    @State private var method: LoginMethod = .phoneWeb
+    @State private var method: LoginMethod
     @State private var useDesktopUA: Bool
     @State private var authStates: [String: AuthState] = [:]
     @State private var statusText: String?
     @State private var statusIsError = false
     @State private var isSyncing = false
 
-    // Web login controller
     @StateObject private var webController = LoginWebController()
 
-    // QR state
+    // QR / Device-code state
     @State private var qrSession: QRStart?
     @State private var qrImage: UIImage?
     @State private var qrRawLink: String?
@@ -162,6 +215,7 @@ struct LoginSheetView: View {
         self.onAuthChanged = onAuthChanged
         let profile = loginProfiles.first { $0.id == initialMode } ?? loginProfiles[0]
         _selectedMode = State(initialValue: profile.id)
+        _method = State(initialValue: profile.defaultMethod)
         _useDesktopUA = State(initialValue: profile.defaultDesktop)
     }
 
@@ -173,13 +227,23 @@ struct LoginSheetView: View {
         authStates[selectedMode]
     }
 
+    private var availableMethods: [LoginMethod] {
+        var out: [LoginMethod] = []
+        if currentProfile.supportsWebLogin { out.append(.phoneWeb) }
+        out.append(.qr)
+        if currentProfile.supportsCookieImport { out.append(.cookie) }
+        return out
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 12) {
                     platformPicker
-                    methodPicker
+                    if availableMethods.count > 1 {
+                        methodPicker
+                    }
 
                     if let st = currentAuth, st.signedIn {
                         signedInBanner(st)
@@ -222,6 +286,9 @@ struct LoginSheetView: View {
         .preferredColorScheme(.dark)
         .task {
             await refreshAuthStates()
+            if method == .qr {
+                startQRLogin()
+            }
         }
         .onChange(of: selectedMode) { _, _ in
             qrTask?.cancel()
@@ -229,9 +296,9 @@ struct LoginSheetView: View {
             qrImage = nil
             qrRawLink = nil
             statusText = nil
+            webController.pageError = nil
             useDesktopUA = currentProfile.defaultDesktop
-            let url = useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
-            webController.reload(urlString: url, desktopUA: useDesktopUA)
+            method = currentProfile.defaultMethod
             if method == .qr {
                 startQRLogin()
             }
@@ -249,18 +316,35 @@ struct LoginSheetView: View {
     }
 
     private var platformPicker: some View {
-        Picker("平台", selection: $selectedMode) {
-            ForEach(loginProfiles, id: \.id) { p in
-                Text(p.name).tag(p.id)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(loginProfiles, id: \.id) { p in
+                    let active = p.id == selectedMode
+                    let signed = authStates[p.id]?.signedIn == true
+                    Button {
+                        selectedMode = p.id
+                    } label: {
+                        HStack(spacing: 5) {
+                            if signed {
+                                Circle().fill(Color.green).frame(width: 6, height: 6)
+                            }
+                            Text(p.name)
+                                .font(.caption.weight(active ? .bold : .medium))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(interactive: true, tint: active ? .douyinAccent : nil)
+                    }
+                }
             }
+            .padding(.horizontal, 14)
         }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 14)
     }
 
     private var methodPicker: some View {
         Picker("登录方式", selection: $method) {
-            ForEach(LoginMethod.allCases, id: \.self) { m in
+            ForEach(availableMethods, id: \.self) { m in
                 Text(m.rawValue).tag(m)
             }
         }
@@ -314,8 +398,6 @@ struct LoginSheetView: View {
                 Spacer()
                 Button(useDesktopUA ? "切手机版" : "切桌面版") {
                     useDesktopUA.toggle()
-                    let url = useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
-                    webController.reload(urlString: url, desktopUA: useDesktopUA)
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white)
@@ -325,11 +407,47 @@ struct LoginSheetView: View {
             }
             .padding(.horizontal, 14)
 
-            LoginWebView(
-                urlString: useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL,
-                desktopUA: useDesktopUA,
-                controller: webController
-            )
+            ZStack {
+                // Fresh WKWebView identity per platform so TikTok never shows a stale Douyin page
+                LoginWebView(
+                    urlString: useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL,
+                    desktopUA: useDesktopUA,
+                    controller: webController
+                )
+                .id("\(selectedMode)-\(useDesktopUA)")
+
+                if webController.isLoadingPage {
+                    ProgressView("正在打开 \(currentProfile.name) 登录页…")
+                        .tint(.white)
+                        .foregroundStyle(.white)
+                        .padding(16)
+                        .liquidGlassCard(cornerRadius: 16)
+                }
+
+                if let err = webController.pageError {
+                    VStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.title2)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        Button("重试加载") {
+                            let url = useDesktopUA ? currentProfile.desktopURL : currentProfile.mobileURL
+                            webController.reload(urlString: url, desktopUA: useDesktopUA)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(tint: .douyinAccent)
+                    }
+                    .padding(20)
+                    .liquidGlassCard(cornerRadius: 18)
+                    .padding(24)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -385,18 +503,46 @@ struct LoginSheetView: View {
     private var qrSection: some View {
         ScrollView {
             VStack(spacing: 16) {
+                if let code = qrSession?.userCode, !code.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("Google 授权验证码")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.65))
+                        Text(code)
+                            .font(.system(size: 30, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .tracking(3)
+                        if let verifyStr = qrSession?.verificationUrl, let verifyURL = URL(string: verifyStr) {
+                            Button {
+                                UIPasteboard.general.string = code
+                                statusIsError = false
+                                statusText = "已复制授权码 \(code)，正在打开 Google 授权页…"
+                                openURL(verifyURL)
+                            } label: {
+                                Label("复制授权码并打开 Google 授权页", systemImage: "safari.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 10)
+                                    .liquidGlassCapsule(tint: .douyinAccent)
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
+                }
+
                 if let img = qrImage {
                     Image(uiImage: img)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 220, height: 220)
+                        .frame(width: 210, height: 210)
                         .padding(14)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                     if let hint = qrSession?.hint, !hint.isEmpty {
                         Text(hint)
-                            .font(.subheadline)
+                            .font(.footnote)
                             .foregroundStyle(.white.opacity(0.85))
                             .multilineTextAlignment(.center)
                     }
@@ -409,9 +555,9 @@ struct LoginSheetView: View {
                         Button {
                             UIPasteboard.general.string = link
                             statusIsError = false
-                            statusText = "已复制二维码链接"
+                            statusText = "已复制授权链接"
                         } label: {
-                            Label("复制二维码链接", systemImage: "doc.on.doc")
+                            Label("复制授权链接", systemImage: "doc.on.doc")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
@@ -518,6 +664,7 @@ struct LoginSheetView: View {
     private func syncWebCookies(silentIfMissing: Bool) async {
         if isSyncing { return }
         let profile = currentProfile
+        guard !profile.requiredCookieKeys.isEmpty else { return }
         let cookies = await webController.collectCookies(domains: profile.cookieDomains)
         let hasRequired = cookies.contains { c in
             profile.requiredCookieKeys.contains { key in
@@ -527,7 +674,7 @@ struct LoginSheetView: View {
         guard hasRequired else {
             if !silentIfMissing {
                 statusIsError = true
-                statusText = "尚未检测到登录态，请先在上方网页完成手机号验证后再点同步"
+                statusText = "尚未检测到登录态，请先在上方网页完成登录后再点同步"
             }
             return
         }
@@ -580,7 +727,9 @@ struct LoginSheetView: View {
                 if let url = start.qrUrl, !url.isEmpty {
                     qrRawLink = url
                     qrImage = await resolveQRImage(from: url)
-                    qrStatusText = "请使用对应 App 扫描二维码"
+                    qrStatusText = start.userCode?.isEmpty == false
+                        ? "等待 Google 授权确认…"
+                        : "请使用对应 App 扫描二维码"
                     qrLoading = false
                 } else {
                     qrStatusText = "正在加载二维码图像…"
@@ -588,7 +737,7 @@ struct LoginSheetView: View {
 
                 while !Task.isCancelled {
                     if qrImage != nil {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
                     } else {
                         try? await Task.sleep(nanoseconds: 900_000_000)
                     }
@@ -606,7 +755,7 @@ struct LoginSheetView: View {
                         if let msg = poll.message, !msg.isEmpty {
                             qrStatusText = msg
                         } else if qrImage != nil {
-                            qrStatusText = "请使用对应 App 扫描二维码"
+                            qrStatusText = start.userCode?.isEmpty == false ? "等待 Google 授权确认…" : "请使用对应 App 扫描二维码"
                         }
                     case "scanned":
                         qrStatusText = "已扫码，请在手机上点击确认登录"
@@ -614,7 +763,7 @@ struct LoginSheetView: View {
                         qrLoading = false
                         qrStatusText = "登录成功：\(poll.account ?? "")"
                         statusIsError = false
-                        statusText = "\(currentProfile.name) 扫码登录成功"
+                        statusText = "\(currentProfile.name) 登录成功"
                         await refreshAuthStates()
                         onAuthChanged?()
                         return
@@ -636,8 +785,6 @@ struct LoginSheetView: View {
         }
     }
 
-    /// Supports base64 data URIs (Douyin `data:image/png;base64,...`), direct image URLs,
-    /// and plain login URLs (Bilibili etc. encoded via CIQRCodeGenerator).
     private func resolveQRImage(from value: String) async -> UIImage? {
         if value.hasPrefix("data:image/"), let comma = value.firstIndex(of: ",") {
             let b64 = String(value[value.index(after: comma)...])

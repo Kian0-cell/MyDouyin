@@ -28,11 +28,12 @@ struct SettingsView: View {
     @State private var statusBanner: String?
     @State private var loginTargetMode: String?
 
-    private let accountPlatforms: [(id: String, name: String, icon: String)] = [
-        ("douyin", "抖音", "music.note"),
-        ("bili", "B站", "tv"),
-        ("tiktok", "TikTok", "globe"),
-        ("hongguo", "红果短剧", "film")
+    private let accountPlatforms: [(id: String, name: String, icon: String, loginLabel: String)] = [
+        ("douyin", "抖音", "music.note", "手机号登录"),
+        ("bili", "B站", "tv", "手机号登录"),
+        ("youtube", "YouTube", "play.rectangle.fill", "授权登录"),
+        ("tiktok", "TikTok", "globe", "网页登录"),
+        ("hongguo", "红果短剧", "film", "扫码登录")
     ]
 
     var body: some View {
@@ -87,7 +88,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.99")
+                    Text("v0.2.100")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -152,7 +153,7 @@ struct SettingsView: View {
                         .padding(.vertical, 6)
                         .liquidGlassCapsule()
                     } else {
-                        Button("手机号登录") {
+                        Button(platform.loginLabel) {
                             loginTargetMode = platform.id
                         }
                         .font(.caption.weight(.semibold))
