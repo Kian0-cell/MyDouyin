@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +39,7 @@ const updateEvery = 6 * time.Hour
 type release struct {
 	Version string
 	Notes   string
+	URL     string // GitHub Releases page when unsigned build opens download in browser
 	install func(ctx context.Context, progress func(done, total int64)) error
 }
 
@@ -56,19 +59,26 @@ type updates struct {
 	err        string // why installing failed
 }
 
-// watchUpdates checks for a newer version now and every updateEvery, when
-// the build can update itself.
+const forkLatestReleaseAPI = "https://api.github.com/repos/Kian0-cell/MyDouyin/releases/latest"
+
+// watchUpdates checks for a newer version now and every updateEvery. Signed
+// builds use mygo.Updater; unsigned builds (e.g. GitHub Actions artifacts)
+// fall back to checking Kian0-cell/MyDouyin's GitHub Releases API.
 func (a *app) watchUpdates() {
-	if !mygo.Updater.Enabled() {
-		return
-	}
-	mygo.Updater.SetHTTPClient(&http.Client{Transport: netproxy.WithReleaseMirror(mygonetproxy.Transport().Clone())})
-	a.upd.check = func(ctx context.Context) (*release, error) {
-		u, err := mygo.Updater.Check(ctx)
-		if err != nil || u == nil {
-			return nil, err
+	client := &http.Client{Transport: netproxy.WithReleaseMirror(mygonetproxy.Transport().Clone())}
+	if mygo.Updater.Enabled() {
+		mygo.Updater.SetHTTPClient(client)
+		a.upd.check = func(ctx context.Context) (*release, error) {
+			u, err := mygo.Updater.Check(ctx)
+			if err != nil || u == nil {
+				return nil, err
+			}
+			return &release{Version: u.Version, Notes: strings.TrimSpace(u.Notes), install: u.Install}, nil
 		}
-		return &release{Version: u.Version, Notes: strings.TrimSpace(u.Notes), install: u.Install}, nil
+	} else {
+		a.upd.check = func(ctx context.Context) (*release, error) {
+			return checkGitHubLatestRelease(ctx, client, forkLatestReleaseAPI, mygo.App.Version())
+		}
 	}
 	go func() {
 		for {
@@ -80,6 +90,63 @@ func (a *app) watchUpdates() {
 			time.Sleep(updateEvery)
 		}
 	}()
+}
+
+func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, currentVer string) (*release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+		Body    string `json:"body"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	if latest == "" || compareSemver(latest, strings.TrimPrefix(strings.TrimSpace(currentVer), "v")) <= 0 {
+		return nil, nil
+	}
+	return &release{
+		Version: latest,
+		Notes:   strings.TrimSpace(payload.Body),
+		URL:     strings.TrimSpace(payload.HTMLURL),
+	}, nil
+}
+
+func compareSemver(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < max(len(pa), len(pb)); i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(strings.SplitN(pa[i], "-", 2)[0])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(strings.SplitN(pb[i], "-", 2)[0])
+		}
+		if va != vb {
+			if va > vb {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 // checkUpdate asks whether there is a newer version. manual is the settings
@@ -343,6 +410,8 @@ func (a *app) updateDialog(c *ui.Context) {
 			}
 			btnText := "更新并重启"
 			switch {
+			case r.install == nil && r.URL != "":
+				btnText = "前往下载"
 			case u.busy && u.progress < 1:
 				btnText = "下载中…"
 			case u.busy:
@@ -358,9 +427,13 @@ func (a *app) updateDialog(c *ui.Context) {
 				ui.Text(c, btnText).FontSize(13).FontWeight(600).TextColor(onOff(u.busy, pal.faint, white))
 			})
 			if primary.Clicked() {
-				if u.ready {
+				switch {
+				case r.install == nil && r.URL != "":
+					c.OpenURL(r.URL)
+					u.dialogOpen = false
+				case u.ready:
 					a.relaunchUpdated()
-				} else {
+				default:
 					a.installUpdate()
 				}
 			}

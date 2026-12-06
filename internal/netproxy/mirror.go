@@ -19,8 +19,8 @@ const (
 // releaseMirrors maps a file name prefix to the GitHub repository whose
 // latest release carries the same file.
 var releaseMirrors = []struct{ prefix, repo string }{
-	{"update-", "margbug01/MyDouyin"},
-	{"mydouyin-", "margbug01/MyDouyin"},
+	{"update-", "Kian0-cell/MyDouyin"},
+	{"mydouyin-", "Kian0-cell/MyDouyin"},
 	{"tvbox-engine", "margbug01/xiugou-tv"},
 }
 
