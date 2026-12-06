@@ -18,6 +18,7 @@ struct SearchView: View {
     @State private var debounceTask: Task<Void, Never>?
     @State private var suggestTask: Task<Void, Never>?
     @State private var loginTargetMode: String?
+    @State private var searchVerifyRetryInFlight = false
 
     private let filterModes: [(id: String, label: String)] = [
         ("", "全部"),
@@ -370,6 +371,18 @@ struct SearchView: View {
         suggestions = []
         defer { searching = false }
         sections = (try? await client.search(keyword: trimmed, mode: selectedMode, forceRefresh: forceRefresh)) ?? []
+        if let dySec = sections.first(where: { $0.source == "douyin" }),
+           let err = dySec.error, err.contains("验证"),
+           (dySec.items ?? []).isEmpty {
+            if !searchVerifyRetryInFlight {
+                searchVerifyRetryInFlight = true
+                loginTargetMode = "douyin"
+            } else {
+                searchVerifyRetryInFlight = false
+            }
+        } else {
+            searchVerifyRetryInFlight = false
+        }
         await loadInitialSuggest()
     }
 }

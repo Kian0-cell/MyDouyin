@@ -151,7 +151,7 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
         }
         let js = """
         while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
-        await new Promise(r => setTimeout(r, 900));
+        await new Promise(r => setTimeout(r, 450));
         const r = await fetch(\(quoted), { credentials: "include" });
         const txt = await r.text();
         return r.status === 200 && txt.length > 0;
@@ -587,7 +587,7 @@ struct LoginSheetView: View {
             guard !Task.isCancelled else { return }
             if passed {
                 statusIsError = false
-                statusText = "官方验证已通过！正在同步最新会话并恢复评论…"
+                statusText = "已通过官方校验，正在自动同步并返回…"
                 await syncWebCookies(silentIfMissing: false)
             } else {
                 statusIsError = true

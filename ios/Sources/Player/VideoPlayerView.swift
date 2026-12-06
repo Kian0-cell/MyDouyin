@@ -298,6 +298,7 @@ struct VideoPlayerView: View {
     @State private var showLoginForVerify = false
     @State private var verifyPath = ""
     @State private var pendingVerifyReplyCommentID: String?
+    @State private var verifyRetryInFlight = false
     @State private var showAuthorProfile = false
 
     // VOD Comments + Replies + Composer
@@ -560,6 +561,7 @@ struct VideoPlayerView: View {
             ) {
                 Task {
                     postNotice = nil
+                    try? await Task.sleep(nanoseconds: 300_000_000)
                     showComments = true
                     if let cid = pendingVerifyReplyCommentID {
                         pendingVerifyReplyCommentID = nil
@@ -1750,11 +1752,22 @@ struct VideoPlayerView: View {
             if danmakuEnabled {
                 danmakuLines = items.map(\.text).filter { !$0.isEmpty }
             }
+            verifyRetryInFlight = false
         } catch {
             commentError = error.localizedDescription
-            if error.localizedDescription.contains("验证") {
+            if card.source == "douyin" && error.localizedDescription.contains("验证") {
                 pendingVerifyReplyCommentID = nil
                 verifyPath = "/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=\(card.id)&cursor=0&count=20&item_type=0&insert_ids=&whale_cut_token=&cut_version=1&rcFT="
+                if !verifyRetryInFlight {
+                    verifyRetryInFlight = true
+                    showComments = false
+                    Task {
+                        try? await Task.sleep(nanoseconds: 280_000_000)
+                        showLoginForVerify = true
+                    }
+                } else {
+                    verifyRetryInFlight = false
+                }
             }
         }
     }
@@ -1806,11 +1819,25 @@ struct VideoPlayerView: View {
             st.items.append(contentsOf: fresh)
             st.cursor = page.nextCursor ?? ""
             st.hasMore = ((page.hasMore ?? false) || !st.cursor.isEmpty) && !fresh.isEmpty
+            verifyRetryInFlight = false
         } catch {
-            postNotice = "加载回复失败：\(error.localizedDescription)"
-            if error.localizedDescription.contains("验证") {
+            if card.source == "douyin" && error.localizedDescription.contains("验证") {
                 pendingVerifyReplyCommentID = commentID
                 verifyPath = "/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id=\(card.id)&comment_id=\(commentID)&cut_version=1&cursor=0&count=20&item_type=0"
+                if !verifyRetryInFlight {
+                    verifyRetryInFlight = true
+                    postNotice = "正在自动唤起抖音官方验证（验证过一次后将自动通过并返回）…"
+                    showComments = false
+                    Task {
+                        try? await Task.sleep(nanoseconds: 280_000_000)
+                        showLoginForVerify = true
+                    }
+                } else {
+                    verifyRetryInFlight = false
+                    postNotice = "验证已同步，抖音暂未返回回复，请稍后点「展开」再试"
+                }
+            } else {
+                postNotice = "加载回复失败：\(error.localizedDescription)"
             }
             st.hasMore = false
         }
