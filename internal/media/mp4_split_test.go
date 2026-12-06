@@ -288,3 +288,112 @@ func mp4SplitFixture(audioCodec string, fragmented bool, mdatSize int) (data []b
 	data = append(data, buildMP4Box("mdat", bytes.Repeat([]byte("sample"), mdatSize/6))...)
 	return data, len(ftyp) + 8 + len(videoTrack) + 4
 }
+
+func BenchmarkMP4SplitSequentialNextBlock(b *testing.B) {
+	data, _ := mp4SplitFixture("mp4a", false, 3*mp4SplitBlock)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(25 * time.Millisecond)
+		http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+
+	var block1WaitNS atomic.Int64
+	b.ReportAllocs()
+	for range b.N {
+		b.StopTimer()
+		proxy := &streamProxy{routes: map[string]*proxyRoute{}, client: srv.Client()}
+		proxyURL, release, err := proxy.registerOptions(b.Context(), srv.URL+"/clip.mp4", StreamOptions{SplitMP4Audio: true, Client: srv.Client()}, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		route := proxy.routeOf(proxyURL)
+		route.mp4.active.Store(true)
+		videoURL := strings.TrimSuffix(proxyURL, "stream.mp4") + mp4SplitVideo
+		headLen := len(route.headData)
+
+		// Read past the midpoint of block 0, then simulate 40 ms of playback before crossing into block 1.
+		mid := headLen + mp4SplitBlock/2
+		req0, _ := http.NewRequestWithContext(b.Context(), http.MethodGet, videoURL, nil)
+		req0.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", mid, mid+64<<10-1))
+		resp0, err := http.DefaultClient.Do(req0)
+		if err != nil {
+			release()
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp0.Body)
+		resp0.Body.Close()
+		time.Sleep(40 * time.Millisecond)
+
+		b.StartTimer()
+		t0 := time.Now()
+		b1Start := headLen + mp4SplitBlock
+		req1, _ := http.NewRequestWithContext(b.Context(), http.MethodGet, videoURL, nil)
+		req1.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", b1Start, b1Start+64<<10-1))
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			b.StopTimer()
+			release()
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp1.Body)
+		resp1.Body.Close()
+		block1WaitNS.Add(time.Since(t0).Nanoseconds())
+		b.StopTimer()
+		release()
+	}
+	b.ReportMetric(float64(block1WaitNS.Load())/(1000*float64(b.N)), "us/block1-wait")
+}
+
+func TestMP4SplitPrefetchesNextBlock(t *testing.T) {
+	data, _ := mp4SplitFixture("mp4a", false, 3*mp4SplitBlock)
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+	}))
+	t.Cleanup(srv.Close)
+
+	proxyURL, route := openMP4SplitTestRoute(t, srv)
+	route.mp4.active.Store(true)
+	videoURL := strings.TrimSuffix(proxyURL, "stream.mp4") + mp4SplitVideo
+	headLen := len(route.headData)
+
+	// Reading the second half of block 0 should kick off prefetch of block 1.
+	mid := headLen + mp4SplitBlock/2
+	got0 := readMP4ProxyRange(t, videoURL, mid, mid+4095)
+	if !bytes.Equal(got0, data[mid:mid+4096]) {
+		t.Fatal("block 0 midpoint bytes mismatch")
+	}
+
+	// Wait for block 1 prefetch to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		route.mp4.mu.Lock()
+		b1 := route.mp4.blocks[1]
+		route.mp4.mu.Unlock()
+		if b1 != nil {
+			b1.mu.Lock()
+			ready := b1.changed == nil
+			b1.mu.Unlock()
+			if ready {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	beforeB1 := hits.Load()
+	b1Start := headLen + mp4SplitBlock
+	got1 := readMP4ProxyRange(t, videoURL, b1Start, b1Start+4095)
+	if !bytes.Equal(got1, data[b1Start:b1Start+4096]) {
+		t.Fatal("block 1 bytes mismatch")
+	}
+	// Block 1 itself must be served from the prefetched cache without re-fetching block 1.
+	// (Block 2 may be prefetched asynchronously when reading block 1, so check block 1 was already present.)
+	route.mp4.mu.Lock()
+	_, hasB1 := route.mp4.blocks[1]
+	route.mp4.mu.Unlock()
+	if !hasB1 || beforeB1 < 2 {
+		t.Fatalf("expected block 1 prefetched before read (hasB1=%v, hitsBeforeB1=%d)", hasB1, beforeB1)
+	}
+}

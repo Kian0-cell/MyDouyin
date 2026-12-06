@@ -312,6 +312,9 @@ func (s *mp4Split) serve(w http.ResponseWriter, r *http.Request, leaf string) bo
 			break
 		}
 		to := min(end+1, start+int64(len(data)))
+		if nextFrom := from + mp4SplitBlock; nextFrom < total && (index > 0 || to-from >= mp4SplitBlock/2 || end >= nextFrom) {
+			s.prefetchBlock(index+1, nextFrom, min(nextFrom+mp4SplitBlock, total)-1)
+		}
 		if _, err := w.Write(data[:to-start]); err != nil {
 			break
 		}
@@ -337,6 +340,28 @@ func (s *mp4Split) block(index, from, end int64) *mp4Block {
 	}
 	s.mu.Unlock()
 	return block
+}
+
+// prefetchBlock starts fetching the next 2 MiB block in the background while
+// the player consumes the current block, eliminating cold-RTT stalls at block
+// boundaries on 2K/4K progressive MP4 streams while keeping the mp4SplitKeep
+// memory bound intact.
+func (s *mp4Split) prefetchBlock(index, from, end int64) {
+	if from > end || s.failed.Load() || s.playCtx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.blocks[index] == nil {
+		block := &mp4Block{data: make([]byte, end-from+1), changed: make(chan struct{})}
+		s.blocks[index] = block
+		s.recent = append(s.recent, index)
+		if len(s.recent) > mp4SplitKeep {
+			delete(s.blocks, s.recent[0])
+			s.recent = s.recent[1:]
+		}
+		go s.fetchBlock(block, from, end)
+	}
+	s.mu.Unlock()
 }
 
 func (s *mp4Split) fetchBlock(block *mp4Block, from, end int64) {
