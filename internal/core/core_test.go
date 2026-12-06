@@ -373,6 +373,13 @@ func TestDouyinTVQRLoginPersistsOnlyConfirmedSession(t *testing.T) {
 			}
 		}
 	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !c.env.bridge.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !c.env.bridge.Connected() {
+		t.Fatal("native bridge did not connect in time")
+	}
 	const authPath = "/api/v1/auth/douyin/qr/"
 	var start QRStart
 	if status := call(t, c, http.MethodPost, authPath+"start", nil, &start); status != 200 || start.SessionID == "" {
