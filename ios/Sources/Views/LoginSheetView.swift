@@ -96,6 +96,7 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
     var desktopMode: Bool = true
     @Published var pageError: String?
     @Published var isLoadingPage = false
+    var onPageFinished: ((URL?) -> Void)?
 
     func reload(urlString: String, desktopUA: Bool) {
         self.desktopMode = desktopUA
@@ -126,8 +127,42 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let finishedURL = webView.url
         DispatchQueue.main.async {
             self.isLoadingPage = false
+            self.onPageFinished?(finishedURL)
+        }
+    }
+
+    /// Desktop-parity `passVerification` trigger: runs the held-back same-origin
+    /// API fetch inside the visible full-size `www.douyin.com` WKWebView so
+    /// Douyin's official `verifyCenter` script pops up the verification dialog
+    /// directly in front of the user, and resolves `true` as soon as the user
+    /// completes it and Douyin returns a non-empty 200 response.
+    @MainActor
+    func triggerVerifyFetch(path: String) async -> Bool {
+        guard let webView else { return false }
+        let safePath = path.isEmpty ? "/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&cursor=0&count=20" : path
+        let quoted: String
+        if let data = try? JSONEncoder().encode(safePath), let s = String(data: data, encoding: .utf8) {
+            quoted = s
+        } else {
+            quoted = "\"/aweme/v1/web/comment/list/\""
+        }
+        let js = """
+        while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
+        await new Promise(r => setTimeout(r, 900));
+        const r = await fetch(\(quoted), { credentials: "include" });
+        const txt = await r.text();
+        return r.status === 200 && txt.length > 0;
+        """
+        do {
+            let res = try await webView.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
+            if let b = res as? Bool { return b }
+            if let n = res as? NSNumber { return n.boolValue }
+            return false
+        } catch {
+            return false
         }
     }
 
@@ -185,6 +220,7 @@ struct LoginSheetView: View {
     let client: CoreClient
     let initialMode: String
     var openMainSiteForVerify: Bool = false
+    var verifyPath: String = ""
     var onAuthChanged: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -196,6 +232,8 @@ struct LoginSheetView: View {
     @State private var statusText: String?
     @State private var statusIsError = false
     @State private var isSyncing = false
+    @State private var verifyTriggered = false
+    @State private var verifyTask: Task<Void, Never>?
 
     @StateObject private var webController = LoginWebController()
 
@@ -210,15 +248,26 @@ struct LoginSheetView: View {
     // Manual Cookie state
     @State private var manualCookie = ""
 
-    init(client: CoreClient, initialMode: String = "douyin", openMainSiteForVerify: Bool = false, onAuthChanged: (() -> Void)? = nil) {
+    init(
+        client: CoreClient,
+        initialMode: String = "douyin",
+        openMainSiteForVerify: Bool = false,
+        verifyPath: String = "",
+        onAuthChanged: (() -> Void)? = nil
+    ) {
         self.client = client
         self.initialMode = initialMode
         self.openMainSiteForVerify = openMainSiteForVerify
+        self.verifyPath = verifyPath
         self.onAuthChanged = onAuthChanged
         let profile = loginProfiles.first { $0.id == initialMode } ?? loginProfiles[0]
         _selectedMode = State(initialValue: profile.id)
         _method = State(initialValue: openMainSiteForVerify ? .phoneWeb : profile.defaultMethod)
         _useDesktopUA = State(initialValue: openMainSiteForVerify ? true : profile.defaultDesktop)
+    }
+
+    private var isVerifyMode: Bool {
+        openMainSiteForVerify && selectedMode == "douyin"
     }
 
     private var activeWebURL: String {
@@ -249,13 +298,15 @@ struct LoginSheetView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 12) {
-                    platformPicker
-                    if availableMethods.count > 1 {
-                        methodPicker
-                    }
+                    if !isVerifyMode {
+                        platformPicker
+                        if availableMethods.count > 1 {
+                            methodPicker
+                        }
 
-                    if let st = currentAuth, st.signedIn {
-                        signedInBanner(st)
+                        if let st = currentAuth, st.signedIn {
+                            signedInBanner(st)
+                        }
                     }
 
                     if let statusText {
@@ -283,7 +334,7 @@ struct LoginSheetView: View {
                 }
                 .padding(.top, 8)
             }
-            .navigationTitle("账号登录")
+            .navigationTitle(isVerifyMode ? "抖音官方安全验证" : "账号登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -293,6 +344,20 @@ struct LoginSheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            webController.onPageFinished = { finishedURL in
+                guard isVerifyMode, !verifyTriggered else { return }
+                let host = finishedURL?.host?.lowercased() ?? ""
+                if host.contains("douyin.com") {
+                    verifyTriggered = true
+                    runDesktopVerifyFlow()
+                }
+            }
+        }
+        .onDisappear {
+            verifyTask?.cancel()
+            qrTask?.cancel()
+        }
         .task {
             await refreshAuthStates()
             if method == .qr {
@@ -475,9 +540,13 @@ struct LoginSheetView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    webController.reload(urlString: activeWebURL, desktopUA: useDesktopUA)
+                    if isVerifyMode {
+                        runDesktopVerifyFlow()
+                    } else {
+                        webController.reload(urlString: activeWebURL, desktopUA: useDesktopUA)
+                    }
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    Label(isVerifyMode ? "唤起验证" : "刷新", systemImage: isVerifyMode ? "shield.lefthalf.filled" : "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
@@ -494,7 +563,7 @@ struct LoginSheetView: View {
                         } else {
                             Image(systemName: "checkmark.circle.fill")
                         }
-                        Text("我已登录，立即同步")
+                        Text(isVerifyMode ? "验证已完成，立即同步" : "我已登录，立即同步")
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(.white)
@@ -506,6 +575,24 @@ struct LoginSheetView: View {
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
+        }
+    }
+
+    private func runDesktopVerifyFlow() {
+        verifyTask?.cancel()
+        statusIsError = false
+        statusText = "正在向抖音官方页面唤起安全验证弹窗，请按画面提示完成验证（通过后自动返回）…"
+        verifyTask = Task {
+            let passed = await webController.triggerVerifyFetch(path: verifyPath)
+            guard !Task.isCancelled else { return }
+            if passed {
+                statusIsError = false
+                statusText = "官方验证已通过！正在同步最新会话并恢复评论…"
+                await syncWebCookies(silentIfMissing: false)
+            } else {
+                statusIsError = true
+                statusText = "若页面未自动弹出验证框，请点左下角「唤起验证」或手动在页面操作后点「立即同步」。"
+            }
         }
     }
 
@@ -695,8 +782,11 @@ struct LoginSheetView: View {
             await refreshAuthStates()
             onAuthChanged?()
             statusIsError = false
-            statusText = "\(profile.name) 登录成功：\(state.account ?? "已同步")"
+            statusText = isVerifyMode ? "官方验证已通过，正在返回评论…" : "\(profile.name) 登录成功：\(state.account ?? "已同步")"
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            if isVerifyMode {
+                dismiss()
+            }
         } catch {
             if !silentIfMissing {
                 statusIsError = true

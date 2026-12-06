@@ -296,6 +296,8 @@ struct VideoPlayerView: View {
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var showLoginForVerify = false
+    @State private var verifyPath = ""
+    @State private var pendingVerifyReplyCommentID: String?
     @State private var showAuthorProfile = false
 
     // VOD Comments + Replies + Composer
@@ -550,8 +552,22 @@ struct VideoPlayerView: View {
             ShareSheet(items: shareItems)
         }
         .sheet(isPresented: $showLoginForVerify) {
-            LoginSheetView(client: client, initialMode: card.source, openMainSiteForVerify: true) {
-                Task { await loadComments(forceRefresh: true) }
+            LoginSheetView(
+                client: client,
+                initialMode: card.source,
+                openMainSiteForVerify: true,
+                verifyPath: verifyPath
+            ) {
+                Task {
+                    postNotice = nil
+                    showComments = true
+                    if let cid = pendingVerifyReplyCommentID {
+                        pendingVerifyReplyCommentID = nil
+                        await loadMoreReplies(for: cid)
+                    } else {
+                        await loadComments(forceRefresh: true)
+                    }
+                }
             }
         }
         .fullScreenCover(isPresented: $showAuthorProfile) {
@@ -1736,6 +1752,10 @@ struct VideoPlayerView: View {
             }
         } catch {
             commentError = error.localizedDescription
+            if error.localizedDescription.contains("验证") {
+                pendingVerifyReplyCommentID = nil
+                verifyPath = "/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=\(card.id)&cursor=0&count=20&item_type=0&insert_ids=&whale_cut_token=&cut_version=1&rcFT="
+            }
         }
     }
 
@@ -1788,6 +1808,10 @@ struct VideoPlayerView: View {
             st.hasMore = ((page.hasMore ?? false) || !st.cursor.isEmpty) && !fresh.isEmpty
         } catch {
             postNotice = "加载回复失败：\(error.localizedDescription)"
+            if error.localizedDescription.contains("验证") {
+                pendingVerifyReplyCommentID = commentID
+                verifyPath = "/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id=\(card.id)&comment_id=\(commentID)&cut_version=1&cursor=0&count=20&item_type=0"
+            }
             st.hasMore = false
         }
         st.isLoading = false

@@ -195,7 +195,18 @@ struct SearchView: View {
             get: { loginTargetMode != nil },
             set: { if !$0 { loginTargetMode = nil } }
         )) {
-            LoginSheetView(client: client, initialMode: loginTargetMode ?? "douyin") {
+            let mode = loginTargetMode ?? "douyin"
+            let trimmedQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let encQ = trimmedQ.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmedQ
+            let vPath = (mode == "douyin" && !trimmedQ.isEmpty)
+                ? "/aweme/v1/web/general/search/single/?device_platform=webapp&aid=6383&channel=channel_pc_web&keyword=\(encQ)&offset=0&count=10&search_channel=aweme_general"
+                : ""
+            LoginSheetView(
+                client: client,
+                initialMode: mode,
+                openMainSiteForVerify: mode == "douyin" && !trimmedQ.isEmpty,
+                verifyPath: vPath
+            ) {
                 Task { await runSearch(forceRefresh: true) }
             }
         }
