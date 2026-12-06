@@ -284,19 +284,24 @@ func decodePictureEdgeBytes(data []byte, maxEdge int) (*ui.Bitmap, []byte, error
 		}
 		return bmp, data, nil
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, nil, err
-	}
-	w, h := cfg.Width, cfg.Height
-	if max(w, h) > maxEdge {
-		w, h = max(1, cfg.Width*maxEdge/max(cfg.Width, cfg.Height)), max(1, cfg.Height*maxEdge/max(cfg.Width, cfg.Height))
-	}
-	small := image.NewRGBA(image.Rect(0, 0, w, h))
-	if w == img.Bounds().Dx() && h == img.Bounds().Dy() {
-		draw.Copy(small, image.Point{}, img, img.Bounds(), draw.Src, nil)
+	var small *image.RGBA
+	if native, nerr := decodeDownscaledNative(data, maxEdge); nerr == nil {
+		small = native
 	} else {
-		draw.ApproxBiLinear.Scale(small, small.Bounds(), img, img.Bounds(), draw.Src, nil)
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, err
+		}
+		w, h := cfg.Width, cfg.Height
+		if max(w, h) > maxEdge {
+			w, h = max(1, cfg.Width*maxEdge/max(cfg.Width, cfg.Height)), max(1, cfg.Height*maxEdge/max(cfg.Width, cfg.Height))
+		}
+		small = image.NewRGBA(image.Rect(0, 0, w, h))
+		if w == img.Bounds().Dx() && h == img.Bounds().Dy() {
+			draw.Copy(small, image.Point{}, img, img.Bounds(), draw.Src, nil)
+		} else {
+			draw.ApproxBiLinear.Scale(small, small.Bounds(), img, img.Bounds(), draw.Src, nil)
+		}
 	}
 	// Re-encode the downscaled image so ui.DecodeBitmap keeps only compact
 	// compressed bytes and ReleasePixels can drop 100% of CPU RGBA pixels.
