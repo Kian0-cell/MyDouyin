@@ -133,9 +133,11 @@ type mkvPlan struct {
 }
 
 type mkvRemux struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done    chan struct{}
+	data    []byte
+	err     error
+	waiters int                // active player requests awaiting this job (0 = background prefetch only)
+	cancel  context.CancelFunc // cancels an unawaited background prefetch on seek
 }
 
 type mkvFragment struct {
@@ -532,6 +534,9 @@ func (p *mkvPlan) serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		if r.Method == http.MethodGet {
+			p.prefetchSegment(idx + 1)
+		}
 		serveBytesWithRange(w, r, "video/iso.segment", frag)
 		return
 	default:
@@ -544,6 +549,7 @@ func (p *mkvPlan) serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 // the cache of the last few.
 func (p *mkvPlan) remuxSegment(ctx context.Context, idx int) ([]byte, error) {
 	p.cacheMu.Lock()
+	p.cancelStalePrefetchLocked(idx)
 	for i, f := range p.cache {
 		if f.idx == idx {
 			copy(p.cache[i:], p.cache[i+1:])
@@ -557,11 +563,18 @@ func (p *mkvPlan) remuxSegment(ctx context.Context, idx int) ([]byte, error) {
 		if p.pending == nil {
 			p.pending = make(map[int]*mkvRemux)
 		}
-		job = &mkvRemux{done: make(chan struct{})}
+		job = &mkvRemux{done: make(chan struct{}), waiters: 1}
 		p.pending[idx] = job
-		go p.runRemux(idx, job)
+		go p.runRemux(p.life, nil, idx, job)
+	} else {
+		job.waiters++
 	}
 	p.cacheMu.Unlock()
+	defer func() {
+		p.cacheMu.Lock()
+		job.waiters--
+		p.cacheMu.Unlock()
+	}()
 
 	select {
 	case <-job.done:
@@ -571,16 +584,64 @@ func (p *mkvPlan) remuxSegment(ctx context.Context, idx int) ([]byte, error) {
 	}
 }
 
-func (p *mkvPlan) runRemux(idx int, job *mkvRemux) {
+// cancelStalePrefetchLocked aborts any unawaited background prefetch when the
+// player seeks away (requests a segment other than the prefetched segment or
+// its immediate predecessor), freeing bandwidth and unblocking new prefetches.
+func (p *mkvPlan) cancelStalePrefetchLocked(reqIdx int) {
+	for k, j := range p.pending {
+		if j.waiters == 0 && j.cancel != nil && reqIdx != k && reqIdx != k-1 {
+			j.cancel()
+			j.cancel = nil
+			delete(p.pending, k)
+		}
+	}
+}
+
+// prefetchSegment starts fetching and remuxing the next MKV segment in the
+// background while the player decodes the current one, reusing p.pending and
+// the bounded LRU cache so sequential 4K/2K playback avoids segment-boundary
+// stalls without issuing duplicate upstream requests.
+func (p *mkvPlan) prefetchSegment(idx int) {
+	if idx < 0 || idx >= len(p.segments) || p.life == nil || p.life.Err() != nil {
+		return
+	}
+	if seg := p.segments[idx]; seg.end-seg.start > mkvMaxSegBytes {
+		return
+	}
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	for _, f := range p.cache {
+		if f.idx == idx {
+			return
+		}
+	}
+	if p.pending[idx] != nil || len(p.pending) > 0 {
+		return
+	}
+	if p.pending == nil {
+		p.pending = make(map[int]*mkvRemux)
+	}
+	pctx, cancel := context.WithCancel(p.life)
+	job := &mkvRemux{done: make(chan struct{}), cancel: cancel}
+	p.pending[idx] = job
+	go p.runRemux(pctx, cancel, idx, job)
+}
+
+func (p *mkvPlan) runRemux(jobCtx context.Context, cancel context.CancelFunc, idx int, job *mkvRemux) {
+	if cancel != nil {
+		defer cancel()
+	}
 	seg := p.segments[idx]
-	data, err := fetchMKVRange(p.life, p.client, p.source, p.headers, p.head, seg.start, seg.end)
+	data, err := fetchMKVRange(jobCtx, p.client, p.source, p.headers, p.head, seg.start, seg.end)
 	if err == nil {
 		job.data, err = p.remuxClustersToFMP4(data, uint32(idx+1))
 	}
 	job.err = err
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
-	delete(p.pending, idx)
+	if p.pending[idx] == job {
+		delete(p.pending, idx)
+	}
 	defer close(job.done)
 	if err != nil {
 		return
