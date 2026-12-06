@@ -2887,6 +2887,41 @@ func (a *app) volumeButton(c *ui.Context) {
 // or a save shows at once and goes to Douyin through the app's page, a
 // moment on (some seconds the first time); the button is dimmed till then. On a short stage the column shrinks
 // to fit. It fades with the controls and reports whether the column is hovered.
+var railButtonSpecs = []struct {
+	id, label string
+}{
+	{"author", "作者头像"},
+	{"like", "点赞"},
+	{"comments", "评论"},
+	{"collect", "收藏"},
+	{"share", "分享"},
+	{"listen", "听抖音"},
+}
+
+func isValidRailButton(id string) bool {
+	for _, s := range railButtonSpecs {
+		if s.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) railHidden(id string) bool {
+	return a.hiddenRail[id]
+}
+
+func (a *app) setRailHidden(id string, hidden bool) {
+	if !hidden {
+		delete(a.hiddenRail, id)
+		return
+	}
+	if a.hiddenRail == nil {
+		a.hiddenRail = map[string]bool{}
+	}
+	a.hiddenRail[id] = true
+}
+
 func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, active bool) bool {
 	if alpha <= 0.01 && !active {
 		return false
@@ -2901,65 +2936,67 @@ func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, activ
 		col.PassThrough()
 	}
 	col.Children(func() {
-		avatarSize := icon + 16
-		canFollow := s.v.AuthorID != "" && s.v.AuthorID != a.me.ID
-		author := ui.Box(c.Key("author-wrap")).Size(avatarSize, avatarSize+onOff(canFollow, float32(10), float32(0))).Margin(0, 0, 2, 0)
-		author.Children(func() {
-			// The avatar opens TA的作品 beside the video (#29); the name
-			// opens the author's page.
-			works := s.v.Live == nil && a.tabShows(sheetTabAuthor, s.v)
-			ab := ui.ButtonBase(c.Key("avatar")).Absolute().Top(0).Left(0).FocusRing(false).Label(onOff(works, "TA的作品", "作者主页")).
-				Radius(999).Border(2, white)
-			ab.Children(func() { a.avatar(c, vid, s.v.Avatar, s.v.Author, avatarSize) })
-			if ab.Clicked() {
-				switch {
-				case !works:
-					a.openAuthorHandle(p, s.v.Author, s.v.AuthorID, s.v.AuthorHandle)
-				default:
-					a.toggleVideoSheet(s, sheetTabAuthor)
+		if !a.railHidden("author") {
+			avatarSize := icon + 16
+			canFollow := s.v.AuthorID != "" && s.v.AuthorID != a.me.ID
+			author := ui.Box(c.Key("author-wrap")).Size(avatarSize, avatarSize+onOff(canFollow, float32(10), float32(0))).Margin(0, 0, 2, 0)
+			author.Children(func() {
+				// The avatar opens TA的作品 beside the video (#29); the name
+				// opens the author's page.
+				works := s.v.Live == nil && a.tabShows(sheetTabAuthor, s.v)
+				ab := ui.ButtonBase(c.Key("avatar")).Absolute().Top(0).Left(0).FocusRing(false).Label(onOff(works, "TA的作品", "作者主页")).
+					Radius(999).Border(2, white)
+				ab.Children(func() { a.avatar(c, vid, s.v.Avatar, s.v.Author, avatarSize) })
+				if ab.Clicked() {
+					switch {
+					case !works:
+						a.openAuthorHandle(p, s.v.Author, s.v.AuthorID, s.v.AuthorHandle)
+					default:
+						a.toggleVideoSheet(s, sheetTabAuthor)
+					}
 				}
-			}
-			if !canFollow {
-				return
-			}
-			busy := a.followBusy[s.v.AuthorID]
-			followed := a.followStatus(s.v.AuthorID, s.v.AuthorFollow) > 0
-			isTT := a.isTikTok()
-			const badge = float32(22)
-			left := (avatarSize - badge) / 2
-			badgeBG, badgeBorder := ui.RGBA(34, 38, 48, 0.94), ui.RGBA(255, 255, 255, 0.75)
-			if followed && !busy && a.followConfirmation.slot == s {
-				ui.Box(c.Key("follow-confirmed")).Absolute().Left(left).Bottom(0).Size(badge, badge).Radius(badge/2).
-					Center().PassThrough().Role(ui.RoleStatus).Label("关注成功").Background(badgeBG).Border(1.5, badgeBorder).Children(func() {
-					ui.Icon(c, iconCheck).Size(12, 12).TextColor(white)
-				})
-				return
-			}
-			unfollow := followed && (isTT || !busy)
-			label := onOff(unfollow, "取消关注作者", "关注作者")
-			fb := ui.ButtonBase(c.Key("follow:"+s.v.AuthorID)).Absolute().
-				Left(left).Bottom(0).Size(badge, badge).Radius(badge / 2).Center().FocusRing(false).Label(label)
-			if unfollow && !isTT && !author.Hovered() && !ab.FocusVisible() && !fb.FocusVisible() {
-				fb.Hidden(true)
-				return
-			}
-			ic := iconPlus
-			if unfollow {
-				ic = onOff(isTT, iconCheck, iconMinus)
-				fb.Background(badgeBG).Border(1.5, badgeBorder)
-				if !isTT {
-					fb.Tooltip(label)
+				if !canFollow {
+					return
 				}
-			} else {
-				fb.Background(vid.accent).Border(1.5, white)
-			}
-			fb.Children(func() { ui.Icon(c, ic).Size(12, 12).TextColor(white) })
-			if busy {
-				fb.Opacity(0.55)
-			} else if fb.Clicked() {
-				a.toggleFollow(s.v.AuthorID, s.v.AuthorUID, s.v.Author, s.v.AuthorFollow)
-			}
-		})
+				busy := a.followBusy[s.v.AuthorID]
+				followed := a.followStatus(s.v.AuthorID, s.v.AuthorFollow) > 0
+				isTT := a.isTikTok()
+				const badge = float32(22)
+				left := (avatarSize - badge) / 2
+				badgeBG, badgeBorder := ui.RGBA(34, 38, 48, 0.94), ui.RGBA(255, 255, 255, 0.75)
+				if followed && !busy && a.followConfirmation.slot == s {
+					ui.Box(c.Key("follow-confirmed")).Absolute().Left(left).Bottom(0).Size(badge, badge).Radius(badge/2).
+						Center().PassThrough().Role(ui.RoleStatus).Label("关注成功").Background(badgeBG).Border(1.5, badgeBorder).Children(func() {
+						ui.Icon(c, iconCheck).Size(12, 12).TextColor(white)
+					})
+					return
+				}
+				unfollow := followed && (isTT || !busy)
+				label := onOff(unfollow, "取消关注作者", "关注作者")
+				fb := ui.ButtonBase(c.Key("follow:"+s.v.AuthorID)).Absolute().
+					Left(left).Bottom(0).Size(badge, badge).Radius(badge / 2).Center().FocusRing(false).Label(label)
+				if unfollow && !isTT && !author.Hovered() && !ab.FocusVisible() && !fb.FocusVisible() {
+					fb.Hidden(true)
+					return
+				}
+				ic := iconPlus
+				if unfollow {
+					ic = onOff(isTT, iconCheck, iconMinus)
+					fb.Background(badgeBG).Border(1.5, badgeBorder)
+					if !isTT {
+						fb.Tooltip(label)
+					}
+				} else {
+					fb.Background(vid.accent).Border(1.5, white)
+				}
+				fb.Children(func() { ui.Icon(c, ic).Size(12, 12).TextColor(white) })
+				if busy {
+					fb.Opacity(0.55)
+				} else if fb.Clicked() {
+					a.toggleFollow(s.v.AuthorID, s.v.AuthorUID, s.v.Author, s.v.AuthorFollow)
+				}
+			})
+		}
 		under := func(text string) {
 			ui.Text(c, text).FontSize(14).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.9)).TextShadow(0, 1, 3, shadow).SingleLine()
 		}
@@ -2981,50 +3018,60 @@ func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, activ
 		}
 		shares := count(s.v.Shares)
 		if s.v.Live == nil { // a room has no counts, nor comments the client reads
-			if b := action("like", iconHeartFill, onOff(s.v.Liked, "取消点赞", "点赞"), count(s.v.Likes), onOff(s.v.Liked, vid.accent, white)); s.liking {
-				b.Opacity(0.55)
-			} else if b.Clicked() {
-				a.like(s)
-			}
-			if action("comments", iconComment, "评论", count(s.v.Comments), white).Clicked() {
-				a.toggleVideoSheet(s, sheetTabComments)
-			}
-			collect := action("collects", iconStar, onOff(s.v.Saved, "取消收藏", "收藏"), count(s.v.Collects), onOff(s.v.Saved, starColor, white))
-			if s.saving {
-				collect.Opacity(0.55)
-			} else if collect.Clicked() {
-				if m := a.collectFolders; m != nil {
-					m.open, m.hoverUsed = false, true
+			if !a.railHidden("like") {
+				if b := action("like", iconHeartFill, onOff(s.v.Liked, "取消点赞", "点赞"), count(s.v.Likes), onOff(s.v.Liked, vid.accent, white)); s.liking {
+					b.Opacity(0.55)
+				} else if b.Clicked() {
+					a.like(s)
 				}
-				a.collect(s)
 			}
-			if !a.isTikTok() && a.c != nil && s.v.ID != "" {
-				a.collectFolderPicker(c, collect, s, active)
+			if !a.railHidden("comments") {
+				if action("comments", iconComment, "评论", count(s.v.Comments), white).Clicked() {
+					a.toggleVideoSheet(s, sheetTabComments)
+				}
+			}
+			if !a.railHidden("collect") {
+				collect := action("collects", iconStar, onOff(s.v.Saved, "取消收藏", "收藏"), count(s.v.Collects), onOff(s.v.Saved, starColor, white))
+				if s.saving {
+					collect.Opacity(0.55)
+				} else if collect.Clicked() {
+					if m := a.collectFolders; m != nil {
+						m.open, m.hoverUsed = false, true
+					}
+					a.collect(s)
+				}
+				if !a.isTikTok() && a.c != nil && s.v.ID != "" {
+					a.collectFolderPicker(c, collect, s, active)
+				}
 			}
 		} else {
 			shares = "分享"
 		}
-		if s.v.Live != nil || a.isTikTok() { // a room's link is all there is to share
-			if action("share", iconShare, "分享：复制链接", shares, white).Clicked() {
-				a.copyLink(s.v)
-			}
-		} else {
-			share := action("share", iconShare, "分享", shares, onOff(a.shareOpen, vid.accent, white))
-			if share.Clicked() {
-				a.shareOpen, a.shareQuery = !a.shareOpen, ""
-				if a.shareOpen {
-					a.openShare(s.v)
+		if !a.railHidden("share") {
+			if s.v.Live != nil || a.isTikTok() { // a room's link is all there is to share
+				if action("share", iconShare, "分享：复制链接", shares, white).Clicked() {
+					a.copyLink(s.v)
 				}
+			} else {
+				share := action("share", iconShare, "分享", shares, onOff(a.shareOpen, vid.accent, white))
+				if share.Clicked() {
+					a.shareOpen, a.shareQuery = !a.shareOpen, ""
+					if a.shareOpen {
+						a.openShare(s.v)
+					}
+				}
+				a.sharePanel(c, share, s)
 			}
-			a.sharePanel(c, share, s)
 		}
-		color := white
-		if a.listen {
-			color = vid.accent
-		}
-		listenLabel := onOff(a.isTikTok(), "听音频", "听抖音")
-		if action("listen", iconHeadphones, listenLabel, listenLabel, color).Clicked() {
-			a.listen = !a.listen
+		if !a.railHidden("listen") {
+			color := white
+			if a.listen {
+				color = vid.accent
+			}
+			listenLabel := onOff(a.isTikTok(), "听音频", "听抖音")
+			if action("listen", iconHeadphones, listenLabel, listenLabel, color).Clicked() {
+				a.listen = !a.listen
+			}
 		}
 		more := action("more", iconMore, "更多", "", white)
 		if more.Clicked() {
