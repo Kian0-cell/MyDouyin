@@ -64,6 +64,7 @@ func (c *Core) routes() http.Handler {
 	h("POST /api/v1/play/progress", c.progress)
 	mode("POST /api/v1/play/interact", c.interact)
 	mode("GET /api/v1/danmaku", c.danmaku)
+	mode("POST /api/v1/danmaku/send", c.sendDanmaku)
 	mux.HandleFunc("GET /api/v1/subtitle", c.subtitle)
 	mux.HandleFunc("GET /api/v1/danmaku/ws", c.liveDanmaku)
 	mode("GET /api/v1/hub/history", c.history)
@@ -560,6 +561,38 @@ func (c *Core) subtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ct)
 	_, _ = io.WriteString(w, text)
+}
+
+type danmakuSenderAdapter interface {
+	SendDanmaku(ctx context.Context, videoID, text string, atSec float64) error
+}
+
+func (c *Core) sendDanmaku(r *http.Request) (any, error) {
+	var req struct {
+		Source string  `json:"source"`
+		ID     string  `json:"id"`
+		Text   string  `json:"text"`
+		AtSec  float64 `json:"atSec"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	m, ok := parseMode(req.Source)
+	if !ok || req.ID == "" || strings.TrimSpace(req.Text) == "" {
+		return nil, errBadRequest("缺少弹幕参数")
+	}
+	a, err := c.modeLocked(m)
+	if err != nil {
+		return nil, err
+	}
+	sender, ok := a.(danmakuSenderAdapter)
+	if !ok {
+		return nil, ErrUnsupported("当前平台暂不支持发送弹幕")
+	}
+	if err := sender.SendDanmaku(r.Context(), req.ID, strings.TrimSpace(req.Text), req.AtSec); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) liveDanmaku(w http.ResponseWriter, r *http.Request) {

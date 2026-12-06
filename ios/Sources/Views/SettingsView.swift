@@ -20,6 +20,9 @@ struct SettingsView: View {
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.danmakuBlockWords") private var danmakuBlockWords = ""
+    @AppStorage("ios.danmakuDensity") private var danmakuDensity = 1.0
+    @AppStorage("ios.autoNextEpisode") private var autoNextEpisode = true
     @AppStorage("ios.liveChatEnabled") private var liveChatEnabled = true
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
@@ -33,6 +36,7 @@ struct SettingsView: View {
     @State private var statusBanner: String?
     @State private var loginTargetMode: String?
     @State private var showHistorySheet = false
+    @State private var showTVBoxSheet = false
 
     private let accountPlatforms: [(id: String, name: String, icon: String, loginLabel: String)] = [
         ("douyin", "抖音", "music.note", "手机号登录"),
@@ -58,6 +62,7 @@ struct SettingsView: View {
                             .liquidGlassCard(cornerRadius: 14)
                     }
                     historyQuickCard
+                    tvboxQuickCard
                     accountCenterCard
                     playbackCard
                     danmakuLiveCard
@@ -82,6 +87,9 @@ struct SettingsView: View {
         .sheet(isPresented: $showHistorySheet) {
             HistorySheetView(client: client)
         }
+        .sheet(isPresented: $showTVBoxSheet) {
+            TVBoxSourcesSheetView(client: client)
+        }
         .task {
             await reloadAll()
         }
@@ -99,7 +107,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.103")
+                    Text("v0.2.104")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -131,6 +139,35 @@ struct SettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                     Text("跨平台汇总抖音、B站、红果、油管等播放进度，点开直接续播")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.62))
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(14)
+            .liquidGlassCard(cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var tvboxQuickCard: some View {
+        Button {
+            showTVBoxSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                    .frame(width: 40, height: 40)
+                    .liquidGlassCircle(interactive: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("TVBox 影视源 / 直播源 / 网盘管理")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("添加、切换或删除影视订阅源与 IPTV 直播源")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.62))
                 }
@@ -276,6 +313,7 @@ struct SettingsView: View {
             Toggle("下一条视频 512KB 预热秒开", isOn: $prefetchNextEnabled).tint(.douyinAccent)
             Toggle("横竖屏智能无黑边铺满（Smart Cover）", isOn: $smartCover).tint(.douyinAccent)
             Toggle("单视频自动循环播放", isOn: $autoLoop).tint(.douyinAccent)
+            Toggle("剧集播完自动连播下一集", isOn: $autoNextEpisode).tint(.douyinAccent)
             Toggle("后台 / 锁屏继续播放音频", isOn: $backgroundAudio).tint(.douyinAccent)
             Toggle("双击画面点赞", isOn: $doubleTapLike).tint(.douyinAccent)
             Toggle("操作触感反馈", isOn: $hapticsEnabled).tint(.douyinAccent)
@@ -325,6 +363,26 @@ struct SettingsView: View {
                     Text("\(Int(danmakuOpacity * 100))%")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.75))
+                }
+                HStack(spacing: 10) {
+                    Text("弹幕显示密度")
+                        .font(.subheadline)
+                    Slider(value: $danmakuDensity, in: 0.2...1.0, step: 0.1)
+                        .tint(.douyinAccent)
+                    Text("\(Int(danmakuDensity * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("弹幕关键词屏蔽（用逗号分隔）")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                    TextField("例如：剧透, 广告, 引战", text: $danmakuBlockWords)
+                        .textFieldStyle(.plain)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 }
             }
             Divider().overlay(Color.white.opacity(0.12))
@@ -578,6 +636,161 @@ struct SettingsView: View {
             } catch {
                 statusBanner = "保存失败：\(error.localizedDescription)"
             }
+        }
+    }
+}
+
+struct TVBoxSourcesSheetView: View {
+    let client: CoreClient
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var subs: [TVSubItem] = []
+    @State private var lives: [TVSubItem] = []
+    @State private var activeSubID = ""
+    @State private var newKind = "sub"
+    @State private var newName = ""
+    @State private var newURL = ""
+    @State private var banner: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        if let banner {
+                            Text(banner)
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .liquidGlassCard(cornerRadius: 14)
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("添加新片源")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.65))
+                            Picker("类型", selection: $newKind) {
+                                Text("影视订阅 (sub)").tag("sub")
+                                Text("直播源 (live)").tag("live")
+                            }
+                            .pickerStyle(.segmented)
+                            TextField("片源名称（可选）", text: $newName)
+                                .textFieldStyle(.plain)
+                                .foregroundStyle(.white)
+                                .padding(10)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            TextField("粘贴接口 URL（http:// 或 https://）", text: $newURL)
+                                .textFieldStyle(.plain)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.white)
+                                .padding(10)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            Button {
+                                Task { await addSource() }
+                            } label: {
+                                Text(busy ? "添加中…" : "添加片源")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .liquidGlassCapsule(tint: .douyinAccent)
+                            }
+                            .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                        }
+                        .padding(16)
+                        .liquidGlassCard(cornerRadius: 20)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("已添加影视订阅 (\(subs.count))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.65))
+                            if subs.isEmpty {
+                                Text("暂无影视订阅源").font(.caption).foregroundStyle(.white.opacity(0.5))
+                            } else {
+                                ForEach(subs) { sub in
+                                    let active = sub.id == activeSubID
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(sub.name.isEmpty ? sub.id : sub.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                            Text(sub.url)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.white.opacity(0.55))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        if active {
+                                            Text("使用中").font(.caption2.weight(.bold)).foregroundStyle(.green)
+                                        } else {
+                                            Button("启用") {
+                                                Task {
+                                                    try? await client.tvActivateSource(id: sub.id)
+                                                    await reload()
+                                                    banner = "已切换为 \(sub.name)"
+                                                }
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .liquidGlassCapsule(tint: .douyinAccent)
+                                        }
+                                        Button(role: .destructive) {
+                                            Task {
+                                                try? await client.tvRemoveSource(id: sub.id, kind: "sub")
+                                                await reload()
+                                            }
+                                        } label: {
+                                            Image(systemName: "trash").font(.caption).foregroundStyle(.red)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .liquidGlassCard(cornerRadius: 20)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("TVBox 片源管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        if let res = try? await client.tvSources() {
+            subs = res.subscriptions ?? []
+            lives = res.lives ?? []
+            activeSubID = res.activeSubId ?? ""
+        }
+    }
+
+    private func addSource() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await client.tvAddSource(kind: newKind, name: newName, url: newURL)
+            newName = ""
+            newURL = ""
+            await reload()
+            banner = "片源添加成功"
+        } catch {
+            banner = "添加失败：\(error.localizedDescription)"
         }
     }
 }

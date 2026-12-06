@@ -3,7 +3,6 @@ import SwiftUI
 private struct ChannelSnapshot {
     let cards: [MediaCard]
     let nextCursor: String
-    let verticalIndex: String?
 }
 
 struct FeedView: View {
@@ -15,17 +14,25 @@ struct FeedView: View {
 
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
     @AppStorage("ios.prefetchNextEnabled") private var prefetchNextEnabled = true
+
     @State private var channels: [ChannelTab] = []
     @State private var selectedChannel = ""
-    @State private var cards: [MediaCard] = []
-    @State private var nextCursor = ""
+
+    // Dedicated kept-alive state for vertical short-video feed (NEVER torn down on Follow/Live/Settings switch!)
+    @State private var verticalCards: [MediaCard] = []
+    @State private var verticalCursor = ""
+    @State private var verticalIndex: String?
+
+    // Grid state for Follow / Live / History / Bili / Hongguo / YouTube / TVBox
+    @State private var gridCards: [MediaCard] = []
+    @State private var gridCursor = ""
+    @State private var gridCache: [String: ChannelSnapshot] = [:]
+
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var activeCard: MediaCard?
-    @State private var verticalIndex: String?
     @State private var authState: AuthState?
     @State private var showLoginSheet = false
-    @State private var channelCache: [String: ChannelSnapshot] = [:]
     @State private var feedTask: Task<Void, Never>?
     @State private var activeRequestID = UUID()
 
@@ -46,9 +53,15 @@ struct FeedView: View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
-            if isVerticalFeedChannel && !cards.isEmpty {
+            // Keep verticalFeed permanently mounted in ZStack so switching
+            // 推荐 -> 关注/直播/设置 -> 推荐 NEVER destroys AVPlayer or restarts from 0:00!
+            if mode.isVertical && !verticalCards.isEmpty {
                 verticalFeed
-            } else {
+                    .opacity(isVerticalFeedChannel ? 1 : 0)
+                    .allowsHitTesting(isVerticalFeedChannel)
+            }
+
+            if !isVerticalFeedChannel || verticalCards.isEmpty {
                 gridFeed
             }
 
@@ -59,7 +72,7 @@ struct FeedView: View {
         }
         .sheet(isPresented: $showLoginSheet) {
             LoginSheetView(client: client, initialMode: mode.id) {
-                channelCache.removeAll()
+                gridCache.removeAll()
                 Task {
                     await refreshAuth()
                     startFeedLoad(reset: true)
@@ -67,13 +80,13 @@ struct FeedView: View {
             }
         }
         .task(id: mode.id) {
-            // Returning from Settings/Search tab must NOT reload the current feed!
-            if !cards.isEmpty {
+            // Returning from Settings/Search tab must NOT reload existing feed!
+            if !verticalCards.isEmpty || !gridCards.isEmpty {
                 await refreshAuth()
                 return
             }
             feedTask?.cancel()
-            channelCache.removeAll()
+            gridCache.removeAll()
             authState = nil
             async let authJob: Void = refreshAuth()
             await loadChannelsAndFeed()
@@ -87,7 +100,6 @@ struct FeedView: View {
         }
     }
 
-    /// Minimal, unobstructed top bar: platform switcher on left, channels in center, login on right.
     private var topAiryHeader: some View {
         HStack(spacing: 8) {
             Menu {
@@ -171,33 +183,36 @@ struct FeedView: View {
     private func switchChannel(to targetID: String) {
         guard selectedChannel != targetID else { return }
 
-        // Snapshot current channel before switching away so switching back is 0ms instant
-        if !selectedChannel.isEmpty && !cards.isEmpty {
-            channelCache[selectedChannel] = ChannelSnapshot(
-                cards: cards,
-                nextCursor: nextCursor,
-                verticalIndex: verticalIndex
-            )
+        if !isVerticalFeedChannel && !selectedChannel.isEmpty && !gridCards.isEmpty {
+            gridCache[selectedChannel] = ChannelSnapshot(cards: gridCards, nextCursor: gridCursor)
         }
 
         feedTask?.cancel()
-        ActiveAudioPlayerRegistry.shared.pauseAll()
         withAnimation(.easeOut(duration: 0.16)) {
             selectedChannel = targetID
         }
 
-        // Restore cached channel immediately without animating ScrollView teardown
-        if let snap = channelCache[targetID], !snap.cards.isEmpty {
+        // Switching back to 推荐 (vertical feed): already mounted & alive, 0ms instant resume!
+        if isVerticalFeedChannel {
             errorMsg = nil
             isLoading = false
-            cards = snap.cards
-            nextCursor = snap.nextCursor
-            verticalIndex = snap.verticalIndex ?? snap.cards.first?.uniqueKey
-            prefetchNextCard(after: verticalIndex)
+            if verticalCards.isEmpty {
+                startFeedLoad(reset: true)
+            }
+            return
+        }
+
+        // Leaving 推荐 -> pause audio cleanly without destroying verticalFeed
+        ActiveAudioPlayerRegistry.shared.pauseAll()
+
+        if let snap = gridCache[targetID], !snap.cards.isEmpty {
+            errorMsg = nil
+            isLoading = false
+            gridCards = snap.cards
+            gridCursor = snap.nextCursor
         } else {
-            cards = []
-            verticalIndex = nil
-            nextCursor = ""
+            gridCards = []
+            gridCursor = ""
             errorMsg = nil
             startFeedLoad(reset: true)
         }
@@ -213,8 +228,12 @@ struct FeedView: View {
     private var verticalFeed: some View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
-                ForEach(cards) { card in
-                    let isCurrent = isTabActive && !showLoginSheet && activeCard == nil && (verticalIndex ?? cards.first?.uniqueKey) == card.uniqueKey
+                ForEach(verticalCards) { card in
+                    let isCurrent = isTabActive
+                        && isVerticalFeedChannel
+                        && !showLoginSheet
+                        && activeCard == nil
+                        && (verticalIndex ?? verticalCards.first?.uniqueKey) == card.uniqueKey
                     VideoPlayerView(client: client, card: card, isEmbedded: true, isActive: isCurrent)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .id(card.uniqueKey)
@@ -222,7 +241,7 @@ struct FeedView: View {
                             if verticalIndex == nil {
                                 verticalIndex = card.uniqueKey
                             }
-                            if card.id == cards.last?.id, !nextCursor.isEmpty {
+                            if card.id == verticalCards.last?.id, !verticalCursor.isEmpty {
                                 startFeedLoad(reset: false)
                             }
                         }
@@ -241,9 +260,9 @@ struct FeedView: View {
     private func prefetchNextCard(after currentKey: String?) {
         guard prefetchNextEnabled,
               let currentKey,
-              let idx = cards.firstIndex(where: { $0.uniqueKey == currentKey }),
-              idx + 1 < cards.count else { return }
-        let next = cards[idx + 1]
+              let idx = verticalCards.firstIndex(where: { $0.uniqueKey == currentKey }),
+              idx + 1 < verticalCards.count else { return }
+        let next = verticalCards[idx + 1]
         let q = preferredQuality
         Task(priority: .utility) {
             await client.prefetchPlay(source: next.source, id: next.id, quality: q)
@@ -252,12 +271,12 @@ struct FeedView: View {
 
     private var gridFeed: some View {
         ScrollView {
-            if isLoading && cards.isEmpty {
+            if isLoading && gridCards.isEmpty {
                 ProgressView("载入中…")
                     .tint(.white)
                     .foregroundStyle(.white.opacity(0.8))
                     .padding(.top, 160)
-            } else if let errorMsg, cards.isEmpty {
+            } else if let errorMsg, gridCards.isEmpty {
                 VStack(spacing: 12) {
                     Text(errorMsg)
                         .font(.subheadline)
@@ -287,7 +306,7 @@ struct FeedView: View {
                 .liquidGlassCard(cornerRadius: 20)
                 .padding(.top, 130)
                 .padding(.horizontal, 24)
-            } else if cards.isEmpty {
+            } else if gridCards.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "tray")
                         .font(.largeTitle)
@@ -309,7 +328,7 @@ struct FeedView: View {
                 .padding(.top, 140)
             } else {
                 LazyVGrid(columns: columns, spacing: 14) {
-                    ForEach(cards) { card in
+                    ForEach(gridCards) { card in
                         Button {
                             activeCard = card
                         } label: {
@@ -317,7 +336,7 @@ struct FeedView: View {
                         }
                         .buttonStyle(.plain)
                         .onAppear {
-                            if card.id == cards.last?.id, !nextCursor.isEmpty {
+                            if card.id == gridCards.last?.id, !gridCursor.isEmpty {
                                 startFeedLoad(reset: false)
                             }
                         }
@@ -330,7 +349,7 @@ struct FeedView: View {
         }
         .refreshable {
             await refreshAuth()
-            channelCache.removeValue(forKey: selectedChannel)
+            gridCache.removeValue(forKey: selectedChannel)
             await loadFeed(reset: true, channelID: selectedChannel, reqID: UUID())
         }
     }
@@ -346,9 +365,9 @@ struct FeedView: View {
 
     private func loadChannelsAndFeed() async {
         channels = []
-        cards = []
+        verticalCards = []
+        gridCards = []
         errorMsg = nil
-        // For Douyin cold start, kick off "recommend" feed in parallel with channels() to save an entire RTT!
         let optimisticChannel = (mode.id == "douyin") ? "recommend" : ""
         if !optimisticChannel.isEmpty {
             selectedChannel = optimisticChannel
@@ -368,7 +387,7 @@ struct FeedView: View {
             channels = list
             selectedChannel = list.first?.id ?? ""
         } catch {
-            // Some modes work with empty channel fallback
+            // Fallback with empty channel
         }
         startFeedLoad(reset: true)
     }
@@ -389,31 +408,45 @@ struct FeedView: View {
     private func loadFeed(reset: Bool, channelID: String, reqID: UUID) async {
         isLoading = true
         if reset { errorMsg = nil }
+        let verticalTarget = isVerticalFeedChannel
+        let curCursor = reset ? "" : (verticalTarget ? verticalCursor : gridCursor)
         do {
-            let page = try await client.feed(mode: mode.id, channel: channelID, cursor: reset ? "" : nextCursor)
+            let page = try await client.feed(mode: mode.id, channel: channelID, cursor: curCursor)
             guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }
             let incoming = page.allCards
-            if reset {
-                cards = incoming
-                verticalIndex = incoming.first?.uniqueKey
-                if incoming.count > 1 {
-                    let second = incoming[1]
-                    let q = preferredQuality
-                    Task(priority: .utility) {
-                        await client.prefetchPlay(source: second.source, id: second.id, quality: q)
+            if verticalTarget {
+                if reset {
+                    verticalCards = incoming
+                    verticalIndex = incoming.first?.uniqueKey
+                    if prefetchNextEnabled && !incoming.isEmpty {
+                        let q = preferredQuality
+                        let first = incoming[0]
+                        Task(priority: .userInitiated) {
+                            await client.prefetchPlay(source: first.source, id: first.id, quality: q)
+                        }
+                        if incoming.count > 1 {
+                            let second = incoming[1]
+                            Task(priority: .utility) {
+                                await client.prefetchPlay(source: second.source, id: second.id, quality: q)
+                            }
+                        }
                     }
+                } else {
+                    let seen = Set(verticalCards.map(\.uniqueKey))
+                    verticalCards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
                 }
+                verticalCursor = page.nextCursor ?? ""
             } else {
-                let seen = Set(cards.map(\.uniqueKey))
-                cards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
-            }
-            nextCursor = page.nextCursor ?? ""
-            if !cards.isEmpty {
-                channelCache[channelID] = ChannelSnapshot(
-                    cards: cards,
-                    nextCursor: nextCursor,
-                    verticalIndex: verticalIndex
-                )
+                if reset {
+                    gridCards = incoming
+                } else {
+                    let seen = Set(gridCards.map(\.uniqueKey))
+                    gridCards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })
+                }
+                gridCursor = page.nextCursor ?? ""
+                if !gridCards.isEmpty {
+                    gridCache[channelID] = ChannelSnapshot(cards: gridCards, nextCursor: gridCursor)
+                }
             }
         } catch {
             guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }

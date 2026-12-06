@@ -198,10 +198,10 @@ var localProxy = &streamProxy{
 			Proxy: func(r *http.Request) (*url.URL, error) {
 				return httpproxy.FromEnvironment().ProxyFunc()(r.URL)
 			},
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
+			DialContext: fastDialContext(&net.Dialer{
+				Timeout:   6 * time.Second,
 				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			}),
 			ForceAttemptHTTP2: true,
 			HTTP2: &http.HTTP2Config{
 				SendPingTimeout: 10 * time.Second,

@@ -203,6 +203,58 @@ actor CoreClient {
         let _: Empty = try await request(method: "DELETE", path: "/api/v1/hub/history")
     }
 
+    func sendDanmaku(source: String, id: String, text: String, atSec: Double) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "POST",
+            path: "/api/v1/danmaku/send",
+            body: ["source": source, "id": id, "text": text, "atSec": atSec]
+        )
+    }
+
+    func suggest(query: String, mode: String = "douyin") async throws -> SuggestResponse {
+        try await request(
+            path: "/api/v1/search/suggest",
+            query: [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "mode", value: mode)
+            ]
+        )
+    }
+
+    func forgetSearch(keyword: String = "") async {
+        struct Empty: Codable {}
+        let q = keyword.isEmpty ? [] : [URLQueryItem(name: "q", value: keyword)]
+        let _: Empty? = try? await request(method: "DELETE", path: "/api/v1/search/recent", query: q)
+    }
+
+    func tvSources() async throws -> TVSourcesResponse {
+        try await request(path: "/api/v1/tvbox/sources")
+    }
+
+    func tvAddSource(kind: String, name: String, url: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "POST",
+            path: "/api/v1/tvbox/sources",
+            body: ["kind": kind, "name": name, "url": url]
+        )
+    }
+
+    func tvActivateSource(id: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(method: "POST", path: "/api/v1/tvbox/sources/\(id)/activate")
+    }
+
+    func tvRemoveSource(id: String, kind: String) async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(
+            method: "DELETE",
+            path: "/api/v1/tvbox/sources/\(id)",
+            query: [URLQueryItem(name: "kind", value: kind)]
+        )
+    }
+
     func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
         let key = "\(source):\(id):\(episodeIndex):\(quality)"
         if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {

@@ -129,6 +129,31 @@ struct HistoryResponse: Codable {
     let items: [MediaCard]?
 }
 
+struct SuggestResponse: Codable {
+    let suggestions: [String]?
+    let hot: [String]?
+    let recent: [String]?
+}
+
+struct TVSubItem: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let url: String
+}
+
+struct TVSourcesResponse: Codable {
+    let subscriptions: [TVSubItem]?
+    let disks: [TVSubItem]?
+    let lives: [TVSubItem]?
+    let activeSubId: String?
+}
+
+struct RouteRef: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let active: Bool?
+}
+
 struct PlaySession: Codable, Equatable {
     let sessionId: String
     let source: String
@@ -147,6 +172,7 @@ struct PlaySession: Codable, Equatable {
     let durationSec: Int
     let resumePositionSec: Int
     let qualities: [Quality]?
+    let routes: [RouteRef]?
     let episodes: [Episode]?
     let currentEpisodeIndex: Int?
     let danmaku: DanmakuInfo?

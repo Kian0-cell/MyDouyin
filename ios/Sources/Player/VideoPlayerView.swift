@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -49,7 +50,24 @@ final class PlayerContainerView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     private var readyObservation: NSKeyValueObservation?
+    var pipController: AVPictureInPictureController?
     var onReadyForDisplay: ((Bool) -> Void)?
+
+    func setupPiPIfSupported() {
+        if pipController == nil && AVPictureInPictureController.isPictureInPictureSupported() {
+            pipController = AVPictureInPictureController(playerLayer: playerLayer)
+        }
+    }
+
+    func togglePiP() {
+        setupPiPIfSupported()
+        guard let pip = pipController else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else {
+            pip.startPictureInPicture()
+        }
+    }
 
     func observeReadyForDisplay() {
         readyObservation?.invalidate()
@@ -66,9 +84,23 @@ final class PlayerContainerView: UIView {
     }
 }
 
+final class PiPBox: ObservableObject {
+    weak var container: PlayerContainerView?
+    func toggle() { container?.togglePiP() }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 struct AVPlayerSurface: UIViewRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
+    let pipBox: PiPBox
     let onReadyForDisplay: (Bool) -> Void
 
     func makeUIView(context: Context) -> PlayerContainerView {
@@ -77,12 +109,15 @@ struct AVPlayerSurface: UIViewRepresentable {
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
         view.onReadyForDisplay = onReadyForDisplay
+        view.setupPiPIfSupported()
         view.observeReadyForDisplay()
+        pipBox.container = view
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
         uiView.onReadyForDisplay = onReadyForDisplay
+        pipBox.container = uiView
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
@@ -222,6 +257,9 @@ struct VideoPlayerView: View {
     @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
     @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.danmakuFontSize") private var danmakuFontSize = 14.0
+    @AppStorage("ios.danmakuBlockWords") private var danmakuBlockWords = ""
+    @AppStorage("ios.danmakuDensity") private var danmakuDensity = 1.0
+    @AppStorage("ios.autoNextEpisode") private var autoNextEpisode = true
     @AppStorage("ios.liveChatEnabled") private var liveChatEnabled = true
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
@@ -240,7 +278,18 @@ struct VideoPlayerView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var showHeartBurst = false
+    @StateObject private var pipBox = PiPBox()
     @State private var showComments = false
+    @State private var showEpisodes = false
+    @State private var showDanmakuComposer = false
+    @State private var danmakuDraft = ""
+    @State private var sendingDanmaku = false
+    @State private var activeQuality = ""
+    @State private var currentEpisodeIndex = 0
+    @State private var isDownloading = false
+    @State private var downloadNotice: String?
+    @State private var shareItems: [Any] = []
+    @State private var showShareSheet = false
     @State private var showLoginForVerify = false
 
     // VOD Comments + Replies + Composer
@@ -282,7 +331,7 @@ struct VideoPlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size)) { ready in
+                AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size), pipBox: pipBox) { ready in
                     if ready && !hasFirstFrame {
                         withAnimation(.easeOut(duration: 0.15)) {
                             hasFirstFrame = true
@@ -324,16 +373,30 @@ struct VideoPlayerView: View {
                     .transition(.opacity)
                 }
 
-                // Native 60fps scrolling danmaku layer
-                if danmakuEnabled && !isClear && !danmakuLines.isEmpty {
+                // Native 60fps scrolling danmaku layer (filtered by user block words & density)
+                if danmakuEnabled && !isClear && !filteredDanmakuLines.isEmpty {
                     DanmakuOverlayView(
-                        lines: danmakuLines,
+                        lines: filteredDanmakuLines,
                         isPaused: isPaused || !isActive,
                         opacity: danmakuOpacity,
                         areaFraction: danmakuArea,
                         fontSize: danmakuFontSize
                     )
                     .padding(.top, isEmbedded ? 96 : 56)
+                }
+
+                if let downloadNotice {
+                    VStack {
+                        Text(downloadNotice)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule(interactive: false)
+                            .padding(.top, 96)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
                 }
 
                 if (isLoading || !hasFirstFrame) && loadError == nil && isActive {
@@ -467,12 +530,30 @@ struct VideoPlayerView: View {
         .sheet(isPresented: $showComments) {
             commentsSheet
         }
+        .sheet(isPresented: $showEpisodes) {
+            episodesSheet
+        }
+        .sheet(isPresented: $showShareSheet) {
+            ShareSheet(items: shareItems)
+        }
         .sheet(isPresented: $showLoginForVerify) {
             LoginSheetView(client: client, initialMode: card.source) {
                 Task { await loadComments(forceRefresh: true) }
             }
         }
         .task(id: card.uniqueKey) {
+            // If player already has this video loaded (e.g. returning from Settings/Follow), just resume!
+            if player.currentItem != nil && session?.id == card.id {
+                if isActive {
+                    ActiveAudioPlayerRegistry.shared.claim(player)
+                    player.isMuted = false
+                    if !isPaused {
+                        player.play()
+                        player.rate = playbackRate
+                    }
+                }
+                return
+            }
             playbackRate = Float(defaultSpeed > 0 ? defaultSpeed : 1.0)
             danmakuLines = []
             liveMessages = []
@@ -509,8 +590,13 @@ struct VideoPlayerView: View {
         }
         .onDisappear {
             saveAndReportProgress()
-            stopLiveDanmakuWS()
-            cleanupPlayer()
+            if isEmbedded {
+                // Keep AVPlayerItem buffered in memory when switching TabView (首页 -> 设置 -> 首页 = 0ms resume!)
+                ActiveAudioPlayerRegistry.shared.release(player)
+            } else {
+                stopLiveDanmakuWS()
+                cleanupPlayer()
+            }
         }
     }
 
@@ -534,16 +620,103 @@ struct VideoPlayerView: View {
                         }
 
                         if let author = session?.author ?? card.author, !author.isEmpty {
-                            Text("@\(author)")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+                            HStack(spacing: 8) {
+                                Text("@\(author)")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+
+                                if session?.actions.canFollow == true {
+                                    let followed = session?.actions.followed == true
+                                    Button {
+                                        toggleFollow()
+                                    } label: {
+                                        Text(followed ? "已关注" : "+ 关注")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .liquidGlassCapsule(interactive: true, tint: followed ? nil : .douyinAccent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
                         Text(session?.title ?? card.title)
                             .font(.system(size: 14))
                             .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(2)
                             .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+
+                        // Quick desktop-parity chips: Episodes, Quality, Send Danmaku
+                        HStack(spacing: 8) {
+                            if let eps = session?.episodes, eps.count > 1 {
+                                Button {
+                                    showEpisodes = true
+                                } label: {
+                                    Label("选集 \(currentEpisodeIndex + 1)/\(eps.count)", systemImage: "list.number")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlassCapsule(interactive: true)
+                                }
+                            }
+                            if let quals = session?.qualities, quals.count > 1 {
+                                Menu {
+                                    ForEach(quals) { q in
+                                        Button {
+                                            switchQuality(to: q.id)
+                                        } label: {
+                                            Label(q.label, systemImage: q.active ? "checkmark" : "sparkles.tv")
+                                        }
+                                    }
+                                } label: {
+                                    let label = quals.first(where: { $0.active })?.label ?? "画质"
+                                    Label(label, systemImage: "4k.tv")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlassCapsule(interactive: true)
+                                }
+                            }
+                            if !isLiveSession && card.source == "douyin" {
+                                Button {
+                                    withAnimation(.snappy) { showDanmakuComposer.toggle() }
+                                } label: {
+                                    Label("发弹幕", systemImage: "text.bubble")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlassCapsule(interactive: true)
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+
+                        if showDanmakuComposer {
+                            HStack(spacing: 8) {
+                                TextField("发一条友善的弹幕…", text: $danmakuDraft)
+                                    .textFieldStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.black.opacity(0.55), in: Capsule())
+                                Button(sendingDanmaku ? "…" : "发送") {
+                                    Task { await submitDanmaku() }
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.douyinAccent, in: Capsule())
+                                .disabled(danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sendingDanmaku)
+                            }
+                            .padding(.top, 2)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -608,13 +781,45 @@ struct VideoPlayerView: View {
                                 }
                             }
                         }
-                        if isEmbedded {
-                            railIconButton(
-                                icon: "sparkles",
-                                tint: .white.opacity(0.9),
-                                label: "清屏"
-                            ) {
+                        // More tools menu: PiP, Save/Download Video, Share, Clear Screen
+                        Menu {
+                            if AVPictureInPictureController.isPictureInPictureSupported() {
+                                Button {
+                                    pipBox.toggle()
+                                } label: {
+                                    Label("画中画播放 (PiP)", systemImage: "pip.enter")
+                                }
+                            }
+                            if !isLiveSession {
+                                Button {
+                                    Task { await downloadAndShareVideo() }
+                                } label: {
+                                    Label(isDownloading ? "下载中…" : "下载 / 保存到相册", systemImage: "arrow.down.circle")
+                                }
+                            }
+                            Button {
+                                if let s = session {
+                                    shareItems = ["\(s.title) - \(s.author ?? "")", URL(string: s.streamUrl) as Any].compactMap { $0 }
+                                    showShareSheet = true
+                                }
+                            } label: {
+                                Label("分享视频", systemImage: "square.and.arrow.up")
+                            }
+                            Button {
                                 withAnimation(.snappy) { isClear.toggle() }
+                            } label: {
+                                Label(isClear ? "退出清屏" : "纯享清屏", systemImage: "sparkles")
+                            }
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: isDownloading ? "arrow.down.circle.fill" : "ellipsis.circle.fill")
+                                    .font(.system(size: 26, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 1)
+                                Text(isDownloading ? "下载中" : "更多")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.75), radius: 2)
                             }
                         }
                     }
@@ -1038,11 +1243,138 @@ struct VideoPlayerView: View {
         return .resizeAspect
     }
 
-    private func loadPlaySession(forceRefresh: Bool = false) async {
+    private var filteredDanmakuLines: [String] {
+        let blocks = danmakuBlockWords
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let kept = blocks.isEmpty ? danmakuLines : danmakuLines.filter { line in
+            let low = line.lowercased()
+            return !blocks.contains { low.contains($0) }
+        }
+        let maxCount = max(1, Int(Double(kept.count) * min(max(danmakuDensity, 0.2), 1.0)))
+        return Array(kept.prefix(maxCount))
+    }
+
+    private var episodesSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(session?.episodes ?? []) { ep in
+                    let active = ep.index == currentEpisodeIndex
+                    Button {
+                        showEpisodes = false
+                        currentEpisodeIndex = ep.index
+                        Task { await loadPlaySession(episodeIndex: ep.index, qualityOverride: activeQuality, forceRefresh: true) }
+                    } label: {
+                        HStack {
+                            Text(ep.title.isEmpty ? "第 \(ep.index + 1) 集" : ep.title)
+                                .font(.subheadline.weight(active ? .bold : .regular))
+                                .foregroundStyle(active ? Color.douyinAccent : .primary)
+                            Spacer()
+                            if active {
+                                Image(systemName: "waveform")
+                                    .foregroundStyle(Color.douyinAccent)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("选集 (\(session?.episodes?.count ?? 0))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showEpisodes = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
+    }
+
+    private func toggleFollow() {
+        guard var s = session else { return }
+        let target = !s.actions.followed
+        s.actions.followed = target
+        session = s
+        triggerHaptic(.light)
+        Task {
+            try? await client.interact(
+                source: card.source,
+                id: card.id,
+                authorId: card.authorId ?? "",
+                action: "follow",
+                on: target
+            )
+        }
+    }
+
+    private func switchQuality(to qualityID: String) {
+        activeQuality = qualityID
+        saveAndReportProgress()
+        Task {
+            await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: qualityID, forceRefresh: true)
+        }
+    }
+
+    private func submitDanmaku() async {
+        let text = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        sendingDanmaku = true
+        defer { sendingDanmaku = false }
+        do {
+            try await client.sendDanmaku(source: card.source, id: card.id, text: text, atSec: currentTime)
+            danmakuDraft = ""
+            showDanmakuComposer = false
+            danmakuLines.insert(text, at: 0)
+            showTempNotice("弹幕已发送")
+        } catch {
+            showTempNotice("发送失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func downloadAndShareVideo() async {
+        guard !isDownloading, let s = session, let url = URL(string: s.streamUrl) else { return }
+        isDownloading = true
+        showTempNotice("正在下载视频以保存到相册…")
+        defer { isDownloading = false }
+        do {
+            var req = URLRequest(url: url)
+            if let hdrs = s.headers {
+                for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
+            }
+            let (tmpURL, _) = try await URLSession.shared.download(for: req)
+            let safeName = card.id.replacingOccurrences(of: "/", with: "_")
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("MyDouyin-\(safeName).mp4")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmpURL, to: dest)
+            shareItems = [dest]
+            showShareSheet = true
+            showTempNotice("下载完成，点击「存储视频」即可入相册")
+        } catch {
+            showTempNotice("下载失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func showTempNotice(_ text: String) {
+        withAnimation(.snappy) { downloadNotice = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            await MainActor.run {
+                if downloadNotice == text {
+                    withAnimation(.easeOut) { downloadNotice = nil }
+                }
+            }
+        }
+    }
+
+    private func loadPlaySession(episodeIndex: Int? = nil, qualityOverride: String? = nil, forceRefresh: Bool = false) async {
         isLoading = true
         hasFirstFrame = false
         loadError = nil
         stopLiveDanmakuWS()
+        let epIdx = episodeIndex ?? currentEpisodeIndex
+        let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)
         do {
             if backgroundAudio {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -1050,8 +1382,9 @@ struct VideoPlayerView: View {
                 try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .moviePlayback)
             }
             try? AVAudioSession.sharedInstance().setActive(true)
-            let s = try await client.play(source: card.source, id: card.id, quality: preferredQuality, forceRefresh: forceRefresh)
+            let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, forceRefresh: forceRefresh)
             session = s
+            currentEpisodeIndex = s.currentEpisodeIndex ?? epIdx
             guard let url = URL(string: s.streamUrl) else {
                 loadError = "无效播放地址"
                 isLoading = false
@@ -1204,7 +1537,11 @@ struct VideoPlayerView: View {
             object: item,
             queue: .main
         ) { _ in
-            if autoLoop && isActive {
+            if autoNextEpisode, let eps = session?.episodes, currentEpisodeIndex + 1 < eps.count, isActive {
+                let nextIdx = currentEpisodeIndex + 1
+                currentEpisodeIndex = nextIdx
+                Task { await loadPlaySession(episodeIndex: nextIdx, qualityOverride: activeQuality, forceRefresh: true) }
+            } else if autoLoop && isActive {
                 player.seek(to: .zero)
                 player.play()
                 player.rate = playbackRate

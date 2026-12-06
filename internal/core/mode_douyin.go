@@ -266,6 +266,17 @@ const (
 	dyDanmakuWindow = 32 * time.Second
 )
 
+func (m *dyMode) SendDanmaku(ctx context.Context, videoID, text string, atSec float64) error {
+	if !m.signedIn() {
+		return ErrNeedLogin("请先登录抖音后再发送弹幕")
+	}
+	v, _ := m.video(ctx, videoID)
+	if err := m.c.SendDanmaku(videoID, v.AuthorUID, time.Duration(atSec*float64(time.Second)), text); err != nil {
+		return dyErr(err)
+	}
+	return nil
+}
+
 func (m *dyMode) Danmaku(ctx context.Context, id string, _, seg int) ([]DanmakuItem, error) {
 	v, err := m.video(ctx, id)
 	if err != nil {
