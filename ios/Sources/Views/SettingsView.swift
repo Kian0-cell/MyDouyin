@@ -13,6 +13,9 @@ struct SettingsView: View {
     @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
     @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
+    @AppStorage("ios.danmakuEnabled") private var danmakuEnabled = true
+    @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
+    @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
@@ -84,7 +87,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.94")
+                    Text("v0.2.95")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -205,6 +208,33 @@ struct SettingsView: View {
             Toggle("后台 / 锁屏继续播放音频", isOn: $backgroundAudio).tint(.douyinAccent)
             Toggle("双击画面点赞", isOn: $doubleTapLike).tint(.douyinAccent)
             Toggle("操作触感反馈", isOn: $hapticsEnabled).tint(.douyinAccent)
+
+            Divider().overlay(Color.white.opacity(0.12))
+
+            Toggle("开启 60fps 彩色滚动弹幕", isOn: $danmakuEnabled).tint(.douyinAccent)
+            if danmakuEnabled {
+                HStack {
+                    Text("弹幕显示区域")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("弹幕区域", selection: $danmakuArea) {
+                        Text("顶部 25%").tag(0.25)
+                        Text("顶部 30%").tag(0.30)
+                        Text("顶部 45%").tag(0.45)
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.douyinAccent)
+                }
+                HStack(spacing: 10) {
+                    Text("弹幕不透明度")
+                        .font(.subheadline)
+                    Slider(value: $danmakuOpacity, in: 0.3...1.0, step: 0.05)
+                        .tint(.douyinAccent)
+                    Text("\(Int(danmakuOpacity * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            }
         }
         .foregroundStyle(.white)
         .padding(16)
@@ -376,7 +406,10 @@ struct SettingsView: View {
                 Spacer()
                 Button("清理缓存") {
                     URLCache.shared.removeAllCachedResponses()
-                    statusBanner = "已清理图片与网络缓存"
+                    Task {
+                        await client.clearCaches()
+                        statusBanner = "已清理图片、评论与搜索缓存"
+                    }
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)

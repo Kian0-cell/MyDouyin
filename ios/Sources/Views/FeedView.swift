@@ -30,7 +30,7 @@ struct FeedView: View {
                 gridFeed
             }
 
-            topGlassHeader
+            topAiryHeader
         }
         .fullScreenCover(item: $activeCard) { card in
             VideoPlayerView(client: client, card: card, isEmbedded: false)
@@ -49,73 +49,70 @@ struct FeedView: View {
         }
     }
 
-    private var topGlassHeader: some View {
-        HStack(spacing: 8) {
+    /// Minimal, unobstructed top channel strip with active underline + compact login button.
+    private var topAiryHeader: some View {
+        HStack(spacing: 10) {
             if !channels.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LiquidGlassGroup(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(channels) { ch in
-                                let selected = ch.id == selectedChannel
-                                Button {
-                                    selectedChannel = ch.id
-                                    Task { await loadFeed(reset: true) }
-                                } label: {
+                    HStack(spacing: 20) {
+                        ForEach(channels) { ch in
+                            let selected = ch.id == selectedChannel
+                            Button {
+                                withAnimation(.snappy) { selectedChannel = ch.id }
+                                Task { await loadFeed(reset: true) }
+                            } label: {
+                                VStack(spacing: 4) {
                                     Text(ch.title)
-                                        .font(.subheadline.weight(selected ? .bold : .medium))
-                                        .foregroundStyle(selected ? .white : .white.opacity(0.78))
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .liquidGlassCapsule(
-                                            interactive: true,
-                                            tint: selected ? Color(hex: mode.accentColor) : nil
-                                        )
+                                        .font(.system(size: 16, weight: selected ? .bold : .medium))
+                                        .foregroundStyle(selected ? .white : .white.opacity(0.65))
+                                        .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
+                                    Capsule()
+                                        .fill(selected ? Color.white : Color.clear)
+                                        .frame(width: 18, height: 2.5)
+                                        .shadow(color: .black.opacity(0.45), radius: 2)
                                 }
                             }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 4)
                     }
+                    .padding(.leading, 18)
+                    .padding(.trailing, 8)
                 }
             } else {
                 Spacer()
             }
 
-            // Direct Login / Account pill on top-right
             Button {
                 showLoginSheet = true
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     if authState?.signedIn == true {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 7, height: 7)
                         Text(shortAccountName)
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     } else {
-                        Image(systemName: "person.crop.circle.badge.plus")
-                            .font(.caption.weight(.bold))
+                        Image(systemName: "person.crop.circle")
+                            .font(.system(size: 16, weight: .semibold))
                         Text("登录")
-                            .font(.caption.weight(.bold))
+                            .font(.system(size: 13, weight: .semibold))
                     }
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .liquidGlassCapsule(
-                    interactive: true,
-                    tint: (authState?.signedIn == true) ? nil : Color(hex: mode.accentColor)
-                )
+                .foregroundStyle(.white.opacity(0.92))
+                .shadow(color: .black.opacity(0.75), radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .padding(.trailing, 14)
+            .padding(.trailing, 10)
         }
         .padding(.top, 6)
     }
 
     private var shortAccountName: String {
         if let name = authState?.account, !name.isEmpty {
-            return String(name.prefix(6))
+            return String(name.prefix(5))
         }
         return "已登录"
     }
@@ -195,8 +192,8 @@ struct FeedView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, 58)
-                .padding(.bottom, 96)
+                .padding(.top, 52)
+                .padding(.bottom, 92)
             }
         }
         .refreshable {

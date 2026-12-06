@@ -29,7 +29,7 @@ struct AVPlayerSurface: UIViewRepresentable {
     }
 }
 
-/// Sleek, low-profile scrub bar that avoids the oversized iOS 26 native Slider thumb.
+/// Edge-to-edge ultra-thin 2pt progress bar with left/right compact timestamps.
 struct ThinScrubBar: View {
     @Binding var currentTime: Double
     let duration: Double
@@ -45,7 +45,7 @@ struct ThinScrubBar: View {
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 3) {
             if isDragging {
                 HStack(spacing: 4) {
                     Text(formatSeconds(dragProgress * duration))
@@ -60,26 +60,36 @@ struct ThinScrubBar: View {
                 .padding(.vertical, 5)
                 .liquidGlassCapsule(interactive: false)
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            } else {
+                HStack {
+                    Text(formatSeconds(currentTime))
+                    Spacer()
+                    Text(formatSeconds(duration))
+                }
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.72))
+                .shadow(color: .black.opacity(0.7), radius: 2)
+                .padding(.horizontal, 2)
             }
 
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                let trackHeight: CGFloat = isDragging ? 6 : 3
-                let thumbSize: CGFloat = isDragging ? 14 : 6
+                let trackHeight: CGFloat = isDragging ? 5 : 2
+                let thumbSize: CGFloat = isDragging ? 13 : 5
 
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.26))
+                        .fill(Color.white.opacity(0.28))
                         .frame(height: trackHeight)
 
                     Capsule()
-                        .fill(Color.douyinAccent)
+                        .fill(Color.white.opacity(0.92))
                         .frame(width: width * progress, height: trackHeight)
 
                     Circle()
                         .fill(Color.white)
                         .frame(width: thumbSize, height: thumbSize)
-                        .shadow(color: Color.douyinAccent.opacity(0.6), radius: isDragging ? 6 : 2)
+                        .shadow(color: Color.black.opacity(0.45), radius: isDragging ? 5 : 1)
                         .offset(x: max(0, min(width - thumbSize, width * progress - thumbSize / 2)))
                 }
                 .frame(maxHeight: .infinity)
@@ -106,7 +116,7 @@ struct ThinScrubBar: View {
                         }
                 )
             }
-            .frame(height: 22)
+            .frame(height: 16)
         }
     }
 
@@ -118,7 +128,7 @@ struct ThinScrubBar: View {
         if h > 0 {
             return String(format: "%d:%02d:%02d", h, m, r)
         }
-        return String(format: "%02d:%02d", m, r)
+        return String(format: "%d:%02d", m, r)
     }
 }
 
@@ -135,6 +145,9 @@ struct VideoPlayerView: View {
     @AppStorage("ios.backgroundAudio") private var backgroundAudio = true
     @AppStorage("ios.defaultSpeed") private var defaultSpeed = 1.0
     @AppStorage("ios.preferredQuality") private var preferredQuality = ""
+    @AppStorage("ios.danmakuEnabled") private var danmakuEnabled = true
+    @AppStorage("ios.danmakuOpacity") private var danmakuOpacity = 0.85
+    @AppStorage("ios.danmakuArea") private var danmakuArea = 0.30
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
     @AppStorage("ios.hideRailComments") private var hideRailComments = false
     @AppStorage("ios.hideRailCollect") private var hideRailCollect = false
@@ -152,8 +165,11 @@ struct VideoPlayerView: View {
     @State private var duration: Double = 0
     @State private var showHeartBurst = false
     @State private var showComments = false
+    @State private var showLoginForVerify = false
     @State private var comments: [Comment] = []
+    @State private var commentError: String?
     @State private var loadingComments = false
+    @State private var danmakuLines: [String] = []
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
 
@@ -181,6 +197,17 @@ struct VideoPlayerView: View {
                             player.rate = isPaused ? 0 : playbackRate
                         }
                     }, perform: {})
+
+                // Native 60fps scrolling danmaku layer in the upper viewport
+                if danmakuEnabled && !isClear && !danmakuLines.isEmpty {
+                    DanmakuOverlayView(
+                        lines: danmakuLines,
+                        isPaused: isPaused,
+                        opacity: danmakuOpacity,
+                        areaFraction: danmakuArea
+                    )
+                    .padding(.top, isEmbedded ? 96 : 56)
+                }
 
                 if isLoading {
                     ProgressView()
@@ -214,10 +241,9 @@ struct VideoPlayerView: View {
 
                 if isPaused && !isLoading && loadError == nil {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .padding(20)
-                        .liquidGlassCircle(interactive: false)
+                        .font(.system(size: 38))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .shadow(color: .black.opacity(0.5), radius: 8)
                         .allowsHitTesting(false)
                 }
 
@@ -267,14 +293,13 @@ struct VideoPlayerView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, isEmbedded ? 56 : 10)
+                    .padding(.top, isEmbedded ? 52 : 10)
                     Spacer()
                 }
 
                 if !isClear {
                     overlayHUD
                 } else {
-                    // Subtle restore button in clear-screen mode
                     VStack {
                         Spacer()
                         HStack {
@@ -289,7 +314,7 @@ struct VideoPlayerView: View {
                                     .liquidGlassCircle()
                             }
                             .padding(.trailing, 14)
-                            .padding(.bottom, isEmbedded ? 88 : 26)
+                            .padding(.bottom, isEmbedded ? 76 : 24)
                         }
                     }
                 }
@@ -298,9 +323,18 @@ struct VideoPlayerView: View {
         .sheet(isPresented: $showComments) {
             commentsSheet
         }
+        .sheet(isPresented: $showLoginForVerify) {
+            LoginSheetView(client: client, initialMode: card.source) {
+                Task { await loadComments(forceRefresh: true) }
+            }
+        }
         .task(id: card.uniqueKey) {
             playbackRate = Float(defaultSpeed > 0 ? defaultSpeed : 1.0)
+            danmakuLines = []
             await loadPlaySession()
+            if danmakuEnabled {
+                await loadDanmakuFromCacheOrAPI()
+            }
         }
         .onDisappear {
             cleanupPlayer()
@@ -309,100 +343,94 @@ struct VideoPlayerView: View {
 
     private var overlayHUD: some View {
         ZStack(alignment: .bottom) {
-            // Subtle bottom readability gradient
             LinearGradient(
-                colors: [.clear, .black.opacity(0.35), .black.opacity(0.72)],
+                colors: [.clear, .black.opacity(0.28), .black.opacity(0.68)],
                 startPoint: .top,
                 endPoint: .bottom
             )
             .frame(height: 220)
             .allowsHitTesting(false)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 Spacer()
-                HStack(alignment: .bottom, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
                         if let author = session?.author ?? card.author, !author.isEmpty {
                             Text("@\(author)")
-                                .font(.subheadline.weight(.bold))
+                                .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.6), radius: 2)
+                                .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
                         }
                         Text(session?.title ?? card.title)
-                            .font(.footnote)
+                            .font(.system(size: 14))
                             .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(2)
-                            .shadow(color: .black.opacity(0.6), radius: 2)
-
-                        if duration > 0 {
-                            Text("\(formatSeconds(currentTime)) / \(formatSeconds(duration))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.65))
-                                .padding(.top, 1)
-                        }
+                            .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Compact Liquid Glass right action rail
-                    LiquidGlassGroup(spacing: 10) {
-                        VStack(spacing: 10) {
-                            if !hideRailLike {
-                                railButton(
-                                    icon: (session?.actions.liked ?? false) ? "heart.fill" : "heart",
-                                    tint: (session?.actions.liked ?? false) ? .douyinAccent : .white,
-                                    label: formatCount(session?.actions.likeCount ?? 0)
-                                ) {
-                                    triggerLike(forceOn: nil)
-                                }
+                    // Airy, shadow-only right action rail (unobtrusive over video)
+                    VStack(spacing: 16) {
+                        if !hideRailLike {
+                            railIconButton(
+                                icon: (session?.actions.liked ?? false) ? "heart.fill" : "heart.fill",
+                                tint: (session?.actions.liked ?? false) ? .douyinAccent : .white,
+                                label: formatCount(session?.actions.likeCount ?? 0)
+                            ) {
+                                triggerLike(forceOn: nil)
                             }
-                            if !hideRailComments {
-                                railButton(
-                                    icon: "bubble.right.fill",
-                                    tint: .white,
-                                    label: formatCount(session?.actions.commentCount ?? 0)
-                                ) {
-                                    showComments = true
-                                    Task { await loadComments() }
-                                }
+                        }
+                        if !hideRailComments {
+                            railIconButton(
+                                icon: "ellipsis.message.fill",
+                                tint: .white,
+                                label: formatCount(session?.actions.commentCount ?? 0)
+                            ) {
+                                showComments = true
+                                Task { await loadComments(forceRefresh: false) }
                             }
-                            if !hideRailCollect {
-                                railButton(
-                                    icon: (session?.actions.collected ?? false) ? "star.fill" : "star",
-                                    tint: (session?.actions.collected ?? false) ? .yellow : .white,
-                                    label: "收藏"
-                                ) {
-                                    toggleCollect()
-                                }
+                        }
+                        if !hideRailCollect {
+                            railIconButton(
+                                icon: (session?.actions.collected ?? false) ? "star.fill" : "star.fill",
+                                tint: (session?.actions.collected ?? false) ? .yellow : .white,
+                                label: "收藏"
+                            ) {
+                                toggleCollect()
                             }
-                            if !hideRailSpeed {
-                                Menu {
-                                    ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                                        Button("\(String(format: "%.2g", rate))×") {
-                                            playbackRate = rate
-                                            if !isPaused { player.rate = rate }
-                                        }
+                        }
+                        if !hideRailSpeed {
+                            Menu {
+                                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                    Button("\(String(format: "%.2g", rate))×") {
+                                        playbackRate = rate
+                                        if !isPaused { player.rate = rate }
                                     }
-                                } label: {
-                                    Text("\(String(format: "%.2g", playbackRate))×")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 42, height: 42)
-                                        .liquidGlassCircle()
                                 }
-                            }
-                            if isEmbedded {
-                                Button {
-                                    withAnimation(.snappy) { isClear.toggle() }
-                                } label: {
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.9))
-                                        .frame(width: 42, height: 42)
-                                        .liquidGlassCircle()
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: "gauge.with.needle.fill")
+                                        .font(.system(size: 24, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 1)
+                                    Text("\(String(format: "%.2g", playbackRate))×")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.75), radius: 2)
                                 }
                             }
                         }
+                        if isEmbedded {
+                            railIconButton(
+                                icon: "sparkles",
+                                tint: .white.opacity(0.9),
+                                label: "清屏"
+                            ) {
+                                withAnimation(.snappy) { isClear.toggle() }
+                            }
+                        }
                     }
+                    .padding(.bottom, 2)
                 }
                 .padding(.horizontal, 14)
 
@@ -410,26 +438,25 @@ struct VideoPlayerView: View {
                     ThinScrubBar(currentTime: $currentTime, duration: duration) { target in
                         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                 }
             }
-            .padding(.bottom, isEmbedded ? 74 : 18)
+            .padding(.bottom, isEmbedded ? 64 : 16)
         }
     }
 
-    private func railButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
+    private func railIconButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 2) {
+            VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 27, weight: .semibold))
                     .foregroundStyle(tint)
-                    .frame(width: 42, height: 42)
-                    .liquidGlassCircle()
+                    .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 1)
                 if !label.isEmpty {
                     Text(label)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.7), radius: 2)
+                        .shadow(color: .black.opacity(0.75), radius: 2)
                 }
             }
         }
@@ -438,8 +465,32 @@ struct VideoPlayerView: View {
     private var commentsSheet: some View {
         NavigationStack {
             Group {
-                if loadingComments {
+                if loadingComments && comments.isEmpty {
                     ProgressView("加载评论中…")
+                } else if let commentError, comments.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(commentError)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 10) {
+                            Button("去登录 / 完成验证") {
+                                showComments = false
+                                showLoginForVerify = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.douyinAccent)
+
+                            Button("重试") {
+                                Task { await loadComments(forceRefresh: true) }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(24)
                 } else if comments.isEmpty {
                     ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
                 } else {
@@ -463,6 +514,13 @@ struct VideoPlayerView: View {
             .navigationTitle("评论")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await loadComments(forceRefresh: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { showComments = false }
                 }
@@ -473,12 +531,18 @@ struct VideoPlayerView: View {
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
-        guard smartCover, let ratio = session?.aspectRatio, ratio > 1.0, size.height > 0 else {
+        guard smartCover, let ratio = session?.aspectRatio, size.height > 0 else {
             return .resizeAspect
         }
-        let viewRatio = Double(size.width / size.height)
-        if viewRatio > ratio && ratio / viewRatio >= 0.86 {
+        // Full-bleed portrait videos on portrait screens so video refracts behind the Liquid Glass dock
+        if ratio < 0.72 && size.height > size.width {
             return .resizeAspectFill
+        }
+        if ratio > 1.0 {
+            let viewRatio = Double(size.width / size.height)
+            if viewRatio > ratio && ratio / viewRatio >= 0.86 {
+                return .resizeAspectFill
+            }
         }
         return .resizeAspect
     }
@@ -520,6 +584,18 @@ struct VideoPlayerView: View {
             loadError = error.localizedDescription
         }
         isLoading = false
+    }
+
+    private func loadDanmakuFromCacheOrAPI() async {
+        if let cached = await client.cachedComments(mode: card.source, id: card.id) {
+            danmakuLines = cached.map(\.text).filter { !$0.isEmpty }
+            return
+        }
+        if let page = try? await client.comments(mode: card.source, id: card.id, forceRefresh: false) {
+            let items = page.items ?? []
+            comments = items
+            danmakuLines = items.map(\.text).filter { !$0.isEmpty }
+        }
     }
 
     private func attachObservers(for item: AVPlayerItem) {
@@ -619,11 +695,19 @@ struct VideoPlayerView: View {
         }
     }
 
-    private func loadComments() async {
+    private func loadComments(forceRefresh: Bool) async {
         loadingComments = true
+        commentError = nil
         defer { loadingComments = false }
-        if let page = try? await client.comments(mode: card.source, id: card.id) {
-            comments = page.items ?? []
+        do {
+            let page = try await client.comments(mode: card.source, id: card.id, forceRefresh: forceRefresh)
+            let items = page.items ?? []
+            comments = items
+            if danmakuEnabled {
+                danmakuLines = items.map(\.text).filter { !$0.isEmpty }
+            }
+        } catch {
+            commentError = error.localizedDescription
         }
     }
 
@@ -631,16 +715,5 @@ struct VideoPlayerView: View {
         if n <= 0 { return "" }
         if n >= 10_000 { return String(format: "%.1f万", Double(n) / 10_000.0) }
         return "\(n)"
-    }
-
-    private func formatSeconds(_ sec: Double) -> String {
-        let s = max(0, Int(sec))
-        let h = s / 3600
-        let m = (s % 3600) / 60
-        let r = s % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, r)
-        }
-        return String(format: "%02d:%02d", m, r)
     }
 }

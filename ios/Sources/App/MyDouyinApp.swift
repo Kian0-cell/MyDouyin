@@ -102,35 +102,11 @@ struct RootShellView: View {
         }
     }
 
+    /// True floating iOS 26 Liquid Glass capsule dock + companion platform-switcher glass circle.
     private var floatingLiquidDock: some View {
-        LiquidGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                // Mode switcher menu capsule
-                if selectedTab == .feed {
-                    Menu {
-                        ForEach(modes) { m in
-                            Button {
-                                selectedModeID = m.id
-                            } label: {
-                                Label(m.label, systemImage: m.id == selectedModeID ? "checkmark" : "sparkles")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(modes.first(where: { $0.id == selectedModeID })?.label ?? "抖音")
-                                .font(.caption.weight(.bold))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .liquidGlassCapsule(interactive: true, tint: .douyinAccent)
-                    }
-                }
-
-                // Floating Liquid Glass Tab Bar
-                HStack(spacing: 6) {
+        LiquidGlassGroup(spacing: 12) {
+            HStack(spacing: 12) {
+                HStack(spacing: 4) {
                     ForEach(AppTab.allCases, id: \.self) { tab in
                         let active = tab == selectedTab
                         Button {
@@ -138,14 +114,12 @@ struct RootShellView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: tab.icon)
-                                    .font(.subheadline.weight(.semibold))
-                                if active {
-                                    Text(tab.rawValue)
-                                        .font(.caption.weight(.bold))
-                                }
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text(tab.rawValue)
+                                    .font(.system(size: 13, weight: active ? .bold : .medium))
                             }
-                            .foregroundStyle(active ? .white : .white.opacity(0.7))
-                            .padding(.horizontal, active ? 14 : 12)
+                            .foregroundStyle(active ? .white : .white.opacity(0.72))
+                            .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background {
                                 if active {
@@ -157,9 +131,35 @@ struct RootShellView: View {
                 }
                 .padding(4)
                 .liquidGlassCapsule(interactive: true)
+
+                if !modes.isEmpty {
+                    Menu {
+                        ForEach(modes) { m in
+                            Button {
+                                selectedModeID = m.id
+                                if selectedTab != .feed {
+                                    withAnimation(.snappy) { selectedTab = .feed }
+                                }
+                            } label: {
+                                Label(m.label, systemImage: m.id == selectedModeID ? "checkmark" : "sparkles")
+                            }
+                        }
+                    } label: {
+                        Text(shortModeLabel)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .liquidGlassCircle(interactive: true)
+                    }
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 6)
         }
+    }
+
+    private var shortModeLabel: String {
+        let label = modes.first(where: { $0.id == selectedModeID })?.label ?? "抖音"
+        return String(label.prefix(2))
     }
 }

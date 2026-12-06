@@ -5,13 +5,35 @@ actor CoreClient {
     private let session: URLSession
     private let decoder = JSONDecoder()
 
+    private struct CachedComments {
+        let page: CommentPage
+        let fetchedAt: Date
+    }
+
+    private struct CachedSearch {
+        let sections: [SearchSection]
+        let fetchedAt: Date
+    }
+
+    private var commentCache: [String: CachedComments] = [:]
+    private var searchCache: [String: CachedSearch] = [:]
+    private let commentTTL: TimeInterval = 180
+    private let searchTTL: TimeInterval = 120
+
     init(info: CoreInfo) {
         self.info = info
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = true
+        cfg.httpCookieStorage = .shared
+        cfg.httpShouldSetCookies = true
         self.session = URLSession(configuration: cfg)
+    }
+
+    func clearCaches() {
+        commentCache.removeAll()
+        searchCache.removeAll()
     }
 
     private func request<T: Decodable>(
@@ -71,12 +93,31 @@ actor CoreClient {
         return try await request(path: "/api/v1/modes/\(mode)/feed", query: q)
     }
 
-    func comments(mode: String, id: String, cursor: String = "") async throws -> CommentPage {
+    /// Fetches comments with short-term in-memory caching so reopening comments or
+    /// feeding the danmaku overlay never spams duplicate upstream requests.
+    func comments(mode: String, id: String, cursor: String = "", forceRefresh: Bool = false) async throws -> CommentPage {
+        let key = "\(mode):\(id):\(cursor)"
+        if !forceRefresh, let hit = commentCache[key], Date().timeIntervalSince(hit.fetchedAt) < commentTTL {
+            return hit.page
+        }
         var q = [URLQueryItem(name: "id", value: id)]
         if !cursor.isEmpty {
             q.append(URLQueryItem(name: "cursor", value: cursor))
         }
-        return try await request(path: "/api/v1/modes/\(mode)/comments", query: q)
+        let page: CommentPage = try await request(path: "/api/v1/modes/\(mode)/comments", query: q)
+        if commentCache.count >= 40, let oldest = commentCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            commentCache.removeValue(forKey: oldest)
+        }
+        commentCache[key] = CachedComments(page: page, fetchedAt: Date())
+        return page
+    }
+
+    func cachedComments(mode: String, id: String) -> [Comment]? {
+        let key = "\(mode):\(id):"
+        if let hit = commentCache[key], Date().timeIntervalSince(hit.fetchedAt) < commentTTL {
+            return hit.page.items
+        }
+        return nil
     }
 
     func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "") async throws -> PlaySession {
@@ -106,13 +147,24 @@ actor CoreClient {
         )
     }
 
-    func search(keyword: String, mode: String = "") async throws -> [SearchSection] {
-        var q = [URLQueryItem(name: "q", value: keyword)]
+    /// Searches across platforms with short-term TTL caching to prevent redundant requests.
+    func search(keyword: String, mode: String = "", forceRefresh: Bool = false) async throws -> [SearchSection] {
+        let norm = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = "\(mode):\(norm.lowercased())"
+        if !forceRefresh, let hit = searchCache[key], Date().timeIntervalSince(hit.fetchedAt) < searchTTL {
+            return hit.sections
+        }
+        var q = [URLQueryItem(name: "q", value: norm)]
         if !mode.isEmpty {
             q.append(URLQueryItem(name: "mode", value: mode))
         }
         let resp: SearchResponse = try await request(path: "/api/v1/search", query: q)
-        return resp.sections ?? []
+        let sections = resp.sections ?? []
+        if searchCache.count >= 25, let oldest = searchCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            searchCache.removeValue(forKey: oldest)
+        }
+        searchCache[key] = CachedSearch(sections: sections, fetchedAt: Date())
+        return sections
     }
 
     func authStatus() async throws -> [String: AuthState] {
@@ -134,32 +186,36 @@ actor CoreClient {
     @discardableResult
     func importCookies(mode: String, raw: String) async throws -> AuthState {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let state: AuthState
         switch mode {
         case "bili":
-            return try await request(
+            state = try await request(
                 method: "POST",
                 path: "/api/v1/auth/\(mode)/import",
                 body: ["cookie": trimmed]
             )
         case "renren":
-            return try await request(
+            state = try await request(
                 method: "POST",
                 path: "/api/v1/auth/\(mode)/import",
                 body: ["token": trimmed]
             )
         default:
-            return try await request(
+            state = try await request(
                 method: "POST",
                 path: "/api/v1/auth/\(mode)/import",
                 rawBody: Data(trimmed.utf8),
                 contentType: "text/plain; charset=utf-8"
             )
         }
+        clearCaches()
+        return state
     }
 
     func logout(mode: String) async throws {
         struct Empty: Codable {}
         let _: Empty = try await request(method: "POST", path: "/api/v1/auth/\(mode)/logout")
+        clearCaches()
     }
 
     func getSettings() async throws -> CoreSettings {
