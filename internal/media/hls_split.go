@@ -59,16 +59,26 @@ type hlsSplit struct {
 	lead map[int]time.Duration
 }
 
+type splitConsumer uint8
+
+const (
+	splitConsumerNone  splitConsumer = 0
+	splitConsumerVideo splitConsumer = 1 << 0
+	splitConsumerAudio splitConsumer = 1 << 1
+	splitConsumerBoth                = splitConsumerVideo | splitConsumerAudio
+)
+
 type splitSeg struct {
 	url  string
 	done chan struct{}
 	data []byte
 	err  error
+	seen splitConsumer // guarded by hlsSplit.mu
 }
 
 const (
 	splitAhead = 20 * time.Second
-	splitKeep  = 8 // segments cached
+	splitKeep  = 8 // max segments cached if only one side reads
 )
 
 func (s *hlsSplit) current() splitState {
@@ -223,20 +233,31 @@ func (s *hlsSplit) accept(ts []byte) bool {
 }
 
 // segment returns the bare TS of the segment at url, fetched once for the
-// picture and the sound.
-func (s *hlsSplit) segment(url string, fetchTS func(context.Context, string) ([]byte, error)) ([]byte, error) {
+// picture and the sound. Once both video and audio have consumed a segment, it
+// is evicted immediately instead of sitting in the cache until splitKeep fills.
+func (s *hlsSplit) segment(url string, consumer splitConsumer, fetchTS func(context.Context, string) ([]byte, error)) ([]byte, error) {
 	s.mu.Lock()
 	for _, c := range s.cache {
 		if c.url == url {
+			c.seen |= consumer
 			s.mu.Unlock()
 			<-c.done
+			if c.err == nil && consumer != splitConsumerNone {
+				s.mu.Lock()
+				if c.seen == splitConsumerBoth {
+					s.removeCacheEntryLocked(c)
+				}
+				s.mu.Unlock()
+			}
 			return c.data, c.err
 		}
 	}
-	c := &splitSeg{url: url, done: make(chan struct{})}
+	c := &splitSeg{url: url, done: make(chan struct{}), seen: consumer}
 	s.cache = append(s.cache, c)
 	if len(s.cache) > splitKeep {
-		s.cache = s.cache[1:]
+		copy(s.cache, s.cache[1:])
+		s.cache[len(s.cache)-1] = nil
+		s.cache = s.cache[:len(s.cache)-1]
 	}
 	s.mu.Unlock()
 	VideoDiagf("split fetch %s", url)
@@ -245,17 +266,23 @@ func (s *hlsSplit) segment(url string, fetchTS func(context.Context, string) ([]
 		c.data, c.err = fetchTS(s.ctx, url) // once more
 	}
 	close(c.done)
-	if c.err != nil {
-		s.mu.Lock()
-		for i, e := range s.cache {
-			if e == c {
-				s.cache = append(s.cache[:i], s.cache[i+1:]...)
-				break
-			}
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	if c.err != nil || c.seen == splitConsumerBoth {
+		s.removeCacheEntryLocked(c)
 	}
+	s.mu.Unlock()
 	return c.data, c.err
+}
+
+func (s *hlsSplit) removeCacheEntryLocked(target *splitSeg) {
+	for i, e := range s.cache {
+		if e == target {
+			copy(s.cache[i:], s.cache[i+1:])
+			s.cache[len(s.cache)-1] = nil
+			s.cache = s.cache[:len(s.cache)-1]
+			return
+		}
+	}
 }
 
 func (s *hlsSplit) setPlayhead(t time.Duration) {
@@ -360,7 +387,7 @@ func (route *proxyRoute) serveSplitAudio(ctx context.Context, w http.ResponseWri
 		if i > from && s.waitFor(ctx, i) != nil {
 			return
 		}
-		ts, err := s.segment(segs[i], route.fetchTS)
+		ts, err := s.segment(segs[i], splitConsumerAudio, route.fetchTS)
 		if err == nil && !s.accept(ts) {
 			err = fmt.Errorf("media: no sound to split")
 		}
