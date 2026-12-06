@@ -95,6 +95,7 @@ struct RootShellView: View {
                             selectedModeID: $selectedModeID,
                             isTabActive: selectedTab == .feed
                         )
+                        .id(mode.id)
                     }
                 }
                 Tab("设置", systemImage: "slider.horizontal.3", value: AppTab.settings) {
@@ -116,6 +117,7 @@ struct RootShellView: View {
                             selectedModeID: $selectedModeID,
                             isTabActive: selectedTab == .feed
                         )
+                        .id(mode.id)
                     }
                 }
                 .tabItem { Label("首页", systemImage: "play.tv.fill") }

@@ -60,8 +60,10 @@ struct FeedView: View {
         .task(id: mode.id) {
             feedTask?.cancel()
             channelCache.removeAll()
-            await refreshAuth()
+            authState = nil
+            async let authJob: Void = refreshAuth()
             await loadChannelsAndFeed()
+            await authJob
         }
         .onDisappear {
             feedTask?.cancel()
@@ -295,8 +297,11 @@ struct FeedView: View {
     }
 
     private func refreshAuth() async {
-        if let states = try? await client.authStatus() {
-            authState = states[mode.id]
+        do {
+            let states = try await client.authStatus()
+            authState = states[mode.id] ?? AuthState(signedIn: false, account: nil, canQr: nil, canImport: nil)
+        } catch {
+            authState = AuthState(signedIn: false, account: nil, canQr: nil, canImport: nil)
         }
     }
 

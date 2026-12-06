@@ -470,6 +470,12 @@ var errNotMuxable = errors.New("media: tracks cannot be muxed into one stream")
 // next to nothing of split HLS renditions from a start mid-way, as --start
 // asks (TestExposeProxyDASHPlaysWithBothTracksInFFmpeg).
 func ExposeProxy(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
+	// On iOS, the embedded native player is Apple AVFoundation (AVPlayer), which
+	// requires AVFoundation-native HLSv7 split fMP4 and hvc1 sample-entry rewriting
+	// (same as macOS), rather than Android ExoPlayer passthrough / ForceMuxedFMP4.
+	if runtime.GOOS == "ios" {
+		return localProxy.registerOptions(ctx, source, opts, vod)
+	}
 	opts.passthrough = true
 	if muxed, ok := muxedForExternal(opts); ok {
 		u, release, err := localProxy.registerOptions(ctx, source, muxed, vod)
@@ -1349,7 +1355,7 @@ func isMP4Content(urlPath, contentType string) bool {
 
 // rewriteHEV1 renames HEVC sample entries for AVFoundation, which
 // hardware-decodes hvc1/dvh1 but not the hev1/dvhe FFmpeg writes by default.
-var rewriteHEV1 = runtime.GOOS == "darwin"
+var rewriteHEV1 = runtime.GOOS == "darwin" || runtime.GOOS == "ios"
 
 // renamesHEV1 reports whether a response of this route is renamed on its way.
 func (route *proxyRoute) renamesHEV1(urlPath, contentType string) bool {
