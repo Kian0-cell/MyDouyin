@@ -885,7 +885,7 @@ struct VideoPlayerView: View {
                         .padding(.leading, 14)
                     } else {
                         ForEach(thread.items) { rep in
-                            commentRow(rep, isReply: true, parentID: c.id)
+                            replyRow(rep, parentID: c.id)
                                 .padding(.leading, 16)
                         }
                         if thread.hasMore {
@@ -903,6 +903,58 @@ struct VideoPlayerView: View {
             }
         }
         .padding(.vertical, isReply ? 2 : 4)
+    }
+
+    @ViewBuilder
+    private func replyRow(_ rep: Comment, parentID: String) -> some View {
+        let isLiked = likedCommentIDs.contains(rep.id)
+        let displayLikes = max(0, (rep.likeCount ?? 0) + (commentLikeDelta[rep.id] ?? 0))
+
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(rep.author)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if let t = rep.timeText, !t.isEmpty {
+                        Text(t)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Text(rep.text)
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    replyTarget = rep
+                    replyParentID = parentID
+                } label: {
+                    Text("回复")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                toggleCommentLike(rep, isReply: true)
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: isLiked ? "heart.fill" : "heart")
+                        .font(.caption)
+                        .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                    if displayLikes > 0 {
+                        Text(formatCount(displayLikes))
+                            .font(.caption2)
+                            .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 2)
     }
 
     private var commentComposerBar: some View {
