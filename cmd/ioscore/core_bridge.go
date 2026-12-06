@@ -53,6 +53,7 @@ func startCoreJSON(dataDir, cacheDir, configJSON string) (out string) {
 	// Keep Go heap tight alongside AVPlayer 4K hardware decoding on iOS.
 	debug.SetGCPercent(25)
 	debug.SetMemoryLimit(128 << 20)
+	tuneIOSNetwork()
 	c, err := core.Start(dataDir, cacheDir, cfg)
 	if err != nil {
 		return infoJSON(core.Info{Error: err.Error()})

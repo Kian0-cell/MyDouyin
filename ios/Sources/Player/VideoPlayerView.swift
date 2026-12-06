@@ -2,6 +2,37 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+/// Global single-audio coordinator guaranteeing that at most ONE AVPlayer
+/// across the entire app can play audio at any instant (eliminates dual audio).
+@MainActor
+final class ActiveAudioPlayerRegistry {
+    static let shared = ActiveAudioPlayerRegistry()
+    private weak var current: AVPlayer?
+
+    func claim(_ player: AVPlayer) {
+        if let prev = current, prev !== player {
+            prev.isMuted = true
+            prev.pause()
+        }
+        current = player
+    }
+
+    func release(_ player: AVPlayer) {
+        player.isMuted = true
+        player.pause()
+        if current === player {
+            current = nil
+        }
+    }
+
+    func pauseAll() {
+        if let prev = current {
+            prev.isMuted = true
+            prev.pause()
+        }
+    }
+}
+
 final class PlayerContainerView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
@@ -199,6 +230,8 @@ struct VideoPlayerView: View {
     @State private var endObserver: NSObjectProtocol?
     @State private var stallObserver: NSObjectProtocol?
     @State private var itemStatusObs: NSKeyValueObservation?
+    @State private var sizeObs: NSKeyValueObservation?
+    @State private var videoNaturalSize: CGSize = .zero
 
     var body: some View {
         GeometryReader { geo in
@@ -393,6 +426,7 @@ struct VideoPlayerView: View {
         }
         .onChange(of: isActive) { _, active in
             if active {
+                ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 if player.currentItem == nil {
                     Task {
@@ -406,8 +440,7 @@ struct VideoPlayerView: View {
                     player.rate = playbackRate
                 }
             } else {
-                player.isMuted = true
-                player.pause()
+                ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
         .onDisappear {
@@ -654,9 +687,20 @@ struct VideoPlayerView: View {
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
-        guard smartCover, let ratio = session?.aspectRatio, size.height > 0 else {
+        guard smartCover, size.height > 0 else {
             return .resizeAspect
         }
+        // Prefer actual decoded presentationSize over guessed metadata (critical for Live streams!)
+        let ratio: Double?
+        if videoNaturalSize.width > 0 && videoNaturalSize.height > 0 {
+            ratio = Double(videoNaturalSize.width / videoNaturalSize.height)
+        } else if session?.isLive == true {
+            // Never force-crop live streams before knowing their real resolution
+            return .resizeAspect
+        } else {
+            ratio = session?.aspectRatio
+        }
+        guard let ratio, ratio > 0 else { return .resizeAspect }
         if ratio < 0.72 && size.height > size.width {
             return .resizeAspectFill
         }
@@ -701,13 +745,13 @@ struct VideoPlayerView: View {
                 await player.seek(to: CMTime(seconds: Double(s.resumePositionSec), preferredTimescale: 600))
             }
             if isActive {
+                ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 player.play()
                 player.rate = playbackRate
                 isPaused = false
             } else {
-                player.isMuted = true
-                player.pause()
+                ActiveAudioPlayerRegistry.shared.release(player)
             }
             duration = Double(s.durationSec)
             attachObservers(for: item)
@@ -736,6 +780,14 @@ struct VideoPlayerView: View {
                 if item.status == .failed {
                     loadError = item.error?.localizedDescription ?? "视频流加载失败，请点击重试"
                     isLoading = false
+                }
+            }
+        }
+        sizeObs = item.observe(\.presentationSize, options: [.initial, .new]) { item, _ in
+            let sz = item.presentationSize
+            if sz.width > 0 && sz.height > 0 {
+                DispatchQueue.main.async {
+                    videoNaturalSize = sz
                 }
             }
         }
@@ -781,6 +833,8 @@ struct VideoPlayerView: View {
     private func clearObservers() {
         itemStatusObs?.invalidate()
         itemStatusObs = nil
+        sizeObs?.invalidate()
+        sizeObs = nil
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -797,7 +851,7 @@ struct VideoPlayerView: View {
 
     private func cleanupPlayer() {
         clearObservers()
-        player.pause()
+        ActiveAudioPlayerRegistry.shared.release(player)
         player.replaceCurrentItem(with: nil)
     }
 

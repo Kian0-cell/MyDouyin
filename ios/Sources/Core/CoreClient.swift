@@ -151,10 +151,26 @@ actor CoreClient {
 
     func prefetchPlay(source: String, id: String, quality: String = "") async {
         let key = "\(source):\(id):0:\(quality)"
+        let resolved: PlaySession
         if let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
+            resolved = hit.session
+        } else if let s = try? await play(source: source, id: id, episodeIndex: 0, quality: quality, forceRefresh: false) {
+            resolved = s
+        } else {
             return
         }
-        _ = try? await play(source: source, id: id, episodeIndex: 0, quality: quality, forceRefresh: false)
+        // Pre-warm first 512 KiB into the loopback proxy RAM cache for instant swipe start
+        if !resolved.isLive, resolved.streamType.lowercased() != "hls", let url = URL(string: resolved.streamUrl) {
+            var req = URLRequest(url: url)
+            req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
+            if let hdrs = resolved.headers {
+                for (k, v) in hdrs {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+            req.timeoutInterval = 4
+            _ = try? await session.data(for: req)
+        }
     }
 
     func interact(source: String, id: String, authorId: String, action: String, on: Bool) async throws {

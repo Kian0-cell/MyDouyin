@@ -1,4 +1,5 @@
-## MyDouyin v0.2.101 更新说明
+## MyDouyin v0.2.102 更新说明
 
-- 修复从抖音切换到红果短剧、B 站、YouTube、影视等其他平台时无法出画的核心媒体层缺陷：iOS 原生 AVPlayer 与 macOS 同属 AVFoundation，现已在 internal/media 中为 GOOS=ios 开启 HLSv7 分离 fMP4、hev1 转 hvc1 重写以及 HEVC TS 转 fMP4，彻底打通红果 CENC 加密剧集与 B 站/油管 DASH 播放
-- 修复切换平台后右上角仍错误沿用抖音「已登录」状态的问题：为每个平台绑定独立 FeedView 实例（.id(mode.id)），切换时立即重置登录态并并行拉取当前平台的真实登录状态与频道列表
+- 网络与起播全面提速：在 Go 内核新增 5 分钟内存 DNS 缓存 + IPv4 优先快速建连（避免移动网络 IPv6 超时卡顿）+ HTTP/2 长连接池，并在后台预加载下一条视频时同步预热前 512 KiB 进本地内存代理，大幅缩短起播等待
+- 彻底根治双视频串音与切 Tab 重刷：新增全局单音频锁（ActiveAudioPlayerRegistry）确保同一时刻全 App 只有一个播放器出声；首页切去设置再切回首页时保留原视频进度不再重刷列表
+- 修复抖音「关注」/「直播」/「历史」频道显示异常：按频道 kind 正确展示关注与直播网格卡片（无内容时提供清晰空态与刷新按钮），并基于 AVPlayerItem.presentationSize 真实解码分辨率自适应比例，彻底修复横屏直播被强裁成 9:16 的问题

@@ -77,6 +77,11 @@ struct RootShellView: View {
             guard let info = runtime.info else { return }
             await bootstrap(info: info)
         }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != .feed {
+                ActiveAudioPlayerRegistry.shared.pauseAll()
+            }
+        }
     }
 
     /// Uses Apple's genuine native SwiftUI TabView so iOS 26 renders the authentic

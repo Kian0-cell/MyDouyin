@@ -33,11 +33,19 @@ struct FeedView: View {
         GridItem(.flexible(), spacing: 12)
     ]
 
+    private var isVerticalFeedChannel: Bool {
+        guard mode.isVertical else { return false }
+        guard let ch = channels.first(where: { $0.id == selectedChannel }) else {
+            return true
+        }
+        return ch.kind == "short_feed" || ch.kind.isEmpty
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
-            if mode.isVertical && !cards.isEmpty {
+            if isVerticalFeedChannel && !cards.isEmpty {
                 verticalFeed
             } else {
                 gridFeed
@@ -58,12 +66,20 @@ struct FeedView: View {
             }
         }
         .task(id: mode.id) {
+            // Returning from Settings/Search tab must NOT reload the current feed!
+            if !cards.isEmpty {
+                await refreshAuth()
+                return
+            }
             feedTask?.cancel()
             channelCache.removeAll()
             authState = nil
             async let authJob: Void = refreshAuth()
             await loadChannelsAndFeed()
             await authJob
+        }
+        .onChange(of: showLoginSheet) { _, open in
+            if open { ActiveAudioPlayerRegistry.shared.pauseAll() }
         }
         .onDisappear {
             feedTask?.cancel()
@@ -164,6 +180,7 @@ struct FeedView: View {
         }
 
         feedTask?.cancel()
+        ActiveAudioPlayerRegistry.shared.pauseAll()
         withAnimation(.easeOut(duration: 0.16)) {
             selectedChannel = targetID
         }
@@ -268,6 +285,26 @@ struct FeedView: View {
                 .liquidGlassCard(cornerRadius: 20)
                 .padding(.top, 130)
                 .padding(.horizontal, 24)
+            } else if cards.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "tray")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("当前频道暂无内容")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.8))
+                    Button("刷新看看") {
+                        startFeedLoad(reset: true)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule(tint: Color(hex: mode.accentColor))
+                }
+                .padding(24)
+                .liquidGlassCard(cornerRadius: 20)
+                .padding(.top, 140)
             } else {
                 LazyVGrid(columns: columns, spacing: 14) {
                     ForEach(cards) { card in
