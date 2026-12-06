@@ -67,7 +67,7 @@ struct RootShellView: View {
                     switch selectedTab {
                     case .feed:
                         if let mode = modes.first(where: { $0.id == selectedModeID }) ?? modes.first {
-                            FeedView(client: client, mode: mode)
+                            FeedView(client: client, mode: mode, isTabActive: selectedTab == .feed)
                         }
                     case .search:
                         SearchView(client: client)

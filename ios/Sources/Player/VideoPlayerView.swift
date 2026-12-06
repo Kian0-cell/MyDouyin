@@ -136,6 +136,7 @@ struct VideoPlayerView: View {
     let client: CoreClient
     let card: MediaCard
     let isEmbedded: Bool
+    var isActive: Bool = true
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("ios.smartCover") private var smartCover = true
@@ -331,9 +332,32 @@ struct VideoPlayerView: View {
         .task(id: card.uniqueKey) {
             playbackRate = Float(defaultSpeed > 0 ? defaultSpeed : 1.0)
             danmakuLines = []
-            await loadPlaySession()
-            if danmakuEnabled {
-                await loadDanmakuFromCacheOrAPI()
+            if isActive {
+                await loadPlaySession()
+                if danmakuEnabled {
+                    await loadDanmakuFromCacheOrAPI()
+                }
+            } else {
+                player.isMuted = true
+                player.pause()
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                player.isMuted = false
+                if player.currentItem == nil {
+                    Task {
+                        await loadPlaySession()
+                        if danmakuEnabled {
+                            await loadDanmakuFromCacheOrAPI()
+                        }
+                    }
+                } else if !isPaused {
+                    player.rate = playbackRate
+                }
+            } else {
+                player.isMuted = true
+                player.pause()
             }
         }
         .onDisappear {
@@ -576,8 +600,14 @@ struct VideoPlayerView: View {
             if s.resumePositionSec > 2 {
                 await player.seek(to: CMTime(seconds: Double(s.resumePositionSec), preferredTimescale: 600))
             }
-            player.rate = playbackRate
-            isPaused = false
+            if isActive {
+                player.isMuted = false
+                player.rate = playbackRate
+                isPaused = false
+            } else {
+                player.isMuted = true
+                player.pause()
+            }
             duration = Double(s.durationSec)
             attachObservers(for: item)
         } catch {
@@ -621,7 +651,7 @@ struct VideoPlayerView: View {
             object: item,
             queue: .main
         ) { _ in
-            if autoLoop {
+            if autoLoop && isActive {
                 player.seek(to: .zero)
                 player.rate = playbackRate
             }

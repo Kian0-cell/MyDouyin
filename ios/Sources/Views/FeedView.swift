@@ -3,6 +3,7 @@ import SwiftUI
 struct FeedView: View {
     let client: CoreClient
     let mode: ModeInfo
+    var isTabActive: Bool = true
 
     @State private var channels: [ChannelTab] = []
     @State private var selectedChannel = ""
@@ -33,7 +34,7 @@ struct FeedView: View {
             topAiryHeader
         }
         .fullScreenCover(item: $activeCard) { card in
-            VideoPlayerView(client: client, card: card, isEmbedded: false)
+            VideoPlayerView(client: client, card: card, isEmbedded: false, isActive: true)
         }
         .sheet(isPresented: $showLoginSheet) {
             LoginSheetView(client: client, initialMode: mode.id) {
@@ -121,10 +122,14 @@ struct FeedView: View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
                 ForEach(cards) { card in
-                    VideoPlayerView(client: client, card: card, isEmbedded: true)
+                    let isCurrent = isTabActive && !showLoginSheet && activeCard == nil && (verticalIndex ?? cards.first?.uniqueKey) == card.uniqueKey
+                    VideoPlayerView(client: client, card: card, isEmbedded: true, isActive: isCurrent)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .id(card.uniqueKey)
                         .onAppear {
+                            if verticalIndex == nil {
+                                verticalIndex = card.uniqueKey
+                            }
                             if card.id == cards.last?.id, !nextCursor.isEmpty {
                                 Task { await loadFeed(reset: false) }
                             }
@@ -233,6 +238,7 @@ struct FeedView: View {
             let incoming = page.allCards
             if reset {
                 cards = incoming
+                verticalIndex = incoming.first?.uniqueKey
             } else {
                 let seen = Set(cards.map(\.uniqueKey))
                 cards.append(contentsOf: incoming.filter { !seen.contains($0.uniqueKey) })

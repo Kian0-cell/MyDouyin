@@ -2,8 +2,8 @@ import Foundation
 import WebKit
 
 /// Connects to Go core's WS `/api/v1/native/bridge` and services `webview.eval`
-/// requests using a hidden `WKWebView` so Douyin / TikTok / Bilibili web
-/// signing and cookie flows work natively on iOS.
+/// requests using a hidden desktop-mode `WKWebView` so Douyin QR login,
+/// signing, and cookie flows work natively on iOS.
 @MainActor
 final class NativeWebBridge: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
@@ -17,6 +17,7 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
         wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
         wv.navigationDelegate = self
@@ -70,33 +71,44 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
             return ["id": id, "error": "unsupported method: \(method)"]
         }
         let targetURL = params["url"] as? String ?? ""
-        let script = params["script"] as? String ?? ""
-        if !targetURL.isEmpty, let url = URL(string: targetURL), wv.url?.absoluteString != targetURL {
+        let js = (params["js"] as? String) ?? (params["script"] as? String) ?? ""
+        let blank = params["blank"] as? Bool ?? false
+
+        if blank {
+            if let blankURL = URL(string: "about:blank"), wv.url?.absoluteString != "about:blank" {
+                await loadURL(wv, url: blankURL)
+            }
+        } else if !targetURL.isEmpty, let url = URL(string: targetURL), wv.url?.absoluteString != targetURL {
             await loadURL(wv, url: url)
+            // Brief settle for SPA hydration (e.g. creator.douyin.com QR render)
+            try? await Task.sleep(nanoseconds: 600_000_000)
         }
-        var valueStr = "null"
-        if !script.isEmpty {
+
+        var valueObj: Any = "null"
+        if !js.isEmpty {
             do {
-                let wrapped = "(function() { \(script) })()"
-                let res = try await wv.evaluateJavaScript(wrapped)
+                // Go core wraps `js` as `(async () => { ... })().then(...)`, so await it via callAsyncJavaScript.
+                let asyncBody = "return await (\(js));"
+                let res = try await wv.callAsyncJavaScript(asyncBody, arguments: [:], in: nil, in: .page)
                 if let s = res as? String {
-                    valueStr = s
+                    valueObj = s
                 } else if let obj = res, JSONSerialization.isValidJSONObject(obj),
                           let jd = try? JSONSerialization.data(withJSONObject: obj),
-                          let js = String(data: jd, encoding: .utf8) {
-                    valueStr = js
+                          let str = String(data: jd, encoding: .utf8) {
+                    valueObj = str
                 } else if let res {
-                    valueStr = "\(res)"
+                    valueObj = "\(res)"
                 }
             } catch {
                 return ["id": id, "error": error.localizedDescription]
             }
         }
+
         let cookies = await readCookies(for: targetURL)
         return [
             "id": id,
             "result": [
-                "value": valueStr,
+                "value": valueObj,
                 "cookies": cookies
             ]
         ]
@@ -107,7 +119,7 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
             self.pendingNav = cont
             wv.load(URLRequest(url: url))
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 if let pending = self.pendingNav {
                     self.pendingNav = nil
                     pending.resume()
@@ -116,14 +128,21 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func readCookies(for rawURL: String) async -> String {
-        guard let host = URL(string: rawURL)?.host?.lowercased(), let wv = webView else { return "" }
+    private func readCookies(for rawURL: String) async -> [[String: String]] {
+        guard let host = URL(string: rawURL)?.host?.lowercased(), let wv = webView else { return [] }
         let all = await wv.configuration.websiteDataStore.httpCookieStore.allCookies()
         let matched = all.filter { cookie in
             let d = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             return host == d || host.hasSuffix("." + d)
         }
-        return matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        return matched.map { c in
+            [
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain,
+                "path": c.path
+            ]
+        }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
