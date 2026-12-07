@@ -458,6 +458,8 @@ struct VideoPlayerView: View {
     @State private var showHeartBurst = false
     @StateObject private var pipBox = PiPBox()
     @State private var showComments = false
+    @State private var commentsExpanded = false
+    @State private var commentsDragOffset: CGFloat = 0
     @State private var showEpisodes = false
     @State private var showDanmakuComposer = false
     @State private var danmakuDraft = ""
@@ -829,9 +831,9 @@ struct VideoPlayerView: View {
                     Spacer()
                 }
 
-                if !isClear {
+                if !isClear && !showComments {
                     overlayHUD
-                } else {
+                } else if isClear {
                     VStack {
                         Spacer()
                         HStack {
@@ -850,13 +852,57 @@ struct VideoPlayerView: View {
                         }
                     }
                 }
+
+                // True translucent iOS 26 Liquid Glass comment drawer rendered directly
+                // over the live AVPlayerSurface (no UIKit sheet dimming scrim!) so the
+                // playing video visibly shines & refracts behind every comment.
+                if showComments {
+                    ZStack(alignment: .bottom) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    showComments = false
+                                    commentsExpanded = false
+                                    commentsDragOffset = 0
+                                }
+                            }
+
+                        commentsSheet
+                            .frame(maxWidth: .infinity)
+                            .frame(height: commentsExpanded ? geo.size.height * 0.84 : geo.size.height * 0.58)
+                            .liquidGlass(
+                                in: UnevenRoundedRectangle(
+                                    topLeadingRadius: 28,
+                                    bottomLeadingRadius: 0,
+                                    bottomTrailingRadius: 0,
+                                    topTrailingRadius: 28,
+                                    style: .continuous
+                                ),
+                                interactive: false,
+                                tint: Color.black.opacity(0.16)
+                            )
+                            .offset(y: max(0, commentsDragOffset))
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+                    .zIndex(50)
+                }
             }
-        }
-        .sheet(isPresented: $showComments) {
-            commentsSheet
         }
         .sheet(isPresented: $showEpisodes) {
             episodesSheet
+        }
+        .fullScreenCover(item: $previewCommentGallery) { gallery in
+            CommentImageLightboxView(gallery: gallery)
+        }
+        .fullScreenCover(item: $commentAuthorTarget) { target in
+            AuthorProfileView(
+                client: client,
+                source: card.source,
+                authorId: target.id,
+                authorName: target.name
+            )
         }
         .sheet(isPresented: $showShareSheet) {
             ShareSheet(items: shareItems)
@@ -1417,41 +1463,73 @@ struct VideoPlayerView: View {
 
     private var commentsSheet: some View {
         VStack(spacing: 0) {
-            // Liquid Glass translucent top header bar
-            HStack(spacing: 12) {
-                Button {
-                    Task { await loadComments(forceRefresh: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.subheadline.weight(.semibold))
+            // Draggable Liquid Glass handle bar (swipe up to expand, down to close)
+            VStack(spacing: 8) {
+                Capsule()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 40, height: 4.5)
+                    .padding(.top, 10)
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await loadComments(forceRefresh: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .liquidGlassCircle(interactive: true)
+                    }
+
+                    Spacer()
+
+                    Text(commentTitle)
+                        .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .liquidGlassCircle(interactive: true)
+                        .shadow(color: .black.opacity(0.55), radius: 3)
+
+                    Spacer()
+
+                    Button {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            showComments = false
+                            commentsExpanded = false
+                            commentsDragOffset = 0
+                        }
+                    } label: {
+                        Text("关闭")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule(interactive: true)
+                    }
                 }
-
-                Spacer()
-
-                Text(commentTitle)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.45), radius: 3)
-
-                Spacer()
-
-                Button {
-                    showComments = false
-                } label: {
-                    Text("关闭")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .liquidGlassCapsule(interactive: true)
-                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { value in
+                        if value.translation.height > 0 {
+                            commentsDragOffset = value.translation.height
+                        }
+                    }
+                    .onEnded { value in
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            if value.translation.height > 90 {
+                                showComments = false
+                                commentsExpanded = false
+                            } else if value.translation.height < -60 {
+                                commentsExpanded = true
+                            } else if value.translation.height > 30 && commentsExpanded {
+                                commentsExpanded = false
+                            }
+                            commentsDragOffset = 0
+                        }
+                    }
+            )
 
             Rectangle()
                 .fill(Color.white.opacity(0.12))
@@ -1560,22 +1638,6 @@ struct VideoPlayerView: View {
             }
 
             commentComposerBar
-        }
-        .background(Color.black.opacity(0.18))
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(28)
-        .presentationBackground(.ultraThinMaterial)
-        .fullScreenCover(item: $previewCommentGallery) { gallery in
-            CommentImageLightboxView(gallery: gallery)
-        }
-        .fullScreenCover(item: $commentAuthorTarget) { target in
-            AuthorProfileView(
-                client: client,
-                source: card.source,
-                authorId: target.id,
-                authorName: target.name
-            )
         }
     }
 
@@ -1881,9 +1943,10 @@ struct VideoPlayerView: View {
                 .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, isEmbedded ? 26 : 18)
         }
-        .background(.ultraThinMaterial)
+        .background(Color.black.opacity(0.16))
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
