@@ -88,6 +88,19 @@ private let loginProfiles: [PlatformLoginProfile] = [
         cookieDomains: [],
         requiredCookieKeys: [],
         hint: "红果短剧使用官方扫码登录，请直接使用下方红果短剧 App 扫码完成授权。"
+    ),
+    PlatformLoginProfile(
+        id: "renren",
+        name: "人人视频",
+        mobileURL: "https://m.rr.tv/",
+        desktopURL: "https://www.rr.tv/",
+        defaultDesktop: false,
+        defaultMethod: .manualCookie,
+        supportsWebLogin: false,
+        supportsCookieImport: true,
+        cookieDomains: ["rr.tv"],
+        requiredCookieKeys: ["token"],
+        hint: "粘贴人人视频 Token 即可完成登录并同步追剧记录与高清画质。"
     )
 ]
 

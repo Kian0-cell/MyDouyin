@@ -154,6 +154,93 @@ struct RouteRef: Codable, Identifiable, Equatable {
     let active: Bool?
 }
 
+struct SubtitleTrack: Codable, Identifiable, Equatable {
+    let id: String
+    let label: String
+    let lang: String?
+    let url: String
+    let format: String?
+    let bilingual: Bool?
+}
+
+struct DetailRoute: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let episodes: [Episode]?
+}
+
+struct MediaDetail: Codable, Equatable {
+    let card: MediaCard
+    let description: String?
+    let tags: [String]?
+    let year: String?
+    let area: String?
+    let actors: [String]?
+    let routes: [DetailRoute]?
+    let resumeRouteId: String?
+    let resumeEpisodeIndex: Int?
+    let resumePositionSec: Int?
+    let related: [MediaCard]?
+    let canCollect: Bool?
+    let collected: Bool?
+    let canFollow: Bool?
+    let followed: Bool?
+}
+
+struct TVLiveChannel: Codable, Identifiable, Equatable {
+    let name: String
+    let url: String
+    var id: String { "\(name)-\(url)" }
+}
+
+struct TVLiveGroup: Codable, Identifiable, Equatable {
+    let name: String
+    let channels: [TVLiveChannel]?
+    var id: String { name }
+}
+
+struct TVLiveGroupsResponse: Codable {
+    let groups: [TVLiveGroup]?
+}
+
+struct TVDiskEntry: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let isDir: Bool
+    let size: Int64?
+    let card: MediaCard?
+}
+
+struct TVDiskListResponse: Codable {
+    let entries: [TVDiskEntry]?
+    let parent: String?
+}
+
+struct CompanionPeer: Codable, Identifiable, Equatable {
+    let name: String
+    let url: String
+    let version: String?
+    var id: String { url }
+}
+
+struct CompanionDiscoverResponse: Codable {
+    let peers: [CompanionPeer]?
+}
+
+struct CompanionStatus: Codable, Equatable {
+    let paired: Bool
+    let online: Bool?
+    let name: String?
+    let url: String?
+    let lastSync: String?
+}
+
+struct CompanionSyncResponse: Codable {
+    let ok: Bool?
+    let synced: [String]?
+    let message: String?
+}
+
 struct PlaySession: Codable, Equatable {
     let sessionId: String
     let source: String
@@ -171,12 +258,16 @@ struct PlaySession: Codable, Equatable {
     let audioUrl: String?
     let durationSec: Int
     let resumePositionSec: Int
+    let skipIntroSec: Int?
+    let skipOutroSec: Int?
     let qualities: [Quality]?
     let routes: [RouteRef]?
     let episodes: [Episode]?
     let currentEpisodeIndex: Int?
+    let subtitles: [SubtitleTrack]?
     let danmaku: DanmakuInfo?
     var actions: PlayActions
+    let nextCard: MediaCard?
 }
 
 struct CommentPic: Codable, Hashable, Identifiable, Equatable {

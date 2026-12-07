@@ -318,8 +318,8 @@ actor CoreClient {
         )
     }
 
-    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
-        let key = "\(source):\(id):\(episodeIndex):\(quality)"
+    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", routeId: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
+        let key = "\(source):\(id):\(routeId):\(episodeIndex):\(quality)"
         if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
             return hit.session
         }
@@ -330,6 +330,9 @@ actor CoreClient {
         ]
         if !quality.isEmpty {
             payload["quality"] = quality
+        }
+        if !routeId.isEmpty {
+            payload["routeId"] = routeId
         }
         let session: PlaySession = try await request(method: "POST", path: "/api/v1/play", body: payload)
         if playCache.count >= 12, let oldest = playCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
@@ -486,5 +489,73 @@ actor CoreClient {
 
     func edgePlatforms() async throws -> EdgePlatformsResult {
         try await request(path: "/api/v1/edge/platforms")
+    }
+
+    func detail(mode: String, id: String) async throws -> MediaDetail {
+        try await request(
+            path: "/api/v1/modes/\(mode)/detail",
+            query: [URLQueryItem(name: "id", value: id)]
+        )
+    }
+
+    func fetchSubtitleText(urlString: String) async throws -> String {
+        let resolved: URL?
+        if urlString.hasPrefix("http://") || urlString.hasPrefix("https://") {
+            resolved = URL(string: urlString)
+        } else {
+            resolved = URL(string: info.apiBaseUrl + urlString)
+        }
+        guard let url = resolved else {
+            throw CoreAPIError(message: "无效字幕地址")
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(info.token)", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await session.data(for: req)
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    func tvLiveGroups(liveId: String = "") async throws -> [TVLiveGroup] {
+        var q: [URLQueryItem] = []
+        if !liveId.isEmpty {
+            q.append(URLQueryItem(name: "id", value: liveId))
+        }
+        let resp: TVLiveGroupsResponse = try await request(path: "/api/v1/tvbox/live/groups", query: q)
+        return resp.groups ?? []
+    }
+
+    func tvDiskList(diskId: String, dir: String = "") async throws -> TVDiskListResponse {
+        var q = [URLQueryItem(name: "id", value: diskId)]
+        if !dir.isEmpty {
+            q.append(URLQueryItem(name: "dir", value: dir))
+        }
+        return try await request(path: "/api/v1/tvbox/disk/list", query: q)
+    }
+
+    func companionDiscover() async throws -> [CompanionPeer] {
+        let resp: CompanionDiscoverResponse = try await request(path: "/api/v1/companion/discover")
+        return resp.peers ?? []
+    }
+
+    func companionStatus() async throws -> CompanionStatus {
+        try await request(path: "/api/v1/companion/status")
+    }
+
+    func companionPair(url: String, code: String) async throws -> CompanionStatus {
+        try await request(
+            method: "POST",
+            path: "/api/v1/companion/pair",
+            body: ["url": url, "code": code]
+        )
+    }
+
+    func companionUnpair() async throws {
+        struct Empty: Codable {}
+        let _: Empty = try await request(method: "DELETE", path: "/api/v1/companion/pair")
+    }
+
+    func companionSync() async throws -> CompanionSyncResponse {
+        let resp: CompanionSyncResponse = try await request(method: "POST", path: "/api/v1/companion/sync")
+        clearCaches()
+        return resp
     }
 }

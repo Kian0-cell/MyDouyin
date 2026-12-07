@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import MediaPlayer
 import SwiftUI
 import UIKit
 
@@ -429,6 +430,8 @@ struct VideoPlayerView: View {
     @AppStorage("ios.danmakuDedup") private var danmakuDedup = true
     @AppStorage("ios.danmakuBlockWords") private var danmakuBlockWords = ""
     @AppStorage("ios.danmakuDensity") private var danmakuDensity = 1.0
+    @AppStorage("ios.danmakuSpeed") private var danmakuSpeed = 1.0
+    @AppStorage("ios.subtitleFontSize") private var subtitleFontSize = 16.0
     @AppStorage("ios.autoNextEpisode") private var autoNextEpisode = true
     @AppStorage("ios.liveChatEnabled") private var liveChatEnabled = true
     @AppStorage("ios.hideRailLike") private var hideRailLike = false
@@ -465,6 +468,15 @@ struct VideoPlayerView: View {
     @State private var pendingVerifyReplyCommentID: String?
     @State private var verifyRetryInFlight = false
     @State private var showAuthorProfile = false
+    @State private var showDetailSheet = false
+    @State private var relatedJumpCard: MediaCard?
+    @State private var activeRouteID = ""
+    @State private var subtitleCues: [SubtitleCue] = []
+    @State private var activeSubtitleID = ""
+    @State private var rotationAngle: Double = 0
+    @State private var isMirrored = false
+    @State private var sleepMinutesRemaining = 0
+    @State private var sleepTimerTask: Task<Void, Never>?
 
     // VOD Comments + Replies + Composer
     @State private var comments: [Comment] = []
@@ -524,6 +536,8 @@ struct VideoPlayerView: View {
                         }
                     }
                 }
+                .rotationEffect(.degrees(rotationAngle))
+                .scaleEffect(x: isMirrored ? -1 : 1, y: 1)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
@@ -603,9 +617,24 @@ struct VideoPlayerView: View {
                         opacity: danmakuOpacity,
                         areaFraction: danmakuArea,
                         fontSize: danmakuFontSize,
+                        speedMultiplier: danmakuSpeed,
+                        blockedKeywords: danmakuBlockWords,
                         dedupEnabled: danmakuDedup
                     )
                     .padding(.top, isEmbedded ? 96 : 56)
+                }
+
+                // Synced WebVTT/SRT Subtitle Overlay (1:1 Desktop subtitle support)
+                if !isClear && !subtitleCues.isEmpty {
+                    VStack {
+                        Spacer()
+                        SubtitleOverlayView(
+                            text: SubtitleParser.activeText(in: subtitleCues, at: currentTime),
+                            fontSize: CGFloat(subtitleFontSize)
+                        )
+                        .padding(.bottom, (bottomClearance ?? (isEmbedded ? 98 : 22)) + 128)
+                    }
+                    .allowsHitTesting(false)
                 }
 
                 if let downloadNotice {
@@ -853,6 +882,23 @@ struct VideoPlayerView: View {
                 authorId: card.authorId ?? "",
                 authorName: session?.author ?? card.author ?? ""
             )
+        }
+        .sheet(isPresented: $showDetailSheet) {
+            MediaDetailSheet(
+                client: client,
+                card: card,
+                onSelectEpisode: { routeID, epIdx in
+                    activeRouteID = routeID
+                    currentEpisodeIndex = epIdx
+                    Task { await loadPlaySession(episodeIndex: epIdx, qualityOverride: activeQuality, forceRefresh: true) }
+                },
+                onSelectRelated: { rel in
+                    relatedJumpCard = rel
+                }
+            )
+        }
+        .fullScreenCover(item: $relatedJumpCard) { rel in
+            VideoPlayerView(client: client, card: rel, isEmbedded: false)
         }
         .task(id: card.uniqueKey) {
             // If player already has this video loaded (e.g. returning from Settings/Follow), just resume!
@@ -1125,7 +1171,7 @@ struct VideoPlayerView: View {
                         }
                         if !hideRailSpeed && !isLiveSession {
                             Menu {
-                                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0, 2.5, 3.0], id: \.self) { rate in
                                     Button("\(String(format: "%.2g", rate))×") {
                                         playbackRate = rate
                                         if !isPaused { player.rate = rate }
@@ -1144,8 +1190,75 @@ struct VideoPlayerView: View {
                                 }
                             }
                         }
-                        // More tools menu: PiP, Save/Download Video, Share, Clear Screen
+                        // More tools menu: Detail, Subtitles, Routes, Rotation/Mirror, Sleep Timer, Offline Cache, PiP, Share, Clear Screen
                         Menu {
+                            Button {
+                                showDetailSheet = true
+                            } label: {
+                                Label("作品详情与相关推荐", systemImage: "info.circle")
+                            }
+                            if card.source == "bili" && !isLiveSession {
+                                Button {
+                                    triggerBiliTriple()
+                                } label: {
+                                    Label("B站一键三连", systemImage: "hand.thumbsup.circle.fill")
+                                }
+                            }
+                            if let subs = session?.subtitles, !subs.isEmpty {
+                                Menu("字幕选择") {
+                                    Button {
+                                        activeSubtitleID = ""
+                                        subtitleCues = []
+                                    } label: {
+                                        Label("关闭字幕", systemImage: activeSubtitleID.isEmpty ? "checkmark" : "captions.bubble")
+                                    }
+                                    ForEach(subs) { sub in
+                                        Button {
+                                            Task { await selectSubtitle(sub) }
+                                        } label: {
+                                            Label(sub.label, systemImage: activeSubtitleID == sub.id ? "checkmark" : "captions.bubble.fill")
+                                        }
+                                    }
+                                }
+                            }
+                            if let routes = session?.routes, routes.count > 1 {
+                                Menu("切换线路") {
+                                    ForEach(routes) { rt in
+                                        Button {
+                                            activeRouteID = rt.id
+                                            Task { await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: activeQuality, forceRefresh: true) }
+                                        } label: {
+                                            Label(rt.name, systemImage: (activeRouteID == rt.id || (activeRouteID.isEmpty && rt.active == true)) ? "checkmark" : "point.3.connected.trianglepath.dotted")
+                                        }
+                                    }
+                                }
+                            }
+                            Menu("画面调整") {
+                                Button {
+                                    withAnimation(.snappy) { rotationAngle = (rotationAngle + 90).truncatingRemainder(dividingBy: 360) }
+                                } label: {
+                                    Label("顺时针旋转 90° (\(Int(rotationAngle))°)", systemImage: "rotate.right")
+                                }
+                                Button {
+                                    withAnimation(.snappy) { isMirrored.toggle() }
+                                } label: {
+                                    Label(isMirrored ? "关闭水平镜像" : "水平镜像翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                                }
+                                if rotationAngle != 0 || isMirrored {
+                                    Button("恢复默认画面") {
+                                        withAnimation(.snappy) {
+                                            rotationAngle = 0
+                                            isMirrored = false
+                                        }
+                                    }
+                                }
+                            }
+                            Menu(sleepMinutesRemaining > 0 ? "定时关闭（剩余 \(sleepMinutesRemaining) 分）" : "定时关闭") {
+                                Button("关闭定时") { setSleepTimer(minutes: 0) }
+                                Button("15 分钟后暂停") { setSleepTimer(minutes: 15) }
+                                Button("30 分钟后暂停") { setSleepTimer(minutes: 30) }
+                                Button("60 分钟后暂停") { setSleepTimer(minutes: 60) }
+                            }
                             if AVPictureInPictureController.isPictureInPictureSupported() {
                                 Button {
                                     pipBox.toggle()
@@ -1154,6 +1267,21 @@ struct VideoPlayerView: View {
                                 }
                             }
                             if !isLiveSession {
+                                Button {
+                                    if let s = session, let url = URL(string: s.streamUrl) {
+                                        DownloadManager.shared.enqueueDownload(
+                                            id: s.id,
+                                            source: s.source,
+                                            title: s.title,
+                                            author: s.author ?? card.author ?? "",
+                                            streamURL: url,
+                                            headers: s.headers
+                                        )
+                                        showTempNotice("已加入离线缓存，可在「我的 → 离线/本地」查看")
+                                    }
+                                } label: {
+                                    Label("离线缓存到本地库", systemImage: "arrow.down.to.line.circle")
+                                }
                                 Button {
                                     Task { await downloadAndShareVideo() }
                                 } label: {
@@ -1822,9 +1950,15 @@ struct VideoPlayerView: View {
             // Always use .playback category so iPhone hardware silent switch never mutes video or live audio
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
-            let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, forceRefresh: forceRefresh)
+            let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, routeId: activeRouteID, forceRefresh: forceRefresh)
             session = s
             currentEpisodeIndex = s.currentEpisodeIndex ?? epIdx
+            if let firstSub = s.subtitles?.first {
+                Task { await selectSubtitle(firstSub) }
+            } else {
+                subtitleCues = []
+                activeSubtitleID = ""
+            }
             guard let url = URL(string: s.streamUrl) else {
                 loadError = "无效播放地址"
                 isLoading = false
@@ -1846,13 +1980,18 @@ struct VideoPlayerView: View {
             player.replaceCurrentItem(with: item)
             player.automaticallyWaitsToMinimizeStalling = true
 
-            // Restore local position across tab switches (or server resumePositionSec)
+            // Restore local position across tab switches (or server resumePositionSec / skipIntroSec)
             let localSaved = ActiveAudioPlayerRegistry.shared.savedPosition(for: card.uniqueKey)
-            let targetSec = localSaved ?? (s.resumePositionSec > 2 ? Double(s.resumePositionSec) : 0)
+            let introSkip = (!s.isLive && (s.skipIntroSec ?? 0) > 2) ? Double(s.skipIntroSec ?? 0) : 0
+            let targetSec = localSaved ?? (s.resumePositionSec > 2 ? Double(s.resumePositionSec) : introSkip)
             if !s.isLive && targetSec > 1.0 {
                 await player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
                 currentTime = targetSec
+                if localSaved == nil && s.resumePositionSec <= 2 && introSkip > 2 {
+                    showTempNotice("已自动跳过片头 \(Int(introSkip)) 秒")
+                }
             }
+            updateNowPlayingInfo(session: s)
 
             if isActive {
                 ActiveAudioPlayerRegistry.shared.claim(player)
@@ -2381,6 +2520,76 @@ struct VideoPlayerView: View {
         } catch {
             postNotice = "发送失败：\(error.localizedDescription)"
         }
+    }
+
+    private func selectSubtitle(_ sub: SubtitleTrack) async {
+        activeSubtitleID = sub.id
+        do {
+            let raw = try await client.fetchSubtitleText(urlString: sub.url)
+            let parsed = SubtitleParser.parse(raw)
+            subtitleCues = parsed
+            showTempNotice(parsed.isEmpty ? "字幕加载为空" : "已启用字幕：\(sub.label)")
+        } catch {
+            subtitleCues = []
+            showTempNotice("字幕加载失败")
+        }
+    }
+
+    private func triggerBiliTriple() {
+        triggerHaptic(.heavy)
+        showTempNotice("正在执行 B站一键三连…")
+        Task {
+            let aid = card.authorId ?? ""
+            try? await client.interact(source: "bili", id: card.id, authorId: aid, action: "like", on: true)
+            try? await client.interact(source: "bili", id: card.id, authorId: aid, action: "coin", on: true)
+            try? await client.interact(source: "bili", id: card.id, authorId: aid, action: "collect", on: true)
+            await MainActor.run {
+                session?.actions.liked = true
+                session?.actions.collected = true
+                showTempNotice("B站一键三连成功！")
+            }
+        }
+    }
+
+    private func setSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepMinutesRemaining = minutes
+        guard minutes > 0 else {
+            showTempNotice("已取消定时关闭")
+            return
+        }
+        showTempNotice("将在 \(minutes) 分钟后自动暂停播放")
+        sleepTimerTask = Task {
+            var left = minutes
+            while left > 0 && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if Task.isCancelled { return }
+                left -= 1
+                await MainActor.run {
+                    sleepMinutesRemaining = left
+                    if left == 0 {
+                        player.pause()
+                        isPaused = true
+                        showTempNotice("定时关闭已到，已暂停播放")
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateNowPlayingInfo(session: PlaySession) {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: session.title,
+            MPMediaItemPropertyArtist: session.author ?? card.author ?? "MyDouyin",
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : Double(playbackRate),
+            MPNowPlayingInfoPropertyIsLiveStream: session.isLive
+        ]
+        if !session.isLive && session.durationSec > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = Double(session.durationSec)
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     private func formatCount(_ n: Int64) -> String {

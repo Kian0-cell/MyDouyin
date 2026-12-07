@@ -1,10 +1,11 @@
 import SwiftUI
 
 private enum MineSection: String, CaseIterable {
-    case allHistory = "观看历史"
-    case dyFollow = "抖音关注"
-    case hgTrack = "红果追剧"
-    case dyHistory = "抖音历史"
+    case allHistory = "历史"
+    case offline = "离线/本地"
+    case dyFollow = "关注"
+    case hgTrack = "追剧"
+    case dyHistory = "抖音"
 }
 
 /// Desktop-parity "我的" (Mine) page with multi-platform account card,
@@ -42,7 +43,9 @@ struct MineView: View {
                     profileCard
                     sectionPicker
 
-                    if isLoading && cards.isEmpty {
+                    if section == .offline {
+                        OfflineLibraryView()
+                    } else if isLoading && cards.isEmpty {
                         ProgressView("加载中…")
                             .tint(.white)
                             .foregroundStyle(.white.opacity(0.8))
@@ -222,6 +225,8 @@ struct MineView: View {
         defer { isLoading = false }
         do {
             switch section {
+            case .offline:
+                return
             case .allHistory:
                 cards = try await client.hubHistory(limit: 80)
             case .dyFollow:

@@ -50,6 +50,7 @@ struct SettingsView: View {
     @State private var loginTargetMode: String?
     @State private var showHistorySheet = false
     @State private var showTVBoxSheet = false
+    @State private var showTVBoxBrowser = false
 
     private let accountPlatforms: [(id: String, name: String, icon: String, loginLabel: String)] = [
         ("douyin", "抖音", "music.note", "手机号登录"),
@@ -76,6 +77,10 @@ struct SettingsView: View {
                     }
                     historyQuickCard
                     tvboxQuickCard
+                    tvboxBrowserQuickCard
+                    CompanionCardView(client: client) {
+                        Task { await reloadAll() }
+                    }
                     accountCenterCard
                     playbackCard
                     danmakuLiveCard
@@ -104,6 +109,9 @@ struct SettingsView: View {
         .sheet(isPresented: $showTVBoxSheet) {
             TVBoxSourcesSheetView(client: client)
         }
+        .sheet(isPresented: $showTVBoxBrowser) {
+            TVBoxBrowserView(client: client)
+        }
         .task {
             try? await client.updateEdgeConfig(
                 enabled: edgeAccelEnabled,
@@ -128,7 +136,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.119")
+                    Text("v0.2.120")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
@@ -361,6 +369,35 @@ struct SettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                     Text("跨平台汇总抖音、B站、红果、油管等播放进度，点开直接续播")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.62))
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(14)
+            .liquidGlassCard(cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var tvboxBrowserQuickCard: some View {
+        Button {
+            showTVBoxBrowser = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "play.tv.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.teal)
+                    .frame(width: 40, height: 40)
+                    .liquidGlassCircle(interactive: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("IPTV 电视直播与网盘浏览器")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("浏览已订阅的 IPTV 频道分组、夸克 / 阿里 / UC 网盘目录并直接播放")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.62))
                 }

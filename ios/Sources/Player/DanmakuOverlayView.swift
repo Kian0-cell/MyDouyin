@@ -19,6 +19,8 @@ struct DanmakuOverlayView: View {
     let opacity: Double
     let areaFraction: Double
     var fontSize: Double = 14.0
+    var speedMultiplier: Double = 1.0
+    var blockedKeywords: String = ""
     var dedupEnabled: Bool = true
 
     @State private var startDate = Date()
@@ -34,9 +36,9 @@ struct DanmakuOverlayView: View {
     var body: some View {
         GeometryReader { geo in
             let viewW = max(geo.size.width, 320)
-            let maxH = max(88, geo.size.height * min(max(areaFraction, 0.2), 0.55))
+            let maxH = max(88, geo.size.height * min(max(areaFraction, 0.2), 0.92))
             let laneHeight = CGFloat(fontSize) + 15.0
-            let laneCount = max(2, min(6, Int(maxH / laneHeight)))
+            let laneCount = max(2, min(12, Int(maxH / laneHeight)))
             let schedule = buildSchedule(from: lines, laneCount: laneCount, viewWidth: viewW)
 
             if !schedule.items.isEmpty {
@@ -80,11 +82,20 @@ struct DanmakuOverlayView: View {
         var seenNorm = Set<String>()
         var seenPrefix = Set<String>()
 
+        let blocks = blockedKeywords
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+
         for raw in rawLines {
             let trimmed = raw
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+            if !blocks.isEmpty {
+                let low = trimmed.lowercased()
+                if blocks.contains(where: { low.contains($0) }) { continue }
+            }
 
             // Cleanly truncate ultra-long comments so they stay readable on mobile
             let displayText: String
@@ -131,7 +142,7 @@ struct DanmakuOverlayView: View {
                 }
             }
             // Uniform speed per lane guarantees zero overtaking within a lane.
-            let speed: Double = 70.0 + Double((bestLane % 3) * 6)
+            let speed: Double = (70.0 + Double((bestLane % 3) * 6)) * max(0.55, min(speedMultiplier, 1.8))
             let measuredW = ceil((text as NSString).size(withAttributes: attrs).width) + 12.0
             let start = laneNextFree[bestLane]
             // Generous 76pt horizontal breathing gap between consecutive items in the same lane.

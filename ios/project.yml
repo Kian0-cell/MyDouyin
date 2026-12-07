@@ -7,8 +7,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.2.119"
-    CURRENT_PROJECT_VERSION: "119"
+    MARKETING_VERSION: "0.2.120"
+    CURRENT_PROJECT_VERSION: "120"
     SWIFT_VERSION: "5.10"
     ENABLE_BITCODE: NO
     CODE_SIGNING_ALLOWED: NO
@@ -75,3 +75,5 @@ targets:
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: UIKit.framework
+      - sdk: MediaPlayer.framework
+      - sdk: PhotosUI.framework
