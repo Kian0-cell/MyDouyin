@@ -128,7 +128,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.113")
+                    Text("v0.2.114")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)

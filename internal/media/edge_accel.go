@@ -365,8 +365,30 @@ func PrewarmFromEdge(ctx context.Context) (count int, colo string, elapsedMs int
 		ttl = time.Duration(payload.TTL) * time.Second
 	}
 	exp := time.Now().Add(ttl)
+	// Avoid overwriting domestic China CDN cache entries with IPs resolved from
+	// distant overseas Cloudflare PoPs (e.g. FRA/LHR/LAX). Domestic hosts are
+	// prewarmed via local ISP DNS while overseas hosts use Edge DoH directly.
+	overseasColo := payload.Colo != "" && !strings.HasPrefix(payload.Colo, "HKG") && !strings.HasPrefix(payload.Colo, "TPE") && !strings.HasPrefix(payload.Colo, "MFM") && !strings.HasPrefix(payload.Colo, "SIN")
 	mediaDNSMu.Lock()
 	for h, rawIPs := range payload.Records {
+		lh := strings.ToLower(h)
+		if overseasColo && isDomesticDNSHost(lh) {
+			// Skip poisoning domestic hosts; only seed if local DNS hasn't cached it yet
+			if _, exists := mediaDNSCache[lh]; exists {
+				continue
+			}
+			go func(dom string) {
+				lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer lcancel()
+				if localIPs := lookupOSIPs(lctx, dom); len(localIPs) > 0 {
+					mediaDNSMu.Lock()
+					mediaDNSCache[dom] = cachedDNS{ips: localIPs, expiresAt: time.Now().Add(mediaDNSTTL)}
+					mediaDNSMu.Unlock()
+				}
+			}(lh)
+			count++
+			continue
+		}
 		var ips []net.IP
 		for _, s := range rawIPs {
 			if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil {
@@ -374,7 +396,7 @@ func PrewarmFromEdge(ctx context.Context) (count int, colo string, elapsedMs int
 			}
 		}
 		if len(ips) > 0 {
-			mediaDNSCache[strings.ToLower(h)] = cachedDNS{ips: ips, expiresAt: exp}
+			mediaDNSCache[lh] = cachedDNS{ips: ips, expiresAt: exp}
 			count++
 		}
 	}

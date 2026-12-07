@@ -331,6 +331,8 @@ struct VideoPlayerView: View {
     @State private var sizeObs: NSKeyValueObservation?
     @State private var videoNaturalSize: CGSize = .zero
     @State private var hasReportedWatched = false
+    @State private var stallRetryTask: Task<Void, Never>?
+    @State private var didAutoRetryStall = false
 
     private var isLiveSession: Bool {
         session?.isLive == true || card.isLive == true
@@ -343,6 +345,7 @@ struct VideoPlayerView: View {
 
                 AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size), pipBox: pipBox) { ready in
                     if ready {
+                        stallRetryTask?.cancel()
                         if !hasFirstFrame {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 hasFirstFrame = true
@@ -1621,6 +1624,23 @@ struct VideoPlayerView: View {
 
             if s.isLive, let wsPath = s.danmaku?.wsEndpoint, !wsPath.isEmpty {
                 startLiveDanmakuWS(path: wsPath)
+            }
+            // Watchdog: if first frame still hasn't rendered after 5.5s on a dead/slow
+            // CDN mirror, automatically refresh the play session once instead of spinning.
+            stallRetryTask?.cancel()
+            if !forceRefresh && !didAutoRetryStall {
+                stallRetryTask = Task {
+                    try? await Task.sleep(nanoseconds: 5_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        if isActive && !isPaused && !hasFirstFrame && loadError == nil && !didAutoRetryStall {
+                            didAutoRetryStall = true
+                            Task {
+                                await loadPlaySession(episodeIndex: epIdx, qualityOverride: q, forceRefresh: true)
+                            }
+                        }
+                    }
+                }
             }
         } catch {
             loadError = error.localizedDescription

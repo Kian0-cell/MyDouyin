@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,26 +17,41 @@ type cachedDNS struct {
 var (
 	mediaDNSMu    sync.RWMutex
 	mediaDNSCache = map[string]cachedDNS{}
+
+	// Domestic China API & video/image CDN suffixes: always resolve via local
+	// ISP DNS first so an overseas Cloudflare PoP (e.g. FRA) never poisons local
+	// China CDN routes with distant/unreachable IPs.
+	domesticDNSSuffixes = []string{
+		"douyin.com", "douyinpic.com", "douyinvod.com", "douyincdn.com",
+		"bytedance.com", "byteimg.com", "bytecdn.cn", "zjcdn.com", "snssdk.com", "ixigua.com", "amemv.com",
+		"bilibili.com", "bilivideo.com", "bilivideo.cn", "hdslb.com", "biliapi.net", "biliapi.com",
+		"fqnovelpic.com", "fqnovelvod.com", "fqnovel.com", "pstatp.com", "toutiao.com",
+	}
 )
 
 const mediaDNSTTL = 5 * time.Minute
 
-// FastDialContext resolves hostnames with a 5-minute in-memory cache and prefers
-// IPv4 first to avoid multi-second hangs on broken dual-stack IPv6 routes.
+func isDomesticDNSHost(host string) bool {
+	return hostMatchesSuffix(host, domesticDNSSuffixes)
+}
+
+// FastDialContext resolves hostnames with a 5-minute in-memory cache and uses
+// staggered parallel Happy-Eyeballs dialing (preferring IPv4) so a single slow
+// or unreachable CDN IP never causes a 6–12 second serial stall.
 func FastDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return fastDialContext(base)
 }
 
 // TuneDefaultTransport upgrades http.DefaultTransport across desktop and mobile
-// with IPv4-first cached DNS, larger per-host connection pools, and 64 KiB
-// socket buffers so covers, feeds, comments, and streams reuse warm sockets.
+// with IPv4-first cached DNS, Happy-Eyeballs dialing, larger per-host connection
+// pools, and 64 KiB socket buffers.
 func TuneDefaultTransport() {
 	dt, ok := http.DefaultTransport.(*http.Transport)
 	if !ok || dt == nil {
 		return
 	}
 	dt.DialContext = fastDialContext(&net.Dialer{
-		Timeout:   5 * time.Second,
+		Timeout:   4 * time.Second,
 		KeepAlive: 30 * time.Second,
 	})
 	dt.ForceAttemptHTTP2 = true
@@ -43,17 +59,17 @@ func TuneDefaultTransport() {
 	dt.MaxIdleConnsPerHost = 32
 	dt.MaxConnsPerHost = 64
 	dt.IdleConnTimeout = 90 * time.Second
-	dt.TLSHandshakeTimeout = 6 * time.Second
+	dt.TLSHandshakeTimeout = 5 * time.Second
 	dt.ExpectContinueTimeout = 1 * time.Second
 	dt.ReadBufferSize = 64 << 10
 	dt.WriteBufferSize = 64 << 10
 }
 
-// PrewarmDNS asynchronously populates the in-memory DNS cache for core API and
-// CDN hosts at app launch so the first feed/video/cover load incurs zero DNS wait.
+// PrewarmDNS asynchronously populates the in-memory DNS cache via local OS DNS
+// for core domestic API & CDN hosts at app launch.
 func PrewarmDNS(hosts ...string) {
 	for _, h := range hosts {
-		host := h
+		host := strings.ToLower(strings.TrimSpace(h))
 		if host == "" {
 			continue
 		}
@@ -65,39 +81,97 @@ func PrewarmDNS(hosts ...string) {
 	}
 }
 
-// fastDialContext resolves hostnames with a 5-minute in-memory cache and prefers
-// IPv4 first to avoid multi-second hangs on broken mobile dual-stack IPv6 routes.
 func fastDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || net.ParseIP(host) != nil || host == "localhost" {
 			return base.DialContext(ctx, network, addr)
 		}
-		ips := lookupMediaIPs(ctx, host)
+		lowerHost := strings.ToLower(host)
+		ips := lookupMediaIPs(ctx, lowerHost)
 		if len(ips) == 0 {
 			return base.DialContext(ctx, network, addr)
 		}
-		var lastErr error
-		for _, ip := range ips {
-			conn, err := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-		}
-		mediaDNSMu.Lock()
-		delete(mediaDNSCache, host)
-		mediaDNSMu.Unlock()
-		if conn, err := base.DialContext(ctx, network, addr); err == nil {
+		if conn, err := dialIPsHappyEyeballs(ctx, base, network, port, ips); err == nil {
 			return conn, nil
 		}
-		return nil, lastErr
+		// Evict stale cache entry and fall back once to OS dial
+		mediaDNSMu.Lock()
+		delete(mediaDNSCache, lowerHost)
+		mediaDNSMu.Unlock()
+		return base.DialContext(ctx, network, addr)
 	}
+}
+
+// dialIPsHappyEyeballs races up to 3 candidate IPs concurrently with a 100ms
+// stagger and 2.2s per-attempt timeout; the fastest TCP connection wins and
+// slower attempts are cancelled immediately.
+func dialIPsHappyEyeballs(ctx context.Context, base *net.Dialer, network, port string, ips []net.IP) (net.Conn, error) {
+	if len(ips) == 1 {
+		dCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		return base.DialContext(dCtx, network, net.JoinHostPort(ips[0].String(), port))
+	}
+	limit := len(ips)
+	if limit > 3 {
+		limit = 3
+	}
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	ch := make(chan dialRes, limit)
+	for i := 0; i < limit; i++ {
+		ip := ips[i]
+		delay := time.Duration(i) * 100 * time.Millisecond
+		go func() {
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-raceCtx.Done():
+					t.Stop()
+					ch <- dialRes{err: raceCtx.Err()}
+					return
+				case <-t.C:
+				}
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(raceCtx, 2200*time.Millisecond)
+			defer cancelAttempt()
+			c, err := base.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+			if err != nil {
+				ch <- dialRes{err: err}
+				return
+			}
+			// If another goroutine already won, close this extra socket cleanly.
+			if raceCtx.Err() != nil {
+				c.Close()
+				ch <- dialRes{err: raceCtx.Err()}
+				return
+			}
+			ch <- dialRes{conn: c}
+		}()
+	}
+
+	var lastErr error
+	for i := 0; i < limit; i++ {
+		res := <-ch
+		if res.conn != nil {
+			cancelRace()
+			return res.conn, nil
+		}
+		if res.err != nil {
+			lastErr = res.err
+		}
+	}
+	return nil, lastErr
 }
 
 func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 	now := time.Now()
-	lowerHost := host
+	lowerHost := strings.ToLower(host)
 	mediaDNSMu.RLock()
 	ent, ok := mediaDNSCache[lowerHost]
 	mediaDNSMu.RUnlock()
@@ -105,13 +179,10 @@ func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 		return ent.ips
 	}
 
-	resolveCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	resolveCtx, cancel := context.WithTimeout(ctx, 2200*time.Millisecond)
 	defer cancel()
 
-	// Race local OS DNS and Cloudflare Edge Turbo DoH in parallel: whichever
-	// returns valid IPs first wins, giving zero regression when local DNS is fast
-	// and instant recovery when local ISP DNS is slow or polluted.
-	ordered := raceDNSLookup(resolveCtx, lowerHost)
+	ordered := smartDNSLookup(resolveCtx, lowerHost)
 	if len(ordered) == 0 {
 		return nil
 	}
@@ -131,36 +202,76 @@ func lookupMediaIPs(ctx context.Context, host string) []net.IP {
 	return ordered
 }
 
-func raceDNSLookup(ctx context.Context, host string) []net.IP {
+func lookupOSIPs(ctx context.Context, host string) []net.IP {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	var v4, v6 []net.IP
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			v4 = append(v4, a.IP)
+		} else {
+			v6 = append(v6, a.IP)
+		}
+	}
+	return append(v4, v6...)
+}
+
+func smartDNSLookup(ctx context.Context, host string) []net.IP {
 	enabled, _, eHost := currentEdge()
 	useEdge := enabled && host != eHost
 
-	ch := make(chan []net.IP, 2)
-	go func() {
-		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(addrs) == 0 {
-			ch <- nil
-			return
+	// Domestic China video/image CDNs: ALWAYS prefer local ISP DNS first so
+	// overseas Cloudflare PoPs (e.g. FRA) never inject slow overseas CDN IPs.
+	// Only fall back to Edge DoH if local DNS fails or takes > 550ms.
+	if isDomesticDNSHost(host) {
+		if !useEdge {
+			return lookupOSIPs(ctx, host)
 		}
-		var v4, v6 []net.IP
-		for _, a := range addrs {
-			if a.IP.To4() != nil {
-				v4 = append(v4, a.IP)
-			} else {
-				v6 = append(v6, a.IP)
+		localCh := make(chan []net.IP, 1)
+		go func() {
+			localCh <- lookupOSIPs(ctx, host)
+		}()
+		t := time.NewTimer(550 * time.Millisecond)
+		defer t.Stop()
+		select {
+		case ips := <-localCh:
+			if len(ips) > 0 {
+				return ips
 			}
+			return lookupViaEdgeDoH(ctx, host)
+		case <-t.C:
+			edgeCh := make(chan []net.IP, 1)
+			go func() {
+				edgeCh <- lookupViaEdgeDoH(ctx, host)
+			}()
+			select {
+			case ips := <-localCh:
+				if len(ips) > 0 {
+					return ips
+				}
+				return <-edgeCh
+			case ips := <-edgeCh:
+				if len(ips) > 0 {
+					return ips
+				}
+				return <-localCh
+			case <-ctx.Done():
+				return nil
+			}
+		case <-ctx.Done():
+			return nil
 		}
-		ch <- append(v4, v6...)
-	}()
-
-	if !useEdge {
-		return <-ch
 	}
 
-	go func() {
-		ch <- lookupViaEdgeDoH(ctx, host)
-	}()
-
+	// Overseas domains (YouTube / TikTok / GitHub): race local + Edge DoH immediately!
+	if !useEdge {
+		return lookupOSIPs(ctx, host)
+	}
+	ch := make(chan []net.IP, 2)
+	go func() { ch <- lookupOSIPs(ctx, host) }()
+	go func() { ch <- lookupViaEdgeDoH(ctx, host) }()
 	first := <-ch
 	if len(first) > 0 {
 		return first
