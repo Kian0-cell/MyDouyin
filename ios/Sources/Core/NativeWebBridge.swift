@@ -71,10 +71,10 @@ final class NativeWebBridge: NSObject, WKNavigationDelegate {
 
         connectSocket(info: info)
 
-        // Silently pre-warm Douyin's desktop signing page once after launch so the
-        // very first "展开回复" tap responds immediately without a cold homepage load.
+        // Silently pre-warm Douyin's desktop signing page after initial feed & first
+        // video have finished buffering so it never competes for cold-start bandwidth.
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
             guard let self, self.isRunning, let wv = self.webView, wv.url == nil,
                   let warmURL = URL(string: "https://www.douyin.com/?recommend=1") else { return }
             self.attachToWindowIfNeeded(wv)

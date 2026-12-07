@@ -993,7 +993,7 @@ struct VideoPlayerView: View {
 
                         commentsSheet
                             .frame(maxWidth: .infinity)
-                            .frame(height: commentsExpanded ? geo.size.height * 0.84 : geo.size.height * 0.58)
+                            .frame(height: commentsExpanded ? geo.size.height * 0.88 : geo.size.height * 0.66)
                             .liquidGlass(
                                 in: UnevenRoundedRectangle(
                                     topLeadingRadius: 28,
@@ -1127,16 +1127,7 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
-        .onChange(of: showComments) { _, open in
-            if isEmbedded {
-                NotificationCenter.default.post(name: Notification.Name("MyDouyinSetTabBarHidden"), object: open)
-            }
-        }
         .onDisappear {
-            if isEmbedded && showComments {
-                showComments = false
-                NotificationCenter.default.post(name: Notification.Name("MyDouyinSetTabBarHidden"), object: false)
-            }
             stallRetryTask?.cancel()
             saveAndReportProgress()
             if isEmbedded {
@@ -2114,7 +2105,7 @@ struct VideoPlayerView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
-            .padding(.bottom, 22)
+            .padding(.bottom, isEmbedded ? 92 : 22)
         }
         .background(Color.black.opacity(0.16))
     }
@@ -2339,7 +2330,7 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = s.isLive ? 2.0 : max(1.0, bufferSeconds)
+            item.preferredForwardBufferDuration = s.isLive ? 1.5 : min(max(1.0, bufferSeconds), 1.5)
             // Tear down previous item's audio render graph before replacing so
             // switching live/VOD quality (e.g. 蓝光/高清) never loses audio on iOS.
             player.pause()
@@ -2347,7 +2338,7 @@ struct VideoPlayerView: View {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
             try? AVAudioSession.sharedInstance().setActive(true)
             player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = true
+            player.automaticallyWaitsToMinimizeStalling = false
 
             // Restore local position across tab switches (or server resumePositionSec / skipIntroSec)
             let localSaved = ActiveAudioPlayerRegistry.shared.savedPosition(for: card.uniqueKey)
@@ -2366,12 +2357,7 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 player.volume = 1.0
-                if s.isLive {
-                    player.playImmediately(atRate: 1.0)
-                } else {
-                    player.play()
-                    player.rate = playbackRate
-                }
+                player.playImmediately(atRate: s.isLive ? 1.0 : playbackRate)
                 isPaused = false
             } else {
                 ActiveAudioPlayerRegistry.shared.release(player)
@@ -2482,17 +2468,15 @@ struct VideoPlayerView: View {
                     loadError = item.error?.localizedDescription ?? "视频流加载失败，请点击重试"
                     isLoading = false
                 } else if item.status == .readyToPlay && isActive && !isPaused {
+                    stallRetryTask?.cancel()
+                    hasFirstFrame = true
+                    isLoading = false
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
                     try? AVAudioSession.sharedInstance().setActive(true)
                     ActiveAudioPlayerRegistry.shared.claim(player)
                     player.isMuted = false
                     player.volume = 1.0
-                    if isLiveSession {
-                        player.playImmediately(atRate: 1.0)
-                    } else {
-                        player.play()
-                        player.rate = playbackRate
-                    }
+                    player.playImmediately(atRate: isLiveSession ? 1.0 : playbackRate)
                 }
             }
         }

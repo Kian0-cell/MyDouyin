@@ -445,7 +445,7 @@ struct FeedView: View {
                             fallback.append(item)
                         }
                     }
-                    if collected.count >= 4 || nextCur.isEmpty {
+                    if collected.count >= (reset ? 1 : 4) || nextCur.isEmpty {
                         break
                     }
                 }
@@ -458,17 +458,11 @@ struct FeedView: View {
                 } else if reset {
                     verticalCards = finalItems
                     verticalIndex = finalItems.first?.uniqueKey
-                    if prefetchNextEnabled && !finalItems.isEmpty {
+                    if prefetchNextEnabled && finalItems.count > 1 {
                         let q = preferredQuality
-                        let first = finalItems[0]
-                        Task(priority: .userInitiated) {
-                            await client.prefetchPlay(source: first.source, id: first.id, quality: q)
-                        }
-                        if finalItems.count > 1 {
-                            let second = finalItems[1]
-                            Task(priority: .utility) {
-                                await client.prefetchPlay(source: second.source, id: second.id, quality: q)
-                            }
+                        let second = finalItems[1]
+                        Task(priority: .utility) {
+                            await client.prefetchPlay(source: second.source, id: second.id, quality: q)
                         }
                     }
                 }

@@ -35,7 +35,6 @@ struct RootShellView: View {
     @State private var modes: [ModeInfo] = []
     @State private var selectedModeID = "douyin"
     @State private var selectedTab: AppTab = .feed
-    @State private var hideTabBar = false
     @State private var bootError: String?
 
     var body: some View {
@@ -91,14 +90,7 @@ struct RootShellView: View {
         }
         .onChange(of: selectedTab) { _, tab in
             if tab != .feed {
-                hideTabBar = false
                 ActiveAudioPlayerRegistry.shared.pauseAll()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MyDouyinSetTabBarHidden"))) { note in
-            let hidden = (note.object as? Bool) ?? false
-            withAnimation(.easeInOut(duration: 0.22)) {
-                hideTabBar = hidden
             }
         }
     }
@@ -117,7 +109,6 @@ struct RootShellView: View {
                             isTabActive: selectedTab == .feed
                         )
                         .id(mode.id)
-                        .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
                     }
                 }
                 Tab("我的", systemImage: "person.crop.circle.fill", value: AppTab.mine) {
@@ -143,7 +134,6 @@ struct RootShellView: View {
                             isTabActive: selectedTab == .feed
                         )
                         .id(mode.id)
-                        .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
                     }
                 }
                 .tabItem { Label("首页", systemImage: "play.tv.fill") }

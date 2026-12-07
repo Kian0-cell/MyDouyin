@@ -1,6 +1,10 @@
-## v0.2.127
+## v0.2.128
 
-- 电脑端内置播放器正式原生实现 Direct3D 11 通用显卡硬件超分（无需任何外置播放器）：
-  - 在内置 Media Foundation 渲染管线（third_party/mygo/ui/video/mf_windows.go + vsr_windows.go）中直接接入 ID3D11VideoDevice / ID3D11VideoContext / ID3D11VideoProcessor 硬件 2× 升频通道（最高输出 4K 3840×2160）；
-  - 面向所有开源用户自动识别本机显卡，不绑定特定型号：NVIDIA RTX 20/30/40/50 自动启用 RTX Video Super Resolution（NVIDIA VSR 扩展）、Intel Arc/Xe/Core Ultra 自动启用 Intel VSR 扩展、AMD Radeon 及所有 D3D11 显卡自动启用 Optimal-Quality 2× 硬件超分 + 硬件边缘锐化，驱动不支持时无缝零黑屏回退；
-  - 设置 → 播放新增「内置显卡超分（免外置播放器）」独立面板，Windows 默认开启「自动识别显卡（推荐）」，支持实时热切换模式并显示当前硬件超分分辨率与激活状态；同时完整保留外置 mpv 的 RTX / Anime4K / SVP 插帧与一键安装预设。
+- 彻底修复移动端点击评论按钮即刻闪退问题：
+  - 移除 v0.2.126 中在 iOS 26 液态玻璃 TabView 上动态切换 .toolbar(.hidden, for: .tabBar) 引发的 UITabBarController 崩溃；
+  - 改为将液态玻璃评论抽屉高度提升至 66% / 88%，并为评论输入栏留出精准底部安全间距，输入条完整浮于系统底栏上方，零遮挡且零闪退。
+- 彻底优化冷启动连续 3 次加载转圈（每次 4–5 秒）问题：
+  - 首页冷启动首屏有 1 条可用视频即立即展示，不再阻塞等待多次分页请求；
+  - 取消对首条视频的重复并发 prefetchPlay 抢占（仅后台预热下一条视频）；
+  - 播放器首帧改用 playImmediately 立即起播并优化首帧缓冲窗口，消除画面已出仍持续转圈卡顿；
+  - 将 NativeWebBridge 抖音签名页静默预热延后至启动 9 秒后，避免在冷启动阶段与首个视频抢占网络带宽。
