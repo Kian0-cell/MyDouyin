@@ -79,15 +79,15 @@ private let loginProfiles: [PlatformLoginProfile] = [
     PlatformLoginProfile(
         id: "hongguo",
         name: "红果",
-        mobileURL: "",
-        desktopURL: "",
-        defaultDesktop: false,
-        defaultMethod: .qr,
-        supportsWebLogin: false,
-        supportsCookieImport: false,
-        cookieDomains: [],
-        requiredCookieKeys: [],
-        hint: "红果短剧使用官方扫码登录，请直接使用下方红果短剧 App 扫码完成授权。"
+        mobileURL: "https://hongguoduanju.com/",
+        desktopURL: "https://hongguoduanju.com/",
+        defaultDesktop: true,
+        defaultMethod: .phoneWeb,
+        supportsWebLogin: true,
+        supportsCookieImport: true,
+        cookieDomains: ["hongguoduanju.com"],
+        requiredCookieKeys: ["sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1", "ssid_ucp_v1", "tt_sessionid"],
+        hint: "支持手机号短信验证码（含 +60 / +852 等海外区号）与滑块验证，也支持切换扫码登录，成功后自动同步云端追剧与记录。"
     ),
     PlatformLoginProfile(
         id: "renren",
@@ -95,7 +95,7 @@ private let loginProfiles: [PlatformLoginProfile] = [
         mobileURL: "https://m.rr.tv/",
         desktopURL: "https://www.rr.tv/",
         defaultDesktop: false,
-        defaultMethod: .manualCookie,
+        defaultMethod: .cookie,
         supportsWebLogin: false,
         supportsCookieImport: true,
         cookieDomains: ["rr.tv"],
@@ -141,6 +141,27 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let finishedURL = webView.url
+        if let host = finishedURL?.host?.lowercased(),
+           host == "hongguoduanju.com" || host == "www.hongguoduanju.com" {
+            let hgHelperJS = """
+            (() => {
+              if (!document.getElementById('__md_hg_style')) {
+                const style = document.createElement('style');
+                style.id = '__md_hg_style';
+                style.textContent = '[role="dialog"]{overflow-x:hidden!important;overflow-y:auto!important;overscroll-behavior:contain}';
+                document.head.appendChild(style);
+              }
+              if (!window.__mygoHongguoLoginOpened && !document.querySelector('[role="dialog"]')) {
+                const btn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent && b.textContent.trim() === '登录' && String(b.className || '').includes('pc-entry'));
+                if (btn) {
+                  window.__mygoHongguoLoginOpened = true;
+                  btn.click();
+                }
+              }
+            })();
+            """
+            webView.evaluateJavaScript(hgHelperJS, completionHandler: nil)
+        }
         DispatchQueue.main.async {
             self.isLoadingPage = false
             self.onPageFinished?(finishedURL)

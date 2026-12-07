@@ -43,6 +43,7 @@ type hgAccount interface {
 	QRGenerate(ctx context.Context) (hg.QRCode, error)
 	QRPoll(ctx context.Context, attemptID string) (hg.QRPollResult, error)
 	QRComplete(ctx context.Context, attemptID string) (hg.Account, error)
+	CompleteCookieLogin(ctx context.Context, cookies map[string]string) (hg.Account, error)
 	UploadCloudProgress(ctx context.Context, p hg.CloudProgress) error
 	SetCloudFavorite(ctx context.Context, seriesID string, add bool) ([]hg.CloudFavorite, error)
 	CloudFavorites(ctx context.Context) ([]hg.CloudFavorite, error)
@@ -885,6 +886,42 @@ func (h *hongguoMode) Logout(context.Context) error {
 		return nil
 	}
 	return h.acct.Logout()
+}
+
+// ImportAuth completes Hongguo's official web / phone-SMS login using cookies
+// collected from hongguoduanju.com, matching desktop hg_sync.go 1:1.
+func (h *hongguoMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
+	if h.acct == nil {
+		return AuthState{}, ErrUnsupported("红果账号需要可写的配置目录")
+	}
+	header := strings.TrimSpace(string(raw))
+	if header == "" {
+		return AuthState{}, errBadRequest("Cookie 不能为空")
+	}
+	cookies := make(map[string]string)
+	for _, part := range strings.Split(header, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if ok && k != "" && v != "" {
+			cookies[k] = v
+		}
+	}
+	hasSession := false
+	for name := range cookies {
+		if hg.IsSessionCookie(name) {
+			hasSession = true
+			break
+		}
+	}
+	if !hasSession {
+		return AuthState{}, errBadRequest("未检测到红果登录 Cookie，请先完成手机号验证登录")
+	}
+	acc, err := h.acct.CompleteCookieLogin(ctx, cookies)
+	if err != nil {
+		return AuthState{}, hgError(err)
+	}
+	return AuthState{SignedIn: true, Account: acc.Name}, nil
 }
 
 func (h *hongguoMode) Recent(context.Context) ([]hub.Item, error) {

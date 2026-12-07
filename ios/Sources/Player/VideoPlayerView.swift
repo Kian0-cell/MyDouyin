@@ -1190,129 +1190,8 @@ struct VideoPlayerView: View {
                                 }
                             }
                         }
-                        // More tools menu: Detail, Subtitles, Routes, Rotation/Mirror, Sleep Timer, Offline Cache, PiP, Share, Clear Screen
-                        Menu {
-                            Button {
-                                showDetailSheet = true
-                            } label: {
-                                Label("作品详情与相关推荐", systemImage: "info.circle")
-                            }
-                            if card.source == "bili" && !isLiveSession {
-                                Button {
-                                    triggerBiliTriple()
-                                } label: {
-                                    Label("B站一键三连", systemImage: "hand.thumbsup.circle.fill")
-                                }
-                            }
-                            if let subs = session?.subtitles, !subs.isEmpty {
-                                Menu("字幕选择") {
-                                    Button {
-                                        activeSubtitleID = ""
-                                        subtitleCues = []
-                                    } label: {
-                                        Label("关闭字幕", systemImage: activeSubtitleID.isEmpty ? "checkmark" : "captions.bubble")
-                                    }
-                                    ForEach(subs) { sub in
-                                        Button {
-                                            Task { await selectSubtitle(sub) }
-                                        } label: {
-                                            Label(sub.label, systemImage: activeSubtitleID == sub.id ? "checkmark" : "captions.bubble.fill")
-                                        }
-                                    }
-                                }
-                            }
-                            if let routes = session?.routes, routes.count > 1 {
-                                Menu("切换线路") {
-                                    ForEach(routes) { rt in
-                                        Button {
-                                            activeRouteID = rt.id
-                                            Task { await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: activeQuality, forceRefresh: true) }
-                                        } label: {
-                                            Label(rt.name, systemImage: (activeRouteID == rt.id || (activeRouteID.isEmpty && rt.active == true)) ? "checkmark" : "point.3.connected.trianglepath.dotted")
-                                        }
-                                    }
-                                }
-                            }
-                            Menu("画面调整") {
-                                Button {
-                                    withAnimation(.snappy) { rotationAngle = (rotationAngle + 90).truncatingRemainder(dividingBy: 360) }
-                                } label: {
-                                    Label("顺时针旋转 90° (\(Int(rotationAngle))°)", systemImage: "rotate.right")
-                                }
-                                Button {
-                                    withAnimation(.snappy) { isMirrored.toggle() }
-                                } label: {
-                                    Label(isMirrored ? "关闭水平镜像" : "水平镜像翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                                }
-                                if rotationAngle != 0 || isMirrored {
-                                    Button("恢复默认画面") {
-                                        withAnimation(.snappy) {
-                                            rotationAngle = 0
-                                            isMirrored = false
-                                        }
-                                    }
-                                }
-                            }
-                            Menu(sleepMinutesRemaining > 0 ? "定时关闭（剩余 \(sleepMinutesRemaining) 分）" : "定时关闭") {
-                                Button("关闭定时") { setSleepTimer(minutes: 0) }
-                                Button("15 分钟后暂停") { setSleepTimer(minutes: 15) }
-                                Button("30 分钟后暂停") { setSleepTimer(minutes: 30) }
-                                Button("60 分钟后暂停") { setSleepTimer(minutes: 60) }
-                            }
-                            if AVPictureInPictureController.isPictureInPictureSupported() {
-                                Button {
-                                    pipBox.toggle()
-                                } label: {
-                                    Label("画中画播放 (PiP)", systemImage: "pip.enter")
-                                }
-                            }
-                            if !isLiveSession {
-                                Button {
-                                    if let s = session, let url = URL(string: s.streamUrl) {
-                                        DownloadManager.shared.enqueueDownload(
-                                            id: s.id,
-                                            source: s.source,
-                                            title: s.title,
-                                            author: s.author ?? card.author ?? "",
-                                            streamURL: url,
-                                            headers: s.headers
-                                        )
-                                        showTempNotice("已加入离线缓存，可在「我的 → 离线/本地」查看")
-                                    }
-                                } label: {
-                                    Label("离线缓存到本地库", systemImage: "arrow.down.to.line.circle")
-                                }
-                                Button {
-                                    Task { await downloadAndShareVideo() }
-                                } label: {
-                                    Label(isDownloading ? "下载中…" : "下载 / 保存到相册", systemImage: "arrow.down.circle")
-                                }
-                            }
-                            Button {
-                                if let s = session {
-                                    shareItems = ["\(s.title) - \(s.author ?? "")", URL(string: s.streamUrl) as Any].compactMap { $0 }
-                                    showShareSheet = true
-                                }
-                            } label: {
-                                Label("分享视频", systemImage: "square.and.arrow.up")
-                            }
-                            Button {
-                                withAnimation(.snappy) { isClear.toggle() }
-                            } label: {
-                                Label(isClear ? "退出清屏" : "纯享清屏", systemImage: "sparkles")
-                            }
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: isDownloading ? "arrow.down.circle.fill" : "ellipsis.circle.fill")
-                                    .font(.system(size: 26, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 1)
-                                Text(isDownloading ? "下载中" : "更多")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .shadow(color: .black.opacity(0.75), radius: 2)
-                            }
-                        }
+                        // More tools menu
+                        moreToolsMenu
                     }
                     .padding(.bottom, 2)
                 }
@@ -1326,6 +1205,131 @@ struct VideoPlayerView: View {
                 }
             }
             .padding(.bottom, bottomClearance ?? (isEmbedded ? 98 : 22))
+        }
+    }
+
+    private var moreToolsMenu: some View {
+        Menu {
+            Button {
+                showDetailSheet = true
+            } label: {
+                Label("作品详情与相关推荐", systemImage: "info.circle")
+            }
+            if card.source == "bili" && !isLiveSession {
+                Button {
+                    triggerBiliTriple()
+                } label: {
+                    Label("B站一键三连", systemImage: "hand.thumbsup.circle.fill")
+                }
+            }
+            if let subs = session?.subtitles, !subs.isEmpty {
+                Menu("字幕选择") {
+                    Button {
+                        activeSubtitleID = ""
+                        subtitleCues = []
+                    } label: {
+                        Label("关闭字幕", systemImage: activeSubtitleID.isEmpty ? "checkmark" : "captions.bubble")
+                    }
+                    ForEach(subs) { sub in
+                        Button {
+                            Task { await selectSubtitle(sub) }
+                        } label: {
+                            Label(sub.label, systemImage: activeSubtitleID == sub.id ? "checkmark" : "captions.bubble.fill")
+                        }
+                    }
+                }
+            }
+            if let routes = session?.routes, routes.count > 1 {
+                Menu("切换线路") {
+                    ForEach(routes) { rt in
+                        Button {
+                            activeRouteID = rt.id
+                            Task { await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: activeQuality, forceRefresh: true) }
+                        } label: {
+                            Label(rt.name, systemImage: (activeRouteID == rt.id || (activeRouteID.isEmpty && rt.active == true)) ? "checkmark" : "point.3.connected.trianglepath.dotted")
+                        }
+                    }
+                }
+            }
+            Menu("画面调整") {
+                Button {
+                    withAnimation(.snappy) { rotationAngle = (rotationAngle + 90).truncatingRemainder(dividingBy: 360) }
+                } label: {
+                    Label("顺时针旋转 90° (\(Int(rotationAngle))°)", systemImage: "rotate.right")
+                }
+                Button {
+                    withAnimation(.snappy) { isMirrored.toggle() }
+                } label: {
+                    Label(isMirrored ? "关闭水平镜像" : "水平镜像翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                }
+                if rotationAngle != 0 || isMirrored {
+                    Button("恢复默认画面") {
+                        withAnimation(.snappy) {
+                            rotationAngle = 0
+                            isMirrored = false
+                        }
+                    }
+                }
+            }
+            Menu(sleepMinutesRemaining > 0 ? "定时关闭（剩余 \(sleepMinutesRemaining) 分）" : "定时关闭") {
+                Button("关闭定时") { setSleepTimer(minutes: 0) }
+                Button("15 分钟后暂停") { setSleepTimer(minutes: 15) }
+                Button("30 分钟后暂停") { setSleepTimer(minutes: 30) }
+                Button("60 分钟后暂停") { setSleepTimer(minutes: 60) }
+            }
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                Button {
+                    pipBox.toggle()
+                } label: {
+                    Label("画中画播放 (PiP)", systemImage: "pip.enter")
+                }
+            }
+            if !isLiveSession {
+                Button {
+                    if let s = session, let url = URL(string: s.streamUrl) {
+                        DownloadManager.shared.enqueueDownload(
+                            id: s.id,
+                            source: s.source,
+                            title: s.title,
+                            author: s.author ?? card.author ?? "",
+                            streamURL: url,
+                            headers: s.headers
+                        )
+                        showTempNotice("已加入离线缓存，可在「我的 → 离线/本地」查看")
+                    }
+                } label: {
+                    Label("离线缓存到本地库", systemImage: "arrow.down.to.line.circle")
+                }
+                Button {
+                    Task { await downloadAndShareVideo() }
+                } label: {
+                    Label(isDownloading ? "下载中…" : "下载 / 保存到相册", systemImage: "arrow.down.circle")
+                }
+            }
+            Button {
+                if let s = session {
+                    shareItems = ["\(s.title) - \(s.author ?? "")", URL(string: s.streamUrl) as Any].compactMap { $0 }
+                    showShareSheet = true
+                }
+            } label: {
+                Label("分享视频", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                withAnimation(.snappy) { isClear.toggle() }
+            } label: {
+                Label(isClear ? "退出清屏" : "纯享清屏", systemImage: "sparkles")
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: isDownloading ? "arrow.down.circle.fill" : "ellipsis.circle.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 1)
+                Text(isDownloading ? "下载中" : "更多")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.75), radius: 2)
+            }
         }
     }
 

@@ -57,7 +57,8 @@ struct SettingsView: View {
         ("bili", "B站", "tv", "手机号登录"),
         ("youtube", "YouTube", "play.rectangle.fill", "授权登录"),
         ("tiktok", "TikTok", "globe", "网页登录"),
-        ("hongguo", "红果短剧", "film", "扫码登录")
+        ("hongguo", "红果短剧", "film", "手机号/扫码登录"),
+        ("renren", "人人视频", "play.tv", "Token 登录")
     ]
 
     var body: some View {
@@ -136,7 +137,7 @@ struct SettingsView: View {
                     Text("MyDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.120")
+                    Text("v0.2.121")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
