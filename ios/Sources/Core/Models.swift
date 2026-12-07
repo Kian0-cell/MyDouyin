@@ -179,6 +179,12 @@ struct PlaySession: Codable, Equatable {
     var actions: PlayActions
 }
 
+struct CommentPic: Codable, Hashable, Identifiable, Equatable {
+    let thumb: String
+    let full: String
+    var id: String { full.isEmpty ? thumb : full }
+}
+
 struct Comment: Codable, Identifiable, Equatable {
     let id: String
     let author: String
@@ -187,6 +193,7 @@ struct Comment: Codable, Identifiable, Equatable {
     let timeText: String?
     let likeCount: Int64?
     let replyCount: Int64?
+    let pics: [CommentPic]?
 }
 
 struct CommentPage: Codable {

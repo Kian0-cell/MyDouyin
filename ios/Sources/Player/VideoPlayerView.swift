@@ -316,6 +316,7 @@ struct VideoPlayerView: View {
     @State private var replyParentID = ""
     @State private var postingComment = false
     @State private var postNotice: String?
+    @State private var previewCommentPic: CommentPic?
 
     // Danmaku & Live Room Chat
     @State private var danmakuLines: [String] = []
@@ -1179,6 +1180,46 @@ struct VideoPlayerView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
+        .fullScreenCover(item: $previewCommentPic) { pic in
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                AsyncImage(url: URL(string: pic.full.isEmpty ? pic.thumb : pic.full)) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .failure:
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(.white.opacity(0.6))
+                            Text("图片加载失败")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                    default:
+                        ProgressView().tint(.white)
+                    }
+                }
+                .onTapGesture {
+                    previewCommentPic = nil
+                }
+
+                Button {
+                    previewCommentPic = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle()
+                }
+                .padding(.top, 14)
+                .padding(.trailing, 16)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1200,9 +1241,15 @@ struct VideoPlayerView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    Text(c.text)
-                        .font(isReply ? .footnote : .subheadline)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !c.text.isEmpty {
+                        Text(renderDouyinEmojis(c.text))
+                            .font(isReply ? .footnote : .subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let pics = c.pics, !pics.isEmpty {
+                        commentPicsStrip(pics)
+                    }
 
                     HStack(spacing: 16) {
                         Button {
@@ -1301,9 +1348,14 @@ struct VideoPlayerView: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                Text(rep.text)
-                    .font(.footnote)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !rep.text.isEmpty {
+                    Text(renderDouyinEmojis(rep.text))
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let pics = rep.pics, !pics.isEmpty {
+                    commentPicsStrip(pics)
+                }
                 Button {
                     replyTarget = rep
                     replyParentID = parentID
@@ -1483,6 +1535,46 @@ struct VideoPlayerView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
+        .fullScreenCover(item: $previewCommentPic) { pic in
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                AsyncImage(url: URL(string: pic.full.isEmpty ? pic.thumb : pic.full)) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .failure:
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(.white.opacity(0.6))
+                            Text("图片加载失败")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                    default:
+                        ProgressView().tint(.white)
+                    }
+                }
+                .onTapGesture {
+                    previewCommentPic = nil
+                }
+
+                Button {
+                    previewCommentPic = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle()
+                }
+                .padding(.top, 14)
+                .padding(.trailing, 16)
+            }
+        }
     }
 
     private func toggleFollow() {
@@ -2001,6 +2093,68 @@ struct VideoPlayerView: View {
         }
         st.isLoading = false
         replyThreads[commentID] = st
+    }
+
+    private func commentPicsStrip(_ pics: [CommentPic]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pics) { pic in
+                    Button {
+                        previewCommentPic = pic
+                    } label: {
+                        Color.white.opacity(0.08)
+                            .frame(width: 84, height: 84)
+                            .overlay {
+                                AsyncImage(url: URL(string: pic.thumb.isEmpty ? pic.full : pic.thumb)) { phase in
+                                    if case .success(let image) = phase {
+                                        image.resizable().scaledToFill()
+                                    } else {
+                                        ProgressView().controlSize(.mini).tint(.white.opacity(0.6))
+                                    }
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func renderDouyinEmojis(_ raw: String) -> String {
+        guard raw.contains("[") else { return raw }
+        let table: [String: String] = [
+            "[捂脸]": "🤦", "[捂脸哭]": "🤦‍♂️😭", "[呲牙]": "😁", "[赞]": "👍",
+            "[强]": "👍", "[赞同]": "👍", "[笑哭]": "😂", "[破涕为笑]": "😂",
+            "[流泪]": "😭", "[泪奔]": "😭", "[大哭]": "😭", "[比心]": "🫶",
+            "[爱心]": "❤️", "[送心]": "💖", "[心碎]": "💔", "[玫瑰]": "🌹",
+            "[色]": "😍", "[调皮]": "😜", "[奸笑]": "😏", "[偷笑]": "🤭",
+            "[大笑]": "😄", "[微笑]": "🙂", "[憨笑]": "😄", "[鼓掌]": "👏",
+            "[666]": "🤙", "[钱]": "💰", "[火]": "🔥", "[狗头]": "🐶",
+            "[惊呆]": "😲", "[惊讶]": "😮", "[发怒]": "😡", "[抱抱]": "🤗",
+            "[思考]": "🤔", "[疑问]": "❓", "[害羞]": "😳", "[吐舌]": "😛",
+            "[酷拽]": "😎", "[机智]": "🤓", "[灵机一动]": "💡", "[来看我]": "👀",
+            "[一起加油]": "💪", "[加油]": "💪", "[耶]": "✌️", "[舔屏]": "🤤",
+            "[撇嘴]": "😒", "[可爱]": "🥰", "[石化]": "🗿", "[吃瓜]": "🍉",
+            "[翻白眼]": "🙄", "[ok]": "👌", "[OK]": "👌", "[拳头]": "✊",
+            "[握手]": "🤝", "[太阳]": "☀️", "[月亮]": "🌙", "[蛋糕]": "🎂",
+            "[礼物]": "🎁", "[烟花]": "🎆", "[庆祝]": "🎉", "[祈祷]": "🙏",
+            "[泣不成声]": "😭", "[尬笑]": "😅", "[汗]": "😓", "[晕]": "😵",
+            "[酷]": "😎", "[亲亲]": "😘", "[飞吻]": "😘", "[坏笑]": "😈",
+            "[呆无辜]": "🥺", "[委屈]": "🥺", "[震惊]": "😱", "[吐血]": "🤮"
+        ]
+        var result = raw
+        for (token, emoji) in table {
+            if result.contains(token) {
+                result = result.replacingOccurrences(of: token, with: emoji)
+            }
+        }
+        return result
     }
 
     private func toggleCommentLike(_ c: Comment, isReply: Bool) {

@@ -59,8 +59,8 @@ type StreamOptions struct {
 	// picture, where splitAudioSupported, so that a change of speed does not
 	// stall the picture (#26) and keeps the sound's pitch (#223).
 	SplitAudio bool
-	// SplitMP4Audio opts Windows Douyin VOD into separate audio playback
-	// for small, recognized progressive AAC MP4s (#33).
+	// SplitMP4Audio opts a Windows VOD into separate audio playback for
+	// recognized progressive AAC MP4s (#33), encrypted (CENC) ones too (#223).
 	SplitMP4Audio bool
 	// SourceReader uses the Windows file decoder for a VOD that Media Engine rejects.
 	SourceReader bool
@@ -93,7 +93,8 @@ const (
 )
 
 type proxyRoute struct {
-	addr          string // host:port the route's player reaches the proxy at
+	addr          string       // host:port the route's player reaches the proxy at
+	requests      atomic.Int32 // the route's requests the proxy got, as logMFPlaybackFailure tells
 	source        string
 	sourceHost    string
 	sourcePrivate bool
@@ -155,6 +156,14 @@ func (r *proxyRoute) logMFPlaybackFailure(message string) {
 	// Once a failure, so always: the app's log, which 复制诊断信息 brings,
 	// has it without MYDOUYIN_VIDEO_DIAG (#52).
 	log.Print(line)
+	if strings.Contains(message, "0xc00d0035") {
+		// NS_E_SERVER_NOT_FOUND on every video of a machine (#193, #258): did
+		// Media Foundation reach the proxy at all, and what proxy would its
+		// network source go through, as the system's settings say. Once a run.
+		serverNotFoundOnce.Do(func() {
+			log.Printf("MF server not found: the stream's proxy got %d requests; system proxy: %s", r.requests.Load(), systemProxyShape())
+		})
+	}
 }
 
 func (r *proxyRoute) getDirectRange() *directRangeCache {
@@ -165,6 +174,8 @@ func (r *proxyRoute) getDirectRange() *directRangeCache {
 	}
 	return r.directRange
 }
+
+var serverNotFoundOnce sync.Once
 
 func (r *proxyRoute) takeHeadRest() io.ReadCloser {
 	r.mu.Lock()
@@ -713,6 +724,19 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		if ext == ".m3u8" || ext == "" {
 			ext = ".mp4"
 		}
+		if opts.SplitMP4Audio && splitAudioSupported && vod && !opts.SourceReader && !plan.fragmented {
+			// The head newCENCPlan read holds the moov: decrypting it takes
+			// no request.
+			if n := int64(len(plan.lookupCachedPrefix(0, mp4SplitMaxHead))); n > 0 {
+				if body, err := plan.openRange(probeCtx, 0, n-1); err == nil {
+					head, err := io.ReadAll(body)
+					body.Close()
+					if err == nil && int64(len(head)) == n {
+						route.mp4 = newMP4Split(route, head, plan.totalSize, plan.openRange)
+					}
+				}
+			}
+		}
 	} else {
 		// Preflight check: verify the stream is reachable before starting the native
 		// player, and cache the initial HLS playlist so the player's first GET is free.
@@ -939,8 +963,8 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 				route.dropHeadRest()
 				route.headData, route.headTotal = nil, 0
 			}
-			if tryMP4Split && route.mkvPlan == nil {
-				route.mp4 = newMP4Split(route)
+			if tryMP4Split && route.mkvPlan == nil && route.headRanges {
+				route.mp4 = newMP4Split(route, route.headData, route.headTotal, route.openMP4Range)
 			}
 			VideoDiagf("proxy preflight HTTP %d head=%d total=%d headRest=%v", resp.StatusCode, len(route.headData), route.headTotal, route.headRest != nil)
 		} else {
@@ -1000,6 +1024,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	route.requests.Add(1)
 	if route.dash != nil {
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()

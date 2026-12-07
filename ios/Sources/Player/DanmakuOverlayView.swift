@@ -38,7 +38,6 @@ struct DanmakuOverlayView: View {
             let laneHeight = CGFloat(fontSize) + 15.0
             let laneCount = max(2, min(6, Int(maxH / laneHeight)))
             let schedule = buildSchedule(from: lines, laneCount: laneCount, viewWidth: viewW)
-            let totalCycle = max(schedule.cycleDuration, 12.0)
 
             if !schedule.items.isEmpty {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
@@ -48,8 +47,8 @@ struct DanmakuOverlayView: View {
                         ForEach(schedule.items) { item in
                             let travel = Double(viewW + item.measuredWidth + 24)
                             let duration = travel / item.speed
-                            let rawT = elapsed - item.startTime
-                            let localT = rawT >= 0 ? rawT.truncatingRemainder(dividingBy: totalCycle) : -1
+                            // Play each danmaku ONCE — never loop old lines when a video has few comments
+                            let localT = elapsed - item.startTime
                             let active = localT >= 0 && localT <= duration
 
                             if active {

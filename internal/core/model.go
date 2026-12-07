@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// The types here are the JSON of docs/tv-core-contract.md §5, field for
-// field: the Kotlin app decodes them by these names.
+// Wire JSON types shared with tv/android (Models.kt), verified by
+// internal/core/contract_test.go and ContractJsonTest.kt.
 
 // Mode is one of the seven modes, by the id the contract gives it.
 type Mode string
@@ -145,14 +145,20 @@ type Detail struct {
 	Followed           bool        `json:"followed"`
 }
 
+type CommentPic struct {
+	Thumb string `json:"thumb"`
+	Full  string `json:"full"`
+}
+
 type Comment struct {
-	ID         string `json:"id"`
-	Author     string `json:"author"`
-	Avatar     string `json:"avatar"`
-	Text       string `json:"text"`
-	TimeText   string `json:"timeText"`
-	LikeCount  int64  `json:"likeCount"`
-	ReplyCount int64  `json:"replyCount"`
+	ID         string       `json:"id"`
+	Author     string       `json:"author"`
+	Avatar     string       `json:"avatar"`
+	Text       string       `json:"text"`
+	TimeText   string       `json:"timeText"`
+	LikeCount  int64        `json:"likeCount"`
+	ReplyCount int64        `json:"replyCount"`
+	Pics       []CommentPic `json:"pics,omitempty"`
 }
 
 type CommentPage struct {
