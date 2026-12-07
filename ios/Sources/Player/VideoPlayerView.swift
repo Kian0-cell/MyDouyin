@@ -232,6 +232,152 @@ struct ThinScrubBar: View {
     }
 }
 
+private struct CommentPicGallery: Identifiable {
+    let id = UUID()
+    let pics: [CommentPic]
+    let initialIndex: Int
+}
+
+/// Interactive full-screen comment image & sticker previewer with pinch-to-zoom,
+/// double-tap zoom, multi-image swipe paging, swipe-down dismiss, and share/save.
+private struct CommentImageLightboxView: View {
+    let gallery: CommentPicGallery
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentIndex: Int
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var dragOffsetY: CGFloat = 0
+    @State private var shareURL: URL?
+    @State private var showShare = false
+
+    init(gallery: CommentPicGallery) {
+        self.gallery = gallery
+        _currentIndex = State(initialValue: gallery.initialIndex)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .opacity(max(0.35, 1.0 - abs(dragOffsetY) / 380.0))
+                .ignoresSafeArea()
+
+            TabView(selection: $currentIndex) {
+                ForEach(Array(gallery.pics.enumerated()), id: \.offset) { idx, pic in
+                    let raw = pic.full.isEmpty ? pic.thumb : pic.full
+                    AsyncImage(url: URL(string: raw)) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFit()
+                                .scaleEffect(idx == currentIndex ? zoomScale : 1.0)
+                                .gesture(
+                                    MagnificationGesture()
+                                        .onChanged { val in
+                                            zoomScale = min(max(val, 1.0), 4.0)
+                                        }
+                                        .onEnded { _ in
+                                            if zoomScale < 1.05 {
+                                                withAnimation(.snappy) { zoomScale = 1.0 }
+                                            }
+                                        }
+                                )
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.snappy) {
+                                        zoomScale = zoomScale > 1.2 ? 1.0 : 2.5
+                                    }
+                                }
+                                .onTapGesture(count: 1) {
+                                    if zoomScale <= 1.05 {
+                                        dismiss()
+                                    }
+                                }
+                        case .failure:
+                            VStack(spacing: 10) {
+                                Image(systemName: "photo.badge.exclamationmark")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.white.opacity(0.6))
+                                Text("图片加载失败")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                        default:
+                            ProgressView().tint(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .tag(idx)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: gallery.pics.count > 1 ? .automatic : .never))
+            .offset(y: dragOffsetY)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        guard zoomScale <= 1.05, abs(value.translation.height) > abs(value.translation.width) else { return }
+                        dragOffsetY = value.translation.height
+                    }
+                    .onEnded { value in
+                        if zoomScale <= 1.05 && abs(value.translation.height) > 110 {
+                            dismiss()
+                        } else {
+                            withAnimation(.snappy) { dragOffsetY = 0 }
+                        }
+                    }
+            )
+            .onChange(of: currentIndex) { _, _ in
+                zoomScale = 1.0
+            }
+
+            VStack {
+                HStack {
+                    if gallery.pics.count > 1 {
+                        Text("\(currentIndex + 1) / \(gallery.pics.count)")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(interactive: false)
+                    }
+                    Spacer()
+                    if currentIndex < gallery.pics.count {
+                        let pic = gallery.pics[currentIndex]
+                        let raw = pic.full.isEmpty ? pic.thumb : pic.full
+                        if let u = URL(string: raw) {
+                            Button {
+                                shareURL = u
+                                showShare = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .liquidGlassCircle()
+                            }
+                        }
+                    }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .liquidGlassCircle()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                Spacer()
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            if let shareURL {
+                ShareSheet(items: [shareURL])
+            }
+        }
+    }
+}
+
 private struct ReplyThreadState {
     var items: [Comment] = []
     var cursor: String = ""
@@ -316,7 +462,7 @@ struct VideoPlayerView: View {
     @State private var replyParentID = ""
     @State private var postingComment = false
     @State private var postNotice: String?
-    @State private var previewCommentPic: CommentPic?
+    @State private var previewCommentGallery: CommentPicGallery?
 
     // Danmaku & Live Room Chat
     @State private var danmakuLines: [String] = []
@@ -726,15 +872,21 @@ struct VideoPlayerView: View {
                         }
                     }
                 } else if !isPaused {
-                    player.play()
-                    player.rate = playbackRate
+                    if isLiveSession {
+                        player.playImmediately(atRate: 1.0)
+                    } else {
+                        player.play()
+                        player.rate = playbackRate
+                    }
                 }
             } else {
+                stallRetryTask?.cancel()
                 saveAndReportProgress()
                 ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
         .onDisappear {
+            stallRetryTask?.cancel()
             saveAndReportProgress()
             if isEmbedded {
                 // Keep AVPlayerItem buffered in memory when switching TabView (首页 -> 设置 -> 首页 = 0ms resume!)
@@ -765,7 +917,7 @@ struct VideoPlayerView: View {
                             liveChatPanel
                         }
 
-                        if let author = session?.author ?? card.author, !author.isEmpty {
+                        if !isLiveSession, let author = session?.author ?? card.author, !author.isEmpty {
                             HStack(spacing: 8) {
                                 Button {
                                     if !(card.authorId ?? "").isEmpty {
@@ -803,11 +955,13 @@ struct VideoPlayerView: View {
                                 }
                             }
                         }
-                        Text(session?.title ?? card.title)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .lineLimit(2)
-                            .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+                        if !isLiveSession {
+                            Text(session?.title ?? card.title)
+                                .font(.system(size: 14))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(2)
+                                .shadow(color: .black.opacity(0.7), radius: 2, x: 0, y: 1)
+                        }
 
                         // Quick desktop-parity chips: Episodes, Quality, Send Danmaku
                         HStack(spacing: 8) {
@@ -823,7 +977,7 @@ struct VideoPlayerView: View {
                                         .liquidGlassCapsule(interactive: true)
                                 }
                             }
-                            if let quals = session?.qualities, quals.count > 1 {
+                            if !isLiveSession, let quals = session?.qualities, quals.count > 1 {
                                 Menu {
                                     ForEach(quals) { q in
                                         Button {
@@ -1180,45 +1334,8 @@ struct VideoPlayerView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
-        .fullScreenCover(item: $previewCommentPic) { pic in
-            ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
-                AsyncImage(url: URL(string: pic.full.isEmpty ? pic.thumb : pic.full)) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    case .failure:
-                        VStack(spacing: 10) {
-                            Image(systemName: "photo.badge.exclamationmark")
-                                .font(.largeTitle)
-                                .foregroundStyle(.white.opacity(0.6))
-                            Text("图片加载失败")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.7))
-                        }
-                    default:
-                        ProgressView().tint(.white)
-                    }
-                }
-                .onTapGesture {
-                    previewCommentPic = nil
-                }
-
-                Button {
-                    previewCommentPic = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .liquidGlassCircle()
-                }
-                .padding(.top, 14)
-                .padding(.trailing, 16)
-            }
+        .fullScreenCover(item: $previewCommentGallery) { gallery in
+            CommentImageLightboxView(gallery: gallery)
         }
     }
 
@@ -1535,45 +1652,8 @@ struct VideoPlayerView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
-        .fullScreenCover(item: $previewCommentPic) { pic in
-            ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
-                AsyncImage(url: URL(string: pic.full.isEmpty ? pic.thumb : pic.full)) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    case .failure:
-                        VStack(spacing: 10) {
-                            Image(systemName: "photo.badge.exclamationmark")
-                                .font(.largeTitle)
-                                .foregroundStyle(.white.opacity(0.6))
-                            Text("图片加载失败")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.7))
-                        }
-                    default:
-                        ProgressView().tint(.white)
-                    }
-                }
-                .onTapGesture {
-                    previewCommentPic = nil
-                }
-
-                Button {
-                    previewCommentPic = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .liquidGlassCircle()
-                }
-                .padding(.top, 14)
-                .padding(.trailing, 16)
-            }
+        .fullScreenCover(item: $previewCommentGallery) { gallery in
+            CommentImageLightboxView(gallery: gallery)
         }
     }
 
@@ -1896,6 +1976,8 @@ struct VideoPlayerView: View {
     }
 
     private func clearObservers() {
+        stallRetryTask?.cancel()
+        stallRetryTask = nil
         itemStatusObs?.invalidate()
         itemStatusObs = nil
         sizeObs?.invalidate()
@@ -2098,9 +2180,9 @@ struct VideoPlayerView: View {
     private func commentPicsStrip(_ pics: [CommentPic]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(pics) { pic in
+                ForEach(Array(pics.enumerated()), id: \.offset) { idx, pic in
                     Button {
-                        previewCommentPic = pic
+                        previewCommentGallery = CommentPicGallery(pics: pics, initialIndex: idx)
                     } label: {
                         Color.white.opacity(0.08)
                             .frame(width: 84, height: 84)
@@ -2119,7 +2201,7 @@ struct VideoPlayerView: View {
                                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                 }
             }
             .padding(.vertical, 2)

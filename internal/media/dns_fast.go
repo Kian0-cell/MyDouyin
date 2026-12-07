@@ -156,15 +156,22 @@ func dialIPsHappyEyeballs(ctx context.Context, base *net.Dialer, network, port s
 	}
 
 	var lastErr error
+	var winner net.Conn
 	for i := 0; i < limit; i++ {
 		res := <-ch
 		if res.conn != nil {
-			cancelRace()
-			return res.conn, nil
-		}
-		if res.err != nil {
+			if winner == nil {
+				winner = res.conn
+				cancelRace()
+			} else {
+				_ = res.conn.Close()
+			}
+		} else if res.err != nil {
 			lastErr = res.err
 		}
+	}
+	if winner != nil {
+		return winner, nil
 	}
 	return nil, lastErr
 }
