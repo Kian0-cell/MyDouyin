@@ -790,7 +790,11 @@ struct LoginSheetView: View {
         } catch {
             if !silentIfMissing {
                 statusIsError = true
-                statusText = "同步失败：\(error.localizedDescription)"
+                if error.localizedDescription.contains("已失效") {
+                    statusText = "网页登录态已过期，请直接点上方「登录」或去「我的 → 账号管理」重新登录"
+                } else {
+                    statusText = "同步失败：\(error.localizedDescription)"
+                }
             }
         }
     }

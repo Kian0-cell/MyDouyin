@@ -1,8 +1,88 @@
 import SwiftUI
 
+/// Full-screen vertical swipeable player for an author's videos,
+/// allowing continuous up/down swiping through all works with auto-pagination
+/// and left-edge swipe-right to return to the author grid.
+private struct AuthorFeedPlayerView: View {
+    let client: CoreClient
+    @Binding var items: [MediaCard]
+    let initialKey: String
+    let hasMore: Bool
+    let onLoadMore: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentKey: String?
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.ignoresSafeArea()
+
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { card in
+                        let isCurrent = (currentKey ?? initialKey) == card.uniqueKey
+                        VideoPlayerView(client: client, card: card, isEmbedded: true, isActive: isCurrent)
+                            .containerRelativeFrame([.horizontal, .vertical])
+                            .id(card.uniqueKey)
+                            .onAppear {
+                                if let idx = items.firstIndex(where: { $0.uniqueKey == card.uniqueKey }),
+                                   idx >= max(0, items.count - 3),
+                                   hasMore {
+                                    onLoadMore()
+                                }
+                            }
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $currentKey)
+            .ignoresSafeArea()
+            .onChange(of: currentKey) { _, newKey in
+                if let newKey,
+                   let idx = items.firstIndex(where: { $0.uniqueKey == newKey }),
+                   idx >= max(0, items.count - 3),
+                   hasMore {
+                    onLoadMore()
+                }
+            }
+
+            // Floating Liquid Glass back button
+            Button {
+                ActiveAudioPlayerRegistry.shared.pauseAll()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .liquidGlassCircle()
+            }
+            .padding(.leading, 16)
+            .padding(.top, 10)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 30)
+                .onEnded { value in
+                    if value.startLocation.x < 44
+                        && value.translation.width > 75
+                        && abs(value.translation.width) > abs(value.translation.height) * 1.3 {
+                        ActiveAudioPlayerRegistry.shared.pauseAll()
+                        dismiss()
+                    }
+                }
+        )
+        .onAppear {
+            if currentKey == nil {
+                currentKey = initialKey
+            }
+        }
+    }
+}
+
 /// Native author profile & video grid view opened by tapping an author's `@name`
 /// in the player HUD. Supports Douyin and Bilibili author spaces with follow toggle,
-/// pagination, and tap-to-play full-screen playback.
+/// pagination, left-edge swipe back, and continuous vertical swipe playback.
 struct AuthorProfileView: View {
     let client: CoreClient
     let source: String
@@ -131,11 +211,29 @@ struct AuthorProfileView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 28)
+                .onEnded { value in
+                    if value.startLocation.x < 44
+                        && value.translation.width > 70
+                        && abs(value.translation.width) > abs(value.translation.height) * 1.25 {
+                        dismiss()
+                    }
+                }
+        )
         .task {
             await loadInitial()
         }
         .fullScreenCover(item: $activeCard) { card in
-            VideoPlayerView(client: client, card: card, isEmbedded: false, isActive: true)
+            AuthorFeedPlayerView(
+                client: client,
+                items: $items,
+                initialKey: card.uniqueKey,
+                hasMore: hasMore,
+                onLoadMore: {
+                    Task { await loadMore() }
+                }
+            )
         }
     }
 
@@ -233,23 +331,23 @@ struct AuthorProfileView: View {
         let isWide = source == "bili"
         return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomLeading) {
-                AsyncImage(url: URL(string: card.cover ?? "")) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.white.opacity(0.08)
+                Color.white.opacity(0.08)
+                    .aspectRatio(isWide ? 16.0 / 10.0 : 3.0 / 4.0, contentMode: .fit)
+                    .overlay {
+                        AsyncImage(url: URL(string: card.cover ?? "")) { phase in
+                            if case .success(let image) = phase {
+                                image.resizable().scaledToFill()
+                            }
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity)
-                .aspectRatio(isWide ? 16.0 / 10.0 : 3.0 / 4.0, contentMode: .fill)
-                .clipped()
+                    .clipped()
 
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.65)],
                     startPoint: .center,
                     endPoint: .bottom
                 )
+                .allowsHitTesting(false)
 
                 if let sub = card.subtitle, !sub.isEmpty {
                     Text(sub)
@@ -270,6 +368,7 @@ struct AuthorProfileView: View {
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(2)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func loadInitial() async {

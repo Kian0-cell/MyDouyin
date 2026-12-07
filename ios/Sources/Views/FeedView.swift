@@ -242,11 +242,7 @@ struct FeedView: View {
                             if verticalIndex == nil {
                                 verticalIndex = card.uniqueKey
                             }
-                            if let idx = verticalCards.firstIndex(where: { $0.uniqueKey == card.uniqueKey }),
-                               idx >= max(0, verticalCards.count - 3),
-                               !verticalCursor.isEmpty {
-                                startFeedLoad(reset: false)
-                            }
+                            triggerVerticalLoadMoreIfNeeded(for: card.uniqueKey)
                         }
                 }
             }
@@ -257,6 +253,17 @@ struct FeedView: View {
         .ignoresSafeArea()
         .onChange(of: verticalIndex) { _, newKey in
             prefetchNextCard(after: newKey)
+            triggerVerticalLoadMoreIfNeeded(for: newKey)
+        }
+    }
+
+    private func triggerVerticalLoadMoreIfNeeded(for key: String?) {
+        guard let key,
+              let idx = verticalCards.firstIndex(where: { $0.uniqueKey == key }) else { return }
+        let nearEnd = idx >= max(0, verticalCards.count - 4)
+        let canLoadMore = !verticalCursor.isEmpty || selectedChannel == "recommend"
+        if nearEnd && canLoadMore && !isLoading {
+            startFeedLoad(reset: false)
         }
     }
 
@@ -445,7 +452,9 @@ struct FeedView: View {
 
                 // If every single item across 3 pages was already seen, fall back gracefully so screen is never empty
                 let finalItems = collected.isEmpty ? fallback : collected
-                if reset {
+                if !reset && !finalItems.isEmpty {
+                    verticalCards.append(contentsOf: finalItems)
+                } else if reset {
                     verticalCards = finalItems
                     verticalIndex = finalItems.first?.uniqueKey
                     if prefetchNextEnabled && !finalItems.isEmpty {
@@ -461,8 +470,6 @@ struct FeedView: View {
                             }
                         }
                     }
-                } else {
-                    verticalCards.append(contentsOf: finalItems)
                 }
                 verticalCursor = nextCur
             } else {
@@ -496,16 +503,18 @@ struct MediaCardTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomTrailing) {
-                AsyncImage(url: URL(string: card.cover ?? "")) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.white.opacity(0.08)
+                Color.white.opacity(0.08)
+                    .frame(height: (card.isVertical ?? false) ? 200 : 112)
+                    .overlay {
+                        AsyncImage(url: URL(string: card.cover ?? "")) { phase in
+                            if case .success(let image) = phase {
+                                image
+                                    .resizable()
+                                    .scaledToFill()
+                            }
+                        }
                     }
-                }
-                .frame(height: (card.isVertical ?? false) ? 210 : 120)
-                .clipped()
+                    .clipped()
 
                 if card.isLive == true {
                     HStack(spacing: 4) {
@@ -555,5 +564,6 @@ struct MediaCardTile: View {
                     .lineLimit(1)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

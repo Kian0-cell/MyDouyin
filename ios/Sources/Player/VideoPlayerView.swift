@@ -372,6 +372,42 @@ struct VideoPlayerView: View {
                         player.rate = isPaused ? 0 : playbackRate
                     }
                 }, perform: {})
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 36)
+                        .onEnded { value in
+                            guard !isEmbedded else { return }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            // Left-edge swipe right to dismiss full-screen player
+                            if value.startLocation.x < 40 && dx > 75 && abs(dx) > abs(dy) * 1.3 {
+                                dismiss()
+                                return
+                            }
+                            // Vertical swipe to switch episodes on Hongguo short dramas / multi-episode videos
+                            guard let eps = session?.episodes, eps.count > 1, abs(dy) > abs(dx) * 1.3 else { return }
+                            if dy < -65 {
+                                let nextIdx = currentEpisodeIndex + 1
+                                if nextIdx < eps.count {
+                                    triggerHaptic(.medium)
+                                    currentEpisodeIndex = nextIdx
+                                    showTempNotice("第 \(nextIdx + 1) 集 / 共 \(eps.count) 集")
+                                    Task { await loadPlaySession(episodeIndex: nextIdx, qualityOverride: activeQuality, forceRefresh: true) }
+                                } else {
+                                    showTempNotice("已经是最后一集了")
+                                }
+                            } else if dy > 65 {
+                                let prevIdx = currentEpisodeIndex - 1
+                                if prevIdx >= 0 {
+                                    triggerHaptic(.medium)
+                                    currentEpisodeIndex = prevIdx
+                                    showTempNotice("第 \(prevIdx + 1) 集 / 共 \(eps.count) 集")
+                                    Task { await loadPlaySession(episodeIndex: prevIdx, qualityOverride: activeQuality, forceRefresh: true) }
+                                } else {
+                                    showTempNotice("已经是第 1 集了")
+                                }
+                            }
+                        }
+                )
 
                 if !hasFirstFrame, let coverStr = session?.cover ?? card.cover, let coverURL = URL(string: coverStr) {
                     AsyncImage(url: coverURL) { phase in
@@ -463,9 +499,9 @@ struct VideoPlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Top bar: back button, LIVE badge, 2x boost badge, clear button
+                // Top bar: Liquid Glass Live Room anchor header OR standard VOD top bar
                 VStack {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         if !isEmbedded {
                             Button {
                                 dismiss()
@@ -479,18 +515,60 @@ struct VideoPlayerView: View {
                         }
 
                         if isLiveSession {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 8, height: 8)
-                                    .shadow(color: .red, radius: 4)
-                                Text("LIVE 直播中")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.white)
+                            // Redesigned Liquid Glass Live Room Host Pill
+                            HStack(spacing: 8) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 7, height: 7)
+                                        .shadow(color: .red, radius: 4)
+                                    Text("LIVE")
+                                        .font(.system(size: 10, weight: .black))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.red.opacity(0.85), in: Capsule())
+
+                                Button {
+                                    if !(card.authorId ?? "").isEmpty {
+                                        ActiveAudioPlayerRegistry.shared.pauseAll()
+                                        showAuthorProfile = true
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(session?.author ?? card.author ?? "直播间")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(session?.title ?? card.title)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.white.opacity(0.75))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: 130, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+
+                                if session?.actions.canFollow == true {
+                                    let followed = session?.actions.followed == true
+                                    Button {
+                                        toggleFollow()
+                                    } label: {
+                                        Text(followed ? "已关注" : "关注")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(followed ? Color.white.opacity(0.18) : Color.douyinAccent, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .liquidGlassCapsule(interactive: false, tint: .red)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 8)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(interactive: true)
                         }
 
                         Spacer()
@@ -503,6 +581,31 @@ struct VideoPlayerView: View {
                                 .liquidGlassCapsule(interactive: false, tint: .douyinAccent)
                         }
                         Spacer()
+
+                        if isLiveSession, let quals = session?.qualities, quals.count > 1 {
+                            Menu {
+                                ForEach(quals) { q in
+                                    Button {
+                                        switchQuality(to: q.id)
+                                    } label: {
+                                        Label(q.label, systemImage: q.active ? "checkmark" : "sparkles.tv")
+                                    }
+                                }
+                            } label: {
+                                let label = quals.first(where: { $0.active })?.label ?? "画质"
+                                HStack(spacing: 4) {
+                                    Image(systemName: "4k.tv")
+                                        .font(.caption2)
+                                    Text(label)
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .liquidGlassCapsule(interactive: true)
+                            }
+                        }
+
                         if !isEmbedded {
                             Button {
                                 withAnimation(.snappy) { isClear.toggle() }
@@ -515,7 +618,7 @@ struct VideoPlayerView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 14)
                     .padding(.top, isEmbedded ? 52 : 10)
                     Spacer()
                 }
@@ -893,37 +996,51 @@ struct VideoPlayerView: View {
     }
 
     private var liveChatPanel: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             if liveMessages.isEmpty {
-                Text("已连接直播间公屏，等待弹幕…")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                HStack(spacing: 6) {
+                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                    Text("已连接直播间公屏，等待实时弹幕…")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .liquidGlassCapsule(interactive: false)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 5) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(liveMessages) { msg in
                                 HStack(alignment: .top, spacing: 4) {
                                     if let author = msg.author, !author.isEmpty {
-                                        Text("\(author)：")
+                                        Text("\(author)")
                                             .font(.caption.weight(.bold))
-                                            .foregroundStyle(Color(red: 0.58, green: 0.88, blue: 1.0))
+                                            .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 1.0))
                                     }
                                     Text(msg.text)
                                         .font(.caption)
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(.white.opacity(0.96))
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .liquidGlassCard(cornerRadius: 14)
                                 .id(msg.id)
                             }
                         }
                     }
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 175)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black, location: 0.14),
+                                .init(color: .black, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                     .onChange(of: liveMessages.last?.id) { _, lastID in
                         if let lastID {
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -1385,6 +1502,7 @@ struct VideoPlayerView: View {
     private func switchQuality(to qualityID: String) {
         activeQuality = qualityID
         saveAndReportProgress()
+        showTempNotice("正在切换画质…")
         Task {
             await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: qualityID, forceRefresh: true)
         }
@@ -1466,7 +1584,13 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = max(1.0, bufferSeconds)
+            item.preferredForwardBufferDuration = s.isLive ? 2.0 : max(1.0, bufferSeconds)
+            // Tear down previous item's audio render graph before replacing so
+            // switching live/VOD quality (e.g. 蓝光/高清) never loses audio on iOS.
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+            try? AVAudioSession.sharedInstance().setActive(true)
             player.replaceCurrentItem(with: item)
             player.automaticallyWaitsToMinimizeStalling = true
 
@@ -1482,8 +1606,10 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 player.volume = 1.0
-                player.play()
-                if !s.isLive {
+                if s.isLive {
+                    player.playImmediately(atRate: 1.0)
+                } else {
+                    player.play()
                     player.rate = playbackRate
                 }
                 isPaused = false
@@ -1578,6 +1704,18 @@ struct VideoPlayerView: View {
                 if item.status == .failed {
                     loadError = item.error?.localizedDescription ?? "视频流加载失败，请点击重试"
                     isLoading = false
+                } else if item.status == .readyToPlay && isActive && !isPaused {
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    ActiveAudioPlayerRegistry.shared.claim(player)
+                    player.isMuted = false
+                    player.volume = 1.0
+                    if isLiveSession {
+                        player.playImmediately(atRate: 1.0)
+                    } else {
+                        player.play()
+                        player.rate = playbackRate
+                    }
                 }
             }
         }
