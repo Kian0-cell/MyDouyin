@@ -2229,7 +2229,16 @@ struct VideoPlayerView: View {
             st.cursor = page.nextCursor ?? ""
             st.hasMore = ((page.hasMore ?? false) || !st.cursor.isEmpty) && !fresh.isEmpty
             verifyRetryInFlight = false
+            if st.items.isEmpty {
+                st.expanded = false
+                postNotice = "暂无可显示的回复"
+            } else {
+                postNotice = nil
+            }
         } catch {
+            if st.items.isEmpty {
+                st.expanded = false
+            }
             if card.source == "douyin" && error.localizedDescription.contains("验证") {
                 pendingVerifyReplyCommentID = commentID
                 verifyPath = "/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id=\(card.id)&comment_id=\(commentID)&cut_version=1&cursor=0&count=20&item_type=0"

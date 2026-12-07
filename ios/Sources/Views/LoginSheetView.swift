@@ -154,7 +154,14 @@ final class LoginWebController: NSObject, ObservableObject, WKNavigationDelegate
         await new Promise(r => setTimeout(r, 450));
         const r = await fetch(\(quoted), { credentials: "include" });
         const txt = await r.text();
-        return r.status === 200 && txt.length > 0;
+        if (r.status !== 200 || txt.length === 0) return false;
+        try {
+            const j = JSON.parse(txt);
+            if (j && typeof j === "object") {
+                if (j.verify_data || (j.status_code !== undefined && j.status_code !== 0)) return false;
+            }
+        } catch (_) {}
+        return true;
         """
         do {
             let res = try await webView.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
@@ -785,6 +792,7 @@ struct LoginSheetView: View {
             statusText = isVerifyMode ? "官方验证已通过，正在返回评论…" : "\(profile.name) 登录成功：\(state.account ?? "已同步")"
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             if isVerifyMode {
+                NotificationCenter.default.post(name: Notification.Name("MyDouyinDidCompleteVerify"), object: nil)
                 dismiss()
             }
         } catch {
