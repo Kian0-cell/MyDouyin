@@ -573,6 +573,7 @@ type app struct {
 	edgeVideoMode        string
 	edgeStatusLine       string
 	edgeBusy             bool
+	superResMode         string
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

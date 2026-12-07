@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	uivideo "github.com/egoist/mygo/ui/video"
 )
 
 type gpuVendor string
@@ -254,6 +255,78 @@ func (a *app) ensureGPUProfile() gpuProfile {
 		a.ext.gpuScanned = true
 	}
 	return a.ext.gpuProfile
+}
+
+func (a *app) applySuperResMode() {
+	m := strings.TrimSpace(a.superResMode)
+	if m == "" {
+		if runtime.GOOS == "windows" {
+			m = "auto"
+		} else {
+			m = "off"
+		}
+		a.superResMode = m
+	}
+	switch m {
+	case "auto":
+		uivideo.SetSuperResMode(uivideo.SuperResAuto)
+	case "rtx":
+		uivideo.SetSuperResMode(uivideo.SuperResRTX)
+	case "intel":
+		uivideo.SetSuperResMode(uivideo.SuperResIntel)
+	case "hq":
+		uivideo.SetSuperResMode(uivideo.SuperResHQ)
+	default:
+		uivideo.SetSuperResMode(uivideo.SuperResOff)
+	}
+}
+
+func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	gp := a.ensureGPUProfile()
+	if a.superResMode == "" {
+		a.applySuperResMode()
+	}
+	group("内置显卡超分（免外置播放器 · D3D11 硬件管线）", func() {
+		options := []struct{ id, label string }{
+			{"auto", "自动识别显卡（推荐）"},
+			{"rtx", "NVIDIA RTX VSR"},
+			{"intel", "Intel VSR"},
+			{"hq", "通用 D3D11 2× 锐化"},
+			{"off", "关闭"},
+		}
+		labels := make([]string, len(options))
+		curLabel := options[0].label
+		for i, opt := range options {
+			labels[i] = opt.label
+			if opt.id == a.superResMode {
+				curLabel = opt.label
+			}
+		}
+		row("内置超分引擎", "直接在主窗口播放器内通过 D3D11 VideoProcessor 实现 2× 硬件超分，无需任何外置播放器，切换后下一帧实时生效", func() {
+			if trSelect(c.Key("builtin-vsr-mode"), &curLabel, labels).Width(175).Label(tl("内置超分引擎")).Changed() {
+				for _, opt := range options {
+					if opt.label == curLabel {
+						a.superResMode = opt.id
+						a.applySuperResMode()
+						a.toast = "内置硬件超分已切换为：" + opt.label
+						break
+					}
+				}
+			}
+		})
+		gpuName := gp.PrimaryName
+		if gpuName == "" {
+			gpuName = "自动探测中"
+		}
+		row("当前显卡与实时状态", gpuName+" · 运行状态："+uivideo.ActiveSuperResBackend(), func() {
+			if ui.Button(c.Key("builtin-vsr-rescan"), tl("刷新状态")).Clicked() {
+				a.ext.gpuScanned = false
+			}
+		})
+	})
 }
 
 func (a *app) gpuEnhanceSettings(c *ui.Context, row func(string, string, func())) {

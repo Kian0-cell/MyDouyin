@@ -69,6 +69,7 @@ type settings struct {
 	EdgeURL           string        `json:"edgeUrl,omitempty"`           // custom Cloudflare Worker Edge Turbo URL
 	EdgeToken         string        `json:"edgeToken,omitempty"`         // optional X-Edge-Token
 	EdgeVideoMode     string        `json:"edgeVideoMode,omitempty"`     // "smart", "all", or "off"
+	SuperResMode      string        `json:"superResMode,omitempty"`      // "auto", "rtx", "intel", "hq", or "off"
 	TikTokRegion      string        `json:"tiktokRegion,omitempty"`      // e.g. "US", "JP", "GB"
 	Subtitles         *bool         `json:"subtitles,omitempty"`         // nil or true shows WebVTT subtitles on TikTok
 	SubTranslate      *bool         `json:"subTranslate,omitempty"`      // nil or true translates non-Chinese subtitles to Chinese
@@ -178,6 +179,7 @@ func (s settings) equal(other settings) bool {
 		s.EdgeURL == other.EdgeURL &&
 		s.EdgeToken == other.EdgeToken &&
 		s.EdgeVideoMode == other.EdgeVideoMode &&
+		s.SuperResMode == other.SuperResMode &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
 		eqBoolPtr(s.SubTranslate, other.SubTranslate, true) &&
@@ -333,6 +335,10 @@ func (a *app) loadSettings(file string) {
 	if s.EdgeEnabled != nil || s.EdgeURL != "" || s.EdgeToken != "" || s.EdgeVideoMode != "" {
 		a.syncEdgeTurboConfig()
 	}
+	if s.SuperResMode != "" {
+		a.superResMode = s.SuperResMode
+	}
+	a.applySuperResMode()
 	a.backup.dav = loadWebDAV(webdavFile(file))
 	a.backup.saved = a.backup.dav
 	a.settingsFile, a.saved = file, a.current()
@@ -430,6 +436,7 @@ func (a *app) current() settings {
 		EdgeURL:           strings.TrimSpace(a.edgeURL),
 		EdgeToken:         strings.TrimSpace(a.edgeToken),
 		EdgeVideoMode:     strings.TrimSpace(a.edgeVideoMode),
+		SuperResMode:      strings.TrimSpace(a.superResMode),
 		TikTokRegion:      region,
 		Subtitles:         subs,
 		SubTranslate:      subTr,
@@ -807,6 +814,7 @@ func (a *app) settingsBody(c *ui.Context) {
 				})
 			})
 		})
+		a.builtinSuperResSettings(c, group, row)
 		a.extPlayerSettings(c, group, row)
 		a.edgeTurboSettings(c, group, row)
 		if a.mode == modeDouyin {
