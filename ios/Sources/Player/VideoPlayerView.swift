@@ -397,6 +397,11 @@ private struct CommentImageLightboxView: View {
     }
 }
 
+private struct CommentAuthorTarget: Identifiable {
+    let id: String
+    let name: String
+}
+
 private struct ReplyThreadState {
     var items: [Comment] = []
     var cursor: String = ""
@@ -494,6 +499,7 @@ struct VideoPlayerView: View {
     @State private var postingComment = false
     @State private var postNotice: String?
     @State private var previewCommentGallery: CommentPicGallery?
+    @State private var commentAuthorTarget: CommentAuthorTarget?
 
     // Danmaku & Live Room Chat
     @State private var danmakuLines: [String] = []
@@ -1410,52 +1416,111 @@ struct VideoPlayerView: View {
     }
 
     private var commentsSheet: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Group {
-                    if loadingComments && comments.isEmpty {
-                        Spacer()
-                        ProgressView("加载评论中…")
-                        Spacer()
-                    } else if let commentError, comments.isEmpty {
-                        Spacer()
-                        VStack(spacing: 14) {
-                            Image(systemName: "shield.lefthalf.filled")
-                                .font(.largeTitle)
-                                .foregroundStyle(.orange)
-                            Text(commentError)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                            HStack(spacing: 10) {
-                                Button("去登录 / 完成验证") {
-                                    showComments = false
-                                    showLoginForVerify = true
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.douyinAccent)
+        VStack(spacing: 0) {
+            // Liquid Glass translucent top header bar
+            HStack(spacing: 12) {
+                Button {
+                    Task { await loadComments(forceRefresh: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .liquidGlassCircle(interactive: true)
+                }
 
-                                Button("重试") {
-                                    Task { await loadComments(forceRefresh: true) }
-                                }
-                                .buttonStyle(.bordered)
+                Spacer()
+
+                Text(commentTitle)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 3)
+
+                Spacer()
+
+                Button {
+                    showComments = false
+                } label: {
+                    Text("关闭")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .liquidGlassCapsule(interactive: true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.5)
+
+            Group {
+                if loadingComments && comments.isEmpty {
+                    Spacer()
+                    ProgressView("加载评论中…")
+                        .tint(.white)
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                } else if let commentError, comments.isEmpty {
+                    Spacer()
+                    VStack(spacing: 14) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(commentError)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 10) {
+                            Button("去登录 / 完成验证") {
+                                showComments = false
+                                showLoginForVerify = true
                             }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule(tint: .douyinAccent)
+
+                            Button("重试") {
+                                Task { await loadComments(forceRefresh: true) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule()
                         }
-                        .padding(24)
-                        Spacer()
-                    } else if comments.isEmpty {
-                        Spacer()
-                        ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
-                        Spacer()
-                    } else {
-                        List {
+                    }
+                    .padding(24)
+                    .liquidGlassCard(cornerRadius: 20)
+                    .padding(.horizontal, 20)
+                    Spacer()
+                } else if comments.isEmpty {
+                    Spacer()
+                    ContentUnavailableView("暂无评论", systemImage: "bubble.left.and.bubble.right")
+                        .foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(comments) { c in
                                 commentRow(c, isReply: false, parentID: c.id)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
                                     .onAppear {
                                         if c.id == comments.last?.id && commentHasMore && !loadingMoreComments {
                                             Task { await loadMoreComments() }
                                         }
                                     }
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.08))
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 58)
+                                    .padding(.trailing, 16)
                             }
 
                             if commentHasMore {
@@ -1463,10 +1528,10 @@ struct VideoPlayerView: View {
                                     Spacer()
                                     if loadingMoreComments {
                                         HStack(spacing: 8) {
-                                            ProgressView()
+                                            ProgressView().tint(.white)
                                             Text("加载更多评论中…")
                                                 .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(.white.opacity(0.7))
                                         }
                                     } else {
                                         Button("加载更多评论") {
@@ -1477,46 +1542,76 @@ struct VideoPlayerView: View {
                                     }
                                     Spacer()
                                 }
-                                .padding(.vertical, 10)
-                                .listRowSeparator(.hidden)
+                                .padding(.vertical, 14)
                             } else {
                                 HStack {
                                     Spacer()
                                     Text("已显示全部评论")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.white.opacity(0.55))
                                     Spacer()
                                 }
-                                .padding(.vertical, 8)
-                                .listRowSeparator(.hidden)
+                                .padding(.vertical, 12)
                             }
                         }
-                        .listStyle(.plain)
                     }
+                    .scrollIndicators(.hidden)
                 }
+            }
 
-                commentComposerBar
-            }
-            .navigationTitle(commentTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await loadComments(forceRefresh: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { showComments = false }
-                }
-            }
+            commentComposerBar
         }
+        .background(Color.black.opacity(0.18))
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationCornerRadius(28)
         .presentationBackground(.ultraThinMaterial)
         .fullScreenCover(item: $previewCommentGallery) { gallery in
             CommentImageLightboxView(gallery: gallery)
         }
+        .fullScreenCover(item: $commentAuthorTarget) { target in
+            AuthorProfileView(
+                client: client,
+                source: card.source,
+                authorId: target.id,
+                authorName: target.name
+            )
+        }
+    }
+
+    private func openCommentAuthor(_ c: Comment) {
+        guard let aid = c.authorId, !aid.isEmpty else { return }
+        commentAuthorTarget = CommentAuthorTarget(id: aid, name: c.author)
+    }
+
+    private func commentAvatarView(url: String?, author: String, size: CGFloat) -> some View {
+        let initial = String(author.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        return Group {
+            if let raw = url, !raw.isEmpty, let imgURL = URL(string: raw) {
+                AsyncImage(url: imgURL) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        avatarPlaceholder(initial: initial, size: size)
+                    }
+                }
+            } else {
+                avatarPlaceholder(initial: initial, size: size)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+    }
+
+    private func avatarPlaceholder(initial: String, size: CGFloat) -> some View {
+        Circle()
+            .fill(LinearGradient(colors: [Color.douyinAccent.opacity(0.55), Color.white.opacity(0.18)], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .overlay(
+                Text(initial.isEmpty ? "评" : initial)
+                    .font(.system(size: size * 0.42, weight: .bold))
+                    .foregroundStyle(.white)
+            )
     }
 
     @ViewBuilder
@@ -1524,23 +1619,40 @@ struct VideoPlayerView: View {
         let isLiked = likedCommentIDs.contains(c.id)
         let displayLikes = max(0, (c.likeCount ?? 0) + (commentLikeDelta[c.id] ?? 0))
         let thread = replyThreads[c.id]
+        let canOpenProfile = !(c.authorId ?? "").isEmpty
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Button {
+                    openCommentAuthor(c)
+                } label: {
+                    commentAvatarView(url: c.avatar, author: c.author, size: 34)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canOpenProfile)
+
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(c.author)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        Button {
+                            openCommentAuthor(c)
+                        } label: {
+                            Text(c.author)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.82))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canOpenProfile)
+
                         if let t = c.timeText, !t.isEmpty {
                             Text(t)
                                 .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.white.opacity(0.52))
                         }
                     }
                     if !c.text.isEmpty {
                         Text(renderDouyinEmojis(c.text))
                             .font(isReply ? .footnote : .subheadline)
+                            .foregroundStyle(.white)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -1555,7 +1667,7 @@ struct VideoPlayerView: View {
                         } label: {
                             Text("回复")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.white.opacity(0.65))
                         }
                         .buttonStyle(.plain)
 
@@ -1585,11 +1697,11 @@ struct VideoPlayerView: View {
                     VStack(spacing: 2) {
                         Image(systemName: isLiked ? "heart.fill" : "heart")
                             .font(.subheadline)
-                            .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                            .foregroundStyle(isLiked ? Color.douyinAccent : .white.opacity(0.65))
                         if displayLikes > 0 {
                             Text(formatCount(displayLikes))
                                 .font(.caption2)
-                                .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                                .foregroundStyle(isLiked ? Color.douyinAccent : .white.opacity(0.65))
                         }
                     }
                     .padding(.horizontal, 4)
@@ -1599,17 +1711,17 @@ struct VideoPlayerView: View {
 
             // Expanded nested replies
             if !isReply, let thread, thread.expanded {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     if thread.isLoading && thread.items.isEmpty {
                         HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("加载回复中…").font(.caption).foregroundStyle(.secondary)
+                            ProgressView().controlSize(.small).tint(.white)
+                            Text("加载回复中…").font(.caption).foregroundStyle(.white.opacity(0.65))
                         }
-                        .padding(.leading, 14)
+                        .padding(.leading, 44)
                     } else {
                         ForEach(thread.items) { rep in
                             replyRow(rep, parentID: c.id)
-                                .padding(.leading, 16)
+                                .padding(.leading, 44)
                         }
                         if thread.hasMore {
                             Button(thread.isLoading ? "加载中…" : "展开更多回复") {
@@ -1617,7 +1729,7 @@ struct VideoPlayerView: View {
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.douyinAccent)
-                            .padding(.leading, 16)
+                            .padding(.leading, 44)
                             .buttonStyle(.plain)
                         }
                     }
@@ -1625,29 +1737,45 @@ struct VideoPlayerView: View {
                 .padding(.top, 4)
             }
         }
-        .padding(.vertical, isReply ? 2 : 4)
     }
 
     @ViewBuilder
     private func replyRow(_ rep: Comment, parentID: String) -> some View {
         let isLiked = likedCommentIDs.contains(rep.id)
         let displayLikes = max(0, (rep.likeCount ?? 0) + (commentLikeDelta[rep.id] ?? 0))
+        let canOpenProfile = !(rep.authorId ?? "").isEmpty
 
         HStack(alignment: .top, spacing: 8) {
+            Button {
+                openCommentAuthor(rep)
+            } label: {
+                commentAvatarView(url: rep.avatar, author: rep.author, size: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canOpenProfile)
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(rep.author)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    Button {
+                        openCommentAuthor(rep)
+                    } label: {
+                        Text(rep.author)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canOpenProfile)
+
                     if let t = rep.timeText, !t.isEmpty {
                         Text(t)
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.white.opacity(0.5))
                     }
                 }
                 if !rep.text.isEmpty {
                     Text(renderDouyinEmojis(rep.text))
                         .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.95))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let pics = rep.pics, !pics.isEmpty {
@@ -1659,7 +1787,7 @@ struct VideoPlayerView: View {
                 } label: {
                     Text("回复")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.6))
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 1)
@@ -1671,11 +1799,11 @@ struct VideoPlayerView: View {
                 VStack(spacing: 2) {
                     Image(systemName: isLiked ? "heart.fill" : "heart")
                         .font(.caption)
-                        .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                        .foregroundStyle(isLiked ? Color.douyinAccent : .white.opacity(0.65))
                     if displayLikes > 0 {
                         Text(formatCount(displayLikes))
                             .font(.caption2)
-                            .foregroundStyle(isLiked ? Color.douyinAccent : .secondary)
+                            .foregroundStyle(isLiked ? Color.douyinAccent : .white.opacity(0.65))
                     }
                 }
                 .padding(.horizontal, 4)
@@ -1687,6 +1815,9 @@ struct VideoPlayerView: View {
 
     private var commentComposerBar: some View {
         VStack(spacing: 6) {
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.5)
             if let notice = postNotice {
                 HStack(spacing: 8) {
                     Text(notice)
@@ -1702,7 +1833,7 @@ struct VideoPlayerView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color.douyinAccent, in: Capsule())
+                        .liquidGlassCapsule(tint: .douyinAccent)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1711,7 +1842,7 @@ struct VideoPlayerView: View {
                 HStack {
                     Text("回复 @\(target.author)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.75))
                     Spacer()
                     Button("取消") {
                         replyTarget = nil
@@ -1726,9 +1857,10 @@ struct VideoPlayerView: View {
                 TextField(replyTarget == nil ? "发一条友善的评论…" : "回复 @\(replyTarget!.author)…", text: $commentDraft)
                     .textFieldStyle(.plain)
                     .font(.subheadline)
-                    .padding(.horizontal, 12)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                    .liquidGlassCapsule(interactive: true)
 
                 Button {
                     Task { await submitComment() }
@@ -1741,11 +1873,11 @@ struct VideoPlayerView: View {
                         Text("发送")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
                     }
                 }
-                .background(Color.douyinAccent, in: Capsule())
+                .liquidGlassCapsule(tint: .douyinAccent)
                 .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
             }
             .padding(.horizontal, 14)

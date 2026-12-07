@@ -279,6 +279,7 @@ struct CommentPic: Codable, Hashable, Identifiable, Equatable {
 struct Comment: Codable, Identifiable, Equatable {
     let id: String
     let author: String
+    let authorId: String?
     let avatar: String?
     let text: String
     let timeText: String?

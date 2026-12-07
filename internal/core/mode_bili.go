@@ -568,7 +568,7 @@ func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage
 	out := CommentPage{Items: []Comment{}, NextCursor: p.NextOffset, HasMore: p.HasMore && p.NextOffset != ""}
 	for _, c := range p.Items {
 		out.Items = append(out.Items, Comment{
-			ID: adaptID(c.RPID), Author: c.Author, Avatar: c.Avatar, Text: c.Content,
+			ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: c.Content,
 			TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
 		})
 	}
@@ -635,7 +635,7 @@ func (b *biliMode) CommentReplies(ctx context.Context, videoID, commentID, curso
 	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), NextCursor: next, HasMore: p.HasMore}
 	for _, c := range p.Items {
 		out.Items = append(out.Items, Comment{
-			ID: adaptID(c.RPID), Author: c.Author, Avatar: c.Avatar, Text: c.Content,
+			ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: c.Content,
 			TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
 		})
 	}
@@ -683,7 +683,7 @@ func (b *biliMode) PostComment(ctx context.Context, videoID, text, replyID, repl
 		return Comment{}, err
 	}
 	return Comment{
-		ID: adaptID(c.RPID), Author: c.Author, Avatar: c.Avatar, Text: firstNonEmptyString(c.Content, text),
+		ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: firstNonEmptyString(c.Content, text),
 		TimeText: "刚刚", LikeCount: c.Likes, ReplyCount: c.ReplyCount,
 	}, nil
 }

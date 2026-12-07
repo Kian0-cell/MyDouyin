@@ -832,7 +832,7 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 			}
 		}
 		out.Items = append(out.Items, Comment{
-			ID: c.ID, Author: c.Author, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text,
+			ID: c.ID, Author: c.Author, AuthorID: c.AuthorID, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text,
 			TimeText: joinNonEmpty(" · ", when, c.Place), LikeCount: int64(c.Likes), ReplyCount: int64(c.Replies),
 			Pics: pics,
 		})

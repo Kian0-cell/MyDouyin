@@ -153,6 +153,7 @@ type CommentPic struct {
 type Comment struct {
 	ID         string       `json:"id"`
 	Author     string       `json:"author"`
+	AuthorID   string       `json:"authorId,omitempty"`
 	Avatar     string       `json:"avatar"`
 	Text       string       `json:"text"`
 	TimeText   string       `json:"timeText"`
