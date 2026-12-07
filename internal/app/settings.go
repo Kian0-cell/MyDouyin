@@ -65,6 +65,10 @@ type settings struct {
 	ExtPlayerPath     string        `json:"extPlayerPath,omitempty"`     // the player program picked by hand
 	ExtPlayerArgs     string        `json:"extPlayerArgs,omitempty"`     // the options it starts with: 超分, 插帧
 	ProxyURL          string        `json:"proxyUrl,omitempty"`          // TikTok's proxy, http(s):// or socks5://; "" finds the system's
+	EdgeEnabled       *bool         `json:"edgeEnabled,omitempty"`       // nil or true enables Edge Turbo v4
+	EdgeURL           string        `json:"edgeUrl,omitempty"`           // custom Cloudflare Worker Edge Turbo URL
+	EdgeToken         string        `json:"edgeToken,omitempty"`         // optional X-Edge-Token
+	EdgeVideoMode     string        `json:"edgeVideoMode,omitempty"`     // "smart", "all", or "off"
 	TikTokRegion      string        `json:"tiktokRegion,omitempty"`      // e.g. "US", "JP", "GB"
 	Subtitles         *bool         `json:"subtitles,omitempty"`         // nil or true shows WebVTT subtitles on TikTok
 	SubTranslate      *bool         `json:"subTranslate,omitempty"`      // nil or true translates non-Chinese subtitles to Chinese
@@ -170,6 +174,10 @@ func (s settings) equal(other settings) bool {
 		s.HGDenseGrid == other.HGDenseGrid &&
 		s.ExtPlayer == other.ExtPlayer && s.ExtPlayerPath == other.ExtPlayerPath && s.ExtPlayerArgs == other.ExtPlayerArgs &&
 		s.ProxyURL == other.ProxyURL &&
+		eqBoolPtr(s.EdgeEnabled, other.EdgeEnabled, true) &&
+		s.EdgeURL == other.EdgeURL &&
+		s.EdgeToken == other.EdgeToken &&
+		s.EdgeVideoMode == other.EdgeVideoMode &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
 		eqBoolPtr(s.SubTranslate, other.SubTranslate, true) &&
@@ -312,6 +320,19 @@ func (a *app) loadSettings(file string) {
 			a.toast = "代理设置无效：" + err.Error()
 		}
 	}
+	a.edgeOff = s.EdgeEnabled != nil && !*s.EdgeEnabled
+	if s.EdgeURL != "" {
+		a.edgeURL = s.EdgeURL
+	}
+	if s.EdgeToken != "" {
+		a.edgeToken = s.EdgeToken
+	}
+	if s.EdgeVideoMode != "" {
+		a.edgeVideoMode = s.EdgeVideoMode
+	}
+	if s.EdgeEnabled != nil || s.EdgeURL != "" || s.EdgeToken != "" || s.EdgeVideoMode != "" {
+		a.syncEdgeTurboConfig()
+	}
 	a.backup.dav = loadWebDAV(webdavFile(file))
 	a.backup.saved = a.backup.dav
 	a.settingsFile, a.saved = file, a.current()
@@ -358,6 +379,11 @@ func (a *app) current() settings {
 		v := false
 		dblLike = &v
 	}
+	var edgeEn *bool
+	if a.edgeOff {
+		v := false
+		edgeEn = &v
+	}
 	return settings{
 		AutoNext:          a.autoNext,
 		ReverseNext:       a.reverseNext,
@@ -400,6 +426,10 @@ func (a *app) current() settings {
 		ExtPlayerPath:     a.ext.path,
 		ExtPlayerArgs:     a.ext.args,
 		ProxyURL:          a.proxyURL,
+		EdgeEnabled:       edgeEn,
+		EdgeURL:           strings.TrimSpace(a.edgeURL),
+		EdgeToken:         strings.TrimSpace(a.edgeToken),
+		EdgeVideoMode:     strings.TrimSpace(a.edgeVideoMode),
 		TikTokRegion:      region,
 		Subtitles:         subs,
 		SubTranslate:      subTr,
@@ -778,6 +808,7 @@ func (a *app) settingsBody(c *ui.Context) {
 			})
 		})
 		a.extPlayerSettings(c, group, row)
+		a.edgeTurboSettings(c, group, row)
 		if a.mode == modeDouyin {
 			a.localSettings(c, group, row)
 		}

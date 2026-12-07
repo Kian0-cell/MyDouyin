@@ -471,6 +471,29 @@ func (h *hongguoMode) Comments(ctx context.Context, id, cursor string) (CommentP
 	return out, nil
 }
 
+func (h *hongguoMode) CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error) {
+	p, err := h.svc.ListSeriesReplies(ctx, videoID, commentID, cursor)
+	if err != nil {
+		return CommentPage{}, hgError(err)
+	}
+	out := CommentPage{Items: []Comment{}, NextCursor: hgNext(p.HasMore, p.Cursor), HasMore: p.HasMore && p.Cursor != ""}
+	for _, c := range p.Items {
+		out.Items = append(out.Items, Comment{
+			ID: c.ID, Author: c.Author, Avatar: c.AvatarURL, Text: c.Text, TimeText: adaptTimeText(c.CreatedAt),
+			LikeCount: c.Likes, ReplyCount: c.ReplyCount,
+		})
+	}
+	return out, nil
+}
+
+func (h *hongguoMode) LikeComment(context.Context, string, string, bool, bool) error {
+	return ErrUnsupported("红果短剧暂不支持点赞评论")
+}
+
+func (h *hongguoMode) PostComment(context.Context, string, string, string, string) (Comment, error) {
+	return Comment{}, ErrUnsupported("红果短剧暂不支持发表评论")
+}
+
 func (h *hongguoMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	p, err := h.svc.Search(ctx, q, cursor, hg.SearchAll)
 	if err != nil {

@@ -575,6 +575,119 @@ func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage
 	return out, nil
 }
 
+type biliCommentActionSvc interface {
+	Replies(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
+	LikeComment(ctx context.Context, aid, rpid int64, like bool) error
+	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error)
+}
+
+func (b *biliMode) resolveAID(ctx context.Context, id string) (int64, error) {
+	t, err := parseBiliID(id)
+	if err != nil {
+		return 0, err
+	}
+	if t.bvid != "" {
+		d, err := b.detail(ctx, t.bvid)
+		if err != nil {
+			return 0, err
+		}
+		return d.AID, nil
+	}
+	if t.season > 0 || t.ep > 0 {
+		s, err := b.season(ctx, t)
+		if err != nil {
+			return 0, err
+		}
+		if len(s.Episodes) > 0 {
+			return s.Episodes[0].AID, nil
+		}
+	}
+	return 0, ErrUnsupported("当前视频不支持评论操作")
+}
+
+func (b *biliMode) CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error) {
+	svc, ok := b.service().(biliCommentActionSvc)
+	if !ok {
+		return CommentPage{}, ErrUnsupported("当前平台暂不支持查看评论回复")
+	}
+	aid, err := b.resolveAID(ctx, videoID)
+	if err != nil || aid <= 0 {
+		return CommentPage{}, err
+	}
+	rootID, err := strconv.ParseInt(strings.TrimSpace(commentID), 10, 64)
+	if err != nil || rootID <= 0 {
+		return CommentPage{}, errBadRequest("无效的评论 ID")
+	}
+	pageNum := 1
+	if cursor != "" {
+		if n, err := strconv.Atoi(cursor); err == nil && n > 1 {
+			pageNum = n
+		}
+	}
+	p, err := svc.Replies(ctx, aid, rootID, pageNum)
+	if err != nil {
+		return CommentPage{}, err
+	}
+	next := ""
+	if p.HasMore {
+		next = strconv.Itoa(pageNum + 1)
+	}
+	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), NextCursor: next, HasMore: p.HasMore}
+	for _, c := range p.Items {
+		out.Items = append(out.Items, Comment{
+			ID: adaptID(c.RPID), Author: c.Author, Avatar: c.Avatar, Text: c.Content,
+			TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
+		})
+	}
+	return out, nil
+}
+
+func (b *biliMode) LikeComment(ctx context.Context, videoID, commentID string, _ bool, on bool) error {
+	svc, ok := b.service().(biliCommentActionSvc)
+	if !ok {
+		return ErrUnsupported("当前平台暂不支持点赞评论")
+	}
+	if !b.service().LoggedIn() {
+		return ErrNeedLogin("请先登录 B 站后再点赞评论")
+	}
+	aid, err := b.resolveAID(ctx, videoID)
+	if err != nil || aid <= 0 {
+		return err
+	}
+	rpid, err := strconv.ParseInt(strings.TrimSpace(commentID), 10, 64)
+	if err != nil || rpid <= 0 {
+		return errBadRequest("无效的评论 ID")
+	}
+	return svc.LikeComment(ctx, aid, rpid, on)
+}
+
+func (b *biliMode) PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
+	svc, ok := b.service().(biliCommentActionSvc)
+	if !ok {
+		return Comment{}, ErrUnsupported("当前平台暂不支持发表评论")
+	}
+	if !b.service().LoggedIn() {
+		return Comment{}, ErrNeedLogin("请先登录 B 站后再发表评论")
+	}
+	aid, err := b.resolveAID(ctx, videoID)
+	if err != nil || aid <= 0 {
+		return Comment{}, err
+	}
+	rootID, _ := strconv.ParseInt(strings.TrimSpace(replyID), 10, 64)
+	parentID, _ := strconv.ParseInt(strings.TrimSpace(replyToReplyID), 10, 64)
+	if parentID == 0 {
+		parentID = rootID
+	}
+	c, err := svc.PostComment(ctx, aid, rootID, parentID, text)
+	if err != nil {
+		return Comment{}, err
+	}
+	return Comment{
+		ID: adaptID(c.RPID), Author: c.Author, Avatar: c.Avatar, Text: firstNonEmptyString(c.Content, text),
+		TimeText: "刚刚", LikeCount: c.Likes, ReplyCount: c.ReplyCount,
+	}, nil
+}
+
 func (b *biliMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	svc := b.service()
 	page := max(1, adaptAtoi(cursor))

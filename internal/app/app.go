@@ -567,6 +567,12 @@ type app struct {
 	ttWeb                ttWeb
 	proxyURL             string
 	proxyDraft           string
+	edgeOff              bool
+	edgeURL              string
+	edgeToken            string
+	edgeVideoMode        string
+	edgeStatusLine       string
+	edgeBusy             bool
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

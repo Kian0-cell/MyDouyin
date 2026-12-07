@@ -27,6 +27,11 @@ final class FeedCardPool {
         guard !cards.isEmpty else { return [] }
         return Array(cards.shuffled().prefix(count))
     }
+
+    func clear() {
+        cards.removeAll()
+        seen.removeAll()
+    }
 }
 
 actor CoreClient {

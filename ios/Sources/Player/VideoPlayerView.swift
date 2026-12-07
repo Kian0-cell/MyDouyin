@@ -246,7 +246,8 @@ private struct CommentImageLightboxView: View {
     @State private var currentIndex: Int
     @State private var zoomScale: CGFloat = 1.0
     @State private var dragOffsetY: CGFloat = 0
-    @State private var shareURL: URL?
+    @State private var shareItems: [Any] = []
+    @State private var isPreparingShare = false
     @State private var showShare = false
 
     init(gallery: CommentPicGallery) {
@@ -344,14 +345,31 @@ private struct CommentImageLightboxView: View {
                         let raw = pic.full.isEmpty ? pic.thumb : pic.full
                         if let u = URL(string: raw) {
                             Button {
-                                shareURL = u
-                                showShare = true
+                                guard !isPreparingShare else { return }
+                                isPreparingShare = true
+                                Task {
+                                    defer { isPreparingShare = false }
+                                    if let (data, _) = try? await URLSession.shared.data(from: u),
+                                       let uiImg = UIImage(data: data) {
+                                        shareItems = [uiImg]
+                                        showShare = true
+                                    } else {
+                                        shareItems = [u]
+                                        showShare = true
+                                    }
+                                }
                             } label: {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 38, height: 38)
-                                    .liquidGlassCircle()
+                                Group {
+                                    if isPreparingShare {
+                                        ProgressView().tint(.white).controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .frame(width: 38, height: 38)
+                                .liquidGlassCircle()
                             }
                         }
                     }
@@ -371,8 +389,8 @@ private struct CommentImageLightboxView: View {
             }
         }
         .sheet(isPresented: $showShare) {
-            if let shareURL {
-                ShareSheet(items: [shareURL])
+            if !shareItems.isEmpty {
+                ShareSheet(items: shareItems)
             }
         }
     }
@@ -391,6 +409,7 @@ struct VideoPlayerView: View {
     let card: MediaCard
     let isEmbedded: Bool
     var isActive: Bool = true
+    var bottomClearance: CGFloat? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("ios.smartCover") private var smartCover = true
@@ -468,6 +487,8 @@ struct VideoPlayerView: View {
     @State private var danmakuLines: [String] = []
     @State private var liveMessages: [LiveDanmakuMessage] = []
     @State private var showLiveChatPanel = true
+    @State private var liveChatDraft = ""
+    @State private var sendingLiveChat = false
     @State private var liveWSTask: URLSessionWebSocketTask?
     @State private var liveReceiveTask: Task<Void, Never>?
 
@@ -912,9 +933,36 @@ struct VideoPlayerView: View {
                 Spacer()
                 HStack(alignment: .bottom, spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
-                        // Live room real-time viewer chat stream
+                        // Live room real-time viewer chat stream + composer
                         if isLiveSession && showLiveChatPanel {
                             liveChatPanel
+                        }
+                        if isLiveSession && card.source == "douyin" {
+                            HStack(spacing: 8) {
+                                TextField("发条弹幕和主播互动…", text: $liveChatDraft)
+                                    .textFieldStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .liquidGlassCapsule(interactive: true)
+                                    .submitLabel(.send)
+                                    .onSubmit {
+                                        Task { await submitLiveChat() }
+                                    }
+                                if !liveChatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button(sendingLiveChat ? "…" : "发送") {
+                                        Task { await submitLiveChat() }
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .liquidGlassCapsule(interactive: true, tint: .douyinAccent)
+                                    .disabled(sendingLiveChat)
+                                }
+                            }
+                            .padding(.top, 2)
                         }
 
                         if !isLiveSession, let author = session?.author ?? card.author, !author.isEmpty {
@@ -1149,7 +1197,7 @@ struct VideoPlayerView: View {
                     .padding(.horizontal, 12)
                 }
             }
-            .padding(.bottom, isEmbedded ? 98 : 22)
+            .padding(.bottom, bottomClearance ?? (isEmbedded ? 98 : 22))
         }
     }
 
@@ -1676,10 +1724,36 @@ struct VideoPlayerView: View {
 
     private func switchQuality(to qualityID: String) {
         activeQuality = qualityID
+        didAutoRetryStall = false
         saveAndReportProgress()
         showTempNotice("正在切换画质…")
         Task {
             await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: qualityID, forceRefresh: true)
+        }
+    }
+
+    private func submitLiveChat() async {
+        let text = liveChatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sendingLiveChat else { return }
+        sendingLiveChat = true
+        defer { sendingLiveChat = false }
+        do {
+            let posted = try await client.postComment(mode: card.source, videoId: card.id, text: text)
+            liveChatDraft = ""
+            let msg = LiveDanmakuMessage(
+                author: posted.author.isEmpty ? "我" : posted.author,
+                text: posted.text.isEmpty ? text : posted.text,
+                color: nil
+            )
+            liveMessages.append(msg)
+            if liveMessages.count > 40 {
+                liveMessages.removeFirst(liveMessages.count - 40)
+            }
+            if danmakuEnabled {
+                danmakuLines.append(msg.text)
+            }
+        } catch {
+            showTempNotice("发送失败：\(error.localizedDescription)")
         }
     }
 
@@ -1738,6 +1812,9 @@ struct VideoPlayerView: View {
         isLoading = true
         hasFirstFrame = false
         loadError = nil
+        if !forceRefresh {
+            didAutoRetryStall = false
+        }
         stopLiveDanmakuWS()
         let epIdx = episodeIndex ?? currentEpisodeIndex
         let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)

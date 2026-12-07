@@ -21,7 +21,7 @@ private struct AuthorFeedPlayerView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(items) { card in
                         let isCurrent = (currentKey ?? initialKey) == card.uniqueKey
-                        VideoPlayerView(client: client, card: card, isEmbedded: true, isActive: isCurrent)
+                        VideoPlayerView(client: client, card: card, isEmbedded: true, isActive: isCurrent, bottomClearance: 24)
                             .containerRelativeFrame([.horizontal, .vertical])
                             .id(card.uniqueKey)
                             .onAppear {

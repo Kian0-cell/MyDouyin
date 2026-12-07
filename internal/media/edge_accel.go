@@ -16,11 +16,14 @@ import (
 )
 
 // Built-in Cloudflare Workers Edge Turbo v4 node & token.
+// DefaultEdgeToken is a var so release builds can override it via:
+//   -ldflags "-X douyin/internal/media.DefaultEdgeToken=<secret>"
 const (
 	DefaultEdgeBaseURL   = "https://edge.661299.xyz"
-	DefaultEdgeToken     = "xiaoxi1209"
 	DefaultEdgeVideoMode = "smart" // "off" | "smart" | "all"
 )
+
+var DefaultEdgeToken = "xiaoxi1209"
 
 var (
 	edgeMu        sync.RWMutex

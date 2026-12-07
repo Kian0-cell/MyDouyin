@@ -270,9 +270,27 @@ func (m *dyMode) LikeComment(_ context.Context, videoID, commentID string, isRep
 	return nil
 }
 
-func (m *dyMode) PostComment(_ context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
+func (m *dyMode) PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
 	if !m.signedIn() {
 		return Comment{}, ErrNeedLogin("请先登录抖音后再发表评论")
+	}
+	if strings.HasPrefix(videoID, "live:") {
+		v, err := m.video(ctx, videoID)
+		if err != nil || v.Live == nil {
+			return Comment{}, ErrUpstream(fmt.Errorf("未找到直播间信息"))
+		}
+		w := m.e.Web("douyin")
+		if w == nil {
+			return Comment{}, ErrUnsupported("当前未连接浏览器桥，无法发送直播弹幕")
+		}
+		eval := func(ec context.Context, js string) (any, error) {
+			return w.Eval(ec, js)
+		}
+		msg, err := dy.SendLiveComment(ctx, eval, *v.Live, text)
+		if err != nil {
+			return Comment{}, dyErr(err)
+		}
+		return Comment{ID: fmt.Sprintf("live-%d", time.Now().UnixNano()), Author: msg.User, Text: firstNonEmptyString(msg.Text, text), TimeText: "刚刚"}, nil
 	}
 	c, err := m.c.PublishComment(dy.PublishCommentReq{
 		VideoID:        videoID,

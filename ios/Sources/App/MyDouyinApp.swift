@@ -81,6 +81,13 @@ struct RootShellView: View {
             guard let info = runtime.info else { return }
             await bootstrap(info: info)
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            FeedCardPool.shared.clear()
+            URLCache.shared.removeAllCachedResponses()
+            if let c = client {
+                Task { await c.clearCaches() }
+            }
+        }
         .onChange(of: selectedTab) { _, tab in
             if tab != .feed {
                 ActiveAudioPlayerRegistry.shared.pauseAll()
