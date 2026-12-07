@@ -1127,7 +1127,16 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
+        .onChange(of: showComments) { _, open in
+            if isEmbedded {
+                NotificationCenter.default.post(name: Notification.Name("MyDouyinSetTabBarHidden"), object: open)
+            }
+        }
         .onDisappear {
+            if isEmbedded && showComments {
+                showComments = false
+                NotificationCenter.default.post(name: Notification.Name("MyDouyinSetTabBarHidden"), object: false)
+            }
             stallRetryTask?.cancel()
             saveAndReportProgress()
             if isEmbedded {
@@ -2105,7 +2114,7 @@ struct VideoPlayerView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
-            .padding(.bottom, isEmbedded ? 26 : 18)
+            .padding(.bottom, 22)
         }
         .background(Color.black.opacity(0.16))
     }
@@ -2827,6 +2836,7 @@ struct VideoPlayerView: View {
         guard raw.contains("[") else { return raw }
         let table: [String: String] = [
             "[捂脸]": "🤦", "[捂脸哭]": "🤦‍♂️😭", "[呲牙]": "😁", "[赞]": "👍",
+            "[黑脸]": "🌚", "[翻白眼]": "🙄", "[撇嘴]": "😒", "[抓狂]": "😫",
             "[强]": "👍", "[赞同]": "👍", "[笑哭]": "😂", "[破涕为笑]": "😂",
             "[流泪]": "😭", "[泪奔]": "😭", "[大哭]": "😭", "[比心]": "🫶",
             "[爱心]": "❤️", "[送心]": "💖", "[心碎]": "💔", "[玫瑰]": "🌹",
