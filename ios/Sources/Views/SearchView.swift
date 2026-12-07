@@ -17,6 +17,7 @@ struct SearchView: View {
     @State private var activeCard: MediaCard?
     @State private var debounceTask: Task<Void, Never>?
     @State private var suggestTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
     @State private var loginTargetMode: String?
     @State private var searchVerifyRetryInFlight = false
 
@@ -66,10 +67,7 @@ struct SearchView: View {
                         .foregroundStyle(.white)
                         .submitLabel(.search)
                         .onSubmit {
-                            debounceTask?.cancel()
-                            suggestTask?.cancel()
-                            suggestions = []
-                            Task { await runSearch(forceRefresh: false) }
+                            triggerImmediateSearch(forceRefresh: false)
                         }
                     if searching {
                         ProgressView()
@@ -80,6 +78,7 @@ struct SearchView: View {
                         Button {
                             debounceTask?.cancel()
                             suggestTask?.cancel()
+                            searchTask?.cancel()
                             query = ""
                             sections = []
                             suggestions = []
@@ -87,6 +86,15 @@ struct SearchView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.white.opacity(0.6))
                         }
+
+                        Button("搜索") {
+                            triggerImmediateSearch(forceRefresh: false)
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.douyinAccent, in: Capsule())
                     }
                 }
                 .padding(.horizontal, 16)
@@ -336,31 +344,65 @@ struct SearchView: View {
         if advanceSource {
             orbitSourceIdx = (orbitSourceIdx + 1) % 3
         }
-        // Prefer Douyin (already warm & logged in), then Bilibili, then Hongguo.
-        let sources: [(mode: String, channel: String, cursor: String)] = [
-            ("douyin", "recommend", orbitCursor),
-            ("bili", "", ""),
-            ("hongguo", "", "")
+        // Fetch Douyin, Bilibili, and Hongguo concurrently and interleave them
+        // so Gravity Field always showcases a vibrant multi-platform universe.
+        async let dyPage = try? client.feed(mode: "douyin", channel: "recommend", cursor: orbitCursor)
+        async let biliPage = try? client.feed(mode: "bili", channel: "", cursor: "")
+        async let hgPage = try? client.feed(mode: "hongguo", channel: "", cursor: "")
+
+        let dyRes = await dyPage
+        let biliRes = await biliPage
+        let hgRes = await hgPage
+
+        if let next = dyRes?.nextCursor, !next.isEmpty {
+            orbitCursor = next
+        }
+
+        let buckets: [[MediaCard]] = [
+            (dyRes?.allCards ?? []).shuffled(),
+            (biliRes?.allCards ?? []).shuffled(),
+            (hgRes?.allCards ?? []).shuffled()
         ]
-        for offset in 0..<sources.count {
-            let pick = sources[(orbitSourceIdx + offset) % sources.count]
-            if let page = try? await client.feed(mode: pick.mode, channel: pick.channel, cursor: pick.cursor) {
-                let raw = page.allCards
-                if !raw.isEmpty {
-                    let unseen = raw.filter { !RecommendDeduper.shared.contains($0.uniqueKey) }
-                    let pool = unseen.count >= 4 ? unseen : raw
-                    orbitCards = Array(pool.shuffled().prefix(10))
-                    if pick.mode == "douyin", let next = page.nextCursor, !next.isEmpty {
-                        orbitCursor = next
+        var mixed: [MediaCard] = []
+        var seen = Set<String>()
+        var idx = [0, 0, 0]
+        while mixed.count < 10 {
+            var added = false
+            for offset in 0..<3 {
+                let b = (orbitSourceIdx + offset) % 3
+                let list = buckets[b]
+                while idx[b] < list.count {
+                    let cand = list[idx[b]]
+                    idx[b] += 1
+                    if seen.insert(cand.uniqueKey).inserted {
+                        mixed.append(cand)
+                        added = true
+                        break
                     }
-                    return
                 }
+                if mixed.count >= 10 { break }
             }
+            if !added { break }
+        }
+        if !mixed.isEmpty {
+            orbitCards = mixed
+            return
         }
         // Final fallback: sample from shared FeedCardPool so Gravity Field is never empty
         let fallback = FeedCardPool.shared.sample(count: 10)
         if !fallback.isEmpty {
             orbitCards = fallback
+        }
+    }
+
+    private func triggerImmediateSearch(forceRefresh: Bool) {
+        debounceTask?.cancel()
+        suggestTask?.cancel()
+        searchTask?.cancel()
+        suggestions = []
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        searchTask = Task {
+            await runSearch(forceRefresh: forceRefresh)
         }
     }
 

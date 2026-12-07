@@ -938,20 +938,20 @@ func playLive(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video,
 	for _, st := range l.Streams {
 		if quality != "" && st.Name == quality {
 			add(st.URL, st.BackupURL)
-			if st.URL == "" {
-				add(st.FLV, st.BackupFLV)
-			}
+			add(st.FLV, st.BackupFLV)
 		}
 	}
+	// Default to the highest available live quality (原画 / 蓝光 / 超清, which are
+	// ordered first in l.Streams) instead of forcing low-bitrate H264HLS first.
+	for _, st := range l.Streams {
+		add(st.URL, st.BackupURL)
+	}
+	add(l.HLS)
 	add(l.H264HLS)
 	for _, st := range l.Streams {
 		if st.H264 {
 			add(st.URL, st.BackupURL)
 		}
-	}
-	add(l.HLS)
-	for _, st := range l.Streams {
-		add(st.URL, st.BackupURL)
 	}
 	for _, st := range l.Streams {
 		add(st.FLV, st.BackupFLV)

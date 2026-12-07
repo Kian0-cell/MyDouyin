@@ -1854,6 +1854,27 @@ func (route *proxyRoute) rewritePlaylist(ctx context.Context, playlistText strin
 	}
 
 	plan, hasHEVC, err := probeTSHasHEVC(head)
+	// High-bitrate HEVC live streams (原画/蓝光/超清) often have a >128 KiB initial
+	// IDR keyframe before the first AAC audio PES packet appears. When the PMT
+	// declares an audioPID but 128 KiB didn't reach any audio frame, widen the
+	// probe window to 1 MiB so init.mp4 never drops the audio track.
+	if err == nil && hasHEVC && plan != nil && plan.audioPID != 0 && !plan.hasAudio {
+		const widenedProbeBytes = 1 << 20
+		if req2, rerr := http.NewRequestWithContext(probeCtx, http.MethodGet, segURL, nil); rerr == nil {
+			route.applyHeaders(req2.Header, req2.URL)
+			req2.Header.Set("Range", fmt.Sprintf("bytes=0-%d", widenedProbeBytes-1))
+			if resp2, ferr := fetch(route.client, req2); ferr == nil {
+				if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
+					if bigHead, berr := io.ReadAll(io.LimitReader(resp2.Body, widenedProbeBytes*2)); berr == nil && len(bigHead) > len(head) {
+						if bigPlan, bigHEVC, perr := probeTSHasHEVC(bigHead); perr == nil && bigHEVC && bigPlan != nil && bigPlan.hasAudio {
+							plan = bigPlan
+						}
+					}
+				}
+				resp2.Body.Close()
+			}
+		}
+	}
 	if err != nil || !hasHEVC || plan == nil {
 		if err == nil && !hasHEVC && cacheable {
 			// An incomplete probe can also return !hasHEVC. Require a complete

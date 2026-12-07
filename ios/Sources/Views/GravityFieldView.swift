@@ -88,6 +88,15 @@ struct GravityFieldView: View {
                                         }
                                         .frame(width: isInner ? 66 : 74, height: isInner ? 88 : 98)
                                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .overlay(alignment: .topLeading) {
+                                            Text(platformTag(card.source))
+                                                .font(.system(size: 8, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(platformColor(card.source).opacity(0.88), in: Capsule())
+                                                .padding(4)
+                                        }
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                                 .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8)
@@ -137,6 +146,26 @@ struct GravityFieldView: View {
                 }
                 .position(x: cx, y: cy)
             }
+        }
+    }
+
+    private func platformTag(_ source: String) -> String {
+        switch source {
+        case "douyin": return "抖音"
+        case "bili": return "B站"
+        case "hongguo": return "红果"
+        case "youtube": return "YT"
+        case "tiktok": return "TT"
+        default: return "推荐"
+        }
+    }
+
+    private func platformColor(_ source: String) -> Color {
+        switch source {
+        case "douyin": return Color.douyinAccent
+        case "bili": return Color(red: 0.98, green: 0.45, blue: 0.60)
+        case "hongguo": return Color.orange
+        default: return Color.blue
         }
     }
 }
