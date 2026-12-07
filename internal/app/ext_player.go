@@ -29,6 +29,10 @@ type extPlayback struct {
 	argsBox        ui.Handle
 	picking        bool
 	release        func() // the loopback proxy the last episode handed over plays through
+	gpuScanned     bool
+	gpuProfile     gpuProfile
+	shaderBusy     bool
+	shaderStatus   string
 }
 
 // extPreset is options for mpv that a click puts in 启动参数.
@@ -46,8 +50,12 @@ func extPresets(goos string) []extPreset {
 	}
 	var out []extPreset
 	if goos == "windows" {
-		out = append(out, extPreset{"RTX 超分", "RTX 显卡，NVIDIA 控制面板里打开「RTX 视频增强」",
-			"--hwdec=d3d11va --gpu-api=d3d11 --vf=d3d11vpp=scale=2:scaling-mode=nvidia"})
+		out = append(out,
+			extPreset{"RTX 超分", "NVIDIA RTX 显卡，需在 NVIDIA 控制面板开启「RTX 视频增强」",
+				"--hwdec=d3d11va --gpu-api=d3d11 --vf=d3d11vpp=scale=2:scaling-mode=nvidia"},
+			extPreset{"Intel VSR 超分", "Intel Arc / Xe 核显或独显硬件 2× 视频超分辨率",
+				"--hwdec=d3d11va --gpu-api=d3d11 --vf=d3d11vpp=scale=2:scaling-mode=intel"},
+		)
 	}
 	return append(out,
 		extPreset{"Anime4K", "先把 Anime4K 着色器放进 mpv 配置目录的 shaders 文件夹",
@@ -350,6 +358,7 @@ func (a *app) extPlayerButton(c *ui.Context, key string, handoff func()) {
 // starts with, and mpv's 超分 and 插帧 to put there.
 func (a *app) extPlayerSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
 	group("外部播放器（4K 超分 / 插帧）", func() {
+		a.gpuEnhanceSettings(c, row)
 		ps := a.extPlayers()
 		note := "红果、B 站、YouTube 和人人播放栏的「外部播放」用它打开，从内置播放器停下的地方接着播"
 		if len(ps) == 0 {
