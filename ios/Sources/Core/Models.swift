@@ -41,6 +41,7 @@ struct MediaCard: Codable, Identifiable, Equatable {
     let subtitle: String?
     let author: String?
     let authorId: String?
+    let authorAvatar: String?
     let cover: String?
     let aspect: String?
     let badge: String?
@@ -248,6 +249,7 @@ struct PlaySession: Codable, Equatable {
     let title: String
     let subtitle: String?
     let author: String?
+    let authorAvatar: String?
     let cover: String?
     let isLive: Bool
     let isVertical: Bool
@@ -273,6 +275,8 @@ struct PlaySession: Codable, Equatable {
 struct CommentPic: Codable, Hashable, Identifiable, Equatable {
     let thumb: String
     let full: String
+    let animated: Bool?
+    let liveVideo: String?
     var id: String { full.isEmpty ? thumb : full }
 }
 

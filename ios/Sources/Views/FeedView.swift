@@ -451,7 +451,8 @@ struct FeedView: View {
                 }
 
                 // If every single item across 3 pages was already seen, fall back gracefully so screen is never empty
-                let finalItems = collected.isEmpty ? fallback : collected
+                let rawFinal = collected.isEmpty ? fallback : collected
+                let finalItems = RecommendDeduper.shared.diversify(rawFinal)
                 if !reset && !finalItems.isEmpty {
                     verticalCards.append(contentsOf: finalItems)
                 } else if reset {

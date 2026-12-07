@@ -249,7 +249,11 @@ private struct CommentImageLightboxView: View {
     @State private var dragOffsetY: CGFloat = 0
     @State private var shareItems: [Any] = []
     @State private var isPreparingShare = false
+    @State private var isSavingPhoto = false
+    @State private var saveToast: String?
     @State private var showShare = false
+    @State private var livePlayer: AVPlayer?
+    @State private var isPlayingLive = false
 
     init(gallery: CommentPicGallery) {
         self.gallery = gallery
@@ -265,45 +269,77 @@ private struct CommentImageLightboxView: View {
             TabView(selection: $currentIndex) {
                 ForEach(Array(gallery.pics.enumerated()), id: \.offset) { idx, pic in
                     let raw = pic.full.isEmpty ? pic.thumb : pic.full
-                    AsyncImage(url: URL(string: raw)) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFit()
+                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif") || raw.lowercased().contains(".webp")
+                    let hasLive = !(pic.liveVideo ?? "").isEmpty
+                    ZStack {
+                        if hasLive && isPlayingLive && idx == currentIndex, let livePlayer {
+                            VideoPlayer(player: livePlayer)
+                                .ignoresSafeArea()
+                        } else if isAnim {
+                            AnimatedImageView(urlString: raw, contentMode: .scaleAspectFit)
                                 .scaleEffect(idx == currentIndex ? zoomScale : 1.0)
-                                .gesture(
-                                    MagnificationGesture()
-                                        .onChanged { val in
-                                            zoomScale = min(max(val, 1.0), 4.0)
-                                        }
-                                        .onEnded { _ in
-                                            if zoomScale < 1.05 {
-                                                withAnimation(.snappy) { zoomScale = 1.0 }
+                                .onTapGesture(count: 1) {
+                                    if zoomScale <= 1.05 { dismiss() }
+                                }
+                        } else {
+                            AsyncImage(url: URL(string: raw)) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image
+                                        .resizable()
+                                        .scaledToFit()
+                                        .scaleEffect(idx == currentIndex ? zoomScale : 1.0)
+                                        .gesture(
+                                            MagnificationGesture()
+                                                .onChanged { val in
+                                                    zoomScale = min(max(val, 1.0), 4.0)
+                                                }
+                                                .onEnded { _ in
+                                                    if zoomScale < 1.05 {
+                                                        withAnimation(.snappy) { zoomScale = 1.0 }
+                                                    }
+                                                }
+                                        )
+                                        .onTapGesture(count: 2) {
+                                            withAnimation(.snappy) {
+                                                zoomScale = zoomScale > 1.2 ? 1.0 : 2.5
                                             }
                                         }
-                                )
-                                .onTapGesture(count: 2) {
-                                    withAnimation(.snappy) {
-                                        zoomScale = zoomScale > 1.2 ? 1.0 : 2.5
+                                        .onTapGesture(count: 1) {
+                                            if zoomScale <= 1.05 {
+                                                dismiss()
+                                            }
+                                        }
+                                case .failure:
+                                    VStack(spacing: 10) {
+                                        Image(systemName: "photo.badge.exclamationmark")
+                                            .font(.largeTitle)
+                                            .foregroundStyle(.white.opacity(0.6))
+                                        Text("图片加载失败")
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.75))
                                     }
+                                default:
+                                    ProgressView().tint(.white)
                                 }
-                                .onTapGesture(count: 1) {
-                                    if zoomScale <= 1.05 {
-                                        dismiss()
-                                    }
-                                }
-                        case .failure:
-                            VStack(spacing: 10) {
-                                Image(systemName: "photo.badge.exclamationmark")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(.white.opacity(0.6))
-                                Text("图片加载失败")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.75))
                             }
-                        default:
-                            ProgressView().tint(.white)
+                        }
+
+                        if hasLive && idx == currentIndex {
+                            VStack {
+                                Spacer()
+                                Button {
+                                    toggleLivePhoto(urlString: pic.liveVideo ?? "")
+                                } label: {
+                                    Label(isPlayingLive ? "停止实况" : "播放实况", systemImage: isPlayingLive ? "livephoto.slash" : "livephoto.play")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .liquidGlassCapsule(interactive: true, tint: isPlayingLive ? .douyinAccent : nil)
+                                }
+                                .padding(.bottom, 44)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -328,6 +364,10 @@ private struct CommentImageLightboxView: View {
             )
             .onChange(of: currentIndex) { _, _ in
                 zoomScale = 1.0
+                stopLivePhoto()
+            }
+            .onDisappear {
+                stopLivePhoto()
             }
 
             VStack {
@@ -346,13 +386,36 @@ private struct CommentImageLightboxView: View {
                         let raw = pic.full.isEmpty ? pic.thumb : pic.full
                         if let u = URL(string: raw) {
                             Button {
+                                Task { await saveCurrentToPhotos(pic: pic, fallbackURL: u) }
+                            } label: {
+                                Group {
+                                    if isSavingPhoto {
+                                        ProgressView().tint(.white).controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "arrow.down.to.line")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .frame(width: 38, height: 38)
+                                .liquidGlassCircle()
+                            }
+
+                            Button {
                                 guard !isPreparingShare else { return }
                                 isPreparingShare = true
                                 Task {
                                     defer { isPreparingShare = false }
-                                    if let (data, _) = try? await URLSession.shared.data(from: u),
-                                       let uiImg = UIImage(data: data) {
-                                        shareItems = [uiImg]
+                                    if let (data, _) = try? await URLSession.shared.data(from: u) {
+                                        let ext = raw.lowercased().contains(".gif") ? "gif" : (raw.lowercased().contains(".webp") ? "webp" : "jpg")
+                                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("comment_\(Int(Date().timeIntervalSince1970)).\(ext)")
+                                        if (try? data.write(to: tmp)) != nil {
+                                            shareItems = [tmp]
+                                        } else if let uiImg = UIImage(data: data) {
+                                            shareItems = [uiImg]
+                                        } else {
+                                            shareItems = [u]
+                                        }
                                         showShare = true
                                     } else {
                                         shareItems = [u]
@@ -386,12 +449,72 @@ private struct CommentImageLightboxView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
+                if let saveToast {
+                    Text(saveToast)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .liquidGlassCapsule(interactive: false)
+                        .padding(.top, 8)
+                }
                 Spacer()
             }
         }
         .sheet(isPresented: $showShare) {
             if !shareItems.isEmpty {
                 ShareSheet(items: shareItems)
+            }
+        }
+    }
+
+    private func toggleLivePhoto(urlString: String) {
+        if isPlayingLive {
+            stopLivePhoto()
+            return
+        }
+        guard let url = URL(string: urlString) else { return }
+        let p = AVPlayer(url: url)
+        livePlayer = p
+        isPlayingLive = true
+        p.play()
+    }
+
+    private func stopLivePhoto() {
+        livePlayer?.pause()
+        livePlayer = nil
+        isPlayingLive = false
+    }
+
+    private func saveCurrentToPhotos(pic: CommentPic, fallbackURL: URL) async {
+        guard !isSavingPhoto else { return }
+        isSavingPhoto = true
+        defer { isSavingPhoto = false }
+        if let liveStr = pic.liveVideo, !liveStr.isEmpty, let liveURL = URL(string: liveStr) {
+            if let (data, _) = try? await URLSession.shared.data(from: liveURL) {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("live_\(Int(Date().timeIntervalSince1970)).mp4")
+                if (try? data.write(to: tmp)) != nil {
+                    UISaveVideoAtPathToSavedPhotosAlbum(tmp.path, nil, nil, nil)
+                    showSaveToast("实况视频已保存到相册")
+                    return
+                }
+            }
+        }
+        if let (data, _) = try? await URLSession.shared.data(from: fallbackURL),
+           let uiImg = UIImage(data: data) {
+            UIImageWriteToSavedPhotosAlbum(uiImg, nil, nil, nil)
+            showSaveToast("已保存到系统相册")
+        } else {
+            showSaveToast("保存失败，请点右侧分享按钮导出")
+        }
+    }
+
+    private func showSaveToast(_ msg: String) {
+        saveToast = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            await MainActor.run {
+                if saveToast == msg { saveToast = nil }
             }
         }
     }
@@ -1183,6 +1306,39 @@ struct VideoPlayerView: View {
 
                     // Airy right action rail
                     VStack(spacing: 16) {
+                        // Author avatar + quick follow badge (Douyin-style)
+                        if let authorName = session?.author ?? card.author, !authorName.isEmpty {
+                            let avatarStr = session?.authorAvatar ?? card.authorAvatar
+                            ZStack(alignment: .bottom) {
+                                Button {
+                                    if !(card.authorId ?? "").isEmpty {
+                                        showAuthorProfile = true
+                                    }
+                                } label: {
+                                    commentAvatarView(url: avatarStr, author: authorName, size: 46)
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5))
+                                        .shadow(color: .black.opacity(0.6), radius: 4, x: 0, y: 2)
+                                }
+                                .buttonStyle(.plain)
+
+                                if session?.actions.canFollow == true && session?.actions.followed != true {
+                                    Button {
+                                        toggleFollow()
+                                    } label: {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 10, weight: .black))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 20, height: 20)
+                                            .background(Color.douyinAccent, in: Circle())
+                                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.2))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .offset(y: 8)
+                                }
+                            }
+                            .padding(.bottom, 6)
+                        }
+
                         if !hideRailLike {
                             railIconButton(
                                 icon: "heart.fill",
@@ -1359,12 +1515,17 @@ struct VideoPlayerView: View {
                 }
             }
             Button {
-                if let s = session {
-                    shareItems = ["\(s.title) - \(s.author ?? "")", URL(string: s.streamUrl) as Any].compactMap { $0 }
-                    showShareSheet = true
-                }
+                presentNativeShare()
             } label: {
                 Label("分享视频", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                if let url = publicShareURL() {
+                    UIPasteboard.general.string = url.absoluteString
+                    showTempNotice("已复制分享链接")
+                }
+            } label: {
+                Label("复制分享链接", systemImage: "link")
             }
             Button {
                 withAnimation(.snappy) { isClear.toggle() }
@@ -2605,18 +2766,48 @@ struct VideoPlayerView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(pics.enumerated()), id: \.offset) { idx, pic in
+                    let raw = pic.thumb.isEmpty ? pic.full : pic.thumb
+                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif") || raw.lowercased().contains(".webp")
+                    let hasLive = !(pic.liveVideo ?? "").isEmpty
                     Button {
                         previewCommentGallery = CommentPicGallery(pics: pics, initialIndex: idx)
                     } label: {
                         Color.white.opacity(0.08)
                             .frame(width: 84, height: 84)
                             .overlay {
-                                AsyncImage(url: URL(string: pic.thumb.isEmpty ? pic.full : pic.thumb)) { phase in
-                                    if case .success(let image) = phase {
-                                        image.resizable().scaledToFill()
-                                    } else {
-                                        ProgressView().controlSize(.mini).tint(.white.opacity(0.6))
+                                if isAnim {
+                                    AnimatedImageView(urlString: raw, contentMode: .scaleAspectFill)
+                                } else {
+                                    AsyncImage(url: URL(string: raw)) { phase in
+                                        if case .success(let image) = phase {
+                                            image.resizable().scaledToFill()
+                                        } else {
+                                            ProgressView().controlSize(.mini).tint(.white.opacity(0.6))
+                                        }
                                     }
+                                }
+                            }
+                            .overlay(alignment: .topLeading) {
+                                if hasLive {
+                                    HStack(spacing: 2) {
+                                        Image(systemName: "livephoto")
+                                            .font(.system(size: 8, weight: .bold))
+                                        Text("实况")
+                                            .font(.system(size: 8, weight: .bold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.62), in: Capsule())
+                                    .padding(4)
+                                } else if isAnim {
+                                    Text("动图")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.black.opacity(0.62), in: Capsule())
+                                        .padding(4)
                                 }
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -2789,6 +2980,68 @@ struct VideoPlayerView: View {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func publicShareURL() -> URL? {
+        let id = card.id
+        switch card.source {
+        case "douyin":
+            if id.hasPrefix("live:") {
+                let rid = String(id.dropFirst(5))
+                return URL(string: "https://live.douyin.com/\(rid)")
+            }
+            return URL(string: "https://www.douyin.com/video/\(id)")
+        case "bili":
+            if id.hasPrefix("BV") { return URL(string: "https://www.bilibili.com/video/\(id)") }
+            return URL(string: "https://www.bilibili.com/")
+        case "youtube":
+            return URL(string: "https://www.youtube.com/watch?v=\(id)")
+        case "tiktok":
+            return URL(string: "https://www.tiktok.com/@/video/\(id)")
+        case "hongguo":
+            return URL(string: "https://hongguoduanju.com/")
+        default:
+            if let s = session, !s.streamUrl.contains("127.0.0.1"), let u = URL(string: s.streamUrl) {
+                return u
+            }
+            return nil
+        }
+    }
+
+    private func presentNativeShare() {
+        let title = session?.title ?? card.title
+        let author = session?.author ?? card.author ?? ""
+        var items: [Any] = []
+        let caption = author.isEmpty ? title : "\(title) - @\(author)"
+        if !caption.isEmpty { items.append(caption) }
+        if let url = publicShareURL() { items.append(url) }
+        guard !items.isEmpty else {
+            showTempNotice("当前内容暂不支持分享")
+            return
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let rootVC = scenes
+            .first(where: { $0.activationState == .foregroundActive })?
+            .windows
+            .first(where: { $0.isKeyWindow })?
+            .rootViewController
+            ?? scenes.flatMap(\.windows).first?.rootViewController
+        var topVC = rootVC
+        while let presented = topVC?.presentedViewController {
+            topVC = presented
+        }
+        if let topVC {
+            let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
+            if let pop = av.popoverPresentationController {
+                pop.sourceView = topVC.view
+                pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: topVC.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            topVC.present(av, animated: true)
+        } else {
+            shareItems = items
+            showShareSheet = true
+        }
     }
 
     private func formatCount(_ n: Int64) -> String {

@@ -775,7 +775,7 @@ func shortCards(e *env, mode Mode, cache *videoCache, vs []dy.Video, skipLive bo
 
 func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
 	c := MediaCard{
-		Source: mode, ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID,
+		Source: mode, ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
 		Cover: e.ImageURL(mode, firstNonEmptyString(v.Cover, v.Poster)), CoverFormat: "auto",
 		Aspect: Aspect9x16, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
 		Extra: map[string]any{"likes": v.Likes, "comments": v.Comments},
@@ -832,7 +832,14 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 				if full == "" {
 					full = thumb
 				}
-				pics = append(pics, CommentPic{Thumb: thumb, Full: full})
+				lowFull := strings.ToLower(p.Full())
+				isAnim := p.Sticker || strings.Contains(lowFull, ".gif") || strings.Contains(lowFull, ".webp")
+				pics = append(pics, CommentPic{
+					Thumb:     thumb,
+					Full:      full,
+					Animated:  isAnim,
+					LiveVideo: p.LiveVideo,
+				})
 			}
 		}
 		out.Items = append(out.Items, Comment{
@@ -846,7 +853,7 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 
 func shortSession(e *env, mode Mode, v dy.Video, signed bool) PlaySession {
 	s := PlaySession{
-		ID: cardID(v), Title: v.Desc, Author: v.Author, Cover: e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
+		ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorAvatar: e.ImageURL(mode, v.Avatar), Cover: e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
 		IsLive: v.Live != nil, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
 		Actions: shortActions(v, signed), Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{},
 		Subtitles: []Subtitle{},

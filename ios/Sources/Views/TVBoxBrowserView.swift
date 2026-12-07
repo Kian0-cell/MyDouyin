@@ -107,6 +107,7 @@ struct TVBoxBrowserView: View {
                                     subtitle: selectedGroupName,
                                     author: "IPTV 直播",
                                     authorId: nil,
+                                    authorAvatar: nil,
                                     cover: nil,
                                     aspect: "16:9",
                                     badge: "LIVE",

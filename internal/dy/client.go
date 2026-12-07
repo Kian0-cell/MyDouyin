@@ -1395,7 +1395,7 @@ func (c *Client) Feed() ([]Video, error) {
 	if err := c.getJSON("/aweme/v1/web/tab/feed/", fmt.Sprintf("count=10&refresh_index=%d&video_type_select=1&aweme_pc_rec_raw_data=%%7B%%7D&globalwid=&pull_type=0", n), &r); err != nil {
 		return nil, err
 	}
-	return videos(r.List), nil
+	return OptimizeRecommendBatch(videos(r.List)), nil
 }
 
 // A Pager returns the next page of a list each call, and an empty page after
@@ -1771,9 +1771,10 @@ func (c *Client) Followers(secUID string) Pager[User] {
 
 // CommentPic is a picture or sticker carried by a comment.
 type CommentPic struct {
-	Thumb   string // medium or thumbnail URL for the comment list
-	Origin  string // full-resolution (or animated) URL for viewing
-	Sticker bool
+	Thumb     string // medium or thumbnail URL for the comment list
+	Origin    string // full-resolution (or animated) URL for viewing
+	LiveVideo string // optional Live Photo motion video URL
+	Sticker   bool
 }
 
 // Full returns Origin if present, otherwise Thumb.
@@ -1817,9 +1818,17 @@ type comment struct {
 	ReplyToSecUID string `json:"reply_to_user_sec_id"`
 	Digged        int    `json:"user_digged"`
 	Images        []struct {
-		Medium addr `json:"medium_url"`
-		Thumb  addr `json:"thumb_url"`
-		Origin addr `json:"origin_url"`
+		Medium    addr `json:"medium_url"`
+		Thumb     addr `json:"thumb_url"`
+		Origin    addr `json:"origin_url"`
+		LivePhoto *struct {
+			Video *struct {
+				PlayAddr addr `json:"play_addr"`
+			} `json:"video"`
+		} `json:"live_photo"`
+		Video *struct {
+			PlayAddr addr `json:"play_addr"`
+		} `json:"video"`
 	} `json:"image_list"`
 	Sticker *struct {
 		Static  addr `json:"static_url"` // a GIF, animated or not
@@ -1834,13 +1843,21 @@ func (x comment) comment() Comment {
 	for _, im := range x.Images {
 		thumb := firstNonEmpty(im.Medium.first(), im.Thumb.first(), im.Origin.first())
 		origin := firstNonEmpty(im.Origin.first(), thumb)
+		liveURL := ""
+		if im.LivePhoto != nil && im.LivePhoto.Video != nil {
+			liveURL = im.LivePhoto.Video.PlayAddr.first()
+		}
+		if liveURL == "" && im.Video != nil {
+			liveURL = im.Video.PlayAddr.first()
+		}
 		if thumb != "" {
-			cm.Pics = append(cm.Pics, CommentPic{Thumb: thumb, Origin: origin})
+			cm.Pics = append(cm.Pics, CommentPic{Thumb: thumb, Origin: origin, LiveVideo: liveURL})
 		}
 	}
 	if x.Sticker != nil {
-		thumb := firstNonEmpty(x.Sticker.Static.first(), x.Sticker.Animate.first())
-		origin := firstNonEmpty(x.Sticker.Animate.first(), thumb)
+		anim := x.Sticker.Animate.first()
+		thumb := firstNonEmpty(anim, x.Sticker.Static.first())
+		origin := firstNonEmpty(anim, thumb)
 		if thumb != "" {
 			cm.Pics = append(cm.Pics, CommentPic{Thumb: thumb, Origin: origin, Sticker: true})
 		}

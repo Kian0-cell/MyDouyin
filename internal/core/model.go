@@ -60,6 +60,7 @@ type MediaCard struct {
 	Subtitle      string         `json:"subtitle"`
 	Author        string         `json:"author"`
 	AuthorID      string         `json:"authorId"`
+	AuthorAvatar  string         `json:"authorAvatar,omitempty"`
 	Cover         string         `json:"cover"`
 	CoverFormat   string         `json:"coverFormat"`
 	Aspect        string         `json:"aspect"`
@@ -146,8 +147,10 @@ type Detail struct {
 }
 
 type CommentPic struct {
-	Thumb string `json:"thumb"`
-	Full  string `json:"full"`
+	Thumb     string `json:"thumb"`
+	Full      string `json:"full"`
+	Animated  bool   `json:"animated,omitempty"`
+	LiveVideo string `json:"liveVideo,omitempty"`
 }
 
 type Comment struct {
@@ -224,6 +227,7 @@ type PlaySession struct {
 	Title               string            `json:"title"`
 	Subtitle            string            `json:"subtitle"`
 	Author              string            `json:"author"`
+	AuthorAvatar        string            `json:"authorAvatar,omitempty"`
 	Cover               string            `json:"cover"`
 	IsLive              bool              `json:"isLive"`
 	IsVertical          bool              `json:"isVertical"`
