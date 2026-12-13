@@ -38,8 +38,8 @@ func (a *app) edgeTurboSettings(
 		a.edgeVideoMode = cfg.VideoMode
 	}
 
-	group("边缘加速引擎（Edge Turbo v5）", func() {
-		row("启用边缘加速", "国内三路极速 DNS（阿里+腾讯+本机，自动绕过梯子 FakeIP）+ 最快 IP 记忆 + 海外/慢流双路竞速与自动熔断", func() {
+	group("边缘加速引擎（Edge Turbo v5.2）", func() {
+		row("启用边缘加速", "国内三路极速 DNS（阿里+腾讯+本机，绕过 FakeIP）+ 全球动态 Anycast 择优 + 8MB 分片边缘缓存与 64MB 双片预读", func() {
 			on := !a.edgeOff
 			if ui.Switch(c.Key("edgeEnabled"), &on).Label(tl("边缘加速开关")).Changed() {
 				a.edgeOff = !on
@@ -103,7 +103,7 @@ func (a *app) edgeTurboSettings(
 			if cfg.CircuitOpenSec > 0 {
 				cb = fmt.Sprintf(" · 熔断保护(%ds)", cfg.CircuitOpenSec)
 			}
-			statusDesc = fmt.Sprintf("%s已缓存 %d 域名 · 竞速命中 %d 次 · 故障切边缘 %d 次%s", pop, cfg.CachedHosts, cfg.VideoHits, cfg.FailoverHits, cb)
+			statusDesc = fmt.Sprintf("%s已缓存 %d 域名 · 竞速 %d · 边缘命中 %d · 故障切 %d%s", pop, cfg.CachedHosts, cfg.VideoHits, cfg.CacheHits, cfg.FailoverHits, cb)
 		}
 		row("节点诊断与测速", statusDesc, func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {

@@ -55,7 +55,11 @@ var (
 	edgeLastLatencyMs  int64
 
 	edgeVideoHits    atomic.Int64
+	edgeCacheHits    atomic.Int64
 	edgeFailoverHits atomic.Int64
+
+	edgePrewarmMu   sync.Mutex
+	edgePrewarmSeen = map[string]time.Time{}
 
 	// Whitelisted hosts matching Edge Turbo v5 /media allowlist.
 	edgeMediaSuffixes = []string{
@@ -265,6 +269,7 @@ type EdgeConfigSnapshot struct {
 	VideoMode      string `json:"videoMode"` // off | smart | all
 	CachedHosts    int    `json:"cachedHosts"`
 	VideoHits      int64  `json:"videoHits"`
+	CacheHits      int64  `json:"cacheHits"`
 	FailoverHits   int64  `json:"failoverHits"`
 	CircuitOpenSec int    `json:"circuitOpenSec"`
 	LastLatencyMs  int64  `json:"lastLatencyMs"`
@@ -364,6 +369,7 @@ func GetEdgeConfig() EdgeConfigSnapshot {
 		VideoMode:      vm,
 		CachedHosts:    n,
 		VideoHits:      edgeVideoHits.Load(),
+		CacheHits:      edgeCacheHits.Load(),
 		FailoverHits:   edgeFailoverHits.Load(),
 		CircuitOpenSec: edgeCircuitRemainingSec(),
 		LastLatencyMs:  lastMs,
@@ -564,12 +570,88 @@ func doEdgeMediaFetch(ctx context.Context, orig *http.Request, isFailover bool) 
 	if c := resp.Header.Get("X-Edge-Colo"); c != "" {
 		recordEdgePoPInfo(c, resp.Header.Get("X-Edge-Country"), resp.Header.Get("X-Edge-Cross-Ocean") == "1")
 	}
+	if strings.EqualFold(resp.Header.Get("X-Edge-Cache"), "HIT") {
+		edgeCacheHits.Add(1)
+	}
 	if isFailover {
 		edgeFailoverHits.Add(1)
 	} else {
 		edgeVideoHits.Add(1)
 	}
 	return resp, nil
+}
+
+// PrewarmEdgeMediaAsync asynchronously asks Edge Turbo v5.2 (/media/prewarm)
+// to cache the first 2x4MB (8MB) aligned blocks of an upcoming video into
+// Cloudflare's edge cache while the current video is playing. Only fires when
+// edgeMediaPlan indicates Edge will actively race this stream (never wastes
+// bandwidth on China domestic streams when detoured across the ocean).
+func PrewarmEdgeMediaAsync(rawURL string, headers map[string]string) {
+	if rawURL == "" {
+		return
+	}
+	probeReq, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return
+	}
+	raceDelay, _ := edgeMediaPlan(probeReq)
+	if raceDelay < 0 {
+		return
+	}
+	now := time.Now()
+	edgePrewarmMu.Lock()
+	if exp, ok := edgePrewarmSeen[rawURL]; ok && now.Before(exp) {
+		edgePrewarmMu.Unlock()
+		return
+	}
+	if len(edgePrewarmSeen) > 128 {
+		for k, exp := range edgePrewarmSeen {
+			if now.After(exp) {
+				delete(edgePrewarmSeen, k)
+			}
+		}
+		if len(edgePrewarmSeen) > 128 {
+			clear(edgePrewarmSeen)
+		}
+	}
+	edgePrewarmSeen[rawURL] = now.Add(60 * time.Second)
+	edgePrewarmMu.Unlock()
+
+	_, base, _, tok, _ := currentEdgeFull()
+	if base == "" {
+		return
+	}
+	var ref, ua string
+	for k, v := range headers {
+		switch strings.ToLower(k) {
+		case "referer":
+			ref = v
+		case "user-agent":
+			ua = v
+		}
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		prewarmURL := fmt.Sprintf("%s/media/prewarm?chunks=2&size=%d&url=%s", base, directRangeBlockSize, url.QueryEscape(rawURL))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, prewarmURL, nil)
+		if err != nil {
+			return
+		}
+		if ref != "" {
+			req.Header.Set("X-Orig-Referer", ref)
+		}
+		if ua != "" {
+			req.Header.Set("X-Orig-UA", ua)
+		}
+		attachEdgeToken(req, tok)
+		resp, err := edgeHTTPClient.Do(req)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 }
 
 // lookupViaEdgeDoH resolves a single hostname via /dns?name=...&type=A.

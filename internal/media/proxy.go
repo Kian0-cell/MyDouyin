@@ -984,6 +984,9 @@ func PrewarmConnection(ctx context.Context, rawURL string, opts StreamOptions) e
 	if err != nil {
 		return err
 	}
+	// Edge Turbo v5.2: asynchronously warm first 2x4MB aligned chunks in CF edge cache
+	// for eligible streams (overseas or nearby-PoP full-race) before the user swipes.
+	PrewarmEdgeMediaAsync(rawURL, hdrs)
 	warmCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(warmCtx, http.MethodHead, rawURL, nil)
