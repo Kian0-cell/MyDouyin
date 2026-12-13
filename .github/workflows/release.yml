@@ -51,6 +51,17 @@ jobs:
             -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.pkg' \
             -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
           \) -exec cp -v {} dist/ \;
+          # Bridge legacy MyDouyin (<= v0.2.129) in-app hot updater which matches MyDouyin.exe / mydouyin-setup-*.exe
+          if [ -f "dist/XoDouyin.exe" ]; then
+            cp -v "dist/XoDouyin.exe" "dist/MyDouyin.exe"
+          fi
+          for f in dist/xodouyin-setup-*.exe dist/XoDouyin-setup-*.exe; do
+            if [ -f "$f" ]; then
+              base="$(basename "$f")"
+              suffix="${base#*-setup-}"
+              cp -v "$f" "dist/mydouyin-setup-${suffix}"
+            fi
+          done
           ls -lh dist/
 
       - name: Upload ${{ matrix.name }} artifacts

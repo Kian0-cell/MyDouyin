@@ -124,10 +124,11 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		TagName string `json:"tag_name"`
-		Body    string `json:"body"`
-		HTMLURL string `json:"html_url"`
-		Assets  []struct {
+		TagName     string `json:"tag_name"`
+		Body        string `json:"body"`
+		HTMLURL     string `json:"html_url"`
+		PublishedAt string `json:"published_at"`
+		Assets      []struct {
 			Name               string `json:"name"`
 			BrowserDownloadURL string `json:"browser_download_url"`
 			Size               int64  `json:"size"`
@@ -148,13 +149,27 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 	if runtime.GOOS == "windows" {
 		var exeURL, setupURL, setupName string
 		var exeSize, setupSize int64
+		archSuffix := "-" + runtime.GOARCH + ".exe"
 		for _, asset := range payload.Assets {
+			if asset.BrowserDownloadURL == "" {
+				continue
+			}
 			nameLower := strings.ToLower(asset.Name)
 			switch {
-			case (nameLower == "xodouyin.exe" || nameLower == "mydouyin.exe") && asset.BrowserDownloadURL != "":
+			case nameLower == "xodouyin.exe":
 				exeURL, exeSize = asset.BrowserDownloadURL, asset.Size
-			case (strings.HasPrefix(nameLower, "xodouyin-setup-") || strings.HasPrefix(nameLower, "mydouyin-setup-")) && strings.HasSuffix(nameLower, ".exe") && asset.BrowserDownloadURL != "":
-				setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+			case nameLower == "mydouyin.exe" && exeURL == "":
+				exeURL, exeSize = asset.BrowserDownloadURL, asset.Size
+			case (strings.HasPrefix(nameLower, "xodouyin-setup-") || strings.HasPrefix(nameLower, "mydouyin-setup-")) && strings.HasSuffix(nameLower, ".exe"):
+				if setupURL == "" || strings.HasSuffix(nameLower, archSuffix) || strings.HasPrefix(nameLower, "xodouyin-setup-") {
+					setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+				}
+			}
+		}
+		if exeURL == "" && setupURL == "" {
+			if pub, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.PublishedAt)); err == nil && time.Since(pub) < 20*time.Minute {
+				// Release was just created (e.g. iOS job finished first); wait for Windows assets before prompting.
+				return nil, nil
 			}
 		}
 		if exeURL != "" || setupURL != "" {
