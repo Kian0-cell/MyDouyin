@@ -732,6 +732,7 @@ type app struct {
 	edgeBusy             bool
 	superResMode         string
 	superResStrength     string
+	superResSkip2K       bool
 	superResMenuOpen     bool
 	ttRegion             string
 	ttFeed               *page

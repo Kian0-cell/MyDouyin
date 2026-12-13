@@ -592,17 +592,22 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	v.vendorName = vendor
 
 	var badge, backend string
-	resTag := formatResTag(outW, outH)
+	inTag := formatResTag(inW, inH)
+	outTag := formatResTag(outW, outH)
 	if v.upscaled {
-		badge = fmt.Sprintf("%s %s", vendor, resTag)
+		if inTag != outTag {
+			badge = fmt.Sprintf("%s %s→%s", vendor, inTag, outTag)
+		} else {
+			badge = fmt.Sprintf("%s %s", vendor, outTag)
+		}
 		if casOK {
 			backend = fmt.Sprintf("%s + FidelityFX CAS [%s] (%dx%d → %dx%d)", vendor, strengthLabel(strength), inW, inH, outW, outH)
 		} else {
-			backend = fmt.Sprintf("%s 硬件 2× (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
+			backend = fmt.Sprintf("%s 硬件升频 (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
 		}
 	} else {
-		badge = fmt.Sprintf("CAS锐化 %s", resTag)
-		backend = fmt.Sprintf("FidelityFX CAS 细节锐化 [%s] (原片 %dx%d 直出)", strengthLabel(strength), inW, inH)
+		badge = fmt.Sprintf("CAS锐化 %s", outTag)
+		backend = fmt.Sprintf("FidelityFX CAS 细节锐化 [%s] (原片 %dx%d)", strengthLabel(strength), inW, inH)
 	}
 	setActiveSuperResStats(SuperResStats{
 		Active:    true,

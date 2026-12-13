@@ -93,6 +93,7 @@ type settings struct {
 	EdgeVideoMode         string        `json:"edgeVideoMode,omitempty"`         // "smart", "all", or "off"
 	SuperResMode          string        `json:"superResMode,omitempty"`          // "auto", "rtx", "intel", "hq", or "off"
 	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
+	SuperResSkip2K        bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
 	BrandTitle            string        `json:"brandTitle,omitempty"`            // custom top-left brand name (default "XoDouyin")
 	TikTokRegion          string        `json:"tiktokRegion,omitempty"`          // e.g. "US", "JP", "GB"
 	Subtitles             *bool         `json:"subtitles,omitempty"`             // nil or true shows WebVTT subtitles on TikTok
@@ -273,6 +274,7 @@ func (s settings) equal(other settings) bool {
 		s.EdgeVideoMode == other.EdgeVideoMode &&
 		s.SuperResMode == other.SuperResMode &&
 		s.SuperResStrength == other.SuperResStrength &&
+		s.SuperResSkip2K == other.SuperResSkip2K &&
 		s.BrandTitle == other.BrandTitle &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
@@ -778,6 +780,7 @@ func (a *app) loadSettings(file string) {
 	if s.SuperResStrength != "" {
 		a.superResStrength = s.SuperResStrength
 	}
+	a.superResSkip2K = s.SuperResSkip2K
 	if s.BrandTitle != "" {
 		a.brandTitle = strings.TrimSpace(s.BrandTitle)
 	}
@@ -928,6 +931,7 @@ func (a *app) current() settings {
 		EdgeVideoMode:         strings.TrimSpace(a.edgeVideoMode),
 		SuperResMode:          strings.TrimSpace(a.superResMode),
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),
+		SuperResSkip2K:        a.superResSkip2K,
 		BrandTitle:            strings.TrimSpace(a.brandTitle),
 		TikTokRegion:          region,
 		Subtitles:             subs,

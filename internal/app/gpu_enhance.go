@@ -292,6 +292,7 @@ func (a *app) applySuperResMode() {
 	default:
 		uivideo.SetSuperResStrength(uivideo.SuperResMedium)
 	}
+	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
 }
 
 func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
@@ -355,6 +356,15 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 						break
 					}
 				}
+			}
+		})
+		row("2K 片源升频至 4K", "默认开启：1K/1080P 与 2K（1440P）片源全部硬件超分至 4K；低配核显若感觉吃力可关闭此项改为 2K 原生 + CAS 锐化", func() {
+			on := !a.superResSkip2K
+			if ui.Switch(c.Key("builtin-vsr-2k"), &on).Label(tl("2K 升频至 4K 开关")).Changed() {
+				a.superResSkip2K = !on
+				a.applySuperResMode()
+				a.saveSettings()
+				a.toast = onOff(on, "已开启：1K 与 2K 片源全部超分至 4K", "已切换为仅 1080P 及以下升频（2K 原生 + CAS）")
 			}
 		})
 		gpuName := gp.PrimaryName
@@ -511,6 +521,27 @@ func (a *app) superResBadge(c *ui.Context) {
 								a.saveSettings()
 								a.toast = "CAS 锐化强度：" + s.name
 							}
+						}
+					})
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, tl("2K 片源升频至 4K")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
+						on := !a.superResSkip2K
+						b := ui.ButtonBase(c.Key("vsr-2k-toggle")).Height(22).PaddingX(9).Radius(6).
+							AlignItems(ui.Center).FocusRing(false).Label(tl("2K 升 4K 开关"))
+						if on {
+							b.Background(ui.RGBA(34, 211, 238, 0.24)).Border(1, ui.RGBA(34, 211, 238, 0.75))
+						} else {
+							b.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.12))
+						}
+						b.Children(func() {
+							ui.Text(c, tl(onOff(on, "已开启", "仅1K及以下"))).FontSize(10.5).FontWeight(700).
+								TextColor(onOff(on, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.65))).SingleLine()
+						})
+						if b.Clicked() {
+							a.superResSkip2K = on
+							a.applySuperResMode()
+							a.saveSettings()
+							a.toast = onOff(!a.superResSkip2K, "已开启：1K 与 2K 全部超分至 4K", "已切为仅 1080P 及以下升频")
 						}
 					})
 				}

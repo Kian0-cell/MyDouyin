@@ -49,12 +49,25 @@ type SuperResStats struct {
 var (
 	superResMode     atomic.Int32
 	superResStrength atomic.Int32
+	superRes2K       atomic.Bool
 	superResStats    atomic.Value // SuperResStats
 )
 
 func init() {
 	superResStrength.Store(int32(SuperResMedium))
+	superRes2K.Store(true) // Default ON: upscale 1K/1080P AND 2K (1440P) all the way to 4K!
 	superResStats.Store(SuperResStats{Backend: "未启用"})
+}
+
+// SetSuperResUpscale2K controls whether 2K (1440p) videos are also upscaled to 4K
+// via D3D11 VSR (true by default). When false, 2K videos stay at native 2K + 1x CAS.
+func SetSuperResUpscale2K(on bool) {
+	superRes2K.Store(on)
+}
+
+// GetSuperResUpscale2K reports whether 2K -> 4K hardware upscaling is enabled.
+func GetSuperResUpscale2K() bool {
+	return superRes2K.Load()
 }
 
 // SetSuperResMode changes the live built-in GPU super-resolution mode.
@@ -141,15 +154,18 @@ func formatResTag(w, h int) string {
 		return "2K"
 	case long >= 1600:
 		return "1080P"
+	case long >= 1100:
+		return "720P"
 	default:
-		return fmt.Sprintf("%dp", min(w, h))
+		return fmt.Sprintf("%dP", min(w, h))
 	}
 }
 
-// vsrOutputSize computes a 2x upscaled output size for <=1080p sources capped
-// at 4K (3840x2160) while keeping even dimensions and aspect ratio.
-// Native 2K (1440p) and 4K (2160p) sources stay at native 1x resolution and
-// receive lightweight 1x GPU CAS detail sharpening without 2x upscale overhead.
+// vsrOutputSize computes a hardware-upscaled output size capped at 4K
+// (3840x2160 / 2160x3840) while keeping even dimensions and exact aspect ratio.
+// Supports BOTH <=1080P (up to 2x -> 2K/4K) AND 2K/1440P (1.5x -> 4K) when
+// SetSuperResUpscale2K(true) (the default). Already-4K sources stay at native
+// 4K and receive lightweight 1x GPU FidelityFX CAS detail sharpening.
 func vsrOutputSize(w, h int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return w, h
@@ -160,8 +176,12 @@ func vsrOutputSize(w, h int) (int, int) {
 	if h > w {
 		long, short = h, w
 	}
-	// Already 2K (1440p) or 4K (2160p): keep native resolution for zero-stutter playback.
-	if long >= 2200 || short >= 1200 {
+	// Already 4K or above: keep native 4K resolution (+ 1x GPU CAS sharpening).
+	if long >= maxLong || short >= maxShort {
+		return w, h
+	}
+	// Optional 1080P-only cap for low-power integrated GPUs when user disables 2K->4K.
+	if !superRes2K.Load() && (long >= 2200 || short >= 1200) {
 		return w, h
 	}
 	scale := 2.0

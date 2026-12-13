@@ -115,3 +115,28 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 		t.Fatalf("CAS shader did not increase edge contrast: got %d->%d (diff %d <= %d)", left, right, outDiff, inDiff)
 	}
 }
+
+func TestVSROutputSizeCovers1KAnd2KTo4K(t *testing.T) {
+	SetSuperResUpscale2K(true)
+	cases := []struct {
+		inW, inH, wantW, wantH int
+	}{
+		{720, 1280, 1440, 2560},   // 720P portrait -> 2K
+		{1920, 1080, 3840, 2160},  // 1080P landscape -> 4K
+		{1080, 1920, 2160, 3840},  // 1080P portrait -> 4K
+		{2560, 1440, 3840, 2160},  // 2K landscape -> 4K (1.5x)
+		{1440, 2560, 2160, 3840},  // 2K portrait -> 4K (1.5x)
+		{3840, 2160, 3840, 2160},  // Native 4K stays 4K (1x CAS)
+	}
+	for _, tc := range cases {
+		gw, gh := vsrOutputSize(tc.inW, tc.inH)
+		if gw != tc.wantW || gh != tc.wantH {
+			t.Fatalf("vsrOutputSize(%d,%d) = (%d,%d), want (%d,%d)", tc.inW, tc.inH, gw, gh, tc.wantW, tc.wantH)
+		}
+	}
+	SetSuperResUpscale2K(false)
+	defer SetSuperResUpscale2K(true)
+	if gw, gh := vsrOutputSize(2560, 1440); gw != 2560 || gh != 1440 {
+		t.Fatalf("with 2K upscale disabled: vsrOutputSize(2560,1440) = (%d,%d), want (2560,1440)", gw, gh)
+	}
+}
