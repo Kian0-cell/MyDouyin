@@ -635,3 +635,129 @@ func TestVSRUltrawideStrideIntegrity(t *testing.T) {
 		}
 	}
 }
+
+// TestD3D11AutoBlackBarTrimRealGPU verifies the full GPU black-bar probe +
+// VideoProcessorSetStreamSourceRect + Anime4K CAS + Split Compare pipeline on
+// the real host GPU using a 1024x576 frame with a bottom corner-watermark black bar.
+func TestD3D11AutoBlackBarTrimRealGPU(t *testing.T) {
+	dev, ctx, _, err := device.NewForVideo()
+	if err != nil {
+		t.Skipf("no D3D11 video device: %v", err)
+	}
+	defer func() {
+		free(&ctx)
+		free(&dev)
+	}()
+	vdev := &videoDevice{dev: dev, ctx: ctx}
+
+	prevBB := GetAutoBlackBarTrim()
+	SetAutoBlackBarTrim(true)
+	t.Cleanup(func() { SetAutoBlackBarTrim(prevBB) })
+
+	const inW, inH = 1024, 576
+	outW, outH := vsrOutputSize(inW, inH)
+	eng := &mfEngine{vdev: vdev}
+	defer func() {
+		if eng.vsr != nil {
+			eng.vsr.close()
+		}
+	}()
+
+	vdev.ctxMu.Lock()
+	defer vdev.ctxMu.Unlock()
+
+	v := eng.ensureVSR(inW, inH, outW, outH, SuperResAuto, SuperResMedium)
+	if v == nil || !v.upscaled || v.proc == 0 {
+		t.Fatalf("ensureVSR(%dx%d->%dx%d) failed", inW, inH, outW, outH)
+	}
+
+	// Upload a 1024x576 BGRA image with bright warm content in y=[0, 512)
+	// and a baked-in bottom black bar in y=[512, 576) with a left-corner red logo.
+	srcPixels := make([]byte, v.srcTexW*v.srcTexH*4)
+	for y := 0; y < inH; y++ {
+		for x := 0; x < inW; x++ {
+			off := (y*v.srcTexW + x) * 4
+			if y < 512 {
+				srcPixels[off] = 60
+				srcPixels[off+1] = 155
+				srcPixels[off+2] = 215
+				srcPixels[off+3] = 255
+			} else if x >= 40 && x < 210 && y >= 522 && y < 566 {
+				// Corner watermark inside bottom black bar.
+				srcPixels[off] = 40
+				srcPixels[off+1] = 45
+				srcPixels[off+2] = 190
+				srcPixels[off+3] = 255
+			} else {
+				srcPixels[off] = 6
+				srcPixels[off+1] = 6
+				srcPixels[off+2] = 6
+				srcPixels[off+3] = 255
+			}
+		}
+	}
+	call(vdev.ctx, ctxUpdateSubresource, v.srcTex, 0, 0, uintptr(unsafe.Pointer(&srcPixels[0])), uintptr(v.srcTexW*4), 0)
+
+	// Run 5 frames so probe runs on frame 2 & frame 4 and locks the crop.
+	var cropX, cropY, cropX1, cropY1 int
+	var trimmed bool
+	var desc string
+	for f := 0; f < 5; f++ {
+		cropX, cropY, cropX1, cropY1, trimmed, desc = v.probeBlackBars(vdev.dev, vdev.ctx)
+	}
+	if !trimmed || cropX != 0 || cropY != 0 || cropX1 != inW || cropY1 >= 544 || cropY1 < 504 {
+		t.Fatalf("GPU probe failed: rect=(%d,%d,%d,%d) trimmed=%v desc=%q", cropX, cropY, cropX1, cropY1, trimmed, desc)
+	}
+
+	cropRect := [4]int32{int32(cropX), int32(cropY), int32(cropX1), int32(cropY1)}
+	call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&cropRect)))
+	stream := vpStream{Enable: 1, pInputSurface: v.srcIV}
+	if failed(call(v.vctx, vctxVideoProcessorBlt, v.proc, v.upOV, 0, 1, uintptr(unsafe.Pointer(&stream)))) {
+		t.Fatal("VideoProcessorBlt with cropped srcRect failed")
+	}
+
+	const (
+		formatBGRA   = 87
+		bindRTV      = 0x20
+		usageStaging = 3
+		cpuRead      = 0x20000
+	)
+	var casOut, casRTV, stg uintptr
+	td := texture2DDesc{Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: bindRTV}
+	if failed(call(vdev.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&td)), 0, uintptr(unsafe.Pointer(&casOut)))) ||
+		failed(call(vdev.dev, devCreateRenderTargetView, casOut, 0, uintptr(unsafe.Pointer(&casRTV)))) {
+		t.Fatal("create output RTV failed")
+	}
+	defer free(&casRTV)
+	defer free(&casOut)
+
+	sd := texture2DDesc{Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuRead}
+	if failed(call(vdev.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&stg)))) {
+		t.Fatal("create staging failed")
+	}
+	defer free(&stg)
+
+	// Render with Split Compare ON to verify BOTH right (VSR+CAS) AND left (rawTex) align to the cropped active region!
+	v.runCASPassRect(vdev.ctx, v.upSRV, v.srcSRV, casRTV, cropX, cropY, cropX1-cropX, cropY1-cropY, outW, outH, v.srcTexW, v.srcTexH, outW, outH, false, SuperResMedium, true)
+	call(vdev.ctx, ctxCopyResource, stg, casOut)
+	var mapped struct {
+		data               uintptr
+		rowPitch, depthPit uint32
+	}
+	if failed(call(vdev.ctx, ctxMap, stg, 0, 1, 0, uintptr(unsafe.Pointer(&mapped)))) {
+		t.Fatal("map staging failed")
+	}
+	defer call(vdev.ctx, ctxUnmap, stg, 0)
+	raw := unsafe.Slice((*byte)(cptr(mapped.data)), int(mapped.rowPitch)*outH)
+
+	// Verify the bottom rows (y = outH - 8) on BOTH left (raw split) and right (VSR+CAS) are bright warm picture, NOT black bar!
+	checkY := outH - 8
+	for _, x := range []int{outW / 4, (3 * outW) / 4} {
+		off := checkY*int(mapped.rowPitch) + x*4
+		r, g, b := raw[off+2], raw[off+1], raw[off]
+		if r < 150 || g < 100 {
+			t.Fatalf("bottom black bar still visible at (%d,%d): RGB=(%d,%d,%d) cropRect=%v", x, checkY, r, g, b, cropRect)
+		}
+	}
+	t.Logf("RTX GPU auto black-bar trim verified: %dx%d crop=(%d,%d,%d,%d) -> %dx%d (%s, %s)", inW, inH, cropX, cropY, cropX1, cropY1, outW, outH, v.vendorName, desc)
+}

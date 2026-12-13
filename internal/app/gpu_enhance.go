@@ -293,6 +293,7 @@ func (a *app) applySuperResMode() {
 		uivideo.SetSuperResStrength(uivideo.SuperResMedium)
 	}
 	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
+	uivideo.SetAutoBlackBarTrim(!a.smartBorderlessOff)
 }
 
 func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
@@ -401,7 +402,17 @@ func (a *app) superResBadge(c *ui.Context) {
 			label = "超分待命"
 		}
 	}
+	if st.BlackBarTrimmed && st.BlackBarDesc != "" {
+		if !enabled {
+			label = st.BlackBarDesc
+		} else {
+			label += " · " + st.BlackBarDesc
+		}
+	}
 	tip := st.Backend + " · 点击切换超分模式或对比原画"
+	if st.BlackBarTrimmed && st.BlackBarDesc != "" {
+		tip = st.Backend + " · 智能无黑边：" + st.BlackBarDesc
+	}
 	if !enabled {
 		tip = "内置 D3D11 超分 + FidelityFX CAS 已关闭 · 点击开启"
 	}

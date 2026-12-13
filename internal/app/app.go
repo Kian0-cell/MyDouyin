@@ -738,6 +738,7 @@ type app struct {
 	superResSkip2K       bool
 	superResMenuOpen     bool
 	smartBorderlessOff   bool
+	stageEdgeInset       float32
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

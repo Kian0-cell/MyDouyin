@@ -760,10 +760,12 @@ func (a *app) view(c *ui.Context) {
 		if f := p.worksFeed; f != nil && f.page == p && f.order.hot() {
 			f.order.rank(p, nil, true)
 		}
+		edgeStage := a.smartEdgeToEdge(p)
+		a.stageEdgeInset = onOff(edgeStage, a.pageLeft(), float32(0))
 		ui.Row(c.Key("main-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c.Key("main")).Grow(1).Children(func() {
 				a.topBar(c, p)
-				ui.Column(c.Key("main-body")).Grow(1).PaddingStart(a.pageLeft()).Children(func() {
+				ui.Column(c.Key("main-body")).Grow(1).PaddingStart(onOff(edgeStage, float32(0), a.pageLeft())).Children(func() {
 					if !p.plays() {
 						switch {
 						case p == a.picks:
@@ -785,7 +787,8 @@ func (a *app) view(c *ui.Context) {
 							a.usersRow(c.Key("users"), p.users, a.searchLiveRooms(p))
 						}
 					}
-					ui.Row(c).Grow(1).Padding(0, 16, 16, 0).Gap(16).AlignItems(ui.Stretch).Children(func() {
+					padR, padB := onOff(edgeStage, float32(0), float32(16)), onOff(edgeStage, float32(0), float32(16))
+					ui.Row(c).Grow(1).Padding(0, padR, padB, 0).Gap(16).AlignItems(ui.Stretch).Children(func() {
 						if p.plays() && a.commentsBelow && a.notes == nil && a.dms == nil {
 							stage := func() { a.stage(c, p) }
 							if sh := a.sheet; sh != nil {
@@ -2095,7 +2098,8 @@ func (a *app) stage(c *ui.Context, p *page) {
 			a.syncClip()
 		}
 	}
-	radius := onOff(a.theater, float32(0), 12)
+	edgeStage := a.smartEdgeToEdge(p)
+	radius := onOff(a.theater || edgeStage, float32(0), 12)
 	box := ui.Box(c.Key("stage")).Grow(1).Radius(radius).Clip().Background(ui.RGB(0, 0, 0))
 	if a.mode == modeDouyin {
 		box.Transition(ui.ElementTransition{Width: true, Duration: videoSheetMotion.Duration, Ease: smoothstep})
@@ -2383,6 +2387,18 @@ func (a *app) stageMediaDims(s *slot) (w, h int) {
 	return w, h
 }
 
+// smartEdgeToEdge reports whether Douyin/TikTok playback expands edge-to-edge
+// across the window (zero left/right/bottom black frame margins, floating glass
+// dock translucent over the left video edge) when Smart Borderless is enabled
+// and no side panel (comments, DMs, notifications, live chat) is open.
+func (a *app) smartEdgeToEdge(p *page) bool {
+	if a.smartBorderlessOff || a.theater || p == nil || !p.plays() {
+		return false
+	}
+	return a.sheet == nil && a.dms == nil && a.notes == nil &&
+		(a.liveChat == nil || a.liveChat.hidden || a.clear)
+}
+
 // stageMediaFit computes Zero-Crop Smart Borderless fit for Douyin/TikTok videos.
 func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
 	if a.smartBorderlessOff {
@@ -2630,7 +2646,8 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 	if alpha <= 0.01 && !active {
 		return false
 	}
-	col := ui.Column(c.Key("caption")).Absolute().Left(0).Right(0).Bottom(0).Padding(64, 96, 44+18+6, 18).Gap(6). // clear of the bar and its progress
+	leftPad := float32(18) + a.stageEdgeInset
+	col := ui.Column(c.Key("caption")).Absolute().Left(0).Right(0).Bottom(0).Padding(64, 96, 44+18+6, leftPad).Gap(6). // clear of the bar and its progress
 																Opacity(alpha).Translate(0, (1-alpha)*8).
 																Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180)
 	if !active {

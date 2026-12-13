@@ -2600,8 +2600,15 @@ func (a *app) settingsWatchEngineStrip(c *ui.Context) {
 			a.applySuperResMode()
 			a.saveSettings()
 		})
-		tile("eng-border", "智能无黑边", onOff(borderOn, "零裁剪已开启", "已关闭"), borderOn, pal.accent, func() {
+		borderStatus := "无边框 · 自动去黑边"
+		if !borderOn {
+			borderStatus = "已关闭"
+		} else if st := uivideo.ActiveSuperResStats(); st.BlackBarTrimmed && st.BlackBarDesc != "" {
+			borderStatus = st.BlackBarDesc
+		}
+		tile("eng-border", "智能无黑边", borderStatus, borderOn, pal.accent, func() {
 			a.smartBorderlessOff = borderOn
+			uivideo.SetAutoBlackBarTrim(!a.smartBorderlessOff)
 			a.saveSettings()
 		})
 		tile("eng-edge", "Edge DNS 加速", onOff(edgeOn, "就近并发竞速", "已关闭"), edgeOn, tvOKColor, func() {
@@ -2803,10 +2810,11 @@ func (a *app) settingsLookBody(s *settingsUI) {
 		s.row("播放时隐藏侧栏", "播放视频时左侧栏收起，画面用满宽度；鼠标移到窗口左边缘时滑出", func() {
 			ui.Switch(c.Key("dockAway"), &a.dockAwayWhilePlaying).Label(tl("播放时隐藏侧栏开关"))
 		})
-		s.row("智能无黑边", "横屏视频在接近满屏的桌面窗口下自动消除细微黑边，不裁剪底部字幕与人物画面（默认开启）", func() {
+		s.row("智能无黑边", "沉浸无边框舞台（视频铺至窗口边缘、侧栏悬浮透显）+ GPU 实时消除片源内嵌黑边，自动保护底部居中字幕零裁切（默认开启）", func() {
 			on := !a.smartBorderlessOff
 			if ui.Switch(c.Key("smartBorderless"), &on).Label(tl("智能无黑边开关")).Changed() {
 				a.smartBorderlessOff = !on
+				uivideo.SetAutoBlackBarTrim(!a.smartBorderlessOff)
 			}
 		})
 	})

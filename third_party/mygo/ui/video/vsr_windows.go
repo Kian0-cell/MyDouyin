@@ -174,7 +174,7 @@ type d3dViewport struct {
 	MaxDepth float32
 }
 
-// casParams matches cbuffer CASParams in HLSL (48-byte / 16-byte aligned).
+// casParams matches cbuffer CASParams in HLSL (64-byte / 16-byte aligned).
 type casParams struct {
 	TexelW       float32
 	TexelH       float32
@@ -188,6 +188,10 @@ type casParams struct {
 	UVScaleY     float32
 	RawUVScaleX  float32
 	RawUVScaleY  float32
+	UVOffsetX    float32
+	UVOffsetY    float32
+	RawUVOffsetX float32
+	RawUVOffsetY float32
 }
 
 // Fullscreen triangle vertex shader (no vertex buffer needed).
@@ -227,6 +231,8 @@ cbuffer CASParams : register(b0) {
 	float splitCompare;
 	float2 uvScale;
 	float2 rawUVScale;
+	float2 uvOffset;
+	float2 rawUVOffset;
 };
 
 struct PSIn {
@@ -238,8 +244,8 @@ float luma(float3 c) {
 	return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-float3 sampleClamped(float2 p, float2 uvMax) {
-	return srcTex.SampleLevel(linSamp, clamp(p, float2(0.0, 0.0), uvMax), 0).rgb;
+float3 sampleClamped(float2 p, float2 uvMin, float2 uvMax) {
+	return srcTex.SampleLevel(linSamp, clamp(p, uvMin, uvMax), 0).rgb;
 }
 
 float4 main(PSIn i) : SV_Target {
@@ -253,29 +259,31 @@ float4 main(PSIn i) : SV_Target {
 			return float4(0.32, 0.90, 1.0, 1.0);
 		}
 		if (i.uv.x < 0.5) {
-			float2 rawMax = max(rawUVScale - texelSize * (s1 * 0.5), float2(0.0, 0.0));
-			float2 rawUV = clamp(i.uv * rawUVScale, float2(0.0, 0.0), rawMax);
+			float2 rawMin = rawUVOffset;
+			float2 rawMax = max(rawUVOffset + rawUVScale - texelSize * (s1 * 0.5), rawMin);
+			float2 rawUV = clamp(rawUVOffset + i.uv * rawUVScale, rawMin, rawMax);
 			return float4(rawTex.SampleLevel(linSamp, rawUV, 0).rgb, 1.0);
 		}
 	}
 
-	float2 uvMax = max(uvScale - texelSize * 0.5, float2(0.0, 0.0));
-	float2 uv = clamp(i.uv * uvScale, float2(0.0, 0.0), uvMax);
-	float3 e = sampleClamped(uv, uvMax);
+	float2 uvMin = uvOffset;
+	float2 uvMax = max(uvOffset + uvScale - texelSize * 0.5, uvMin);
+	float2 uv = clamp(uvOffset + i.uv * uvScale, uvMin, uvMax);
+	float3 e = sampleClamped(uv, uvMin, uvMax);
 
 	float2 dx1 = float2(texelSize.x * s1, 0.0);
 	float2 dy1 = float2(0.0, texelSize.y * s1);
 
 	// Sample 3x3 source-pitch neighborhood.
-	float3 b = sampleClamped(uv - dy1, uvMax);
-	float3 d = sampleClamped(uv - dx1, uvMax);
-	float3 f = sampleClamped(uv + dx1, uvMax);
-	float3 h = sampleClamped(uv + dy1, uvMax);
+	float3 b = sampleClamped(uv - dy1, uvMin, uvMax);
+	float3 d = sampleClamped(uv - dx1, uvMin, uvMax);
+	float3 f = sampleClamped(uv + dx1, uvMin, uvMax);
+	float3 h = sampleClamped(uv + dy1, uvMin, uvMax);
 
-	float3 a = sampleClamped(uv - dx1 - dy1, uvMax);
-	float3 c = sampleClamped(uv + dx1 - dy1, uvMax);
-	float3 g = sampleClamped(uv - dx1 + dy1, uvMax);
-	float3 k = sampleClamped(uv + dx1 + dy1, uvMax);
+	float3 a = sampleClamped(uv - dx1 - dy1, uvMin, uvMax);
+	float3 c = sampleClamped(uv + dx1 - dy1, uvMin, uvMax);
+	float3 g = sampleClamped(uv - dx1 + dy1, uvMin, uvMax);
+	float3 k = sampleClamped(uv + dx1 + dy1, uvMin, uvMax);
 
 	// Stage 1: Coherent Sobel structure gradient & edge-preserving bilateral flat clean-up.
 	// Uncorrelated film grain / H.264 mosquito noise cancels out in Sobel while coherent
@@ -320,10 +328,10 @@ float4 main(PSIn i) : SV_Target {
 	float2 nStep1 = nDir * texelSize;
 	float2 nStep2 = nDir * texelSize * max(1.5, s1);
 
-	float lP1 = luma(sampleClamped(uv + nStep1, uvMax));
-	float lM1 = luma(sampleClamped(uv - nStep1, uvMax));
-	float lP2 = luma(sampleClamped(uv + nStep2, uvMax));
-	float lM2 = luma(sampleClamped(uv - nStep2, uvMax));
+	float lP1 = luma(sampleClamped(uv + nStep1, uvMin, uvMax));
+	float lM1 = luma(sampleClamped(uv - nStep1, uvMin, uvMax));
+	float lP2 = luma(sampleClamped(uv + nStep2, uvMin, uvMax));
+	float lM2 = luma(sampleClamped(uv - nStep2, uvMin, uvMax));
 
 	float d2Near = lP1 + lM1 - 2.0 * lE;
 	float d2Wide = lP2 + lM2 - 2.0 * lE;
@@ -335,7 +343,7 @@ float4 main(PSIn i) : SV_Target {
 	float shock = clamp(-d2 / max(gradMag * 0.55, 0.020), -1.0, 1.0);
 	float warpMask = edgeMask * monoGate;
 	float2 warpUV = uv + nDir * texelSize * (s1 * edgeWarp * 0.72 * shock * warpMask);
-	float3 warpedRGB = sampleClamped(warpUV, uvMax);
+	float3 warpedRGB = sampleClamped(warpUV, uvMin, uvMax);
 	float3 baseRGB = lerp(cleanBase, warpedRGB, warpMask);
 
 	// Stage 3: Edge-gated source-pitch FidelityFX CAS + noise-cored multi-scale texture recovery.
@@ -364,14 +372,14 @@ float4 main(PSIn i) : SV_Target {
 	float2 dx2 = float2(texelSize.x * s2, 0.0);
 	float2 dy2 = float2(0.0, texelSize.y * s2);
 
-	float3 mN  = sampleClamped(uv - dy2, uvMax);
-	float3 mS  = sampleClamped(uv + dy2, uvMax);
-	float3 mW  = sampleClamped(uv - dx2, uvMax);
-	float3 mE  = sampleClamped(uv + dx2, uvMax);
-	float3 mNW = sampleClamped(uv - dx2 - dy2, uvMax);
-	float3 mNE = sampleClamped(uv + dx2 - dy2, uvMax);
-	float3 mSW = sampleClamped(uv - dx2 + dy2, uvMax);
-	float3 mSE = sampleClamped(uv + dx2 + dy2, uvMax);
+	float3 mN  = sampleClamped(uv - dy2, uvMin, uvMax);
+	float3 mS  = sampleClamped(uv + dy2, uvMin, uvMax);
+	float3 mW  = sampleClamped(uv - dx2, uvMin, uvMax);
+	float3 mE  = sampleClamped(uv + dx2, uvMin, uvMax);
+	float3 mNW = sampleClamped(uv - dx2 - dy2, uvMin, uvMax);
+	float3 mNE = sampleClamped(uv + dx2 - dy2, uvMin, uvMax);
+	float3 mSW = sampleClamped(uv - dx2 + dy2, uvMin, uvMax);
+	float3 mSE = sampleClamped(uv + dx2 + dy2, uvMin, uvMax);
 
 	float3 blurRing = (baseRGB * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
 	float hiLuma = luma(casRGB) - luma(blurRing);
@@ -513,8 +521,8 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 		p.failed = true
 		return p
 	}
-	// Constant buffer for casParams (48 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
-	bdesc := d3dBufferDesc{ByteWidth: 48, Usage: 0, BindFlags: 4}
+	// Constant buffer for casParams (64 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
+	bdesc := d3dBufferDesc{ByteWidth: 64, Usage: 0, BindFlags: 4}
 	if failed(call(dev, devCreateBuffer, uintptr(unsafe.Pointer(&bdesc)), 0, uintptr(unsafe.Pointer(&p.cbuf)))) {
 		p.close()
 		p.failed = true
@@ -526,20 +534,31 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 // d3d11VSR holds the per-engine Direct3D 11 VideoProcessor + FidelityFX CAS
 // GPU shader pipeline used to upscale and sharpen decoded frames directly on GPU.
 type d3d11VSR struct {
-	vdev, vctx        uintptr
-	enum, proc        uintptr
-	srcTex, srcIV     uintptr
-	srcSRV            uintptr
+	vdev, vctx         uintptr
+	enum, proc         uintptr
+	srcTex, srcIV      uintptr
+	srcSRV             uintptr
 	upTex, upOV, upSRV uintptr
-	cas               *casShaderPipeline
-	inW, inH          int
-	srcTexW, srcTexH  int
-	outW, outH        int
-	mode              SuperResMode
-	strength          SuperResStrength
-	upscaled          bool
-	vendorName        string
-	failed            bool
+	probeEnum          uintptr
+	probeProc          uintptr
+	probeIV            uintptr
+	probeTex           uintptr
+	probeOV            uintptr
+	probeStage         uintptr
+	probeFailed        bool
+	bb                 blackBarTracker
+	lastCrop           [4]int32
+	lastBBTrimmed      bool
+	lastBBDesc         string
+	cas                *casShaderPipeline
+	inW, inH           int
+	srcTexW, srcTexH   int
+	outW, outH         int
+	mode               SuperResMode
+	strength           SuperResStrength
+	upscaled           bool
+	vendorName         string
+	failed             bool
 }
 
 func (v *d3d11VSR) close() {
@@ -556,6 +575,17 @@ func (v *d3d11VSR) close() {
 }
 
 func (v *d3d11VSR) resetPipeline() {
+	free(&v.probeStage)
+	free(&v.probeOV)
+	free(&v.probeTex)
+	free(&v.probeIV)
+	free(&v.probeProc)
+	free(&v.probeEnum)
+	v.probeFailed = false
+	v.bb.reset()
+	v.lastCrop = [4]int32{}
+	v.lastBBTrimmed = false
+	v.lastBBDesc = ""
 	free(&v.upSRV)
 	free(&v.upOV)
 	free(&v.upTex)
@@ -566,6 +596,111 @@ func (v *d3d11VSR) resetPipeline() {
 	free(&v.enum)
 	v.inW, v.inH, v.srcTexW, v.srcTexH, v.outW, v.outH = 0, 0, 0, 0, 0, 0
 	v.upscaled = false
+}
+
+// ensureProbe lazily allocates an isolated 96x54 D3D11 VideoProcessor & staging
+// texture for sub-0.05ms GPU baked-in black-bar detection without ever touching
+// the main RTX/Intel VSR processor state.
+func (v *d3d11VSR) ensureProbe(dev uintptr) bool {
+	if v.probeStage != 0 {
+		return true
+	}
+	if v.probeFailed || v.vdev == 0 || v.vctx == 0 || v.srcTex == 0 || v.inW <= 0 || v.inH <= 0 {
+		return false
+	}
+	const (
+		formatB8G8R8A8Unorm = 87
+		usageDefault        = 0
+		usageStaging        = 3
+		bindRenderTarget    = 0x20
+		cpuAccessRead       = 0x20000
+	)
+	cdesc := vpContentDesc{
+		InputFrameFormat: 0,
+		InputWidth:       uint32(v.srcTexW),
+		InputHeight:      uint32(v.srcTexH),
+		OutputWidth:      blackBarProbeW,
+		OutputHeight:     blackBarProbeH,
+		Usage:            0, // D3D11_VIDEO_USAGE_PLAYBACK_NORMAL
+	}
+	if failed(call(v.vdev, vdevCreateVideoProcessorEnumerator, uintptr(unsafe.Pointer(&cdesc)), uintptr(unsafe.Pointer(&v.probeEnum)))) ||
+		failed(call(v.vdev, vdevCreateVideoProcessor, v.probeEnum, 0, uintptr(unsafe.Pointer(&v.probeProc)))) {
+		v.probeFailed = true
+		free(&v.probeProc)
+		free(&v.probeEnum)
+		return false
+	}
+	ivDesc := vpInputViewDesc{ViewDimension: vpViewDimTexture2D}
+	if failed(call(v.vdev, vdevCreateVideoProcessorInputView, v.srcTex, v.probeEnum, uintptr(unsafe.Pointer(&ivDesc)), uintptr(unsafe.Pointer(&v.probeIV)))) {
+		v.probeFailed = true
+		free(&v.probeProc)
+		free(&v.probeEnum)
+		return false
+	}
+	tdesc := texture2DDesc{
+		Width: blackBarProbeW, Height: blackBarProbeH, MipLevels: 1, ArraySize: 1,
+		Format: formatB8G8R8A8Unorm, SampleCount: 1,
+		Usage: usageDefault, BindFlags: bindRenderTarget,
+	}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&tdesc)), 0, uintptr(unsafe.Pointer(&v.probeTex)))) {
+		v.probeFailed = true
+		return false
+	}
+	ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
+	if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, v.probeTex, v.probeEnum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&v.probeOV)))) {
+		v.probeFailed = true
+		return false
+	}
+	sdesc := texture2DDesc{
+		Width: blackBarProbeW, Height: blackBarProbeH, MipLevels: 1, ArraySize: 1,
+		Format: formatB8G8R8A8Unorm, SampleCount: 1,
+		Usage: usageStaging, CPUAccessFlags: cpuAccessRead,
+	}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&sdesc)), 0, uintptr(unsafe.Pointer(&v.probeStage)))) {
+		v.probeFailed = true
+		return false
+	}
+	srcRect := [4]int32{0, 0, int32(v.inW), int32(v.inH)}
+	dstRect := [4]int32{0, 0, blackBarProbeW, blackBarProbeH}
+	call(v.vctx, vctxSetStreamFrameFormat, v.probeProc, 0, 0)
+	call(v.vctx, vctxSetStreamAutoProcessingMode, v.probeProc, 0, 0)
+	call(v.vctx, vctxSetStreamSourceRect, v.probeProc, 0, 1, uintptr(unsafe.Pointer(&srcRect)))
+	call(v.vctx, vctxSetStreamDestRect, v.probeProc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
+	call(v.vctx, vctxSetOutputTargetRect, v.probeProc, 1, uintptr(unsafe.Pointer(&dstRect)))
+	return true
+}
+
+// probeBlackBars periodically samples a 96x54 GPU thumbnail of v.srcTex to
+// detect baked-in letterbox/pillarbox black bars with subtitle protection.
+func (v *d3d11VSR) probeBlackBars(dev, ctx uintptr) (x0, y0, x1, y1 int, trimmed bool, desc string) {
+	if !GetAutoBlackBarTrim() || v.inW <= v.inH || v.inW < 480 || v.inH < 270 {
+		if !v.bb.cur.empty() {
+			v.bb.reset()
+		}
+		return 0, 0, v.inW, v.inH, false, ""
+	}
+	if v.bb.shouldProbe() && v.ensureProbe(dev) {
+		stream := vpStream{Enable: 1, pInputSurface: v.probeIV}
+		if !failed(call(v.vctx, vctxVideoProcessorBlt, v.probeProc, v.probeOV, 0, 1, uintptr(unsafe.Pointer(&stream)))) {
+			call(ctx, ctxCopyResource, v.probeStage, v.probeTex)
+			var mapped struct {
+				data       uintptr
+				rowPitch   uint32
+				depthPitch uint32
+			}
+			const mapRead = 1
+			if !failed(call(ctx, ctxMap, v.probeStage, 0, mapRead, 0, uintptr(unsafe.Pointer(&mapped)))) {
+				stride := int(mapped.rowPitch)
+				if mapped.data != 0 && stride >= blackBarProbeW*4 {
+					buf := unsafe.Slice((*byte)(cptr(mapped.data)), stride*blackBarProbeH)
+					cand, valid := detectBlackBarsProbe(buf, stride, blackBarProbeW, blackBarProbeH)
+					v.bb.update(cand, valid)
+				}
+				call(ctx, ctxUnmap, v.probeStage, 0)
+			}
+		}
+	}
+	return v.bb.sourceRect(v.inW, v.inH)
 }
 
 func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength) *d3d11VSR {
@@ -622,7 +757,8 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	_ = call(dev, devCreateShaderResourceView, v.srcTex, 0, uintptr(unsafe.Pointer(&v.srcSRV)))
 
 	vendor := ""
-	if wantUpscale && v.vdev != 0 && v.vctx != 0 {
+	wantVP := v.vdev != 0 && v.vctx != 0 && (wantUpscale || (mode == SuperResOff && GetAutoBlackBarTrim() && inW > inH))
+	if wantVP {
 		cdesc := vpContentDesc{
 			InputFrameFormat: 0,
 			InputWidth:       uint32(srcTexW),
@@ -641,91 +777,97 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 				call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&srcRect)))
 				call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
 				call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
+				v.lastCrop = srcRect
 
-				// Vendor VSR tensor kernels can produce diagonal row-stride
-				// corruption on non-8-aligned cropped ultrawide inputs (e.g. 2340x1080,
-				// 2412x1080, 2532x1170). On those inputs, use standard D3D11 Optimal
-				// Quality + our 4-stage GPU shader cleanly instead.
-				vendorVSRSafe := inW%8 == 0 && inH%8 == 0
-				tryNVIDIA := func() bool {
-					if !vendorVSRSafe {
+				if wantUpscale {
+					// Vendor VSR tensor kernels can produce diagonal row-stride
+					// corruption on non-8-aligned cropped ultrawide inputs (e.g. 2340x1080,
+					// 2412x1080, 2532x1170). On those inputs, use standard D3D11 Optimal
+					// Quality + our 4-stage GPU shader cleanly instead.
+					vendorVSRSafe := inW%8 == 0 && inH%8 == 0
+					tryNVIDIA := func() bool {
+						if !vendorVSRSafe {
+							return false
+						}
+						param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
+						hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
+						if !failed(hr) {
+							vendor = "RTX超分"
+							return true
+						}
 						return false
 					}
-					param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
-					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
-					if !failed(hr) {
-						vendor = "RTX超分"
-						return true
-					}
-					return false
-				}
-				tryIntel := func() bool {
-					if !vendorVSRSafe {
+					tryIntel := func() bool {
+						if !vendorVSRSafe {
+							return false
+						}
+						param := uint32(1)
+						hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
+						if !failed(hr) {
+							vendor = "Intel VSR"
+							return true
+						}
 						return false
 					}
-					param := uint32(1)
-					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
-					if !failed(hr) {
-						vendor = "Intel VSR"
-						return true
-					}
-					return false
-				}
-				switch mode {
-				case SuperResRTX:
-					if !tryNVIDIA() {
+					switch mode {
+					case SuperResRTX:
+						if !tryNVIDIA() {
+							vendor = "D3D11超分"
+						}
+					case SuperResIntel:
+						if !tryIntel() {
+							vendor = "D3D11超分"
+						}
+					case SuperResAuto:
+						if !tryNVIDIA() && !tryIntel() {
+							vendor = "D3D11超分"
+						}
+					default:
 						vendor = "D3D11超分"
 					}
-				case SuperResIntel:
-					if !tryIntel() {
-						vendor = "D3D11超分"
-					}
-				case SuperResAuto:
-					if !tryNVIDIA() && !tryIntel() {
-						vendor = "D3D11超分"
-					}
-				default:
-					vendor = "D3D11超分"
-				}
 
-				// NVIDIA RTX VSR requires AutoProcessingMode=0 and no conflicting stream filters
-				// so the Tensor Core neural upscaler stays active; non-NVIDIA modes use D3D11 auto-processing.
-				if vendor == "RTX超分" {
-					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 0)
+					// NVIDIA RTX VSR requires AutoProcessingMode=0 and no conflicting stream filters
+					// so the Tensor Core neural upscaler stays active; non-NVIDIA modes use D3D11 auto-processing.
+					if vendor == "RTX超分" {
+						call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 0)
+					} else {
+						call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
+						var fr vpFilterRange
+						if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
+							frac := float64(0.28)
+							switch strength {
+							case SuperResLight:
+								frac = 0.14
+							case SuperResStrong:
+								frac = 0.42
+							}
+							level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
+							call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
+						}
+					}
+
+					// If GPU CAS pixel shader is ready, allocate intermediate upscaled texture.
+					if v.cas != nil && !v.cas.failed {
+						udesc := texture2DDesc{
+							Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1,
+							Format: formatB8G8R8A8Unorm, SampleCount: 1,
+							Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
+						}
+						if !failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&udesc)), 0, uintptr(unsafe.Pointer(&v.upTex)))) {
+							ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
+							if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, v.upTex, v.enum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&v.upOV)))) ||
+								failed(call(dev, devCreateShaderResourceView, v.upTex, 0, uintptr(unsafe.Pointer(&v.upSRV)))) {
+								free(&v.upSRV)
+								free(&v.upOV)
+								free(&v.upTex)
+							}
+						}
+					}
+					v.upscaled = true
 				} else {
-					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
-					var fr vpFilterRange
-					if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
-						frac := float64(0.28)
-						switch strength {
-						case SuperResLight:
-							frac = 0.14
-						case SuperResStrong:
-							frac = 0.42
-						}
-						level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
-						call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
-					}
+					// SuperResOff + AutoBlackBarTrim 1:1 passthrough VP.
+					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 0)
 				}
-
-				// If GPU CAS pixel shader is ready, allocate intermediate upscaled texture.
-				if v.cas != nil && !v.cas.failed {
-					udesc := texture2DDesc{
-						Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1,
-						Format: formatB8G8R8A8Unorm, SampleCount: 1,
-						Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
-					}
-					if !failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&udesc)), 0, uintptr(unsafe.Pointer(&v.upTex)))) {
-						ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
-						if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, v.upTex, v.enum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&v.upOV)))) ||
-							failed(call(dev, devCreateShaderResourceView, v.upTex, 0, uintptr(unsafe.Pointer(&v.upSRV)))) {
-							free(&v.upSRV)
-							free(&v.upOV)
-							free(&v.upTex)
-						}
-					}
-				}
-				v.upscaled = true
 			} else {
 				free(&v.proc)
 				free(&v.enum)
@@ -736,8 +878,8 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		}
 	}
 
-	casOK := v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
-	if !v.upscaled && !casOK {
+	casOK := mode != SuperResOff && v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
+	if !v.upscaled && !casOK && v.proc == 0 {
 		v.resetPipeline()
 		return nil
 	}
@@ -745,6 +887,20 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	v.inW, v.inH, v.srcTexW, v.srcTexH, v.outW, v.outH = inW, inH, srcTexW, srcTexH, outW, outH
 	v.mode, v.strength = mode, strength
 	v.vendorName = vendor
+
+	if mode == SuperResOff {
+		setActiveSuperResStats(SuperResStats{
+			Active:   false,
+			Mode:     SuperResOff,
+			Strength: strength,
+			InW:      inW,
+			InH:      inH,
+			OutW:     outW,
+			OutH:     outH,
+			Backend:  "未启用",
+		})
+		return v
+	}
 
 	var badge, backend string
 	inTag := formatResTag(inW, inH)
@@ -780,10 +936,14 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 }
 
 func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srvH, rawTexW, rawTexH, outW, outH int, strength SuperResStrength, splitCompare bool) {
+	v.runCASPassRect(ctx, srv, rawSRV, rtv, 0, 0, inW, inH, srvW, srvH, rawTexW, rawTexH, outW, outH, false, strength, splitCompare)
+}
+
+func (v *d3d11VSR) runCASPassRect(ctx, srv, rawSRV, rtv uintptr, cropX, cropY, cropW, cropH, srvW, srvH, rawTexW, rawTexH, outW, outH int, cropOnMain bool, strength SuperResStrength, splitCompare bool) {
 	sharp, detailGain, edgeWarp, vibrance := strengthCASParams(strength)
 	scaleStep := float32(1.0)
-	if inW > 0 && outW > inW {
-		scaleStep = float32(outW) / float32(inW)
+	if cropW > 0 && outW > cropW {
+		scaleStep = float32(outW) / float32(cropW)
 		if scaleStep > 2.5 {
 			scaleStep = 2.5
 		}
@@ -792,23 +952,34 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	if splitCompare {
 		splitVal = 1.0
 	}
+	uvOffsetX, uvOffsetY := float32(0.0), float32(0.0)
 	uvScaleX, uvScaleY := float32(1.0), float32(1.0)
-	if srvW > 0 && outW < srvW {
-		uvScaleX = float32(outW) / float32(srvW)
-	}
-	if srvH > 0 && outH < srvH {
-		uvScaleY = float32(outH) / float32(srvH)
+	if cropOnMain && srvW > 0 && srvH > 0 {
+		uvOffsetX = float32(cropX) / float32(srvW)
+		uvOffsetY = float32(cropY) / float32(srvH)
+		uvScaleX = float32(cropW) / float32(srvW)
+		uvScaleY = float32(cropH) / float32(srvH)
+	} else {
+		if srvW > 0 && outW < srvW {
+			uvScaleX = float32(outW) / float32(srvW)
+		}
+		if srvH > 0 && outH < srvH {
+			uvScaleY = float32(outH) / float32(srvH)
+		}
 	}
 	if rawSRV == 0 {
 		rawSRV = srv
 		rawTexW, rawTexH = srvW, srvH
 	}
+	rawUVOffsetX, rawUVOffsetY := float32(0.0), float32(0.0)
 	rawUVScaleX, rawUVScaleY := float32(1.0), float32(1.0)
-	if rawTexW > 0 && inW > 0 && inW < rawTexW {
-		rawUVScaleX = float32(inW) / float32(rawTexW)
+	if rawTexW > 0 && cropW > 0 {
+		rawUVOffsetX = float32(cropX) / float32(rawTexW)
+		rawUVScaleX = float32(cropW) / float32(rawTexW)
 	}
-	if rawTexH > 0 && inH > 0 && inH < rawTexH {
-		rawUVScaleY = float32(inH) / float32(rawTexH)
+	if rawTexH > 0 && cropH > 0 {
+		rawUVOffsetY = float32(cropY) / float32(rawTexH)
+		rawUVScaleY = float32(cropH) / float32(rawTexH)
 	}
 	texW, texH := srvW, srvH
 	if texW <= 0 {
@@ -830,6 +1001,10 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 		UVScaleY:     uvScaleY,
 		RawUVScaleX:  rawUVScaleX,
 		RawUVScaleY:  rawUVScaleY,
+		UVOffsetX:    uvOffsetX,
+		UVOffsetY:    uvOffsetY,
+		RawUVOffsetX: rawUVOffsetX,
+		RawUVOffsetY: rawUVOffsetY,
 	}
 	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
 
@@ -882,7 +1057,24 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		return false
 	}
 
-	useCAS := v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
+	// 1b. Real-time GPU baked-in black-bar detection (subtitle-safe, 8px aligned).
+	cropX, cropY, cropX1, cropY1, bbTrimmed, bbDesc := v.probeBlackBars(e.vdev.dev, e.vdev.ctx)
+	cropW, cropH := cropX1-cropX, cropY1-cropY
+	cropRect := [4]int32{int32(cropX), int32(cropY), int32(cropX1), int32(cropY1)}
+	if v.proc != 0 && cropRect != v.lastCrop {
+		call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&cropRect)))
+		v.lastCrop = cropRect
+	}
+	if bbTrimmed != v.lastBBTrimmed || bbDesc != v.lastBBDesc {
+		v.lastBBTrimmed = bbTrimmed
+		v.lastBBDesc = bbDesc
+		st := ActiveSuperResStats()
+		st.BlackBarTrimmed = bbTrimmed
+		st.BlackBarDesc = bbDesc
+		setActiveSuperResStats(st)
+	}
+
+	useCAS := mode != SuperResOff && v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
 
 	if v.upscaled && useCAS {
 		// 2a. Hardware 2x upscale (RTX VSR / Intel VSR / D3D11 Optimal Quality) into intermediate GPU texture.
@@ -902,13 +1094,13 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, inW, inH, targetW, targetH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPassRect(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, cropX, cropY, cropW, cropH, targetW, targetH, v.srcTexW, v.srcTexH, targetW, targetH, false, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
 
 	if !v.upscaled && useCAS {
-		// Native 2K/4K path: lightweight 1x edge-thinning + FidelityFX CAS directly on GPU.
+		// Native 2K/4K path: lightweight 1x edge-thinning + FidelityFX CAS directly on GPU (with black-bar crop UV).
 		if f.rtv == 0 {
 			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
 				v.failed = true
@@ -919,7 +1111,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.srcSRV, v.srcSRV, f.rtv, inW, inH, v.srcTexW, v.srcTexH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPassRect(e.vdev.ctx, v.srcSRV, v.srcSRV, f.rtv, cropX, cropY, cropW, cropH, v.srcTexW, v.srcTexH, v.srcTexW, v.srcTexH, targetW, targetH, true, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
