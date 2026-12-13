@@ -110,6 +110,7 @@ func (a *app) applyProxySetting(raw string) error {
 	}
 	a.proxyURL = trimmed
 	a.proxyDraft = trimmed
+	media.SetEdgeProxy(trimmed)
 	return nil
 }
 

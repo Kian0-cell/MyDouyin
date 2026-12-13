@@ -21,6 +21,8 @@ func (a *app) syncEdgeTurboConfig() {
 		vm = media.DefaultEdgeVideoMode
 	}
 	media.SetEdgeConfig(!a.edgeOff, urlStr, strings.TrimSpace(a.edgeToken), vm)
+	media.SetEdgeOptIP(strings.TrimSpace(a.edgeOptIP))
+	media.SetEdgeProxy(strings.TrimSpace(a.proxyURL))
 }
 
 func (a *app) edgeTurboSettings(
@@ -32,27 +34,28 @@ func (a *app) edgeTurboSettings(
 		cfg := media.GetEdgeConfig()
 		a.edgeURL = cfg.BaseURL
 		a.edgeToken = cfg.Token
+		a.edgeOptIP = cfg.OptIP
 		a.edgeVideoMode = cfg.VideoMode
 	}
 
-	group("边缘加速引擎（Edge Turbo v4）", func() {
-		row("启用边缘加速", "国内优先本地就近 DNS + 并发竞速拨号，海外源与故障 CDN 自动切边缘预取", func() {
+	group("边缘加速引擎（Edge Turbo v5）", func() {
+		row("启用边缘加速", "国内三路极速 DNS（阿里+腾讯+本机，自动绕过梯子 FakeIP）+ 最快 IP 记忆 + 海外/慢流双路竞速与自动熔断", func() {
 			on := !a.edgeOff
 			if ui.Switch(c.Key("edgeEnabled"), &on).Label(tl("边缘加速开关")).Changed() {
 				a.edgeOff = !on
 				a.syncEdgeTurboConfig()
-				a.toast = onOff(on, "已启用 Edge Turbo v4 边缘加速", "已切换回纯本地直连")
+				a.toast = onOff(on, "已启用 Edge Turbo v5 边缘加速", "已切换回纯本地直连")
 			}
 		})
 
-		row("视频加速策略", "智能：海外源走边缘预取 + 全部白名单 CDN 故障自动切边缘", func() {
+		row("视频加速策略", "智能：国内直连+海外双路竞速；全量：国内直连>280ms 自动并发拉起边缘竞速（永不比直连慢）", func() {
 			modes := []struct{ id, label string }{
-				{"smart", "智能"},
-				{"all", "全量"},
-				{"off", "仅DNS"},
+				{"smart", "智能竞速"},
+				{"all", "全量并发"},
+				{"off", "仅极速DNS"},
 			}
-			labels := []string{"智能", "全量", "仅DNS"}
-			curLabel := "智能"
+			labels := []string{"智能竞速", "全量并发", "仅极速DNS"}
+			curLabel := "智能竞速"
 			for _, m := range modes {
 				if m.id == a.edgeVideoMode {
 					curLabel = m.label
@@ -70,15 +73,17 @@ func (a *app) edgeTurboSettings(
 			}
 		})
 
-		row("边缘节点与密码", "默认 https://edge.661299.xyz，留空恢复默认节点", func() {
+		row("边缘节点与优选 IP", "默认 https://edge.661299.xyz（免密直连）；大陆直连 CF 慢时可填优选 IP（如 104.16.x.x）或自建 Token", func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c.Key("edgeUrl"), &a.edgeURL).Width(170).Height(28).
+				ui.TextInput(c.Key("edgeUrl"), &a.edgeURL).Width(148).Height(28).
 					Placeholder(media.DefaultEdgeBaseURL).Label(tl("边缘节点地址"))
-				ui.TextInput(c.Key("edgeToken"), &a.edgeToken).Width(92).Height(28).
-					Placeholder(tl("Token")).Label(tl("边缘鉴权密码"))
+				ui.TextInput(c.Key("edgeOptIP"), &a.edgeOptIP).Width(104).Height(28).
+					Placeholder(tl("优选IP(选填)")).Label(tl("边缘优选 IP"))
+				ui.TextInput(c.Key("edgeToken"), &a.edgeToken).Width(74).Height(28).
+					Placeholder(tl("选填Token")).Label(tl("边缘鉴权密码"))
 				if ui.Button(c.Key("edgeApply"), tl("保存")).Clicked() {
 					a.syncEdgeTurboConfig()
-					a.toast = "已保存边缘加速配置"
+					a.toast = "已保存 Edge Turbo v5 配置"
 				}
 			})
 		})
@@ -86,7 +91,11 @@ func (a *app) edgeTurboSettings(
 		statusDesc := a.edgeStatusLine
 		if statusDesc == "" {
 			cfg := media.GetEdgeConfig()
-			statusDesc = fmt.Sprintf("已缓存 %d 域名 · 视频加速 %d 次 · 故障切边缘 %d 次", cfg.CachedHosts, cfg.VideoHits, cfg.FailoverHits)
+			cb := ""
+			if cfg.CircuitOpenSec > 0 {
+				cb = fmt.Sprintf(" · 熔断保护(%ds)", cfg.CircuitOpenSec)
+			}
+			statusDesc = fmt.Sprintf("已缓存 %d 域名 · 竞速命中 %d 次 · 故障切边缘 %d 次%s", cfg.CachedHosts, cfg.VideoHits, cfg.FailoverHits, cb)
 		}
 		row("节点诊断与测速", statusDesc, func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {

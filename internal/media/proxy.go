@@ -680,14 +680,16 @@ func isRetryableUpstreamStatus(code int) bool {
 	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
 }
 
-// fetch sends req through client; a read of the response's body fails
-// once it waited upstreamIdle for bytes. When Edge Turbo v4 video acceleration
-// is active, overseas/all whitelisted media streams use Range-cached edge
-// lookahead, and direct CDN errors/403/5xx automatically fail over to edge.
-// Direct upstream calls also retry up to proxyRetryMax times on transient
-// network errors or 502/503/504 and avoid slow/dead cross-host redirects (#522).
+// fetch sends req through client with Edge Turbo v5 Direct-First Hedged Racing:
+//   - Domestic CDNs ALWAYS start direct immediately (via Mainland AliDNS/DNSPod
+//     3-way racing + Happy Eyeballs) so local fast playback is never slowed by
+//     overseas Cloudflare PoPs.
+//   - When raceDelay >= 0 (overseas streams in smart/all, or domestic streams in
+//     all mode when direct TTFB > 280ms), Edge /media launches concurrently and
+//     the first valid response wins immediately while the slower leg is cancelled.
+//   - Hard direct errors or 403/5xx automatically fail over to Edge /media.
 func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
-	proactive, allowFailover := canEdgeAccelerateMedia(req)
+	raceDelay, allowFailover := edgeMediaPlan(req)
 	wrapIdle := func(r *http.Response, cancel context.CancelFunc) *http.Response {
 		b := &idleBody{body: r.Body, cancel: cancel}
 		b.timer = time.AfterFunc(upstreamIdle, b.expire)
@@ -695,13 +697,93 @@ func fetch(client *http.Client, req *http.Request) (*http.Response, error) {
 		r.Body = b
 		return r
 	}
-	if proactive {
-		ctx, cancel := context.WithCancel(req.Context())
-		if resp, err := doEdgeMediaFetch(ctx, req, false); err == nil {
-			return wrapIdle(resp, cancel), nil
+	if raceDelay >= 0 {
+		type legRes struct {
+			resp   *http.Response
+			cancel context.CancelFunc
+			err    error
+			isEdge bool
 		}
-		cancel()
+		parentCtx := req.Context()
+		directCtx, directCancel := context.WithCancel(parentCtx)
+		edgeCtx, edgeCancel := context.WithCancel(parentCtx)
+
+		directCh := make(chan legRes, 1)
+		edgeCh := make(chan legRes, 1)
+
+		go func() {
+			r, e := fetchDirect(client, req.Clone(directCtx))
+			directCh <- legRes{resp: r, cancel: directCancel, err: e}
+		}()
+
+		good := func(r *http.Response, err error) bool {
+			return err == nil && r != nil && r.StatusCode < 400
+		}
+
+		// Wait up to raceDelay for direct to respond before launching Edge hedge.
+		if raceDelay > 0 {
+			timer := time.NewTimer(raceDelay)
+			select {
+			case dr := <-directCh:
+				timer.Stop()
+				if good(dr.resp, dr.err) {
+					edgeCancel()
+					return dr.resp, nil
+				}
+				// Direct failed fast: fall straight over to Edge!
+				if dr.resp != nil && dr.resp.Body != nil {
+					dr.resp.Body.Close()
+				}
+				dr.cancel()
+				if er, ee := doEdgeMediaFetch(edgeCtx, req, true); ee == nil {
+					return wrapIdle(er, edgeCancel), nil
+				}
+				edgeCancel()
+				return dr.resp, dr.err
+			case <-timer.C:
+			case <-parentCtx.Done():
+				timer.Stop()
+				directCancel()
+				edgeCancel()
+				return nil, parentCtx.Err()
+			}
+		}
+
+		// Direct hasn't returned headers yet: launch Edge /media concurrently!
+		go func() {
+			r, e := doEdgeMediaFetch(edgeCtx, req, false)
+			edgeCh <- legRes{resp: r, cancel: edgeCancel, err: e, isEdge: true}
+		}()
+
+		var firstFail legRes
+		for i := 0; i < 2; i++ {
+			var res legRes
+			select {
+			case res = <-directCh:
+			case res = <-edgeCh:
+			}
+			if good(res.resp, res.err) {
+				if res.isEdge {
+					directCancel()
+					return wrapIdle(res.resp, res.cancel), nil
+				}
+				edgeCancel()
+				return res.resp, nil
+			}
+			if res.resp != nil && res.resp.Body != nil {
+				res.resp.Body.Close()
+			}
+			res.cancel()
+			if !res.isEdge {
+				firstFail = res
+			}
+		}
+		if firstFail.err != nil {
+			return nil, firstFail.err
+		}
+		return nil, parentCtx.Err()
 	}
+
 	resp, err := fetchDirect(client, req)
 	if allowFailover && (err != nil || (resp != nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500))) {
 		ctx, cancel := context.WithCancel(req.Context())

@@ -91,7 +91,8 @@ type settings struct {
 	ProxyURL              string        `json:"proxyUrl,omitempty"`              // TikTok's proxy, http(s):// or socks5://; "" finds the system's
 	EdgeEnabled           *bool         `json:"edgeEnabled,omitempty"`           // nil or true enables Edge Turbo v4
 	EdgeURL               string        `json:"edgeUrl,omitempty"`               // custom Cloudflare Worker Edge Turbo URL
-	EdgeToken             string        `json:"edgeToken,omitempty"`             // optional X-Edge-Token
+	EdgeToken             string        `json:"edgeToken,omitempty"`             // optional X-Edge-Token (default empty / passwordless)
+	EdgeOptIP             string        `json:"edgeOptIP,omitempty"`             // optional Cloudflare preferred IP for direct Mainland low-latency access
 	EdgeVideoMode         string        `json:"edgeVideoMode,omitempty"`         // "smart", "all", or "off"
 	SuperResMode          string        `json:"superResMode,omitempty"`          // "auto", "rtx", "intel", "hq", or "off"
 	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
@@ -277,6 +278,7 @@ func (s settings) equal(other settings) bool {
 		eqBoolPtr(s.EdgeEnabled, other.EdgeEnabled, true) &&
 		s.EdgeURL == other.EdgeURL &&
 		s.EdgeToken == other.EdgeToken &&
+		s.EdgeOptIP == other.EdgeOptIP &&
 		s.EdgeVideoMode == other.EdgeVideoMode &&
 		s.SuperResMode == other.SuperResMode &&
 		s.SuperResStrength == other.SuperResStrength &&
@@ -779,10 +781,13 @@ func (a *app) loadSettings(file string) {
 	if s.EdgeToken != "" {
 		a.edgeToken = s.EdgeToken
 	}
+	if s.EdgeOptIP != "" {
+		a.edgeOptIP = s.EdgeOptIP
+	}
 	if s.EdgeVideoMode != "" {
 		a.edgeVideoMode = s.EdgeVideoMode
 	}
-	if s.EdgeEnabled != nil || s.EdgeURL != "" || s.EdgeToken != "" || s.EdgeVideoMode != "" {
+	if s.EdgeEnabled != nil || s.EdgeURL != "" || s.EdgeToken != "" || s.EdgeOptIP != "" || s.EdgeVideoMode != "" || a.proxyURL != "" {
 		a.syncEdgeTurboConfig()
 	}
 	if s.SuperResMode != "" {
@@ -959,6 +964,7 @@ func (a *app) current() settings {
 		EdgeEnabled:           edgeEn,
 		EdgeURL:               strings.TrimSpace(a.edgeURL),
 		EdgeToken:             strings.TrimSpace(a.edgeToken),
+		EdgeOptIP:             strings.TrimSpace(a.edgeOptIP),
 		EdgeVideoMode:         strings.TrimSpace(a.edgeVideoMode),
 		SuperResMode:          strings.TrimSpace(a.superResMode),
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),

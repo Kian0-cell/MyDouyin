@@ -35,7 +35,7 @@ struct SettingsView: View {
     @AppStorage("ios.hideRailSpeed") private var hideRailSpeed = false
     @AppStorage("ios.edgeAccelEnabled") private var edgeAccelEnabled = true
     @AppStorage("ios.edgeAccelURL") private var edgeAccelURL = "https://edge.661299.xyz"
-    @AppStorage("ios.edgeAccelToken") private var edgeAccelToken = "xiaoxi1209"
+    @AppStorage("ios.edgeAccelToken") private var edgeAccelToken = ""
     @AppStorage("ios.edgeVideoMode") private var edgeVideoMode = "smart"
 
     // Core-synced settings & auth

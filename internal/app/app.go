@@ -732,6 +732,7 @@ type app struct {
 	edgeOff              bool
 	edgeURL              string
 	edgeToken            string
+	edgeOptIP            string
 	edgeVideoMode        string
 	edgeStatusLine       string
 	edgeBusy             bool
