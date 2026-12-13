@@ -79,7 +79,7 @@ var hgOrbitScatter = [hgOrbitRing]orbitCardRect{
 }
 
 func hgOrbitHubRect(w, h float32) (x, y, rw, rh float32) {
-	rw = min(480, max(340, 480*orbitScale(w, h)))
+	rw = min(500, max(340, 480*orbitScale(w, h)))
 	rh = 112
 	return (w - rw) / 2, (h - rh) / 2, rw, rh
 }
@@ -89,10 +89,13 @@ func hgOrbitLayout(w, h float32) []orbitCardRect {
 		return nil
 	}
 	s := orbitScale(w, h)
-	ox, oy := (w-orbitFrameW*s)/2, (h-orbitFrameH*s)/2
+	spread := orbitSpreadX(w, s, hgOrbitScatter[:], 1.28)
+	cx, oy := w/2, (h-orbitFrameH*s)/2
 	rects := make([]orbitCardRect, 0, hgOrbitRing)
 	for _, r := range hgOrbitScatter {
-		rects = append(rects, orbitCardRect{ox + r.x*s, oy + r.y*s, r.w * s, r.h * s})
+		dx := ((r.x + r.w/2) - orbitFrameW/2) * s * spread
+		cw, ch := r.w*s, r.h*s
+		rects = append(rects, orbitCardRect{cx + dx - cw/2, oy + r.y*s, cw, ch})
 	}
 	return rects
 }
@@ -409,6 +412,7 @@ func (a *app) hgOrbitView(c *ui.Context, h *hgApp) {
 	}
 	canvas.Children(func() {
 		a.hgOrbitAmbientGlows(c, h, w, hWin)
+		orbitHaloRings(c, "hg-orbit", w, hWin)
 		if !h.orbit.hidden {
 			a.hgOrbitCards(c, h, w, hWin)
 		}
@@ -460,18 +464,25 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 
 	ui.Column(c.Key("hg-orbit-hub")).Absolute().Left(hx).Top(hy).Width(hw).AlignItems(ui.Center).ZIndex(25).Children(func() {
 		focused := c.Focused(h.searchBox)
-		field := ui.Row(c.Key("hg-orbit-search-bar")).Width(hw).Height(52).Radius(20).Padding(0, 10, 0, 18).Gap(8).
+		field := ui.Row(c.Key("hg-orbit-search-bar")).Width(hw).Height(54).Radius(27).Padding(0, 10, 0, 18).Gap(8).
 			AlignItems(ui.Center).
 			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
-			Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 			InsetShadow(0, 1, 0, 0, pal.searchInset)
+		bd := pal.searchBorder
+		switch {
+		case focused:
+			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.58), 0.45))
+		case field.Hovered():
+			bd = pal.focusBorder
+		}
+		field.Border(1, bd)
 		if pal.dark {
-			field.Shadow(0, 0, 64, 4, ui.RGBA(255, 86, 62, 0.14))
+			field.Shadow(0, 12, 56, -2, ui.RGBA(255, 86, 62, onOff(focused, float32(0.24), 0.16)))
 		} else {
-			field.Shadow(0, 14, 38, -6, pal.searchShadow)
+			field.Shadow(0, 16, 40, -8, pal.searchShadow)
 		}
 		field.Children(func() {
-			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.text, pal.muted))
+			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("hg-orbit-search"), &a.query).Bind(&h.searchBox).Grow(1).
 				Placeholder(tl("搜索短剧、漫剧、演员…")).FontSize(15).Label(tl("搜索"))
 			if in.Submitted() {
@@ -487,8 +498,9 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 				}
 				return
 			}
+			ui.Box(c.Key("hg-orbit-bar-div")).Size(1, 18).Background(pal.hairline)
 			if hasCards && !h.orbit.hidden {
-				btn := refreshIconButton(c.Key("hg-orbit-cycle"), 14, onOff(h.orbit.pendingAdvance, pal.accent, pal.faint), "换一批")
+				btn := refreshIconButton(c.Key("hg-orbit-cycle"), 14, onOff(h.orbit.pendingAdvance, pal.accent, pal.muted), "换一批")
 				if h.orbit.pendingAdvance {
 					btn.Opacity(0.6)
 				} else if btn.Clicked() {
@@ -497,25 +509,29 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 			}
 			eyeIcon := onOff(h.orbit.hidden, iconEye, iconEyeOff)
 			eyeLabel := onOff(h.orbit.hidden, "显示周围海报", "收起周围海报")
-			if iconButton(c.Key("hg-orbit-hide"), eyeIcon, 15, onOff(h.orbit.hidden, pal.text, pal.faint), eyeLabel).Clicked() {
+			if iconButton(c.Key("hg-orbit-hide"), eyeIcon, 15, onOff(h.orbit.hidden, pal.accent, pal.muted), eyeLabel).Clicked() {
 				h.orbit.hidden = !h.orbit.hidden
 			}
 			if len(h.hot.Guesses) > 0 || len(h.hot.Boards) > 0 {
-				if iconButton(c.Key("hg-orbit-hot-btn"), iconTrend, 15, onOff(h.orbit.hotOpen, pal.text, pal.faint), "短剧热搜").Clicked() {
+				if iconButton(c.Key("hg-orbit-hot-btn"), iconTrend, 15, onOff(h.orbit.hotOpen, pal.accent, pal.muted), "短剧热搜").Clicked() {
 					h.orbit.hotOpen = !h.orbit.hotOpen
 				}
 			}
 		})
 
-		ui.Row(c.Key("hg-orbit-sources")).Gap(6).Margin(14, 0, 0, 0).Justify(ui.Center).Children(func() {
+		dockBg := onOff(pal.dark, ui.RGBA(16, 18, 26, 0.78), ui.RGBA(255, 255, 255, 0.80))
+		ui.Row(c.Key("hg-orbit-sources")).Gap(3).Margin(14, 0, 0, 0).Height(36).Padding(4, 4).Radius(18).
+			AlignItems(ui.Center).Justify(ui.Center).
+			Background(dockBg).Border(1, pal.pillBorder).InsetShadow(0, 1, 0, 0, pal.dockInset).
+			Shadow(0, 10, 28, -10, pal.cardShadow).Children(func() {
 			for _, s := range hgOrbitSources {
 				on := h.orbit.source == s.id
-				b := ui.ButtonBase(c.Key("hg-src:" + s.label)).Height(27).PaddingX(12).Radius(14).Gap(5).
+				b := ui.ButtonBase(c.Key("hg-src:" + s.label)).Height(28).PaddingX(12).Radius(14).Gap(5).
 					Row().Center().FocusRing(false).Label(tl(s.label))
 				bg, tc := ui.Transparent, pal.muted
 				switch {
 				case on:
-					bg, tc = pal.tabActiveBg, pal.text
+					bg, tc = pal.tabActiveBg, pal.strong
 					b.Border(1, pal.tabActiveBd)
 				case b.Hovered():
 					bg, tc = pal.tabHoverBg, pal.text
@@ -526,6 +542,10 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 						ui.Box(c).Size(6, 6).Radius(3).Background(hgLiveBadgeColor.Alpha(onOff(on, float32(1), 0.65)))
 					case hgOrbitComic:
 						ui.Box(c).Size(6, 6).Radius(3).Background(hgComicBadgeColor.Alpha(onOff(on, float32(1), 0.65)))
+					default:
+						if on {
+							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+						}
 					}
 					ui.Text(c, tl(s.label)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
 				})
@@ -761,23 +781,28 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 			strings.Contains(strings.ToLower(s.Abstract), q)
 
 		b := ui.ButtonBase(c.Key(fmt.Sprintf("hg-orbit-card:%d:%s", i, s.ID))).Absolute().Left(r.x).Top(r.y).Size(r.w, r.h).
-			Radius(16).Clip().Background(pal.well).FocusRing(false).Label(tl(s.Title)).Transition(orbitCardMotion(i))
+			Radius(20).Clip().Background(pal.well).FocusRing(false).Label(tl(s.Title)).Transition(orbitCardMotion(i))
 		hovered := b.Hovered()
 		bd, z, pose := pal.cardBorder, 10, ui.Pose{}
+		shadow := pal.cardShadow
 		switch {
 		case q != "" && !matched:
 			pose = ui.Pose{Scale: 0.97, Fade: 0.8}
 		case hovered:
 			if card.wingTag != "" {
-				bd = card.wingTint.Alpha(0.75)
+				bd = card.wingTint.Alpha(0.78)
 			} else {
-				bd = pal.cardHoverBd
+				bd = pal.accent.Alpha(0.68)
 			}
-			z, pose = 24, ui.Pose{Scale: 1.035, Y: -4}
+			z, pose = 26, ui.Pose{Scale: 1.045, Y: -5}
+			shadow = onOff(pal.dark, ui.RGBA(0, 0, 0, 0.88), ui.RGBA(15, 23, 42, 0.28))
 		case q != "":
 			bd, z = pal.accent.Alpha(0.55), 18
 		}
-		b.Border(1, bd).ZIndex(z).Shadow(0, 18, 40, -12, pal.cardShadow).AnimatePose(pose, ui.Smooth)
+		b.Border(1, bd).ZIndex(z).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
+			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
+			AnimatePose(pose, ui.Smooth)
 
 		small := r.w < 178
 		b.Children(func() {
@@ -787,19 +812,22 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 				}
 			}
 			if card.progress != "" {
-				ui.Row(c).Absolute().Top(9).Left(9).Height(20).PaddingX(7).Radius(10).
-					AlignItems(ui.Center).Background(pal.accent.Alpha(0.88)).Children(func() {
+				ui.Row(c).Absolute().Top(10).Left(10).Height(22).PaddingX(8).Radius(11).
+					AlignItems(ui.Center).Background(pal.accent.Alpha(0.88)).
+					Border(1, ui.RGBA(255, 255, 255, 0.22)).Children(func() {
 					ui.Text(c, tl(card.progress)).FontSize(10.5).FontWeight(600).TextColor(white).SingleLine()
 				})
 			}
-			ui.Box(c.Key("play")).Absolute().Top(9).Right(9).Size(28, 28).Radius(14).
-				Background(onOff(card.wingTag != "", card.wingTint, pal.accent)).Center().
-				AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.6), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
-				Children(func() { ui.Icon(c, iconPlay).Size(11, 11).TextColor(white) })
+			playBg := onOff(card.wingTag != "", card.wingTint, pal.accent)
+			ui.Box(c.Key("play")).Absolute().Top(10).Right(10).Size(32, 32).Radius(16).
+				Background(playBg).Border(1, ui.RGBA(255, 255, 255, 0.28)).
+				Shadow(0, 6, 18, -2, playBg.Alpha(0.55)).Center().
+				AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.65), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
+				Children(func() { ui.Icon(c, iconPlay).Size(12, 12).TextColor(white) })
 
 			ui.Column(c).Absolute().Left(0).Right(0).Bottom(0).
-				Padding(onOff(small, float32(42), 52), onOff(small, float32(11), 13), onOff(small, float32(10), 12), onOff(small, float32(11), 13)).Gap(3).
-				Gradient(ui.RGBA(6, 8, 14, 0), ui.RGBA(6, 8, 14, 0.92), 180).
+				Padding(onOff(small, float32(44), 56), onOff(small, float32(11), 13), onOff(small, float32(10), 12), onOff(small, float32(11), 13)).Gap(3).
+				Gradient(ui.RGBA(6, 8, 14, 0), ui.RGBA(6, 8, 14, 0.94), 180).
 				Children(func() {
 					ui.Text(c, tl(hgFirstNonEmpty(s.Title, "未命名剧集"))).FontSize(onOff(small, float32(12.5), 14)).FontWeight(700).
 						TextColor(ui.RGBA(255, 255, 255, 0.96)).SingleLine()

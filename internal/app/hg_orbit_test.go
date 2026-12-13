@@ -19,6 +19,8 @@ func TestHGOrbitLayoutNoOverlapAndPortraitAspect(t *testing.T) {
 		{1280, 820},
 		{1440, 900},
 		{1680, 1050},
+		{1920, 1080},
+		{2560, 1440},
 	}
 	for _, sz := range sizes {
 		w, h := sz[0], sz[1]

@@ -423,35 +423,93 @@ var orbitScatter = [orbitRing]orbitCardRect{
 
 // orbitScale is how much orbitFrame grows or shrinks to fit a window w by h.
 func orbitScale(w, h float32) float32 {
-	return min(max(min((w-2*contentLeft)/orbitFrameW, h/orbitFrameH), 0.6), 1.3)
+	return min(max(min((w-2*contentLeft)/orbitFrameW, h/orbitFrameH), 0.6), 1.42)
+}
+
+// orbitSpreadX gently expands horizontal card spacing on widescreen monitors
+// (16:9 / 2K / 4K) so surrounding cards breathe across the canvas instead of
+// huddling in the center, while strictly staying inside [contentLeft, w-contentLeft]
+// and preserving zero overlap with the hub and sibling cards.
+func orbitSpreadX(w, s float32, scatter []orbitCardRect, maxSpread float32) float32 {
+	usableHalf := w/2 - contentLeft - 20
+	if usableHalf <= 0 || s <= 0 {
+		return 1
+	}
+	limit := maxSpread
+	for _, r := range scatter {
+		dx := (r.x + r.w/2) - orbitFrameW/2
+		if dx < 0 {
+			dx = -dx
+		}
+		if dx < 1 {
+			continue
+		}
+		avail := (usableHalf/s - r.w/2) / dx
+		if avail < limit {
+			limit = avail
+		}
+	}
+	if limit < 1 {
+		return 1
+	}
+	return limit
 }
 
 // orbitHubRect returns the centered search hub rectangle that surrounding cards
 // must never overlap.
 func orbitHubRect(w, h float32) (x, y, rw, rh float32) {
-	rw = min(480, max(340, 480*orbitScale(w, h)))
-	rh = 96
+	rw = min(500, max(340, 480*orbitScale(w, h)))
+	rh = 108
 	return (w - rw) / 2, (h - rh) / 2, rw, rh
 }
 
-// orbitLayout is orbitScatter scaled to a window w by h and centered there.
+// orbitLayout is orbitScatter scaled to a window w by h and centered there,
+// with graceful horizontal breathing room on widescreen displays.
 func orbitLayout(w, h float32) []orbitCardRect {
 	if w < 780 || h < 480 {
 		return nil
 	}
 	s := orbitScale(w, h)
-	ox, oy := (w-orbitFrameW*s)/2, (h-orbitFrameH*s)/2
+	spread := orbitSpreadX(w, s, orbitScatter[:], 1.32)
+	cx, oy := w/2, (h-orbitFrameH*s)/2
 	rects := make([]orbitCardRect, 0, orbitRing)
 	for _, r := range orbitScatter {
-		rects = append(rects, orbitCardRect{ox + r.x*s, oy + r.y*s, r.w * s, r.h * s})
+		dx := ((r.x + r.w/2) - orbitFrameW/2) * s * spread
+		cw, ch := r.w*s, r.h*s
+		rects = append(rects, orbitCardRect{cx + dx - cw/2, oy + r.y*s, cw, ch})
 	}
 	return rects
+}
+
+// orbitHaloRings draws two ultra-fine concentric orbital rings centered on the
+// search hub so surrounding cards read as a cohesive gravitational field.
+func orbitHaloRings(c *ui.Context, keyPrefix string, w, h float32) {
+	noHit := func(float32, float32, ui.Rect) bool { return false }
+	base := min(w-2*contentLeft, h)
+	if base < 320 {
+		return
+	}
+	innerD := base * 0.54
+	outerD := base * 0.88
+	innerBd := ui.RGBA(15, 23, 42, 0.055)
+	outerBd := ui.RGBA(15, 23, 42, 0.032)
+	if pal.dark {
+		innerBd = ui.RGBA(255, 255, 255, 0.065)
+		outerBd = ui.RGBA(255, 255, 255, 0.036)
+	}
+	ui.Box(c.Key(keyPrefix+"-ring-outer")).Absolute().
+		Left((w-outerD)/2).Top((h-outerD)/2).Size(outerD, outerD).
+		Radius(outerD/2).Border(1, outerBd).ZIndex(1).HitTest(noHit)
+	ui.Box(c.Key(keyPrefix+"-ring-inner")).Absolute().
+		Left((w-innerD)/2).Top((h-innerD)/2).Size(innerD, innerD).
+		Radius(innerD/2).Border(1, innerBd).ZIndex(1).HitTest(noHit)
 }
 
 // orbitView renders the full-canvas Orbital Home (引力场). The dock and the
 // buttons at the top right are chrome's, over it as over every page.
 func (a *app) orbitView(c *ui.Context) {
 	w, h := a.roomSize(c)
+	noHit := func(float32, float32, ui.Rect) bool { return false }
 	ui.Box(c.Key("orbit-root")).Fill().Children(func() {
 		canvas := ui.Box(c.Key("orbit-canvas")).Fill().DragWindow().HandleInput(a.handleOrbitScroll)
 		switch {
@@ -461,11 +519,49 @@ func (a *app) orbitView(c *ui.Context) {
 			canvas.RadialGradient(ui.RadialGradient{Center: ui.Point{X: 0.5, Y: 0.46}, Oklab: true, Stops: pal.veil})
 		}
 		canvas.Children(func() {
-			if pal.dark && !(a.web.v != nil && a.web.layout) {
-				// A faint sheen ringing the black center.
-				ui.Box(c.Key("orbit-singularity")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-					RadialGradient(ui.RadialGradient{Center: ui.Point{X: 0.5, Y: 0.5}, Radius: min(w, h) * 0.62, Oklab: true, Stops: pal.veil}).
-					HitTest(func(float32, float32, ui.Rect) bool { return false })
+			if !(a.web.v != nil && a.web.layout) {
+				if pal.dark {
+					// Multi-layered cosmic halo: soft center aura + twin low-key nebula blooms.
+					ui.Box(c.Key("orbit-singularity")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+						RadialGradient(ui.RadialGradient{Center: ui.Point{X: 0.5, Y: 0.5}, Radius: min(w, h) * 0.68, Oklab: true, Stops: pal.veil}).
+						HitTest(noHit)
+					ui.Box(c.Key("orbit-nebula-accent")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+						RadialGradient(ui.RadialGradient{
+							Center: ui.Point{X: 0.22, Y: 0.28}, Radius: max(w, h) * 0.42, Oklab: true,
+							Stops: []ui.GradientStop{
+								{Color: pal.accent.Alpha(0.075), At: 0},
+								{Color: pal.accent.Alpha(0.025), At: 0.45},
+								{Color: ui.Transparent, At: 1},
+							},
+						}).HitTest(noHit)
+					ui.Box(c.Key("orbit-nebula-cool")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+						RadialGradient(ui.RadialGradient{
+							Center: ui.Point{X: 0.78, Y: 0.72}, Radius: max(w, h) * 0.46, Oklab: true,
+							Stops: []ui.GradientStop{
+								{Color: ui.RGBA(82, 132, 255, 0.08), At: 0},
+								{Color: ui.RGBA(64, 102, 210, 0.028), At: 0.48},
+								{Color: ui.Transparent, At: 1},
+							},
+						}).HitTest(noHit)
+				} else {
+					ui.Box(c.Key("orbit-nebula-light-accent")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+						RadialGradient(ui.RadialGradient{
+							Center: ui.Point{X: 0.24, Y: 0.28}, Radius: max(w, h) * 0.44, Oklab: true,
+							Stops: []ui.GradientStop{
+								{Color: pal.accent.Alpha(0.045), At: 0},
+								{Color: ui.Transparent, At: 1},
+							},
+						}).HitTest(noHit)
+					ui.Box(c.Key("orbit-nebula-light-cool")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+						RadialGradient(ui.RadialGradient{
+							Center: ui.Point{X: 0.78, Y: 0.72}, Radius: max(w, h) * 0.46, Oklab: true,
+							Stops: []ui.GradientStop{
+								{Color: ui.RGBA(96, 138, 248, 0.05), At: 0},
+								{Color: ui.Transparent, At: 1},
+							},
+						}).HitTest(noHit)
+				}
+				orbitHaloRings(c, "orbit", w, h)
 			}
 			if !a.orbit.hidden {
 				a.orbitCards(c, w, h)
@@ -474,6 +570,11 @@ func (a *app) orbitView(c *ui.Context) {
 				a.brandSwitcher(c)
 			})
 			a.orbitCenterHub(c, w, h)
+			if !a.orbit.hidden && h >= 720 {
+				if src := a.orbitSourcePage(a.orbit.source); src != nil && len(src.list) > orbitRing {
+					a.orbitBatchFooter(c, w, len(src.list))
+				}
+			}
 		})
 		if a.notes != nil || a.dms != nil {
 			ui.Box(c.Key("orbit-side-panel")).Absolute().Top(60).Right(18).Bottom(18).ZIndex(40).Children(func() {
@@ -485,6 +586,25 @@ func (a *app) orbitView(c *ui.Context) {
 			})
 		}
 	})
+}
+
+func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
+	ringNo := (a.orbit.offset / orbitRing) + 1
+	b := ui.ButtonBase(c.Key("orbit-batch-pill")).Absolute().Bottom(14).Left((w - 196) / 2).Width(196).Height(26).
+		Radius(13).Row().Center().Gap(6).ZIndex(18).FocusRing(false).Label(tl("切换下一批画面"))
+	bg := onOff(pal.dark, ui.RGBA(18, 20, 28, 0.66), ui.RGBA(255, 255, 255, 0.76))
+	if b.Hovered() {
+		bg = pal.pillHoverBg
+	}
+	b.Background(bg).Border(1, onOff(b.Hovered(), pal.focusBorder, pal.pillBorder)).
+		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
+		ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或点击换一批", ringNo))).
+			FontSize(11).FontWeight(500).TextColor(onOff(b.Hovered(), pal.text, pal.muted)).SingleLine()
+	})
+	if b.Clicked() && !a.orbit.pendingAdvance {
+		a.cycleOrbit()
+	}
 }
 
 // chrome is what every page shares, over it: the dock down the left and the
@@ -1437,20 +1557,35 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 
 	ui.Column(c.Key("orbit-hub")).Absolute().Left(hx).Top(hy).Width(hw).AlignItems(ui.Center).ZIndex(25).Children(func() {
 		focused := c.Focused(a.searchBox)
-		field := ui.Row(c.Key("orbit-search-bar")).Width(hw).Height(52).Radius(20).Padding(0, 10, 0, 18).Gap(8).
+		field := ui.Row(c.Key("orbit-search-bar")).Width(hw).Height(54).Radius(27).Padding(0, 10, 0, 18).Gap(8).
 			AlignItems(ui.Center).
 			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
-			Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 			InsetShadow(0, 1, 0, 0, pal.searchInset)
+		bd := pal.searchBorder
+		switch {
+		case focused:
+			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.58), 0.45))
+		case field.Hovered():
+			bd = pal.focusBorder
+		}
+		field.Border(1, bd)
 		if pal.dark {
-			field.Shadow(0, 0, 64, 4, pal.searchShadow)
+			if focused {
+				field.Shadow(0, 10, 56, -2, pal.accent.Alpha(0.24))
+			} else {
+				field.Shadow(0, 14, 52, -4, pal.searchShadow)
+			}
 		} else {
-			field.Shadow(0, 14, 38, -6, pal.searchShadow)
+			if focused {
+				field.Shadow(0, 16, 42, -8, pal.accent.Alpha(0.18))
+			} else {
+				field.Shadow(0, 16, 40, -8, pal.searchShadow)
+			}
 		}
 		field.Children(func() {
-			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.text, pal.muted))
+			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("orbit-search"), &a.query).Bind(&a.searchBox).Grow(1).
-				Placeholder(tl("搜索…")).FontSize(15).Label(tl("搜索"))
+				Placeholder(tl("搜索视频、博主、热搜…")).FontSize(15).Label(tl("搜索"))
 			if in.Submitted() {
 				a.orbit.hotOpen = false
 				a.search(a.query)
@@ -1463,8 +1598,9 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 				}
 				return
 			}
+			ui.Box(c.Key("orbit-bar-div")).Size(1, 18).Background(pal.hairline)
 			if srcPage != nil && len(srcPage.list) > 0 && !a.orbit.hidden {
-				btn := refreshIconButton(c.Key("orbit-cycle"), 14, onOff(a.orbit.pendingAdvance, pal.accent, pal.faint), "换一批")
+				btn := refreshIconButton(c.Key("orbit-cycle"), 14, onOff(a.orbit.pendingAdvance, pal.accent, pal.muted), "换一批")
 				if a.orbit.pendingAdvance {
 					btn.Opacity(0.6)
 				} else if btn.Clicked() {
@@ -1473,30 +1609,37 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 			eyeIcon := onOff(a.orbit.hidden, iconEye, iconEyeOff)
 			eyeLabel := onOff(a.orbit.hidden, "显示周围画面", "收起周围画面")
-			if iconButton(c.Key("orbit-hide"), eyeIcon, 15, onOff(a.orbit.hidden, pal.text, pal.faint), eyeLabel).Clicked() {
+			if iconButton(c.Key("orbit-hide"), eyeIcon, 15, onOff(a.orbit.hidden, pal.accent, pal.muted), eyeLabel).Clicked() {
 				a.orbit.hidden = !a.orbit.hidden
 			}
 			if len(a.hot) > 0 {
-				if iconButton(c.Key("orbit-hot-btn"), iconTrend, 15, onOff(a.orbit.hotOpen, pal.text, pal.faint), "热搜潜望").Clicked() {
+				if iconButton(c.Key("orbit-hot-btn"), iconTrend, 15, onOff(a.orbit.hotOpen, pal.accent, pal.muted), "热搜潜望").Clicked() {
 					a.orbit.hotOpen = !a.orbit.hotOpen
 				}
 			}
 		})
 
-		ui.Row(c.Key("orbit-sources")).Gap(6).Margin(14, 0, 0, 0).Justify(ui.Center).Children(func() {
+		dockBg := onOff(pal.dark, ui.RGBA(16, 18, 26, 0.78), ui.RGBA(255, 255, 255, 0.80))
+		ui.Row(c.Key("orbit-sources")).Gap(3).Margin(14, 0, 0, 0).Height(36).Padding(4, 4).Radius(18).
+			AlignItems(ui.Center).Justify(ui.Center).
+			Background(dockBg).Border(1, pal.pillBorder).InsetShadow(0, 1, 0, 0, pal.dockInset).
+			Shadow(0, 10, 28, -10, pal.cardShadow).Children(func() {
 			for _, s := range orbitSources {
 				on := a.orbit.source == s.id
-				b := ui.ButtonBase(c.Key("src:" + s.label)).Height(27).PaddingX(12).Radius(14).
-					Center().FocusRing(false).Label(tl(s.label))
+				b := ui.ButtonBase(c.Key("src:" + s.label)).Height(28).PaddingX(13).Radius(14).Gap(5).
+					Row().Center().FocusRing(false).Label(tl(s.label))
 				bg, tc := ui.Transparent, pal.muted
 				switch {
 				case on:
-					bg, tc = pal.tabActiveBg, pal.text
+					bg, tc = pal.tabActiveBg, pal.strong
 					b.Border(1, pal.tabActiveBd)
 				case b.Hovered():
 					bg, tc = pal.tabHoverBg, pal.text
 				}
 				b.Background(bg).Children(func() {
+					if on {
+						ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+					}
 					ui.Text(c, tl(s.label)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
 				})
 				if b.Clicked() {
@@ -1506,11 +1649,12 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 		})
 
 		if srcPage == nil && spec.needSignIn && a.c != nil {
-			b := ui.ButtonBase(c.Key("orbit-signin-cta")).Margin(12, 0, 0, 0).Height(30).PaddingX(14).Radius(15).
-				Center().Background(pal.pillBg).Border(1, pal.pillBorder).
+			b := ui.ButtonBase(c.Key("orbit-signin-cta")).Margin(12, 0, 0, 0).Height(32).PaddingX(16).Radius(16).
+				Center().Background(pal.pillBg).Border(1, pal.accent.Alpha(0.35)).
+				InsetShadow(0, 1, 0, 0, pal.dockInset).
 				FocusRing(false).Label(tl("扫码登录查看"))
 			b.Children(func() {
-				ui.Text(c, tl("登录查看"+spec.label)).FontSize(12).FontWeight(500).TextColor(pal.text)
+				ui.Text(c, tl("登录查看"+spec.label)).FontSize(12).FontWeight(600).TextColor(pal.text)
 			})
 			if b.Clicked() {
 				a.openLogin()
@@ -1541,9 +1685,10 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		return
 	}
 
-	ui.Column(c.Key("orbit-popover")).Width(min(hw, 400)).Margin(12, 0, 0, 0).Padding(8, 6).Radius(14).
-		Background(pal.popover).Border(1, pal.popoverBd).Label(tl("搜索建议")).
-		Shadow(0, 20, 48, -8, pal.searchShadow).Children(func() {
+	ui.Column(c.Key("orbit-popover")).Width(min(hw, 440)).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18).
+		Background(pal.popover).Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.dockInset).
+		Label(tl("搜索建议")).
+		Shadow(0, 24, 56, -10, pal.searchShadow).Children(func() {
 		if showHub && q == "" {
 			a.hubRecentRows(c, func(w string) {
 				a.query = w
@@ -1552,8 +1697,9 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 			})
 		}
 		if isHot {
-			ui.Row(c).Padding(2, 10, 6, 10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("抖音热搜")).FontSize(11).FontWeight(600).TextColor(pal.faint).Grow(1)
+			ui.Row(c).Padding(2, 10, 8, 10).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
+				ui.Text(c, tl("抖音热搜")).FontSize(11.5).FontWeight(600).TextColor(pal.muted).Grow(1)
 				closeBtn := ui.ButtonBase(c.Key("hot-close")).FocusRing(false).Label(tl("收起热搜"))
 				closeBtn.Children(func() {
 					ui.Text(c, tl("收起")).FontSize(11).TextColor(onOff(closeBtn.Hovered(), pal.text, pal.muted))
@@ -1564,7 +1710,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 			})
 		}
 		for i, word := range words {
-			row := ui.Row(c.Key("pop:" + word)).Height(32).PaddingX(10).Gap(10).Radius(8).
+			row := ui.Row(c.Key("pop:" + word)).Height(34).PaddingX(10).Gap(10).Radius(10).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(word))
 			row.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
@@ -1584,13 +1730,15 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 					ui.Text(c, tl(word)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					return
 				}
-				rank, col := fmt.Sprint(i+1), pal.faint
+				rank, col, badgeBg := fmt.Sprint(i+1), pal.faint, ui.Transparent
 				if i == 0 {
-					col = pal.accent
+					col, badgeBg = pal.accent, pal.accent.Alpha(0.16)
 				} else if i < 3 {
-					col = ui.Hex("#ff9f43")
+					col, badgeBg = ui.Hex("#ff9f43"), ui.RGBA(255, 159, 67, 0.16)
 				}
-				ui.Text(c, tl(rank)).FontSize(12).FontWeight(700).TextColor(col).Width(16)
+				ui.Box(c).Size(20, 20).Radius(6).Background(badgeBg).Center().Children(func() {
+					ui.Text(c, tl(rank)).FontSize(11.5).FontWeight(700).TextColor(col)
+				})
 				ui.Text(c, tl(word)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				if v := a.hot[i].Value; v > 0 {
 					ui.Text(c, tl(count(v))).FontSize(11).TextColor(pal.faint)
@@ -1601,6 +1749,15 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 			a.hubEverywhereRow(c, q)
 		}
 	})
+}
+
+// orbitCardCover picks the crisp 16:9 WideCover for landscape orbital cards
+// when available, avoiding cropped vertical thumbnails on wide tiles.
+func orbitCardCover(v dy.Video, r orbitCardRect) string {
+	if r.w > r.h && v.WideCover != "" {
+		return v.WideCover
+	}
+	return v.Cover
 }
 
 // orbitCardMotion brings a ring's covers in one after another, clockwise, as
@@ -1642,52 +1799,87 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 			strings.Contains(strings.ToLower(v.Author), q)
 
 		b := ui.ButtonBase(c.Key(fmt.Sprintf("orbit-card:%d:%s", slotIdx, v.ID))).Absolute().Left(r.x).Top(r.y).Size(r.w, r.h).
-			Radius(18).Clip().Background(pal.well).FocusRing(false).Label(tl(v.Desc)).Transition(orbitCardMotion(i))
+			Radius(20).Clip().Background(pal.well).FocusRing(false).Label(tl(v.Desc)).Transition(orbitCardMotion(i))
 		hovered := b.Hovered()
 		if hovered {
 			a.img.get(v.Poster) // what the stage shows until the video does, there as it is clicked
 		}
 		bd, z, pose := pal.cardBorder, 10, ui.Pose{}
+		shadow := pal.cardShadow
 		switch {
 		case q != "" && !matched:
 			pose = ui.Pose{Scale: 0.97, Fade: 0.8}
 		case hovered:
-			bd, z, pose = pal.cardHoverBd, 24, ui.Pose{Scale: 1.03, Y: -3}
+			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.68), 0.55))
+			z, pose = 26, ui.Pose{Scale: 1.045, Y: -5}
+			shadow = onOff(pal.dark, ui.RGBA(0, 0, 0, 0.88), ui.RGBA(15, 23, 42, 0.28))
 		case q != "":
-			bd, z = pal.accent.Alpha(0.55), 18
+			bd, z = pal.accent.Alpha(0.58), 18
 		}
-		b.Border(1, bd).ZIndex(z).Shadow(0, 18, 40, -12, pal.cardShadow).AnimatePose(pose, ui.Smooth)
+		b.Border(1, bd).ZIndex(z).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
+			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
+			AnimatePose(pose, ui.Smooth)
 
 		small := r.w < 200 // a little card, its text smaller
 		b.Children(func() {
-			if bmp := a.img.getSized(v.Cover, coverEdge); bmp != nil {
+			coverURL := orbitCardCover(v, r)
+			bmp := a.img.getSized(coverURL, coverEdge)
+			if bmp == nil && coverURL != v.Cover && v.Cover != "" {
+				bmp = a.img.getSized(v.Cover, coverEdge)
+			}
+			if bmp != nil {
 				ui.Image(c.Key("cover"), bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+			} else {
+				// Soft placeholder gradient well while the cover image decodes.
+				ui.Box(c.Key("well-sheen")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+					Gradient(
+						onOff(pal.dark, ui.RGBA(255, 255, 255, 0.05), ui.RGBA(15, 23, 42, 0.04)),
+						onOff(pal.dark, ui.RGBA(255, 255, 255, 0.01), ui.RGBA(15, 23, 42, 0.01)),
+						155,
+					)
 			}
 			if v.Live != nil {
 				liveBadge(c)
 			} else if v.Duration > 0 || v.IsAlbum() {
-				ui.Row(c).Absolute().Top(10).Left(10).Height(20).PaddingX(7).Radius(6).
-					AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.52)).Children(func() {
-					ui.Text(c, tl(lengthLabel(v))).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.92))
+				ui.Row(c).Absolute().Top(10).Left(10).Height(22).PaddingX(8).Radius(11).
+					AlignItems(ui.Center).Background(ui.RGBA(10, 12, 18, 0.62)).
+					Border(1, ui.RGBA(255, 255, 255, 0.16)).Children(func() {
+					ui.Text(c, tl(lengthLabel(v))).FontSize(10.5).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.94))
 				})
 			}
-			ui.Box(c.Key("play")).Absolute().Top(10).Right(10).Size(28, 28).Radius(14).
-				Background(pal.accent).Center().
-				AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.6), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
-				Children(func() { ui.Icon(c, iconPlay).Size(11, 11).TextColor(white) })
+			ui.Box(c.Key("play")).Absolute().Top(10).Right(10).Size(32, 32).Radius(16).
+				Background(pal.accent).Border(1, ui.RGBA(255, 255, 255, 0.28)).
+				Shadow(0, 6, 18, -2, pal.accent.Alpha(0.55)).Center().
+				AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.65), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
+				Children(func() { ui.Icon(c, iconPlay).Size(12, 12).TextColor(white) })
+
 			ui.Column(c).Absolute().Left(0).Right(0).Bottom(0).
-				Padding(onOff(small, float32(28), 40), onOff(small, float32(10), 14), onOff(small, float32(9), 12), onOff(small, float32(10), 14)).Gap(3).
-				Gradient(ui.RGBA(8, 10, 16, 0), ui.RGBA(8, 10, 16, 0.86), 180).
+				Padding(onOff(small, float32(38), 52), onOff(small, float32(11), 14), onOff(small, float32(10), 12), onOff(small, float32(11), 14)).Gap(4).
+				Gradient(ui.RGBA(6, 8, 14, 0), ui.RGBA(6, 8, 14, 0.94), 180).
 				Children(func() {
 					title := strings.TrimSpace(v.Desc)
 					if title == "" {
 						title = "@" + v.Author
 					}
-					ui.Text(c, tl(title)).FontSize(onOff(small, float32(12), 13.5)).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.96)).MaxLines(2)
+					ui.Text(c, tl(title)).FontSize(onOff(small, float32(12), 13.5)).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.97)).MaxLines(2)
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, tl("@"+v.Author)).FontSize(onOff(small, float32(10.5), 11.5)).TextColor(ui.RGBA(255, 255, 255, 0.74)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+						if v.Avatar != "" {
+							if av := a.img.getSized(v.Avatar, 48); av != nil {
+								ui.Box(c).Size(15, 15).Radius(8).Clip().Border(1, ui.RGBA(255, 255, 255, 0.28)).Children(func() {
+									ui.Image(c, av).Fill().Fit(ui.Cover)
+								})
+							}
+						}
+						ui.Text(c, tl("@"+v.Author)).FontSize(onOff(small, float32(10.5), 11.5)).TextColor(ui.RGBA(255, 255, 255, 0.80)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+						if v.Likes > 0 && !small {
+							ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
+								ui.Icon(c, iconHeart).Size(10, 10).TextColor(ui.RGBA(255, 255, 255, 0.72))
+								ui.Text(c, tl(count(v.Likes))).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.74)).SingleLine()
+							})
+						}
 						if when := ago(v.Created, time.Now()); when != "" {
-							ui.Text(c, tl(when)).FontSize(onOff(small, float32(10.5), 11.5)).TextColor(ui.RGBA(255, 255, 255, 0.56)).SingleLine()
+							ui.Text(c, tl(when)).FontSize(onOff(small, float32(10), 11)).TextColor(ui.RGBA(255, 255, 255, 0.58)).SingleLine()
 						}
 					})
 				})
@@ -1698,8 +1890,8 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 	}
 	// The next ring's covers load now, so 换一批 shows them at once.
 	if n > orbitRing {
-		for i := range orbitRing {
-			a.img.getSized(src.list[(start+orbitRing+i)%n].v.Cover, coverEdge)
+		for i, r := range rects {
+			a.img.getSized(orbitCardCover(src.list[(start+orbitRing+i)%n].v, r), coverEdge)
 		}
 	}
 }
