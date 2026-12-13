@@ -1,7 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="docs/douyin-icon.png" width="56" height="56" alt="MyDouyin icon">
+  <img src="docs/douyin-icon.png" width="56" height="56" alt="XoDouyin icon">
   &nbsp;
   <img src="docs/hongguo-icon.png" width="56" height="56" alt="MyHongguo icon">
   &nbsp;
@@ -36,14 +36,14 @@
 
 <br>
 
-<img src="docs/screenshots/hero.webp" width="860" alt="MyDouyin Orbit home screen showing Porcelain Light and Pure Black Dark themes with floating navigation rail">
+<img src="docs/screenshots/hero.webp" width="860" alt="XoDouyin Orbit home screen showing Porcelain Light and Pure Black Dark themes with floating navigation rail">
 
 </div>
 
-MyDouyin is built with Go and [MyGo](https://github.com/egoist/mygo), unifying **Douyin, Hongguo Short Dramas, TikTok, bilibili, YouTube, Renren Video, MyTV (TVBox), Fanqie Novel, 4-Platform Multi-Live, and Ximalaya** plus an on-demand **Plugin Market** inside one native binary. It requires no Electron, no Android emulator, no FFmpeg, and no Node / Deno / yt-dlp. Videos decode through native OS hardware pipelines, and domestic direct connections stay strictly isolated from the overseas proxy.
+**XoDouyin** is built with Go and [MyGo](https://github.com/egoist/mygo), unifying **Douyin, Hongguo Short Dramas, TikTok, bilibili, YouTube, Renren Video, MyTV (TVBox), Fanqie Novel, 4-Platform Multi-Live, and Ximalaya** plus an on-demand **Plugin Market** inside one native binary, alongside a native **iOS 26 Liquid Glass** SwiftUI client. It requires no Electron, no Android emulator, no FFmpeg, and no Node / Deno / yt-dlp. Videos decode through native OS hardware pipelines, and domestic direct connections stay strictly isolated from the overseas proxy.
 
 > [!IMPORTANT]
-> MyDouyin is an independent open-source project unaffiliated with Douyin, Hongguo, Fanqie Novel, TikTok, ByteDance, bilibili, YouTube / Google, Renren Video, Huya, Douyu, or Ximalaya. All data stays local with zero telemetry. Use only with your own accounts and follow each platform's terms of service.
+> XoDouyin is an independent open-source enhanced client unaffiliated with Douyin, Hongguo, Fanqie Novel, TikTok, ByteDance, bilibili, YouTube / Google, Renren Video, Huya, Douyu, or Ximalaya. All data stays local with zero telemetry. Use only with your own accounts and follow each platform's terms of service.
 >
 > MyTV ships with no built-in content or recommended sources. MyFanqie reads free chapters directly and never bypasses paid authentication. Custom book sources, subscriptions, and third-party plugins are user-supplied; verify that you have the right to use them.
 
@@ -69,7 +69,7 @@ Desktop organizes the ten built-in modes into six content groups (`Cmd+1`–`Cmd
 
 | Group shortcut | Mode | Summary | Detailed guide |
 | --- | --- | --- | --- |
-| `Cmd+1` / `Ctrl+1` | **Douyin (`MyDouyin`)** | Orbit home, 1080p hardware decode, 7-level video zoom/crop, clickable chapter menu & previews, expandable descriptions, customizable rail, double-tap Space like, live & image comments | [Douyin & TikTok](guides/en/douyin-tiktok.md) |
+| `Cmd+1` / `Ctrl+1` | **Douyin (`XoDouyin`)** | Orbit home, 1080p/4K hardware decode, built-in D3D11 super-resolution, smart borderless, 7-level video zoom/crop, clickable chapter menu & previews, expandable descriptions, customizable rail, double-tap Space like, live & animated/image comments | [Douyin & TikTok](guides/en/douyin-tiktok.md) |
 | `Cmd+1` / `Ctrl+1` | **TikTok (`MyTikTok`)** | For You, Following & Live, WebVTT multilingual subtitle translation, caption translation, Windows DPAPI encrypted sessions, and isolated overseas proxy | [Douyin & TikTok](guides/en/douyin-tiktok.md#mytiktok-mode) |
 | `Cmd+2` / `Ctrl+2` | **Hongguo (`MyHongguo`)** | Login-free short & animated dramas, Dual-Wing Orbit, streaming CENC decryption, auto next season, Fanqie novel & adaptation cross-links, New Releases filter | [Hongguo Short Dramas](guides/en/hongguo.md) |
 | `Cmd+3` / `Ctrl+3` | **bilibili (`MyBili`)** | App/Web dual feed, multi-account VIP stream borrowing, multi-CDN DASH acceleration, pure-Go batch downloads, favorites batch manage, segmented danmaku, and 3-tab login | [bilibili](guides/en/bilibili.md) |
@@ -83,41 +83,47 @@ Desktop organizes the ten built-in modes into six content groups (`Cmd+1`–`Cmd
 
 ---
 
+## XoDouyin exclusive enhancements
+
+- **Built-in Windows D3D11 Hardware Super-Resolution + GPU FidelityFX CAS (1K/2K → 4K, zero external player)**: Automatically selects NVIDIA RTX VSR, Intel VSR, or Universal HQ D3D11 VideoProcessor, upscaling 480P / 720P / 1080P (2×) and 2K 1440P (1.5×) streams directly to 4K with an HLSL GPU FidelityFX CAS adaptive sharpening pass (Light / Medium / Strong, live `<16ms` switching). Includes a clickable **live super-resolution status badge** in the top-right corner (`RTX超分 2K→4K · CAS`).
+- **Customizable top-left brand title**: Defaults to `XoDouyin` and can be renamed live to any custom label (e.g. `XXDouyin`) under **Settings > Appearance & Window**.
+- **Native iOS 26 Liquid Glass client (standalone)**: SwiftUI Liquid Glass app embedding the Go core (`libmydouyincore.a`) for direct standalone playback across Douyin, Hongguo (with SMS login & auto-swipe episodes), bilibili, and TVBox—featuring original-quality live rooms, multi-platform Gravity Field search, translucent Liquid Glass comments (author avatars, animated stickers, Live Photo viewer/save), native share sheet, and offline TikTok-style swipe.
+- **Subtitle-safe smart borderless & domestic DoH/DNS acceleration**: Tight `0.96` (desktop) / `0.95` (iOS) aspect thresholds prevent cropping burned-in subtitles; domestic DoH/DNS resolution, 512 KiB proxy buffers, and 4-frame D3D11 ring improve high-bitrate 2K/4K smoothness.
+
+---
+
 ## Quick download and installation
 
-All binaries and `SHA256SUMS` are published to Cloudflare R2 (`https://dl.imclawd.tech/mydouyin/`) and [GitHub Releases](https://github.com/margbug01/MyDouyin/releases/latest).
+All installers and packages are published on [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest).
 
 ### 1. Desktop (macOS / Windows / Linux)
 
-- **macOS (13 Ventura or later)**: Download `mydouyin-<version>-arm64.dmg` (Apple Silicon) or `amd64.dmg` (Intel) and drag **MyDouyin.app** into `/Applications`. For unnotarized builds, allow in **System Settings > Privacy & Security** or run:
+- **macOS (13 Ventura or later)**: Download `XoDouyin-<version>-arm64.dmg` (Apple Silicon) or `amd64.dmg` (Intel) and drag **XoDouyin.app** into `/Applications`. For unnotarized builds, allow in **System Settings > Privacy & Security** or run:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/MyDouyin.app
+xattr -dr com.apple.quarantine /Applications/XoDouyin.app
 ```
 
-- **Windows 10 / 11 (auto-detects x64 / ARM64)**: Download `mydouyin-setup-<version>-amd64.exe` / `arm64.exe`, or run the one-line PowerShell installer:
+- **Windows 10 / 11 (`x64` / `ARM64`)**: Download `XoDouyin-setup-<version>-amd64.exe` or the portable archive from Releases.
 
-```powershell
-irm https://dl.imclawd.tech/mydouyin/install.ps1 | iex
-```
+  Built-in D3D11 super-resolution and Media Foundation hardware decoding require no FFmpeg, mpv, yt-dlp, or HEIF extension. For Hongguo HEVC videos, click **One-click install** (`一键安装`) in the player to install Microsoft's free HEVC extension automatically.
 
-  No FFmpeg, yt-dlp, or HEIF extension is required. For Hongguo HEVC videos, click **One-click install** (`一键安装`) in the player to install Microsoft's free HEVC extension automatically.
-
-- **Linux (`x86_64`, experimental)**: Download `.deb`, `.rpm`, or `.tar.gz`, or run (requires GTK3, WebKitGTK 4.1, and GStreamer plugins):
-
-```sh
-curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
-```
+- **Linux (`x86_64`, experimental)**: Download `.deb`, `.rpm`, or `.tar.gz` from Releases (requires GTK3, WebKitGTK 4.1, and GStreamer plugins).
 
   Offline system TTS on Linux (for MyFanqie read-aloud) requires installing [Piper](https://github.com/rhasspy/piper) and a Chinese voice model (`.onnx`).
 
-### 2. Android Phone, Tablet, and Android TV
+### 2. iOS Native App (iPhone / iPad, iOS 17–26+)
+
+- Download `XoDouyin-<version>-ios-arm64-unsigned.ipa` from [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest).
+- Install via **TrollStore** or sideload with **AltStore / SideStore / personal certificate**—runs completely standalone with the embedded Go core.
+
+### 3. Android Phone, Tablet, and Android TV
 
 - Standard (Android 6.0+): Install `mydouyin-tv-<version>-universal.apk` if unsure, or the smaller `arm64-v8a` / `armeabi-v7a` build matching your OS ABI.
 - Legacy Android 5.1 (API 22) TVs: Install `mydouyin-tv-api22-<version>-<abi>.apk` (separate package `dev.margbug.mydouyin.tv.legacy`).
 - Full ABI guide, TCL / Thunderbird TV installation steps, and companion pairing live in [Android & Companion guide](guides/en/android-tv-and-companion.md).
 
-### 3. Headless Docker companion server (NAS / Linux)
+### 4. Headless Docker companion server (NAS / Linux)
 
 Run 24/7 encrypted Android TV sync, 10-platform WebUI cookie/QR management, and built-in JRE 21 TVBox T3 spider execution without keeping a desktop PC awake (see [deploy/README.md](deploy/README.md)):
 
@@ -134,7 +140,7 @@ Open `http://<NAS_IP>:43221` with the admin token from `./data/admin-token` (kee
 - **Same-process dual-window split screen**: Press `T` to split, then click **Pop out window** to move the side player or `MyLive` grid into an independent native window on a second monitor (`--new-window [mode]` via CLI) without multi-process WebView session conflicts.
 - **Stealth mode, Always on Top, and 0% background GPU**: Toggle Stealth mode from the player bar or a global hotkey to make the window transparent, click-through, and auto-paused whenever the pointer leaves; toggle pin with `Cmd+Shift+T` / `Ctrl+Shift+T`; Windows stops background GPU texture decoding 2 seconds after minimizing to tray.
 - **Loudness normalization and global AI subtitles**: Normalize audio loudness globally, set a persistent default playback speed, and attach a local `whisper-server` or OpenAI-compatible transcription API for live bilingual AI subtitles.
-- **Shortcuts, CLI, and diagnostics**: Rebind shortcuts under **Settings > Shortcuts** (press `?` in-app), control playback without stealing focus (`mydouyin toggle / pause / next / prev / mute`), and export full diagnostics (HDR state, injected DLLs, process counters) via **Settings > Update > Copy**.
+- **Shortcuts, CLI, and diagnostics**: Rebind shortcuts under **Settings > Shortcuts** (press `?` in-app), control playback without stealing focus (`xodouyin toggle / pause / next / prev / mute`), and export full diagnostics (HDR state, super-resolution engine, process counters) via **Settings > Update > Copy**.
 
 See the complete shortcut table, CLI commands, Windows compatibility rendering mode, data paths, and FAQ in [Global features, shortcuts, and FAQ](guides/en/global-and-shortcuts.md).
 
@@ -172,7 +178,7 @@ go test -short . ./internal/...
 ## Roadmap, contributing, and license
 
 - **Roadmap**: Long-term platform plans live in [ROADMAP.md](ROADMAP.md).
-- **Issues & PRs**: Use the [issue form](https://github.com/margbug01/MyDouyin/issues/new/choose) (one issue per problem) and read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR. AI agents working on this repo must install [pstack](https://github.com/backnotprop/pstack) and load `poteto-mode`.
-- **Acknowledgements**: Built with [MyGo](https://github.com/egoist/mygo), [openhongguo](https://github.com/beilunyang/openhongguo) (and [J3n5en/openhongguo](https://github.com/J3n5en/openhongguo)), [purego](https://github.com/ebitengine/purego), [gen2brain/h265](https://github.com/gen2brain/h265), [FongMi/TV](https://github.com/FongMi/TV), [alist-tvbox](https://github.com/power721/alist-tvbox), [xiugou-tv](https://github.com/qfw66/xiugou-tv), and [moejs](https://github.com/MoeForge/moejs).
+- **Issues & PRs**: Use [GitHub Issues](https://github.com/Kian0-cell/MyDouyin/issues/new/choose) (one issue per problem) and read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+- **Acknowledgements**: Enhanced on top of upstream [MyDouyin](https://github.com/margbug01/MyDouyin), and built with [MyGo](https://github.com/egoist/mygo), [openhongguo](https://github.com/beilunyang/openhongguo) (and [J3n5en/openhongguo](https://github.com/J3n5en/openhongguo)), [purego](https://github.com/ebitengine/purego), [gen2brain/h265](https://github.com/gen2brain/h265), [FongMi/TV](https://github.com/FongMi/TV), [alist-tvbox](https://github.com/power721/alist-tvbox), [xiugou-tv](https://github.com/qfw66/xiugou-tv), and [moejs](https://github.com/MoeForge/moejs).
 - **Community**: [LINUX DO](https://linux.do).
 - **License**: Licensed under [Apache License 2.0](LICENSE).

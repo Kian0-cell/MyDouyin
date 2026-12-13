@@ -1,7 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="docs/douyin-icon.png" width="56" height="56" alt="MyDouyin 抖音图标">
+  <img src="docs/douyin-icon.png" width="56" height="56" alt="XoDouyin 抖音图标">
   &nbsp;
   <img src="docs/hongguo-icon.png" width="56" height="56" alt="MyHongguo 红果短剧图标">
   &nbsp;
@@ -36,14 +36,14 @@
 
 <br>
 
-<img src="docs/screenshots/hero.webp" width="860" alt="MyDouyin 引力场首页截图，展示极净瓷白浅色与纯黑黑洞深色双主题及左侧悬浮导航栏">
+<img src="docs/screenshots/hero.webp" width="860" alt="XoDouyin 引力场首页截图，展示极净瓷白浅色与纯黑黑洞深色双主题及左侧悬浮导航栏">
 
 </div>
 
-MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp，视频直走系统硬件解码管线，国内平台直连与海外代理自动隔离。
+**XoDouyin** 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**，并提供深度适配 **iOS 26 Liquid Glass** 的原生 SwiftUI 客户端。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp，视频直走系统硬件解码管线，国内平台直连与海外代理自动隔离。
 
 > [!IMPORTANT]
-> MyDouyin 是个人开源项目，与抖音、红果短剧、番茄小说、TikTok、字节跳动、哔哩哔哩、YouTube / Google、人人视频、虎牙直播、斗鱼直播及喜马拉雅没有任何官方关联。所有数据仅存于本地，零遥测收集；请仅使用个人账号并遵守对应平台条款。
+> XoDouyin 是个人开源增强项目，与抖音、红果短剧、番茄小说、TikTok、字节跳动、哔哩哔哩、YouTube / Google、人人视频、虎牙直播、斗鱼直播及喜马拉雅没有任何官方关联。所有数据仅存于本地，零遥测收集；请仅使用个人账号并遵守对应平台条款。
 >
 > MyTV 模式不内置、不提供也不推荐任何片源；MyFanqie 模式仅直读免费章节，不绕过任何付费鉴权。自定义书源、订阅源与第三方插件均由用户自行配置，请自行确认其合法性。
 
@@ -69,7 +69,7 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 
 | 分组快捷键 | 模式 | 核心能力摘要 | 详细指南 |
 | --- | --- | --- | --- |
-| `⌘1` / `Ctrl+1` | **抖音（MyDouyin）** | 引力场首页、1080p 硬解、7 档画面缩放裁切、章节清单与预览、长简介展开、自定义侧栏、双击空格点赞、直播与带图评论 | [抖音 / TikTok 指南](guides/douyin-tiktok.md) |
+| `⌘1` / `Ctrl+1` | **抖音（XoDouyin）** | 引力场首页、1080p/4K 硬解、D3D11 内置超分、智能无黑边、7 档画面缩放裁切、章节清单与预览、长简介展开、自定义侧栏、双击空格点赞、直播与动图/带图评论 | [抖音 / TikTok 指南](guides/douyin-tiktok.md) |
 | `⌘1` / `Ctrl+1` | **TikTok（MyTikTok）** | For You / 关注 / 直播、WebVTT 多语言字幕自动译中、文案翻译、Windows DPAPI 加密会话与海外代理隔离 | [抖音 / TikTok 指南](guides/douyin-tiktok.md#tiktok-模式mytiktok) |
 | `⌘2` / `Ctrl+2` | **红果短剧（MyHongguo）** | 免登录看真人短剧与漫剧、双星引力场、流式 CENC 解密、播完自动连下一季、番茄原著与同原著改编清单、上新筛选 | [红果短剧指南](guides/hongguo.md) |
 | `⌘3` / `Ctrl+3` | **哔哩哔哩（MyBili）** | 个性化 App / 网页双推荐源、多账号借用大会员 4K 流、海外多 CDN DASH 加速、纯 Go 批量下载、收藏夹批量管理、分段弹幕与三标签登录 | [哔哩哔哩指南](guides/bilibili.md) |
@@ -83,31 +83,32 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 
 ---
 
+## XoDouyin 独家增强功能与自定义玩法
+
+- **免外置播放器 · Windows 内置 D3D11 硬件超分 + GPU FidelityFX CAS（1K/2K→4K）**：自动识别 NVIDIA RTX VSR / Intel VSR / 通用高质量 VideoProcessor，覆盖 480P / 720P / 1080P（2×）与 2K 1440P（1.5×）全分辨率实时升频至 4K，叠加内置 HLSL GPU FidelityFX CAS 自适应锐化（柔和 / 标准 / 强劲三档实时切换，`<16ms` 生效）。播放器右上角配有**实时超分状态徽章**（如 `RTX超分 2K→4K · CAS`），点击可现场切换强度、模式或 2K 升频开关。
+- **自定义左上角品牌名称**：默认显示 `XoDouyin`，可在 **设置 → 外观与窗口 → 左上角品牌名称** 自由改为任意名称（如 `XXDouyin`），实时生效并支持一键还原。
+- **iOS 26 液态玻璃原生客户端（独立直连）**：SwiftUI 液态玻璃原生界面 + 内嵌纯 Go 核心（`libmydouyincore.a`），无需电脑挂后台；支持抖音 / 红果短剧（含手机号验证码登录与自动连刷）/ B 站 / TVBox、原画质液态玻璃直播间、全平台引力场搜索、半透明液态玻璃评论区（作者头像跳转、评论图预览、动态表情包播放、实况图查看与下载）、原生系统分享与离线连刷。
+- **智能无黑边防裁切与双端播放加速**：桌面端（`0.96` 阈值）与 iOS 端（`0.95` 阈值）智能比例防裁切字幕；国内 DoH/DNS 解析加速与 512 KiB 缓冲池 + 4 帧渲染环路，缓解高码率 2K/4K 卡顿并提升起播速度。
+
+---
+
 ## 快速下载与安装
 
-所有安装包与校验文件（`SHA256SUMS`）发布在 [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest)。
+所有安装包与校验文件发布在 [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest)。
 
 ### 1. 桌面端（macOS / Windows / Linux）
 
-- **macOS（需 13 Ventura 及以上）**：下载 `mydouyin-<版本>-arm64.dmg`（Apple Silicon）或 `amd64.dmg`（Intel），拖入 `/Applications`。首次打开未公证包时在「系统设置 › 隐私与安全性」点「仍要打开」，或执行：
+- **macOS（需 13 Ventura 及以上）**：从 Releases 下载 `XoDouyin-<版本>-arm64.dmg`（Apple Silicon）或 `amd64.dmg`（Intel），拖入 `/Applications`。首次打开未公证包时在「系统设置 › 隐私与安全性」点「仍要打开」，或执行：
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/MyDouyin.app
+xattr -dr com.apple.quarantine /Applications/XoDouyin.app
 ```
 
-- **Windows 10 / 11（自动识别 x64 / ARM64）**：下载 `mydouyin-setup-<版本>-amd64.exe` / `arm64.exe`，或在 PowerShell 一行安装：
+- **Windows 10 / 11（`x64` / `ARM64`）**：从 Releases 下载 `XoDouyin-setup-<版本>-amd64.exe` 或免安装压缩包直接运行。
 
-```powershell
-irm https://dl.imclawd.tech/mydouyin/install.ps1 | iex
-```
+  Windows 版内置 D3D11 硬件超分与 Media Foundation 硬解，无需 FFmpeg、mpv、yt-dlp 或 HEIF 扩展；播红果短剧缺少 HEVC 解码器时在播放页点 **一键安装** 即可获取微软官方免费 HEVC 扩展。
 
-  Windows 版无需 FFmpeg、yt-dlp 或 HEIF 扩展；播红果短剧缺少 HEVC 解码器时在播放页点 **一键安装** 即可获取微软官方免费 HEVC 扩展。
-
-- **Linux（`x86_64`，实验性）**：下载 `.deb` / `.rpm` / `.tar.gz`，或一行安装（依赖 GTK3、WebKitGTK 4.1 与 GStreamer 插件）：
-
-```sh
-curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
-```
+- **Linux（`x86_64`，实验性）**：从 Releases 下载 `.deb` / `.rpm` / `.tar.gz` 安装（依赖 GTK3、WebKitGTK 4.1 与 GStreamer 插件）。
 
   Linux 端使用番茄小说离线听书（系统 TTS）需自行安装 [Piper](https://github.com/rhasspy/piper) 及中文语音模型（`.onnx`）。
 
@@ -139,7 +140,7 @@ mkdir -p data && chown 10001:10001 data && docker compose up -d --build
 - **同进程双屏独立副窗口**：按 `T` 开启分屏，点击 **弹出独立窗口** 可在单进程内将副屏视频或 `MyLive` 网格迁出到第二块显示器独立缩放与全屏（支持 CLI `--new-window [模式]`），关闭或点 **收回分屏** 无损迁回且不互踢登录态。
 - **隐身模式、置顶与后台省电**：播放栏眼睛按钮或全局热键开启隐身模式，鼠标移出即完全透明、点击穿透并自动暂停播放；`⌘⇧T` / `Ctrl+Shift+T` 随时置顶；Windows 最小化或缩到托盘 2 秒后停止视频纹理硬解，后台 GPU 解码占用降至 `0%`。
 - **响度均衡与全局 AI 字幕**：内置跨流响度均衡与全局默认倍速；支持接入本机 `whisper-server` 或 OpenAI 兼容语音转写接口生成实时双语 AI 字幕。
-- **完整快捷键、CLI 与诊断**：支持自定义全部播放与各模式快捷键（应用内按 `?` 查看），支持 CLI 唤起与无焦点后台控播（`mydouyin toggle / pause / next / prev / mute`），并在「设置 → 更新」提供一键复制诊断信息（含 HDR 状态、叠加层 DLL 与进程资源计数）。
+- **完整快捷键、CLI 与诊断**：支持自定义全部播放与各模式快捷键（应用内按 `?` 查看），支持 CLI 唤起与无焦点后台控播（`xodouyin toggle / pause / next / prev / mute`），并在「设置 → 更新」提供一键复制诊断信息（含 HDR 状态、超分引擎与进程资源计数）。
 
 查看完整快捷键总表、CLI 命令、Windows 兼容渲染模式、数据存储路径与常见问题：[全局功能、快捷键与 FAQ 指南](guides/global-and-shortcuts.md)。
 
@@ -177,7 +178,7 @@ go test -short . ./internal/...
 ## 路线图、贡献与开源许可
 
 - **规划路线**：跨端与长期规划见 [ROADMAP.md](ROADMAP.md)。
-- **反馈与贡献**：提交 bug 或建议请使用 [Issue 表单](https://github.com/margbug01/MyDouyin/issues/new/choose)（每个 issue 只写一件事）。提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；使用 AI Agent 参与仓库开发前需安装 [pstack](https://github.com/backnotprop/pstack) 并加载 `poteto-mode`。
-- **致谢**：感谢 [MyGo](https://github.com/egoist/mygo)、[openhongguo](https://github.com/beilunyang/openhongguo)（及 [J3n5en/openhongguo](https://github.com/J3n5en/openhongguo)）、[purego](https://github.com/ebitengine/purego)、[gen2brain/h265](https://github.com/gen2brain/h265)、[FongMi/TV](https://github.com/FongMi/TV)、[alist-tvbox](https://github.com/power721/alist-tvbox)、[xiugou-tv](https://github.com/qfw66/xiugou-tv) 与 [moejs](https://github.com/MoeForge/moejs) 等开源项目。
+- **反馈与贡献**：提交 bug 或建议请前往 [GitHub Issues](https://github.com/Kian0-cell/MyDouyin/issues/new/choose)（每个 issue 只写一件事）。提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **致谢**：本项目基于上游 [MyDouyin](https://github.com/margbug01/MyDouyin) 持续增强，感谢 [MyGo](https://github.com/egoist/mygo)、[openhongguo](https://github.com/beilunyang/openhongguo)（及 [J3n5en/openhongguo](https://github.com/J3n5en/openhongguo)）、[purego](https://github.com/ebitengine/purego)、[gen2brain/h265](https://github.com/gen2brain/h265)、[FongMi/TV](https://github.com/FongMi/TV)、[alist-tvbox](https://github.com/power721/alist-tvbox)、[xiugou-tv](https://github.com/qfw66/xiugou-tv) 与 [moejs](https://github.com/MoeForge/moejs) 等开源项目。
 - **友链**：[LINUX DO](https://linux.do)（真诚、友善、团结、专业的开源与技术交流社区）。
 - **开源许可**：本项目基于 [Apache License 2.0](LICENSE) 开源。
