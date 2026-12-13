@@ -95,6 +95,7 @@ type settings struct {
 	SuperResMode          string        `json:"superResMode,omitempty"`          // "auto", "rtx", "intel", "hq", or "off"
 	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
 	SuperResSkip2K         bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
+	SuperResBadgeOpacity   *float64      `json:"superResBadgeOpacity,omitempty"`  // top-right badge opacity 0.0..1.0; nil defaults to 0.85
 	DisableSmartBorderless bool          `json:"disableSmartBorderless,omitempty"` // when true, disable zero-crop smart borderless fill; default false (ON)
 	BrandTitle            string        `json:"brandTitle,omitempty"`            // custom top-left brand name (default "XoDouyin")
 	TikTokRegion          string        `json:"tiktokRegion,omitempty"`          // e.g. "US", "JP", "GB"
@@ -278,6 +279,7 @@ func (s settings) equal(other settings) bool {
 		s.SuperResMode == other.SuperResMode &&
 		s.SuperResStrength == other.SuperResStrength &&
 		s.SuperResSkip2K == other.SuperResSkip2K &&
+		eqBadgeOpacityPtr(s.SuperResBadgeOpacity, other.SuperResBadgeOpacity) &&
 		s.DisableSmartBorderless == other.DisableSmartBorderless &&
 		s.BrandTitle == other.BrandTitle &&
 		s.TikTokRegion == other.TikTokRegion &&
@@ -787,6 +789,19 @@ func (a *app) loadSettings(file string) {
 		a.superResStrength = s.SuperResStrength
 	}
 	a.superResSkip2K = s.SuperResSkip2K
+	if s.SuperResBadgeOpacity != nil {
+		v := *s.SuperResBadgeOpacity
+		if v < 0 {
+			v = 0
+		} else if v > 1 {
+			v = 1
+		}
+		a.superResBadgeOpacity = v
+		a.superResBadgeOpacitySet = true
+	} else {
+		a.superResBadgeOpacity = defaultSuperResBadgeOpacity
+		a.superResBadgeOpacitySet = false
+	}
 	a.smartBorderlessOff = s.DisableSmartBorderless
 	if s.BrandTitle != "" {
 		a.brandTitle = strings.TrimSpace(s.BrandTitle)
@@ -875,6 +890,11 @@ func (a *app) current() settings {
 	if def := a.defaultSpeedOf(a.mode); def > 0 {
 		playbackSpeed = def
 	}
+	var badgeOpacityPtr *float64
+	if a.superResBadgeOpacitySet {
+		v := a.superResBadgeOpacity
+		badgeOpacityPtr = &v
+	}
 	return settings{
 		AutoNext:              a.autoNext,
 		ReverseNext:           a.reverseNext,
@@ -939,6 +959,7 @@ func (a *app) current() settings {
 		SuperResMode:          strings.TrimSpace(a.superResMode),
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),
 		SuperResSkip2K:         a.superResSkip2K,
+		SuperResBadgeOpacity:   badgeOpacityPtr,
 		DisableSmartBorderless: a.smartBorderlessOff,
 		BrandTitle:            strings.TrimSpace(a.brandTitle),
 		TikTokRegion:          region,

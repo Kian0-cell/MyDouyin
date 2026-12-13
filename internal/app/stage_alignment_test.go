@@ -157,3 +157,30 @@ func TestSmartEdgeToEdgeStage(t *testing.T) {
 		t.Fatal("expected smartEdgeToEdge false when comments sheet is open")
 	}
 }
+
+func TestSuperResBadgeOpacityRoundTrip(t *testing.T) {
+	t.Parallel()
+	sf := t.TempDir() + "/settings.json"
+	a := &app{settingsFile: sf}
+	if got := a.badgeOpacity(); math.Abs(got-defaultSuperResBadgeOpacity) > 1e-6 {
+		t.Fatalf("default badgeOpacity = %v, want %v", got, defaultSuperResBadgeOpacity)
+	}
+	a.setBadgeOpacity(0.0)
+	a.saveSettings()
+	flushTestSettings(t, a)
+
+	next := &app{}
+	next.loadSettings(sf)
+	if !next.superResBadgeOpacitySet || next.badgeOpacity() != 0.0 {
+		t.Fatalf("reloaded 0%% opacity = (%v, set=%v), want (0, true)", next.badgeOpacity(), next.superResBadgeOpacitySet)
+	}
+
+	next.setBadgeOpacity(0.35)
+	next.saveSettings()
+	flushTestSettings(t, next)
+	third := &app{}
+	third.loadSettings(sf)
+	if math.Abs(third.badgeOpacity()-0.35) > 1e-6 {
+		t.Fatalf("reloaded 35%% opacity = %v, want 0.35", third.badgeOpacity())
+	}
+}

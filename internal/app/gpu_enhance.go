@@ -296,6 +296,42 @@ func (a *app) applySuperResMode() {
 	uivideo.SetAutoBlackBarTrim(!a.smartBorderlessOff)
 }
 
+const defaultSuperResBadgeOpacity = 0.85
+
+func eqBadgeOpacityPtr(a, b *float64) bool {
+	va, vb := defaultSuperResBadgeOpacity, defaultSuperResBadgeOpacity
+	if a != nil {
+		va = *a
+	}
+	if b != nil {
+		vb = *b
+	}
+	return int(va*100+0.5) == int(vb*100+0.5)
+}
+
+func (a *app) badgeOpacity() float64 {
+	if !a.superResBadgeOpacitySet {
+		return defaultSuperResBadgeOpacity
+	}
+	if a.superResBadgeOpacity < 0 {
+		return 0
+	}
+	if a.superResBadgeOpacity > 1 {
+		return 1
+	}
+	return a.superResBadgeOpacity
+}
+
+func (a *app) setBadgeOpacity(v float64) {
+	if v < 0 {
+		v = 0
+	} else if v > 1 {
+		v = 1
+	}
+	a.superResBadgeOpacity = v
+	a.superResBadgeOpacitySet = true
+}
+
 func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
 	if runtime.GOOS != "windows" {
 		return
@@ -368,6 +404,20 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 				a.toast = onOff(on, "已开启：1K 与 2K 片源全部超分至 4K", "已切换为仅 1080P 及以下升频（2K 原生 + CAS）")
 			}
 		})
+		row("右上角徽章透明度", "调节画面右上角超分徽章的透明度；设为 0% 时观影完全隐藏，鼠标移到右上角自动显现", func() {
+			pct := float64(int(a.badgeOpacity()*100 + 0.5))
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				if ui.Slider(c.Key("builtin-vsr-badge-opacity"), &pct, 0, 100).Step(5).Width(150).Label(tl("右上角徽章透明度")).Changed() {
+					a.setBadgeOpacity(pct / 100.0)
+					a.saveSettings()
+				}
+				lbl := fmt.Sprintf("%d%%", int(pct))
+				if int(pct) == 0 {
+					lbl = "隐藏"
+				}
+				ui.Text(c, tl(lbl)).FontSize(13).TextColor(pal.muted).Width(38)
+			})
+		})
 		gpuName := gp.PrimaryName
 		if gpuName == "" {
 			gpuName = "自动探测中"
@@ -402,19 +452,12 @@ func (a *app) superResBadge(c *ui.Context) {
 			label = "超分待命"
 		}
 	}
-	if st.BlackBarTrimmed && st.BlackBarDesc != "" {
-		if !enabled {
-			label = st.BlackBarDesc
-		} else {
-			label += " · " + st.BlackBarDesc
-		}
-	}
-	tip := st.Backend + " · 点击切换超分模式或对比原画"
+	tip := st.Backend + " · 点击切换超分模式、调节透明度或对比原画"
 	if st.BlackBarTrimmed && st.BlackBarDesc != "" {
 		tip = st.Backend + " · 智能无黑边：" + st.BlackBarDesc
 	}
 	if !enabled {
-		tip = "内置 D3D11 超分 + FidelityFX CAS 已关闭 · 点击开启"
+		tip = "内置 D3D11 超分 + FidelityFX CAS 已关闭 · 点击开启或调节透明度"
 	}
 
 	topPad := float32(14)
@@ -442,6 +485,11 @@ func (a *app) superResBadge(c *ui.Context) {
 		btn := ui.ButtonBase(c.Key("vsr-badge-btn")).Height(26).PaddingX(10).Radius(13).
 			Background(bg).Border(1, border).AlignItems(ui.Center).
 			FocusRing(false).Tooltip(tl(tip)).Label(tl("超分状态徽章：" + label))
+		btnAlpha := float32(a.badgeOpacity())
+		if a.superResMenuOpen || btn.Hovered() {
+			btnAlpha = 1.0
+		}
+		btn.Opacity(btnAlpha)
 		btn.Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(6, 6).Radius(3).Background(dotColor)
@@ -473,6 +521,9 @@ func (a *app) superResBadge(c *ui.Context) {
 					}
 				})
 				ui.Text(c, tl(st.Backend)).FontSize(11).TextColor(ui.RGB(103, 232, 249))
+				if st.BlackBarTrimmed && st.BlackBarDesc != "" {
+					ui.Text(c, tl("智能无黑边："+st.BlackBarDesc)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.65))
+				}
 
 				ui.Text(c, tl("超分引擎")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
 				modes := []struct{ id, name string }{
@@ -575,6 +626,52 @@ func (a *app) superResBadge(c *ui.Context) {
 						}
 					})
 				}
+
+				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.10))
+				ui.Column(c).Gap(5).Children(func() {
+					pct := float64(int(a.badgeOpacity()*100 + 0.5))
+					pctText := fmt.Sprintf("%d%%", int(pct))
+					if int(pct) == 0 {
+						pctText = "隐藏 (悬停显示)"
+					}
+					ui.Row(c).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tl("徽章透明度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
+						ui.Text(c, tl(pctText)).FontSize(10.5).FontWeight(600).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+					})
+					if ui.Slider(c.Key("vsr-badge-opacity-pop"), &pct, 0, 100).Step(5).FillWidth().Label(tl("右上角徽章透明度")).Changed() {
+						a.setBadgeOpacity(pct / 100.0)
+						a.saveSettings()
+					}
+					presets := []struct {
+						val  float64
+						name string
+					}{
+						{0.0, "隐藏"},
+						{0.35, "35%"},
+						{0.70, "70%"},
+						{1.0, "100%"},
+					}
+					ui.Row(c).Gap(5).Children(func() {
+						for _, pr := range presets {
+							cur := int(a.badgeOpacity()*100+0.5) == int(pr.val*100+0.5)
+							pb := ui.ButtonBase(c.Key(fmt.Sprintf("vsr-op-%d", int(pr.val*100)))).Height(21).Grow(1).Radius(5).
+								Center().FocusRing(false).Label(tl("徽章透明度：" + pr.name))
+							if cur {
+								pb.Background(ui.RGBA(34, 211, 238, 0.24)).Border(1, ui.RGBA(34, 211, 238, 0.75))
+							} else {
+								pb.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+							}
+							pb.Children(func() {
+								ui.Text(c, tl(pr.name)).FontSize(10).FontWeight(onOff(cur, 700, 500)).
+									TextColor(onOff(cur, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.75))).SingleLine()
+							})
+							if pb.Clicked() {
+								a.setBadgeOpacity(pr.val)
+								a.saveSettings()
+							}
+						}
+					})
+				})
 			})
 		}
 	})

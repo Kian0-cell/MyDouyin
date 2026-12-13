@@ -735,8 +735,10 @@ type app struct {
 	edgeBusy             bool
 	superResMode         string
 	superResStrength     string
-	superResSkip2K       bool
-	superResMenuOpen     bool
+	superResSkip2K          bool
+	superResMenuOpen        bool
+	superResBadgeOpacity    float64
+	superResBadgeOpacitySet bool
 	smartBorderlessOff   bool
 	stageEdgeInset       float32
 	ttRegion             string
