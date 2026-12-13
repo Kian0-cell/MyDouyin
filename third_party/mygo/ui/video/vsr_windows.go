@@ -174,12 +174,16 @@ type d3dViewport struct {
 	MaxDepth float32
 }
 
-// casParams matches cbuffer CASParams in HLSL (16-byte aligned).
+// casParams matches cbuffer CASParams in HLSL (32-byte / 16-byte aligned).
 type casParams struct {
-	TexelW    float32
-	TexelH    float32
-	Sharpness float32
-	Contrast  float32
+	TexelW       float32
+	TexelH       float32
+	Sharpness    float32
+	DetailGain   float32
+	ScaleStep    float32
+	Clarity      float32
+	Vibrance     float32
+	SplitCompare float32
 }
 
 // Fullscreen triangle vertex shader (no vertex buffer needed).
@@ -197,9 +201,12 @@ VSOut main(uint vid : SV_VertexID) {
 }
 `
 
-// AMD FidelityFX CAS (Contrast Adaptive Sharpening) + Luma Detail Recovery
-// pixel shader. Sharpens soft edges cleanly without ringing/halos while
-// preserving skin tones and dark shadow noise floors.
+// Multi-Scale Super-Resolution Reconstruction Pixel Shader:
+// 1. Source-pitch AMD FidelityFX CAS (reverses upscale kernel blur on true source grid)
+// 2. 8-tap multi-scale texture & line reconstruction with anti-ringing soft limiter
+// 3. Wide-radius local micro-contrast clarity (remains crisply visible on 1080p/1440p monitors)
+// 4. Adaptive perceptual vibrance (boosts compressed dull colors without clipping skin tones)
+// 5. Optional live left/right split-screen comparison (left = original, right = enhanced)
 const casPixelShaderHLSL = `
 Texture2D srcTex : register(t0);
 SamplerState linSamp : register(s0);
@@ -207,7 +214,11 @@ SamplerState linSamp : register(s0);
 cbuffer CASParams : register(b0) {
 	float2 texelSize;
 	float sharpness;
-	float contrast;
+	float detailGain;
+	float scaleStep;
+	float clarity;
+	float vibrance;
+	float splitCompare;
 };
 
 struct PSIn {
@@ -221,46 +232,101 @@ float luma(float3 c) {
 
 float4 main(PSIn i) : SV_Target {
 	float2 uv = i.uv;
-	float2 dx = float2(texelSize.x, 0.0);
-	float2 dy = float2(0.0, texelSize.y);
-
 	float3 e = srcTex.SampleLevel(linSamp, uv, 0).rgb;
-	float3 b = srcTex.SampleLevel(linSamp, uv - dy, 0).rgb;
-	float3 d = srcTex.SampleLevel(linSamp, uv - dx, 0).rgb;
-	float3 f = srcTex.SampleLevel(linSamp, uv + dx, 0).rgb;
-	float3 h = srcTex.SampleLevel(linSamp, uv + dy, 0).rgb;
 
-	// Corner taps for diagonal edge continuity (prevents stair-stepping on 2x upscale).
-	float3 a = srcTex.SampleLevel(linSamp, uv - dx - dy, 0).rgb;
-	float3 c = srcTex.SampleLevel(linSamp, uv + dx - dy, 0).rgb;
-	float3 g = srcTex.SampleLevel(linSamp, uv - dx + dy, 0).rgb;
-	float3 k = srcTex.SampleLevel(linSamp, uv + dx + dy, 0).rgb;
+	// Live split-screen before/after preview (left = untouched original, right = enhanced).
+	if (splitCompare > 0.5) {
+		if (abs(uv.x - 0.5) < texelSize.x * 1.2) {
+			return float4(0.32, 0.90, 1.0, 1.0);
+		}
+		if (uv.x < 0.5) {
+			return float4(e, 1.0);
+		}
+	}
+
+	float s1 = max(1.0, scaleStep);
+	float2 dx1 = float2(texelSize.x * s1, 0.0);
+	float2 dy1 = float2(0.0, texelSize.y * s1);
+
+	// Stage 1: Source-pitch FidelityFX CAS (reverses 1.5x/2x upscale softness).
+	float3 b = srcTex.SampleLevel(linSamp, uv - dy1, 0).rgb;
+	float3 d = srcTex.SampleLevel(linSamp, uv - dx1, 0).rgb;
+	float3 f = srcTex.SampleLevel(linSamp, uv + dx1, 0).rgb;
+	float3 h = srcTex.SampleLevel(linSamp, uv + dy1, 0).rgb;
+
+	float3 a = srcTex.SampleLevel(linSamp, uv - dx1 - dy1, 0).rgb;
+	float3 c = srcTex.SampleLevel(linSamp, uv + dx1 - dy1, 0).rgb;
+	float3 g = srcTex.SampleLevel(linSamp, uv - dx1 + dy1, 0).rgb;
+	float3 k = srcTex.SampleLevel(linSamp, uv + dx1 + dy1, 0).rgb;
 
 	float3 mnRGB = min(min(min(d, e), min(f, b)), h);
 	float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
+	float3 localMin = mnRGB2;
 	mnRGB += mnRGB2;
 
 	float3 mxRGB = max(max(max(d, e), max(f, b)), h);
 	float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, k)));
+	float3 localMax = mxRGB2;
 	mxRGB += mxRGB2;
 
-	// FidelityFX CAS adaptive sharpening weight (auto-clamps on already sharp edges).
 	float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
 	float3 ampRGB = saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB);
 	ampRGB = rsqrt(max(ampRGB, 1e-5));
 
-	float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
+	float peak = -rcp(lerp(8.0, 4.6, saturate(sharpness)));
 	float3 wRGB = rcp(ampRGB) * peak;
 	float3 rcpWeight = rcp(1.0 + 4.0 * wRGB);
+	float3 casRGB = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
 
-	float3 outRGB = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
+	// Stage 2: Multi-scale 8-tap texture & line detail reconstruction (anti-ringing).
+	float s2 = s1 * 2.15;
+	float2 dx2 = float2(texelSize.x * s2, 0.0);
+	float2 dy2 = float2(0.0, texelSize.y * s2);
 
-	// Subtle local micro-contrast detail recovery on mid-tones (keeps deep shadows clean).
-	float3 avg = (b + d + f + h) * 0.25;
-	float lumE = luma(e);
-	float midMask = smoothstep(0.04, 0.18, lumE) * (1.0 - smoothstep(0.82, 0.98, lumE));
-	float3 detail = outRGB - avg;
-	outRGB = saturate(outRGB + detail * (contrast * midMask));
+	float3 mN  = srcTex.SampleLevel(linSamp, uv - dy2, 0).rgb;
+	float3 mS  = srcTex.SampleLevel(linSamp, uv + dy2, 0).rgb;
+	float3 mW  = srcTex.SampleLevel(linSamp, uv - dx2, 0).rgb;
+	float3 mE  = srcTex.SampleLevel(linSamp, uv + dx2, 0).rgb;
+	float3 mNW = srcTex.SampleLevel(linSamp, uv - dx2 - dy2, 0).rgb;
+	float3 mNE = srcTex.SampleLevel(linSamp, uv + dx2 - dy2, 0).rgb;
+	float3 mSW = srcTex.SampleLevel(linSamp, uv - dx2 + dy2, 0).rgb;
+	float3 mSE = srcTex.SampleLevel(linSamp, uv + dx2 + dy2, 0).rgb;
+
+	float3 blurRing = (e * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
+	float lumOrig = luma(e);
+	float hiLuma = luma(casRGB) - luma(blurRing);
+
+	// Soft-knee anti-ringing: full boost on subtle hair/grass/fabric detail, gentle clamp on huge subtitle edges.
+	float detailDelta = hiLuma / (1.0 + abs(hiLuma) * 4.5);
+	// Dark shadow noise gate keeps black bars & deep shadows clean.
+	float noiseGate = smoothstep(0.025, 0.11, lumOrig);
+	float3 outRGB = casRGB + detailDelta * (detailGain * noiseGate);
+
+	// Softly bound overshoot around local neighborhood so edges stay crisp without haloing.
+	float3 softLo = localMin - 0.085;
+	float3 softHi = localMax + 0.085;
+	outRGB = saturate(clamp(outRGB, softLo, softHi));
+
+	// Stage 3: Wide-radius local micro-contrast clarity (survives 1080p/1440p window downscaling).
+	float s3 = s1 * 4.5;
+	float2 d3 = float2(texelSize.x * s3, texelSize.y * s3);
+	float3 w1 = srcTex.SampleLevel(linSamp, uv + float2( d3.x,  d3.y), 0).rgb;
+	float3 w2 = srcTex.SampleLevel(linSamp, uv + float2(-d3.x,  d3.y), 0).rgb;
+	float3 w3 = srcTex.SampleLevel(linSamp, uv + float2( d3.x, -d3.y), 0).rgb;
+	float3 w4 = srcTex.SampleLevel(linSamp, uv + float2(-d3.x, -d3.y), 0).rgb;
+	float wideLuma = luma((w1 + w2 + w3 + w4) * 0.25);
+
+	float midMask = smoothstep(0.05, 0.20, lumOrig) * (1.0 - smoothstep(0.80, 0.96, lumOrig));
+	float localDiff = clamp(luma(outRGB) - wideLuma, -0.18, 0.18);
+	outRGB = saturate(outRGB + localDiff * (clarity * midMask));
+
+	// Stage 4: Adaptive perceptual vibrance (recovers washed-out compression without oversaturating skin).
+	float chMax = max(outRGB.r, max(outRGB.g, outRGB.b));
+	float chMin = min(outRGB.r, min(outRGB.g, outRGB.b));
+	float sat = chMax - chMin;
+	float vibWeight = vibrance * (1.0 - sat) * midMask;
+	float lumOut = luma(outRGB);
+	outRGB = saturate(lerp(float3(lumOut, lumOut, lumOut), outRGB, 1.0 + vibWeight));
 
 	return float4(outRGB, 1.0);
 }
@@ -380,8 +446,8 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 		p.failed = true
 		return p
 	}
-	// Constant buffer for casParams (16 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
-	bdesc := d3dBufferDesc{ByteWidth: 16, Usage: 0, BindFlags: 4}
+	// Constant buffer for casParams (32 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
+	bdesc := d3dBufferDesc{ByteWidth: 32, Usage: 0, BindFlags: 4}
 	if failed(call(dev, devCreateBuffer, uintptr(unsafe.Pointer(&bdesc)), 0, uintptr(unsafe.Pointer(&p.cbuf)))) {
 		p.close()
 		p.failed = true
@@ -538,19 +604,24 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 					vendor = "D3D11超分"
 				}
 
-				// Enable hardware auto-processing + driver-calibrated edge enhancement.
-				call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
-				var fr vpFilterRange
-				if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
-					frac := float64(0.55)
-					switch strength {
-					case SuperResLight:
-						frac = 0.30
-					case SuperResStrong:
-						frac = 0.80
+				// NVIDIA RTX VSR requires AutoProcessingMode=0 and no conflicting stream filters
+				// so the Tensor Core neural upscaler stays active; non-NVIDIA modes use D3D11 auto-processing.
+				if vendor == "RTX超分" {
+					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 0)
+				} else {
+					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
+					var fr vpFilterRange
+					if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
+						frac := float64(0.55)
+						switch strength {
+						case SuperResLight:
+							frac = 0.30
+						case SuperResStrong:
+							frac = 0.80
+						}
+						level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
+						call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
 					}
-					level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
-					call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
 				}
 
 				// If GPU CAS pixel shader is ready, allocate intermediate upscaled texture.
@@ -624,13 +695,28 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	return v
 }
 
-func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, outW, outH int, strength SuperResStrength) {
-	sharp, contrast := strengthCASParams(strength)
+func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, outW, outH int, strength SuperResStrength, splitCompare bool) {
+	sharp, detailGain, clarity, vibrance := strengthCASParams(strength)
+	scaleStep := float32(1.0)
+	if inW > 0 && outW > inW {
+		scaleStep = float32(outW) / float32(inW)
+		if scaleStep > 2.5 {
+			scaleStep = 2.5
+		}
+	}
+	splitVal := float32(0.0)
+	if splitCompare {
+		splitVal = 1.0
+	}
 	params := casParams{
-		TexelW:    1.0 / float32(outW),
-		TexelH:    1.0 / float32(outH),
-		Sharpness: sharp,
-		Contrast:  contrast,
+		TexelW:       1.0 / float32(outW),
+		TexelH:       1.0 / float32(outH),
+		Sharpness:    sharp,
+		DetailGain:   detailGain,
+		ScaleStep:    scaleStep,
+		Clarity:      clarity,
+		Vibrance:     vibrance,
+		SplitCompare: splitVal,
 	}
 	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
 
@@ -703,13 +789,13 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, targetW, targetH, strength)
+		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, inW, inH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
 
 	if !v.upscaled && useCAS {
-		// Native 2K/4K path: lightweight 1x FidelityFX CAS detail sharpening directly on GPU.
+		// Native 2K/4K path: lightweight 1x FidelityFX CAS + multi-scale detail sharpening directly on GPU.
 		if f.rtv == 0 {
 			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
 				v.failed = true
@@ -720,7 +806,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, targetW, targetH, strength)
+		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, inW, inH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}

@@ -543,6 +543,7 @@ type mfEngine struct {
 	notify             uintptr // the IMFMediaEngineNotify, CoTaskMemAlloc'd
 	vdev               *videoDevice
 	vsr                *d3d11VSR
+	lastSRGen          uint64
 	staging            uintptr // for reading a picture back (RGBA)
 	stagingW, stagingH int
 
@@ -890,20 +891,26 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 			call(e.ex, engineExFrameStep, 1)
 		}
 	}
+	curSRGen := superResGeneration()
+	srChanged := e.pictured && e.w > 0 && e.h > 0 && e.lastSRGen != curSRGen
 	if e.reseek {
 		if stepped {
 			e.reseek = false
 			e.seek(to)
 		}
-	} else if fresh {
+	} else if fresh || srChanged {
 		e.pictured = true
 		var w, h uint32
 		call(e.engine, engineGetNativeVideoSize, uintptr(unsafe.Pointer(&w)), uintptr(unsafe.Pointer(&h)))
+		if w == 0 || h == 0 {
+			w, h = uint32(e.w), uint32(e.h)
+		}
 		if w > 0 && h > 0 {
 			i := (e.shown + 1) % ringSize
 			if e.transfer(i, int(w), int(h)) {
 				e.shown, changed = i, true
 				e.w, e.h = int(w), int(h)
+				e.lastSRGen = curSRGen
 				e.mu.Lock()
 				if e.state == media.Loading {
 					e.state = media.Ready

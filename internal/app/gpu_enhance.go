@@ -544,6 +544,25 @@ func (a *app) superResBadge(c *ui.Context) {
 							a.toast = onOff(!a.superResSkip2K, "已开启：1K 与 2K 全部超分至 4K", "已切为仅 1080P 及以下升频")
 						}
 					})
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, tl("左右对比（左原画｜右超分）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
+						splitOn := uivideo.GetSuperResSplitCompare()
+						b := ui.ButtonBase(c.Key("vsr-split-toggle")).Height(22).PaddingX(9).Radius(6).
+							AlignItems(ui.Center).FocusRing(false).Label(tl("左右对比预览开关"))
+						if splitOn {
+							b.Background(pal.accent.Alpha(0.32)).Border(1, pal.accent.Alpha(0.90))
+						} else {
+							b.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.12))
+						}
+						b.Children(func() {
+							ui.Text(c, tl(onOff(splitOn, "对比中", "关闭"))).FontSize(10.5).FontWeight(700).
+								TextColor(onOff(splitOn, white, ui.RGBA(255, 255, 255, 0.65))).SingleLine()
+						})
+						if b.Clicked() {
+							uivideo.SetSuperResSplitCompare(!splitOn)
+							a.toast = onOff(!splitOn, "已开启左右对比：左半屏原画 ｜ 右半屏超分增强", "已关闭左右对比（全屏超分）")
+						}
+					})
 				}
 			})
 		}

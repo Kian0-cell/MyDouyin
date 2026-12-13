@@ -50,19 +50,45 @@ var (
 	superResMode     atomic.Int32
 	superResStrength atomic.Int32
 	superRes2K       atomic.Bool
+	superResSplit    atomic.Bool
+	superResGen      atomic.Uint64
 	superResStats    atomic.Value // SuperResStats
 )
 
 func init() {
 	superResStrength.Store(int32(SuperResMedium))
 	superRes2K.Store(true) // Default ON: upscale 1K/1080P AND 2K (1440P) all the way to 4K!
+	superResGen.Store(1)
 	superResStats.Store(SuperResStats{Backend: "未启用"})
+}
+
+func bumpSuperResGen() {
+	superResGen.Add(1)
+}
+
+func superResGeneration() uint64 {
+	return superResGen.Load()
+}
+
+// SetSuperResSplitCompare toggles live side-by-side split-screen comparison
+// (left = original untouched video, right = enhanced super-resolution output).
+func SetSuperResSplitCompare(on bool) {
+	if superResSplit.Swap(on) != on {
+		bumpSuperResGen()
+	}
+}
+
+// GetSuperResSplitCompare reports whether split-screen comparison is enabled.
+func GetSuperResSplitCompare() bool {
+	return superResSplit.Load()
 }
 
 // SetSuperResUpscale2K controls whether 2K (1440p) videos are also upscaled to 4K
 // via D3D11 VSR (true by default). When false, 2K videos stay at native 2K + 1x CAS.
 func SetSuperResUpscale2K(on bool) {
-	superRes2K.Store(on)
+	if superRes2K.Swap(on) != on {
+		bumpSuperResGen()
+	}
 }
 
 // GetSuperResUpscale2K reports whether 2K -> 4K hardware upscaling is enabled.
@@ -71,9 +97,11 @@ func GetSuperResUpscale2K() bool {
 }
 
 // SetSuperResMode changes the live built-in GPU super-resolution mode.
-// Changes apply seamlessly on the next rendered video frame.
+// Changes apply seamlessly on the next rendered video frame (even while paused).
 func SetSuperResMode(m SuperResMode) {
-	superResMode.Store(int32(m))
+	if SuperResMode(superResMode.Swap(int32(m))) != m {
+		bumpSuperResGen()
+	}
 	if m == SuperResOff {
 		superResStats.Store(SuperResStats{
 			Mode:     SuperResOff,
@@ -93,7 +121,9 @@ func SetSuperResStrength(s SuperResStrength) {
 	if s < SuperResLight || s > SuperResStrong {
 		s = SuperResMedium
 	}
-	superResStrength.Store(int32(s))
+	if SuperResStrength(superResStrength.Swap(int32(s))) != s {
+		bumpSuperResGen()
+	}
 }
 
 // GetSuperResStrength returns the current GPU CAS sharpening strength.
@@ -134,14 +164,14 @@ func strengthLabel(s SuperResStrength) string {
 	}
 }
 
-func strengthCASParams(s SuperResStrength) (sharpness, contrast float32) {
+func strengthCASParams(s SuperResStrength) (sharpness, detailGain, clarity, vibrance float32) {
 	switch s {
 	case SuperResLight:
-		return 0.48, 0.05
+		return 0.58, 0.60, 0.11, 0.04
 	case SuperResStrong:
-		return 1.00, 0.14
+		return 1.00, 1.95, 0.36, 0.16
 	default:
-		return 0.80, 0.09
+		return 0.88, 1.25, 0.22, 0.09
 	}
 }
 
