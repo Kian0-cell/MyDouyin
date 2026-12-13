@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"douyin/internal/dy"
 	"github.com/egoist/mygo/ui"
@@ -331,11 +330,15 @@ type dmRepeatKey struct {
 // repeats fold in, and what set off next behind it in its lane, which a wider
 // pill must not run into.
 type dmGroup struct {
-	d      dmBullet
-	n      int
-	w      float32
-	until  time.Duration
-	behind laneTail
+	d        dmBullet
+	key      string
+	bucket   uint8
+	n        int
+	w        float32
+	until    time.Duration
+	maxUntil time.Duration
+	pulseAt  time.Time
+	behind   laneTail
 }
 
 // dmCarried is an in-flight bullet carried across a playback seek so it keeps
@@ -366,10 +369,13 @@ type dmField struct {
 	size          float32       // font size used when these lanes were computed
 	lanes         int           // active lane count used when these lanes were computed
 	merge         bool          // repeats merging when these lanes were computed
+	mergeMode     dmMergeMode   // folding aggressiveness when these lanes were computed
 	mergeText     bool          // and their counts in 同色括号, which are not as wide as pills
 	block         []string      // blocked words when these lanes were computed
 	group         map[any]*dmGroup
-	repeat        map[dmRepeatKey]*dmGroup // by mode + dmFoldKey: the latest shown, which repeats fold into
+	repeat        map[dmRepeatKey]*dmGroup // by mode + normalized key: the latest shown, which repeats fold into
+	recent        []*dmGroup               // bounded active groups for fast fuzzy similarity lookup
+	foldedTotal   int                      // total duplicate bullets folded in this layout session
 	linger        time.Duration            // how long past its flight a merged comment's pill can be on screen
 	held          map[any]*dmHeld          // those the pointer held still, until they have flown on and gone
 	hasAt         bool                     // lastAt and highWater have been recorded
@@ -386,6 +392,8 @@ type dmField struct {
 // and clock watermarks while preserving the user's own sent bullet markers.
 func (f *dmField) resetLayout() {
 	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.recent = nil
+	f.foldedTotal = 0
 	f.carried, f.lastActive = nil, nil
 	f.tail = [dmLanesMax]laneTail{}
 	f.topPin = [dmLanesMax]pinTail{}
@@ -442,6 +450,7 @@ func (f *dmField) carryOverTo(target time.Duration) {
 		carried = append(carried, c)
 	}
 	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.recent = nil
 	f.linger = 0
 	f.carried = carried
 	f.rebuildCarriedTails()
@@ -463,6 +472,7 @@ func (f *dmField) reanchorCarried(at time.Duration) {
 		f.carried[i].startAt += shift
 	}
 	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.recent = nil
 	f.linger = 0
 	f.rebuildCarriedTails()
 	f.lastActive = append(f.lastActive[:0], f.carried...)
@@ -589,21 +599,21 @@ func (f *dmField) prune(at, flightDur time.Duration) {
 			delete(f.repeat, k)
 		}
 	}
+	if len(f.recent) > 0 {
+		kept := f.recent[:0]
+		for _, g := range f.recent {
+			if g.until >= at {
+				kept = append(kept, g)
+			}
+		}
+		f.recent = kept
+	}
 }
 
-// dmFoldKey is what two bullet comments share when they say the same: their
-// letters, digits and emoji, any case, so 来了, 来了！ and 来 了~ are one.
+// dmFoldKey is what two bullet comments share when they say the same at the
+// standard normalization level (fullwidth/case/trad-simp + repeated char/emoji collapse).
 func dmFoldKey(text string) string {
-	k := strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.So, r) {
-			return unicode.ToLower(r)
-		}
-		return -1
-	}, text)
-	if k == "" { // ？？？ is said by itself
-		return text
-	}
-	return k
+	return dmNormalizeKey(text, dmMergeStandard)
 }
 
 const dmBadgeGap = 5 // px between a merged comment's text and its count
@@ -633,12 +643,14 @@ func (a *app) danmakuBadge(n int) *dmBadge {
 	if b := a.dmBadges[k]; b != nil {
 		return b
 	}
-	b := &dmBadge{from: ui.Hex("#ffe58a"), to: ui.Hex("#ffc23d"), ink: ui.Hex("#5a3300")}
+	b := &dmBadge{from: ui.Hex("#ffe894"), to: ui.Hex("#ffb82e"), ink: ui.Hex("#5a3300")}
 	switch {
+	case n >= 100:
+		b.from, b.to, b.ink = ui.Hex("#c084fc"), ui.Hex("#f43f5e"), white
 	case n >= 50:
-		b.from, b.to, b.ink = ui.Hex("#ff6b8b"), ui.Hex("#fe2c55"), white
+		b.from, b.to, b.ink = ui.Hex("#ff668c"), ui.Hex("#fe2c55"), white
 	case n >= 10:
-		b.from, b.to, b.ink = ui.Hex("#ffb547"), ui.Hex("#ff7a1a"), white
+		b.from, b.to, b.ink = ui.Hex("#ffbc52"), ui.Hex("#ff6f14"), white
 	}
 	b.l = ui.ShapeRichText([]ui.Span{
 		{Text: "×", Size: size * 0.62, Weight: 800, Italic: true, Color: b.ink},
@@ -674,9 +686,17 @@ func (b *dmBadge) paint(p *ui.Painter, x, textH float32, tint ui.Color, now time
 		b.cv.Draw(p, func(cp *ui.Painter) {
 			paintScaled(cp, scale, func() {
 				r := ui.Rect{X: dmBadgePad, Y: dmBadgePad, W: b.w, H: b.h}
-				cp.Shadow(r, b.h/2, 0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.5))
-				cp.FillGradient(r, ui.LinearGradient{Angle: 90, From: b.from, To: b.to}, b.h/2)
-				cp.Stroke(r, ui.RGBA(255, 255, 255, 0.28), b.h/2, 1)
+				cp.Shadow(r, b.h/2, 0, 1.5, 5, 0, ui.RGBA(0, 0, 0, 0.55))
+				cp.FillGradient(r, ui.LinearGradient{Angle: 120, From: b.from, To: b.to, Oklab: true}, b.h/2)
+				// Liquid Glass upper specular refraction crescent + luminous rim.
+				glintH := max(b.h*0.38, 2)
+				glint := ui.Rect{X: r.X + 2, Y: r.Y + 1.2, W: max(r.W-4, 2), H: glintH}
+				cp.FillGradient(glint, ui.LinearGradient{
+					Angle: 180,
+					From:  ui.RGBA(255, 255, 255, 0.42),
+					To:    ui.RGBA(255, 255, 255, 0.02),
+				}, glintH/2)
+				cp.Stroke(r, ui.RGBA(255, 255, 255, 0.46), b.h/2, 1)
 				cp.TextLayout(b.l, r.X+(b.w-b.lw)/2, r.Y+(b.h-b.lh)/2, b.ink)
 			})
 		})
@@ -776,8 +796,32 @@ func (a *app) dmSetOff(f *dmField, b dmBullet, w float32, flightDur, pinDur time
 	if !f.merge || own {
 		return place()
 	}
-	rk := dmRepeatKey{mode: mode, key: dmFoldKey(b.Text)}
-	if g := f.repeat[rk]; g != nil && b.At >= g.d.At && b.At <= g.until && a.dmFold(f, g, b.At, w, flightDur) {
+	bucketMode := mode
+	if f.mergeMode == dmMergeStrong {
+		bucketMode = 0 // cross-mode folding: combine rolling & pinned repeats
+	}
+	normKey := dmNormalizeKey(b.Text, f.mergeMode)
+	rk := dmRepeatKey{mode: bucketMode, key: normKey}
+	target := f.repeat[rk]
+	if target != nil && (b.At < target.d.At || b.At > target.until) {
+		target = nil
+	}
+	if target == nil && f.mergeMode != dmMergeStandard && len(f.recent) > 0 {
+		strong := f.mergeMode == dmMergeStrong
+		checked := 0
+		for i := len(f.recent) - 1; i >= 0 && checked < 32; i-- {
+			cand := f.recent[i]
+			if cand.bucket != bucketMode || b.At < cand.d.At || b.At > cand.until {
+				continue
+			}
+			checked++
+			if dmFuzzySimilar(normKey, cand.key, strong) {
+				target = cand
+				break
+			}
+		}
+	}
+	if target != nil && a.dmFold(f, target, b.At, w, flightDur) {
 		place()
 		f.hide(b)
 		return -1
@@ -787,10 +831,21 @@ func (a *app) dmSetOff(f *dmField, b dmBullet, w float32, flightDur, pinDur time
 		return -1
 	}
 	until := b.At + time.Duration(float64(flightDur)*float64(w/2)/float64(w+tw))
+	maxUntil := until
 	if mode != 0 {
 		until = b.At + pinDur/2
+		maxUntil = until
 	}
-	g := &dmGroup{d: b, n: 1, w: tw, until: until}
+	if f.mergeMode == dmMergeStrong {
+		if mode != 0 {
+			until = b.At + pinDur*4/5
+			maxUntil = until
+		} else {
+			until = b.At + flightDur*65/100
+			maxUntil = b.At + flightDur*86/100
+		}
+	}
+	g := &dmGroup{d: b, key: normKey, bucket: bucketMode, n: 1, w: tw, until: until, maxUntil: maxUntil}
 	if mode == 0 {
 		f.tail[l].g = g
 	}
@@ -801,25 +856,58 @@ func (a *app) dmSetOff(f *dmField, b dmBullet, w float32, flightDur, pinDur time
 		f.repeat = map[dmRepeatKey]*dmGroup{}
 	}
 	f.group[b.mapKey()], f.repeat[rk] = g, g
+	f.recent = append(f.recent, g)
+	if len(f.recent) > 48 {
+		kept := f.recent[:0]
+		for _, rg := range f.recent {
+			if rg.until >= b.At {
+				kept = append(kept, rg)
+			}
+		}
+		if len(kept) > 40 {
+			kept = kept[len(kept)-40:]
+		}
+		f.recent = kept
+	}
 	return l
 }
 
-// dmFold counts one more, said at at, into g, when g's pill can widen as the
-// count needs without running into what set off behind it.
+// dmFold counts one more, said at at, into g. Unlike the legacy folder, it
+// always absorbs the duplicate into g.n (so ×N always increments accurately
+// instead of spawning an extra duplicate bullet when a follower is tight), and
+// widens g.w / linger whenever lane clearance allows.
 func (a *app) dmFold(f *dmField, g *dmGroup, at time.Duration, w float32, flightDur time.Duration) bool {
 	room := a.danmakuRoom(g.d.Text, g.n+1)
 	if room > g.w {
+		canWiden := true
 		if dmEffectiveMode(g.d.Mode) == 0 {
 			tw := a.danmakuText(g.d.Text).w
 			gStart := f.bulletStart(g.d, g.d.mapKey())
 			if b := g.behind; b.used && !(laneTail{at: gStart, w: tw, used: true}).keepsClear(room, at, b.at, b.w, w, flightDur) {
-				return false
+				canWiden = false
 			}
-			f.linger = max(f.linger, time.Duration(float64(flightDur)*float64(room-tw)/float64(w+tw)))
+			if canWiden {
+				f.linger = max(f.linger, time.Duration(float64(flightDur)*float64(room-tw)/float64(w+tw)))
+			}
 		}
-		g.w = room
+		if canWiden {
+			g.w = room
+		}
 	}
 	g.n++
+	f.foldedTotal++
+	if !a.dmSprites.layerNow.IsZero() {
+		g.pulseAt = a.dmSprites.layerNow
+	}
+	if f.mergeMode == dmMergeStrong && g.maxUntil > g.until {
+		ext := at + flightDur/3
+		if ext > g.maxUntil {
+			ext = g.maxUntil
+		}
+		if ext > g.until {
+			g.until = ext
+		}
+	}
 	return true
 }
 
@@ -921,11 +1009,12 @@ func dmPinnedLaneY(mode uint8, l, lanes, laneH int, h float32) float32 {
 // dmFlying is a bullet comment where it is at a moment, in the layer, how
 // many identical ones it stands for, and whether the pointer holds it still.
 type dmFlying struct {
-	d      dy.Danmaku
-	bullet dmBullet
-	x, y   float32
-	n      int
-	held   bool
+	d       dy.Danmaku
+	bullet  dmBullet
+	x, y    float32
+	n       int
+	pulseAt time.Time
+	held    bool
 }
 
 // flyDanmaku returns the VOD comments of list, in time order, flying at at over
@@ -1166,9 +1255,9 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 	lanes := a.dmLaneCount(h)
 	merge := !a.dmMergeOff
 	wallNow, wallMoving := a.dmSprites.layerNow, a.dmSprites.layerMoving
-	if f.flight == 0 || f.size != st.Size || f.lanes != lanes || f.merge != merge || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
+	if f.flight == 0 || f.size != st.Size || f.lanes != lanes || f.merge != merge || f.mergeMode != a.dmMergeMode || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
 		f.resetLayout()
-		f.flight, f.size, f.lanes, f.merge, f.mergeText, f.block = flightDur, st.Size, lanes, merge, a.dmMergeText, a.dmBlock
+		f.flight, f.size, f.lanes, f.merge, f.mergeMode, f.mergeText, f.block = flightDur, st.Size, lanes, merge, a.dmMergeMode, a.dmMergeText, a.dmBlock
 	} else {
 		if f.hasAt {
 			delta := at - f.lastAt
@@ -1360,11 +1449,13 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 		mk := out[i].bullet.mapKey()
 		if g := f.group[mk]; g != nil {
 			out[i].n = g.n
+			out[i].pulseAt = g.pulseAt
 			if dmEffectiveMode(out[i].bullet.Mode) != 0 {
 				out[i].x = (w - a.danmakuWidth(out[i].bullet.Text, out[i].n)) / 2
 			}
 		}
 	}
+	a.dmFoldedLive = f.foldedTotal
 	out = f.holdUnder(a, out, carriedCount, pt, at, w, flightDur, pinDur, lanes, laneH)
 	f.lastActive = f.lastActive[:0]
 	for _, c := range f.carried {
@@ -2032,7 +2123,23 @@ func (a *app) paintDanmakuLayer(c *ui.Context, key string, moving bool, fly func
 						H: float32(csp.pxH) / csp.scale,
 					}, ui.ImageOptions{Tint: tint})
 				default:
-					a.danmakuBadge(f.n).paint(p, sh.w, sh.h, tint, a.dmSprites.frameNow, a.dmSprites.framePass)
+					badge := a.danmakuBadge(f.n)
+					var popScale float32 = 1
+					if !f.pulseAt.IsZero() && !a.dmSprites.frameNow.IsZero() {
+						if age := a.dmSprites.frameNow.Sub(f.pulseAt); age >= 0 && age < 180*time.Millisecond {
+							t := float64(age) / float64(180*time.Millisecond)
+							popScale = 1 + float32(0.18*math.Sin(math.Pi*t))
+						}
+					}
+					if popScale > 1.002 {
+						cx := sh.w + dmBadgeGap + badge.w/2
+						cy := sh.h / 2
+						p.Transform(ui.Scaling(popScale, popScale), cx, cy, func() {
+							badge.paint(p, sh.w, sh.h, tint, a.dmSprites.frameNow, a.dmSprites.framePass)
+						})
+					} else {
+						badge.paint(p, sh.w, sh.h, tint, a.dmSprites.frameNow, a.dmSprites.framePass)
+					}
 				}
 			})
 		}
@@ -2133,14 +2240,37 @@ func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpe
 				}
 			})
 			ui.Text(c, tl("倍速播放时自动保持弹幕阅读速度")).FontSize(11).TextColor(vid.faint)
+			ui.Column(c.Key(key + "-merge-row")).Gap(5).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Text(c, tl("合并重复")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+					if !a.dmMergeOff && a.dmFoldedLive > 0 {
+						ui.Text(c, "已合 "+strconv.Itoa(a.dmFoldedLive)+" 条").FontSize(10.5).FontWeight(600).TextColor(ui.RGB(255, 198, 72)).SingleLine()
+					}
+					if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
+						a.dmMergeText = !a.dmMergeText
+					}
+				})
+				curMerge := "off"
+				if !a.dmMergeOff {
+					curMerge = a.dmMergeMode.String()
+				}
+				mergeChoices := []dmChoice[string]{
+					{val: "off", label: "关闭"},
+					{val: "standard", label: "标准"},
+					{val: "smart", label: "智能"},
+					{val: "strong", label: "强力"},
+				}
+				dmOptionButtons(c, key+"-merge-mode", "合并重复", mergeChoices, curMerge, func(v string) {
+					if v == "off" {
+						a.dmMergeOff = true
+					} else {
+						a.dmMergeOff = false
+						a.dmMergeMode = normalizeDMMergeMode(v)
+					}
+				})
+			})
 			ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
-				if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
-					a.dmMergeOff = !a.dmMergeOff
-				}
-				if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
-					a.dmMergeText = !a.dmMergeText
-				}
 				block := "屏蔽词"
 				if n := len(a.dmBlock); n > 0 {
 					block += " " + strconv.Itoa(n)

@@ -48,6 +48,7 @@ type settings struct {
 	DanmakuOpacity        float32       `json:"danmakuOpacity,omitempty"`
 	DanmakuArea           float32       `json:"danmakuArea,omitempty"`
 	DanmakuMerge          *bool         `json:"danmakuMerge,omitempty"`     // nil or true folds repeats into one, as 来了×12
+	DanmakuMergeMode      string        `json:"danmakuMergeMode,omitempty"` // "", "smart" (default), "standard", or "strong"
 	DanmakuMergeText      bool          `json:"danmakuMergeText,omitempty"` // the count as 来了(12) in the comment's white (#349)
 	DanmakuOverBars       bool          `json:"danmakuOverBars,omitempty"`  // comments take the black bar above the picture (#349)
 	DanmakuBlock          []string      `json:"danmakuBlock,omitempty"`     // words whose bullet comments are not shown
@@ -231,6 +232,7 @@ func (s settings) equal(other settings) bool {
 		s.DanmakuOpacity == other.DanmakuOpacity &&
 		s.DanmakuArea == other.DanmakuArea &&
 		eqBoolPtr(s.DanmakuMerge, other.DanmakuMerge, true) &&
+		normalizeDMMergeMode(s.DanmakuMergeMode) == normalizeDMMergeMode(other.DanmakuMergeMode) &&
 		s.DanmakuMergeText == other.DanmakuMergeText &&
 		s.DanmakuOverBars == other.DanmakuOverBars &&
 		slices.Equal(s.DanmakuBlock, other.DanmakuBlock) &&
@@ -588,6 +590,7 @@ func (a *app) loadSettings(file string) {
 		Area:    s.DanmakuArea,
 	})
 	a.dmMergeOff = s.DanmakuMerge != nil && !*s.DanmakuMerge
+	a.dmMergeMode = normalizeDMMergeMode(s.DanmakuMergeMode)
 	a.dmMergeText = s.DanmakuMergeText
 	a.dmOverBars = s.DanmakuOverBars
 	a.setDanmakuBlock(s.DanmakuBlock)
@@ -911,6 +914,7 @@ func (a *app) current() settings {
 		DanmakuOpacity:        dm.Opacity,
 		DanmakuArea:           dm.Area,
 		DanmakuMerge:          dmMerge,
+		DanmakuMergeMode:      onOff(a.dmMergeMode == dmMergeSmart, "", a.dmMergeMode.String()),
 		DanmakuMergeText:      a.dmMergeText,
 		DanmakuOverBars:       a.dmOverBars,
 		DanmakuBlock:          a.dmBlock,
@@ -2507,7 +2511,19 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			}
 		})
 		if merge {
-			s.row("合并计数样式", "彩色角标「来了×12」，或同色括号「来了(12)」", func() {
+			s.row("合并重复力度", "标准（精确+叠字）/ 智能（含跟风近似合并，推荐）/ 强力（跨顶底与长窗高能清屏）", func() {
+				s.seg("dmMergeMode", "合并重复力度", a.dmMergeMode.label(), []string{"标准", "智能", "强力"}, func(v string) {
+					switch v {
+					case "标准":
+						a.dmMergeMode = dmMergeStandard
+					case "强力":
+						a.dmMergeMode = dmMergeStrong
+					default:
+						a.dmMergeMode = dmMergeSmart
+					}
+				})
+			})
+			s.row("合并计数样式", "液态玻璃彩色角标「来了×12」，或同色括号「来了(12)」", func() {
 				s.seg("dmMergeText", "合并计数样式", onOff(a.dmMergeText, "同色括号", "彩色角标"), []string{"彩色角标", "同色括号"}, func(v string) {
 					a.dmMergeText = v == "同色括号"
 				})
