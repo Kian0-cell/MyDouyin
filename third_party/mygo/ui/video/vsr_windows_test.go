@@ -101,7 +101,7 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 
 	v := &d3d11VSR{cas: pipe}
 	measure := func(s SuperResStrength) (left, right int) {
-		v.runCASPass(ctx, srcSRV, dstRTV, 20, 20, w, h, w, h, s, false)
+		v.runCASPass(ctx, srcSRV, srcSRV, dstRTV, 20, 20, w, h, w, h, w, h, s, false)
 		call(ctx, ctxCopyResource, stgTex, dstTex)
 		var mapped struct {
 			data               uintptr
@@ -153,7 +153,7 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 	}
 	defer free(&splitSrcSRV)
 
-	v.runCASPass(ctx, splitSrcSRV, dstRTV, 20, 20, w, h, w, h, SuperResStrong, true)
+	v.runCASPass(ctx, splitSrcSRV, splitSrcSRV, dstRTV, 20, 20, w, h, 20, 20, w, h, SuperResStrong, true)
 	call(ctx, ctxCopyResource, stgTex, dstTex)
 	var mapped struct {
 		data               uintptr
@@ -263,7 +263,7 @@ func TestD3D11CASShaderSuppressesFlatNoise(t *testing.T) {
 	defer free(&stgTex)
 
 	v := &d3d11VSR{cas: pipe}
-	v.runCASPass(ctx, srcSRV, dstRTV, 32, 32, w, h, w, h, SuperResStrong, false)
+	v.runCASPass(ctx, srcSRV, srcSRV, dstRTV, 32, 32, w, h, w, h, w, h, SuperResStrong, false)
 	call(ctx, ctxCopyResource, stgTex, dstTex)
 	var mapped struct {
 		data               uintptr
@@ -301,6 +301,139 @@ func TestD3D11CASShaderSuppressesFlatNoise(t *testing.T) {
 	t.Logf("Flat noisy parchment (SuperResStrong): inMAD=%.2f -> outMAD=%.2f (maxDev=%.2f)", inMAD, outMAD, maxDev)
 	if outMAD > inMAD {
 		t.Fatalf("shader amplified flat-surface grain noise: inMAD=%.2f -> outMAD=%.2f", inMAD, outMAD)
+	}
+}
+
+func TestD3D11Anime4KEdgeThinningAndTrueRawSplitCompare(t *testing.T) {
+	dev, ctx, _, err := device.NewForVideo()
+	if err != nil {
+		t.Skipf("no D3D11 video device: %v", err)
+	}
+	defer func() {
+		free(&ctx)
+		free(&dev)
+	}()
+
+	pipe := newCASShaderPipeline(dev)
+	if pipe == nil || pipe.failed {
+		t.Fatalf("newCASShaderPipeline failed")
+	}
+	defer pipe.close()
+
+	const w, h = 64, 64
+	const (
+		formatBGRA         = 87
+		bindShaderResource = 0x8
+		bindRenderTarget   = 0x20
+		usageStaging       = 3
+		cpuAccessRead      = 0x20000
+	)
+	type subresourceData struct {
+		pSysMem          uintptr
+		sysMemPitch      uint32
+		sysMemSlicePitch uint32
+	}
+
+	makeSRV := func(pixels []byte) (tex, srv uintptr) {
+		td := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: bindShaderResource}
+		initData := subresourceData{pSysMem: uintptr(unsafe.Pointer(&pixels[0])), sysMemPitch: w * 4}
+		if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&td)), uintptr(unsafe.Pointer(&initData)), uintptr(unsafe.Pointer(&tex)))) {
+			t.Fatal("CreateTexture2D failed")
+		}
+		if failed(call(dev, devCreateShaderResourceView, tex, 0, uintptr(unsafe.Pointer(&srv)))) {
+			t.Fatal("CreateShaderResourceView failed")
+		}
+		return tex, srv
+	}
+
+	var dstTex, dstRTV, stgTex uintptr
+	dd := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: bindRenderTarget}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&dd)), 0, uintptr(unsafe.Pointer(&dstTex)))) {
+		t.Fatal("CreateTexture2D dst failed")
+	}
+	defer free(&dstTex)
+	if failed(call(dev, devCreateRenderTargetView, dstTex, 0, uintptr(unsafe.Pointer(&dstRTV)))) {
+		t.Fatal("CreateRenderTargetView failed")
+	}
+	defer free(&dstRTV)
+	sd := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuAccessRead}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&stgTex)))) {
+		t.Fatal("CreateTexture2D staging failed")
+	}
+	defer free(&stgTex)
+
+	// 1. Verify Anime4K-style gradient edge thinning on a blurry 5px dark anime outline
+	//    (background 200 -> blur shoulder 140 -> core 60 -> blur shoulder 140 -> background 200).
+	linePixels := make([]byte, w*h*4)
+	for y := range h {
+		for x := range w {
+			var v byte = 200
+			switch x {
+			case 30, 34:
+				v = 172
+			case 31, 33:
+				v = 128
+			case 32:
+				v = 56
+			}
+			off := (y*w + x) * 4
+			linePixels[off], linePixels[off+1], linePixels[off+2], linePixels[off+3] = v, v, v, 255
+		}
+	}
+	lineTex, lineSRV := makeSRV(linePixels)
+	defer free(&lineTex)
+	defer free(&lineSRV)
+
+	v := &d3d11VSR{cas: pipe}
+	v.runCASPass(ctx, lineSRV, lineSRV, dstRTV, 32, 32, w, h, w, h, w, h, SuperResStrong, false)
+	call(ctx, ctxCopyResource, stgTex, dstTex)
+	var mapped struct {
+		data               uintptr
+		rowPitch, depthPit uint32
+	}
+	if failed(call(ctx, ctxMap, stgTex, 0, 1, 0, uintptr(unsafe.Pointer(&mapped)))) {
+		t.Fatal("Map staging failed")
+	}
+	row := unsafe.Slice((*byte)(cptr(mapped.data)), int(mapped.rowPitch)*h)
+	s30 := int(row[32*int(mapped.rowPitch)+30*4])
+	s31 := int(row[32*int(mapped.rowPitch)+31*4])
+	s32 := int(row[32*int(mapped.rowPitch)+32*4])
+	s33 := int(row[32*int(mapped.rowPitch)+33*4])
+	s34 := int(row[32*int(mapped.rowPitch)+34*4])
+	call(ctx, ctxUnmap, stgTex, 0)
+	t.Logf("Anime4K line thinning (in: 172,128,56,128,172): out=%d,%d,%d,%d,%d", s30, s31, s32, s33, s34)
+	if s31 <= 128 || s33 <= 128 || s32 > 64 {
+		t.Fatalf("expected blurry shoulders (128) to thin toward background (200) while core stays dark: got %d,%d,%d", s31, s32, s33)
+	}
+
+	// 2. Verify True Raw-vs-Enhanced Split-Compare binds distinct rawSRV (t1) on left
+	//    and enhanced upSRV (t0) on right (never comparing upSRV against itself).
+	rawPixels := make([]byte, w*h*4)
+	upPixels := make([]byte, w*h*4)
+	for i := 0; i < len(rawPixels); i += 4 {
+		rawPixels[i], rawPixels[i+1], rawPixels[i+2], rawPixels[i+3] = 44, 44, 44, 255
+		upPixels[i], upPixels[i+1], upPixels[i+2], upPixels[i+3] = 204, 204, 204, 255
+	}
+	rawTex, rawSRV := makeSRV(rawPixels)
+	defer free(&rawTex)
+	defer free(&rawSRV)
+	upTex, upSRV := makeSRV(upPixels)
+	defer free(&upTex)
+	defer free(&upSRV)
+
+	v.runCASPass(ctx, upSRV, rawSRV, dstRTV, w, h, w, h, w, h, w, h, SuperResMedium, true)
+	call(ctx, ctxCopyResource, stgTex, dstTex)
+	if failed(call(ctx, ctxMap, stgTex, 0, 1, 0, uintptr(unsafe.Pointer(&mapped)))) {
+		t.Fatal("Map staging split raw failed")
+	}
+	row = unsafe.Slice((*byte)(cptr(mapped.data)), int(mapped.rowPitch)*h)
+	leftVal := int(row[32*int(mapped.rowPitch)+12*4])
+	rightVal := int(row[32*int(mapped.rowPitch)+52*4])
+	divB := int(row[32*int(mapped.rowPitch)+32*4])
+	call(ctx, ctxUnmap, stgTex, 0)
+	t.Logf("True Raw Split-Compare: left(rawTex)=%d (want 44), right(upTex)=%d (want 204), dividerB=%d", leftVal, rightVal, divB)
+	if leftVal != 44 || rightVal != 204 || divB < 240 {
+		t.Fatalf("True Raw Split-Compare mismatch: left=%d right=%d divB=%d", leftVal, rightVal, divB)
 	}
 }
 
@@ -450,7 +583,7 @@ func TestVSRUltrawideStrideIntegrity(t *testing.T) {
 					free(&casOut)
 					t.Fatalf("FAIL BLT %dx%d->%dx%d mode=%d frame=%d hr=0x%x", inW, inH, outW, outH, mode, frame, uint32(hr))
 				}
-				v.runCASPass(ctx, v.upSRV, casRTV, inW, inH, outW, outH, outW, outH, SuperResMedium, false)
+				v.runCASPass(ctx, v.upSRV, v.srcSRV, casRTV, inW, inH, outW, outH, v.srcTexW, v.srcTexH, outW, outH, SuperResMedium, false)
 			}
 			var stg uintptr
 			sd := texture2DDesc{Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuAccessRead}

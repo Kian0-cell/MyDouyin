@@ -181,13 +181,13 @@ type casParams struct {
 	Sharpness    float32
 	DetailGain   float32
 	ScaleStep    float32
-	Clarity      float32
+	EdgeWarp     float32
 	Vibrance     float32
 	SplitCompare float32
 	UVScaleX     float32
 	UVScaleY     float32
-	Pad0         float32
-	Pad1         float32
+	RawUVScaleX  float32
+	RawUVScaleY  float32
 }
 
 // Fullscreen triangle vertex shader (no vertex buffer needed).
@@ -205,15 +205,16 @@ VSOut main(uint vid : SV_VertexID) {
 }
 `
 
-// Edge-Aware Super-Resolution & Noise-Cored Reconstruction Pixel Shader:
-// 0. Directional Sobel structure mask + gentle bilateral de-noise on flat/grainy regions
-// 1. Edge-gated source-pitch AMD FidelityFX CAS (de-blurs true edges without amplifying background grain)
-// 2. Noise-cored 8-tap multi-scale detail reconstruction with tight anti-ringing clamp
-// 3. Edge-guided local micro-contrast clarity (clean object separation, zero flat-surface grit)
-// 4. Subtle adaptive perceptual vibrance (gentle color restoration without clipping skin tones)
-// 5. Optional live left/right split-screen comparison (left = original, right = enhanced)
+// Anime4K-Style Edge-Directed Gradient Thinning & Reconstruction Pixel Shader:
+// 0. True Raw-vs-Enhanced live split-screen compare (left = untouched native frame t1, right = VSR + shader)
+// 1. Directional Sobel structure mask + gentle 9-tap bilateral de-noise on flat/grainy backgrounds
+// 2. Osher-Rudin / Anime4K gradient-normal edge tightening (warps blurry 3-4px soft ramps & lines into
+//    razor-sharp 1-1.5px edges with zero overshoot halos and zero flat-background grain amplification)
+// 3. Edge-gated source-pitch FidelityFX CAS + noise-cored multi-scale texture detail recovery
+// 4. Subtle adaptive perceptual vibrance
 const casPixelShaderHLSL = `
 Texture2D srcTex : register(t0);
+Texture2D rawTex : register(t1);
 SamplerState linSamp : register(s0);
 
 cbuffer CASParams : register(b0) {
@@ -221,11 +222,11 @@ cbuffer CASParams : register(b0) {
 	float sharpness;
 	float detailGain;
 	float scaleStep;
-	float clarity;
+	float edgeWarp;
 	float vibrance;
 	float splitCompare;
 	float2 uvScale;
-	float2 pad0;
+	float2 rawUVScale;
 };
 
 struct PSIn {
@@ -242,21 +243,26 @@ float3 sampleClamped(float2 p, float2 uvMax) {
 }
 
 float4 main(PSIn i) : SV_Target {
-	float2 uvMax = max(uvScale - texelSize * 0.5, float2(0.0, 0.0));
-	float2 uv = clamp(i.uv * uvScale, float2(0.0, 0.0), uvMax);
-	float3 e = sampleClamped(uv, uvMax);
+	float s1 = max(1.0, scaleStep);
 
-	// Live split-screen before/after preview (left = untouched original, right = enhanced).
+	// True live split-screen before/after preview:
+	// Left half samples rawTex (untouched native decoded frame before RTX VSR & shader).
+	// Right half runs the full hardware VSR + Anime4K edge-thinning + CAS reconstruction pipeline.
 	if (splitCompare > 0.5) {
 		if (abs(i.uv.x - 0.5) < texelSize.x * 1.2) {
 			return float4(0.32, 0.90, 1.0, 1.0);
 		}
 		if (i.uv.x < 0.5) {
-			return float4(e, 1.0);
+			float2 rawMax = max(rawUVScale - texelSize * (s1 * 0.5), float2(0.0, 0.0));
+			float2 rawUV = clamp(i.uv * rawUVScale, float2(0.0, 0.0), rawMax);
+			return float4(rawTex.SampleLevel(linSamp, rawUV, 0).rgb, 1.0);
 		}
 	}
 
-	float s1 = max(1.0, scaleStep);
+	float2 uvMax = max(uvScale - texelSize * 0.5, float2(0.0, 0.0));
+	float2 uv = clamp(i.uv * uvScale, float2(0.0, 0.0), uvMax);
+	float3 e = sampleClamped(uv, uvMax);
+
 	float2 dx1 = float2(texelSize.x * s1, 0.0);
 	float2 dy1 = float2(0.0, texelSize.y * s1);
 
@@ -271,27 +277,27 @@ float4 main(PSIn i) : SV_Target {
 	float3 g = sampleClamped(uv - dx1 + dy1, uvMax);
 	float3 k = sampleClamped(uv + dx1 + dy1, uvMax);
 
-	// Stage 0: Coherent Sobel structure mask & edge-preserving bilateral clean-up.
-	// Uncorrelated film grain / H.264 mosquito noise cancels out in Sobel while
-	// coherent edges (text, outlines, hair, objects) sum strongly.
+	// Stage 1: Coherent Sobel structure gradient & edge-preserving bilateral flat clean-up.
+	// Uncorrelated film grain / H.264 mosquito noise cancels out in Sobel while coherent
+	// edges (text, anime outlines, hair, eyes, clothes) sum constructively.
 	float lA = luma(a), lB = luma(b), lC = luma(c);
 	float lD = luma(d), lE = luma(e), lF = luma(f);
 	float lG = luma(g), lH = luma(h), lK = luma(k);
 
 	float gx = (lC + 2.0 * lF + lK) - (lA + 2.0 * lD + lG);
 	float gy = (lG + 2.0 * lH + lK) - (lA + 2.0 * lB + lC);
-	float gradMag = sqrt(gx * gx + gy * gy) * 0.25;
+	float gradLen = sqrt(gx * gx + gy * gy);
+	float gradMag = gradLen * 0.25;
 
 	float lMin = min(min(min(lD, lE), min(lF, lB)), min(min(lA, lC), min(lG, min(lH, lK))));
 	float lMax = max(max(max(lD, lE), max(lF, lB)), max(max(lA, lC), max(lG, max(lH, lK))));
 	float lumaRange = lMax - lMin;
 
-	// Zero sharpening on flat/grainy surfaces; full sharpening on coherent edges & details.
-	float edgeMask = smoothstep(0.032, 0.095, gradMag);
-	float detailMask = smoothstep(0.040, 0.115, max(gradMag * 1.15, lumaRange * 0.55));
+	// Calibrated structure masks: silent on flat/grainy parchment & sky, responsive on soft real details.
+	float edgeMask = smoothstep(0.022, 0.072, gradMag);
+	float detailMask = smoothstep(0.028, 0.088, max(gradMag * 1.15, lumaRange * 0.55));
 
-	// Gentle 9-tap bilateral smoothing strictly inside low-contrast flat/noisy regions
-	// so compressed parchment/sky/skin backgrounds look cleaner than the source.
+	// Gentle 9-tap bilateral clean-up strictly in flat/noisy regions (zero edge blur).
 	const float invSigma2 = 1.0 / (2.0 * 0.042 * 0.042);
 	float wA = exp(-(lA - lE) * (lA - lE) * invSigma2) * 0.5;
 	float wB = exp(-(lB - lE) * (lB - lE) * invSigma2);
@@ -305,7 +311,34 @@ float4 main(PSIn i) : SV_Target {
 	float3 bilatRGB = (e * 1.5 + a * wA + b * wB + c * wC + d * wD + f * wF + g * wG + h * wH + k * wK) / wSum;
 	float3 cleanBase = lerp(e, bilatRGB, (1.0 - edgeMask) * 0.55);
 
-	// Stage 1: Edge-gated Source-pitch FidelityFX CAS (reverses upscale softness on true edges only).
+	// Stage 2: Anime4K-style Gradient-Directed Edge Tightening (Osher-Rudin directional shock warp).
+	// Samples along the unit edge normal n = (gx, gy)/|g| at near & wide scales to compute
+	// the 2nd directional derivative d2. Dark-side ramp pixels (d2 > 0) warp toward -n (dark plateau),
+	// bright-side ramp pixels (d2 < 0) warp toward +n (bright plateau), physically tightening blurry
+	// 3-4px strokes and edges into crisp 1-1.5px lines with ZERO overshoot halos and ZERO grain boost.
+	float2 nDir = (gradLen > 1e-4) ? (float2(gx, gy) / gradLen) : float2(0.0, 0.0);
+	float2 nStep1 = nDir * texelSize;
+	float2 nStep2 = nDir * texelSize * max(1.5, s1);
+
+	float lP1 = luma(sampleClamped(uv + nStep1, uvMax));
+	float lM1 = luma(sampleClamped(uv - nStep1, uvMax));
+	float lP2 = luma(sampleClamped(uv + nStep2, uvMax));
+	float lM2 = luma(sampleClamped(uv - nStep2, uvMax));
+
+	float d2Near = lP1 + lM1 - 2.0 * lE;
+	float d2Wide = lP2 + lM2 - 2.0 * lE;
+	float d2 = d2Near * 0.80 + d2Wide * 0.20;
+
+	// Only warp coherent edges (slope along normal aligns with Sobel gradient).
+	float normSlope = max(0.0, (lP1 - lM1) * 0.5 + (lP2 - lM2) * 0.3);
+	float monoGate = smoothstep(0.014, 0.048, normSlope);
+	float shock = clamp(-d2 / max(gradMag * 0.55, 0.020), -1.0, 1.0);
+	float warpMask = edgeMask * monoGate;
+	float2 warpUV = uv + nDir * texelSize * (s1 * edgeWarp * 0.72 * shock * warpMask);
+	float3 warpedRGB = sampleClamped(warpUV, uvMax);
+	float3 baseRGB = lerp(cleanBase, warpedRGB, warpMask);
+
+	// Stage 3: Edge-gated source-pitch FidelityFX CAS + noise-cored multi-scale texture recovery.
 	float3 mnRGB = min(min(min(d, e), min(f, b)), h);
 	float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
 	float3 localMin = mnRGB2;
@@ -320,14 +353,14 @@ float4 main(PSIn i) : SV_Target {
 	float3 ampRGB = saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB);
 	ampRGB = rsqrt(max(ampRGB, 1e-5));
 
-	float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
+	float peak = -rcp(lerp(8.0, 5.2, saturate(sharpness)));
 	float3 wRGB = rcp(ampRGB) * peak;
 	float3 rcpWeight = rcp(1.0 + 4.0 * wRGB);
-	float3 casRaw = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
-	float3 casRGB = lerp(cleanBase, casRaw, edgeMask);
+	float3 casRaw = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + baseRGB) * rcpWeight);
+	float3 casRGB = lerp(baseRGB, casRaw, edgeMask * 0.85);
 
-	// Stage 2: Noise-cored multi-scale 8-tap texture & line detail reconstruction.
-	float s2 = s1 * 2.0;
+	// Multi-scale 8-tap texture recovery with soft noise coring (dead-zone suppresses micro-grain).
+	float s2 = s1 * 1.9;
 	float2 dx2 = float2(texelSize.x * s2, 0.0);
 	float2 dy2 = float2(0.0, texelSize.y * s2);
 
@@ -340,35 +373,21 @@ float4 main(PSIn i) : SV_Target {
 	float3 mSW = sampleClamped(uv - dx2 + dy2, uvMax);
 	float3 mSE = sampleClamped(uv + dx2 + dy2, uvMax);
 
-	float3 blurRing = (e * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
+	float3 blurRing = (baseRGB * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
 	float hiLuma = luma(casRGB) - luma(blurRing);
 
-	// Soft coring dead-zone removes residual micro-grain; soft knee prevents harsh halos.
-	float coredHi = sign(hiLuma) * max(0.0, abs(hiLuma) - 0.015);
-	float detailDelta = coredHi / (1.0 + abs(coredHi) * 5.0);
-	float shadowGate = smoothstep(0.03, 0.12, lE);
+	float coredHi = sign(hiLuma) * max(0.0, abs(hiLuma) - 0.014);
+	float detailDelta = coredHi / (1.0 + abs(coredHi) * 4.8);
+	float shadowGate = smoothstep(0.025, 0.10, lE);
 	float3 outRGB = casRGB + detailDelta * (detailGain * detailMask * shadowGate);
 
-	// Tight anti-ringing clamp around local neighborhood keeps lines clean & halo-free.
-	float3 softLo = localMin - 0.045;
-	float3 softHi = localMax + 0.045;
+	// Tight anti-ringing clamp around local neighborhood keeps tightened lines crisp & halo-free.
+	float3 softLo = localMin - 0.035;
+	float3 softHi = localMax + 0.035;
 	outRGB = saturate(clamp(outRGB, softLo, softHi));
 
-	// Stage 3: Edge-guided local micro-contrast clarity (lifts object separation without boosting grain).
-	float s3 = s1 * 4.2;
-	float2 d3 = float2(texelSize.x * s3, texelSize.y * s3);
-	float3 w1 = sampleClamped(uv + float2( d3.x,  d3.y), uvMax);
-	float3 w2 = sampleClamped(uv + float2(-d3.x,  d3.y), uvMax);
-	float3 w3 = sampleClamped(uv + float2( d3.x, -d3.y), uvMax);
-	float3 w4 = sampleClamped(uv + float2(-d3.x, -d3.y), uvMax);
-	float wideLuma = luma((w1 + w2 + w3 + w4) * 0.25);
-
+	// Stage 4: Subtle adaptive perceptual vibrance (gentle restoration without clipping skin tones).
 	float midMask = smoothstep(0.06, 0.20, lE) * (1.0 - smoothstep(0.80, 0.96, lE));
-	float localDiff = clamp(luma(outRGB) - wideLuma, -0.14, 0.14);
-	float clarityGate = smoothstep(0.022, 0.075, abs(localDiff)) * detailMask * midMask;
-	outRGB = saturate(outRGB + localDiff * (clarity * clarityGate));
-
-	// Stage 4: Subtle adaptive perceptual vibrance (gentle restoration without clipping).
 	float chMax = max(outRGB.r, max(outRGB.g, outRGB.b));
 	float chMin = min(outRGB.r, min(outRGB.g, outRGB.b));
 	float sat = chMax - chMin;
@@ -737,13 +756,13 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 			badge = fmt.Sprintf("%s %s", vendor, outTag)
 		}
 		if casOK {
-			backend = fmt.Sprintf("%s + FidelityFX CAS [%s] (%dx%d → %dx%d)", vendor, strengthLabel(strength), inW, inH, outW, outH)
+			backend = fmt.Sprintf("%s + 边缘收细·CAS [%s] (%dx%d → %dx%d)", vendor, strengthLabel(strength), inW, inH, outW, outH)
 		} else {
 			backend = fmt.Sprintf("%s 硬件升频 (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
 		}
 	} else {
-		badge = fmt.Sprintf("CAS锐化 %s", outTag)
-		backend = fmt.Sprintf("FidelityFX CAS 细节锐化 [%s] (原片 %dx%d)", strengthLabel(strength), inW, inH)
+		badge = fmt.Sprintf("边缘超分 %s", outTag)
+		backend = fmt.Sprintf("边缘收细 + FidelityFX CAS [%s] (原片 %dx%d)", strengthLabel(strength), inW, inH)
 	}
 	setActiveSuperResStats(SuperResStats{
 		Active:    true,
@@ -760,8 +779,8 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	return v
 }
 
-func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, srvW, srvH, outW, outH int, strength SuperResStrength, splitCompare bool) {
-	sharp, detailGain, clarity, vibrance := strengthCASParams(strength)
+func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srvH, rawTexW, rawTexH, outW, outH int, strength SuperResStrength, splitCompare bool) {
+	sharp, detailGain, edgeWarp, vibrance := strengthCASParams(strength)
 	scaleStep := float32(1.0)
 	if inW > 0 && outW > inW {
 		scaleStep = float32(outW) / float32(inW)
@@ -780,6 +799,17 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, srvW, srvH, outW,
 	if srvH > 0 && outH < srvH {
 		uvScaleY = float32(outH) / float32(srvH)
 	}
+	if rawSRV == 0 {
+		rawSRV = srv
+		rawTexW, rawTexH = srvW, srvH
+	}
+	rawUVScaleX, rawUVScaleY := float32(1.0), float32(1.0)
+	if rawTexW > 0 && inW > 0 && inW < rawTexW {
+		rawUVScaleX = float32(inW) / float32(rawTexW)
+	}
+	if rawTexH > 0 && inH > 0 && inH < rawTexH {
+		rawUVScaleY = float32(inH) / float32(rawTexH)
+	}
 	texW, texH := srvW, srvH
 	if texW <= 0 {
 		texW = outW
@@ -793,15 +823,18 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, srvW, srvH, outW,
 		Sharpness:    sharp,
 		DetailGain:   detailGain,
 		ScaleStep:    scaleStep,
-		Clarity:      clarity,
+		EdgeWarp:     edgeWarp,
 		Vibrance:     vibrance,
 		SplitCompare: splitVal,
 		UVScaleX:     uvScaleX,
 		UVScaleY:     uvScaleY,
+		RawUVScaleX:  rawUVScaleX,
+		RawUVScaleY:  rawUVScaleY,
 	}
 	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
 
 	vp := d3dViewport{Width: float32(outW), Height: float32(outH), MaxDepth: 1.0}
+	srvs := [2]uintptr{srv, rawSRV}
 	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&rtv)), 0)
 	call(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
 	call(ctx, ctxRSSetState, v.cas.raster)
@@ -812,7 +845,7 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, srvW, srvH, outW,
 	call(ctx, ctxPSSetShader, v.cas.ps, 0, 0)
 	call(ctx, ctxPSSetConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&v.cas.cbuf)))
 	call(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&v.cas.sampler)))
-	call(ctx, ctxPSSetShaderResources, 0, 1, uintptr(unsafe.Pointer(&srv)))
+	call(ctx, ctxPSSetShaderResources, 0, 2, uintptr(unsafe.Pointer(&srvs[0])))
 	call(ctx, ctxDraw, 3, 0)
 
 	// Reset all immediate-context pipeline stages so Media Foundation's shared
@@ -869,13 +902,13 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, inW, inH, targetW, targetH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPass(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, inW, inH, targetW, targetH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
 
 	if !v.upscaled && useCAS {
-		// Native 2K/4K path: lightweight 1x FidelityFX CAS + multi-scale detail sharpening directly on GPU.
+		// Native 2K/4K path: lightweight 1x edge-thinning + FidelityFX CAS directly on GPU.
 		if f.rtv == 0 {
 			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
 				v.failed = true
@@ -886,7 +919,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, inW, inH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPass(e.vdev.ctx, v.srcSRV, v.srcSRV, f.rtv, inW, inH, v.srcTexW, v.srcTexH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}

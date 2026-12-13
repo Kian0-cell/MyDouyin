@@ -495,7 +495,7 @@ func (a *app) superResBadge(c *ui.Context) {
 				})
 
 				if a.superResMode != "off" {
-					ui.Text(c, tl("FidelityFX CAS 锐化强度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+					ui.Text(c, tl("边缘收细 + CAS 强度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
 					strengths := []struct{ id, name string }{
 						{"light", "轻度"},
 						{"medium", "标准"},
@@ -545,7 +545,7 @@ func (a *app) superResBadge(c *ui.Context) {
 						}
 					})
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, tl("左右对比（左原画｜右超分）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
+						ui.Text(c, tl("左右对比（左真原画｜右超分）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
 						splitOn := uivideo.GetSuperResSplitCompare()
 						b := ui.ButtonBase(c.Key("vsr-split-toggle")).Height(22).PaddingX(9).Radius(6).
 							AlignItems(ui.Center).FocusRing(false).Label(tl("左右对比预览开关"))
