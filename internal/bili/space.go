@@ -1,9 +1,11 @@
 package bili
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -11,98 +13,378 @@ import (
 	"time"
 )
 
-// DynamicVideos fetches video updates from followed uploaders via
-// /x/polymer/web-dynamic/v1/feed/all (requires login).
-func (c *Client) DynamicVideos(ctx context.Context, offset string) (DynamicPage, error) {
+type rawDynamicArchive struct {
+	AID          flexInt64 `json:"aid"`
+	BVID         string    `json:"bvid"`
+	Title        string    `json:"title"`
+	Cover        string    `json:"cover"`
+	Desc         string    `json:"desc"`
+	DurationText string    `json:"duration_text"`
+	Stat         struct {
+		Play    flexString `json:"play"`
+		Danmaku flexString `json:"danmaku"`
+	} `json:"stat"`
+}
+
+// rawDynamicItem is one post of /x/polymer/web-dynamic/v1/feed/all; a
+// forward holds the post it forwards in Orig.
+type rawDynamicItem struct {
+	IDStr   string `json:"id_str"`
+	Type    string `json:"type"`
+	Modules struct {
+		Author struct {
+			MID     flexInt64 `json:"mid"`
+			Name    string    `json:"name"`
+			Face    string    `json:"face"`
+			PubTS   flexInt64 `json:"pub_ts"`
+			PubTime string    `json:"pub_time"`
+		} `json:"module_author"`
+		Dynamic struct {
+			Desc *struct {
+				Text string `json:"text"`
+			} `json:"desc"` // null for picture posts in the feed
+			Topic *struct {
+				Name string `json:"name"`
+			} `json:"topic"`
+			Major *struct {
+				Type      string             `json:"type"`
+				Archive   *rawDynamicArchive `json:"archive"`
+				UGCSeason *rawDynamicArchive `json:"ugc_season"`
+				PGC       *struct {
+					EPID    flexInt64 `json:"epid"`
+					Cover   string    `json:"cover"`
+					Title   string    `json:"title"`
+					SubType flexInt64 `json:"sub_type"`
+				} `json:"pgc"`
+				Opus *struct {
+					Title   string `json:"title"`
+					Summary *struct {
+						Text string `json:"text"`
+					} `json:"summary"`
+					Pics []struct {
+						URL string `json:"url"`
+					} `json:"pics"`
+				} `json:"opus"`
+				// Most picture posts in the feed come as draw, not opus.
+				Draw *struct {
+					Items []struct {
+						Src string `json:"src"`
+					} `json:"items"`
+				} `json:"draw"`
+				Article *struct {
+					Title  string   `json:"title"`
+					Desc   string   `json:"desc"`
+					Covers []string `json:"covers"`
+				} `json:"article"`
+			} `json:"major"`
+		} `json:"module_dynamic"`
+	} `json:"modules"`
+	Orig *rawDynamicItem `json:"orig"`
+}
+
+func flattenDynamicTitle(s string) string {
+	return strings.Join(strings.Fields(cleanHTMLText(s)), " ")
+}
+
+func appendUniqueImageURLs(dst []string, urls ...string) []string {
+	for _, raw := range urls {
+		u := NormalizeImageURL(raw)
+		if u == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range dst {
+			if existing == u {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, u)
+		}
+	}
+	return dst
+}
+
+// card is the post as a grid card: a video plays, a picture or text post opens
+// its detail/page; false for unsupported items (live room cards, empty posts).
+func (it *rawDynamicItem) card(includeText bool) (Video, bool) {
+	if strings.Contains(it.Type, "LIVE") {
+		return Video{}, false
+	}
+	au := it.Modules.Author
+	v := Video{
+		PubText: strings.TrimSpace(au.PubTime),
+		Owner:   Author{MID: int64(au.MID), Name: strings.TrimSpace(au.Name), Avatar: NormalizeImageURL(au.Face)},
+	}
+	if au.PubTS > 0 {
+		v.PubDate = time.Unix(int64(au.PubTS), 0)
+	}
+	var topic string
+	if tp := it.Modules.Dynamic.Topic; tp != nil {
+		topic = strings.TrimSpace(tp.Name)
+	}
+	var descText string
+	if d := it.Modules.Dynamic.Desc; d != nil {
+		descText = cleanHTMLText(d.Text)
+	}
+	idStr := strings.TrimSpace(it.IDStr)
+	if it.Orig != nil {
+		orig, ok := it.Orig.card(includeText)
+		if !ok {
+			return Video{}, false
+		}
+		origAuthor := orig.Owner
+		origTitle := orig.Title
+		origText := orig.Desc
+		var origPics []string
+		if orig.Dynamic != nil {
+			if orig.Dynamic.Title != "" {
+				origTitle = orig.Dynamic.Title
+			}
+			if orig.Dynamic.Text != "" {
+				origText = orig.Dynamic.Text
+			}
+			origPics = append(origPics, orig.Dynamic.Pictures...)
+		} else if orig.Cover != "" && orig.BVID == "" && orig.EPID == 0 {
+			origPics = []string{orig.Cover}
+		}
+		origBVID := orig.BVID
+		origCover := orig.Cover
+		origLink := orig.Link
+		// The forwarder's post, about the video, pictures, or text it forwards.
+		orig.PubDate, orig.PubText, orig.Owner, orig.TName = v.PubDate, v.PubText, v.Owner, "转发"
+		orig.Dynamic = &DynamicPost{
+			ID:           cmp.Or(idStr, strings.TrimPrefix(origLink, "https://t.bilibili.com/")),
+			Kind:         "forward",
+			Topic:        topic,
+			ForwardText:  descText,
+			OrigAuthor:   origAuthor,
+			OrigTitle:    origTitle,
+			OrigText:     origText,
+			OrigPictures: origPics,
+			OrigBVID:     origBVID,
+			OrigCover:    origCover,
+			OrigLink:     origLink,
+		}
+		if orig.BVID == "" && orig.EPID == 0 {
+			if idStr != "" {
+				orig.Link = "https://t.bilibili.com/" + idStr
+			}
+			if descText != "" {
+				orig.Title = flattenDynamicTitle(descText)
+			} else if orig.Title == "" {
+				orig.Title = "转发动态"
+			}
+			orig.Desc = descText
+		}
+		return orig, true
+	}
+	major := it.Modules.Dynamic.Major
+	if major != nil {
+		if strings.Contains(major.Type, "LIVE") {
+			return Video{}, false
+		}
+		if ep := major.PGC; ep != nil && ep.EPID > 0 {
+			v.EPID = int64(ep.EPID)
+			v.Title = cmp.Or(cleanHTMLText(ep.Title), v.Owner.Name)
+			v.Cover = NormalizeImageURL(ep.Cover)
+			for _, category := range PGCCategories {
+				if category.ID == int(ep.SubType) {
+					v.TName = category.Name
+					break
+				}
+			}
+			return v, true
+		}
+		if arc := cmp.Or(major.Archive, major.UGCSeason); arc != nil && strings.TrimSpace(arc.BVID) != "" {
+			v.AID = int64(arc.AID)
+			v.BVID = strings.TrimSpace(arc.BVID)
+			v.Title = cleanHTMLText(arc.Title)
+			v.Cover = NormalizeImageURL(arc.Cover)
+			v.Desc = strings.TrimSpace(arc.Desc)
+			v.Duration = parseClockDuration(arc.DurationText)
+			v.Stat = Stat{View: parseCNCount(string(arc.Stat.Play)), Danmaku: parseCNCount(string(arc.Stat.Danmaku))}
+			return v, true
+		}
+	}
+	if idStr == "" {
+		return Video{}, false
+	}
+	var (
+		pics      []string
+		opusTitle string
+		body      string
+	)
+	if major != nil {
+		if op := major.Opus; op != nil {
+			for _, p := range op.Pics {
+				pics = appendUniqueImageURLs(pics, p.URL)
+			}
+			opusTitle = cleanHTMLText(op.Title)
+			if op.Summary != nil {
+				body = cleanHTMLText(op.Summary.Text)
+			}
+		}
+		if dr := major.Draw; dr != nil {
+			for _, item := range dr.Items {
+				pics = appendUniqueImageURLs(pics, item.Src)
+			}
+		}
+		if art := major.Article; art != nil {
+			pics = appendUniqueImageURLs(pics, art.Covers...)
+			opusTitle = cmp.Or(opusTitle, cleanHTMLText(art.Title))
+			body = cmp.Or(body, cleanHTMLText(art.Desc))
+		}
+	}
+	body = cmp.Or(body, descText)
+	if len(pics) == 0 {
+		if !includeText {
+			return Video{}, false
+		}
+		if major != nil && major.Opus == nil && major.Draw == nil && major.Article == nil {
+			return Video{}, false
+		}
+		if opusTitle == "" && body == "" && topic == "" {
+			return Video{}, false
+		}
+	}
+	summary := cmp.Or(opusTitle, body)
+	if summary == "" && topic != "" {
+		summary = "#" + topic + "#"
+	}
+	fallbackTitle := "文字动态"
+	kind := "word"
+	v.TName = "动态"
+	if len(pics) > 0 {
+		fallbackTitle = "图文动态"
+		kind = "draw"
+		v.Cover = pics[0]
+		v.TName = "图文"
+	}
+	v.Title = cmp.Or(flattenDynamicTitle(summary), fallbackTitle)
+	v.Desc = body
+	v.Link = "https://t.bilibili.com/" + idStr
+	v.Dynamic = &DynamicPost{
+		ID:       idStr,
+		Kind:     kind,
+		Title:    opusTitle,
+		Text:     body,
+		Topic:    topic,
+		Pictures: pics,
+	}
+	return v, true
+}
+
+// DynamicVideos fetches a page of followed uploaders' posts via
+// /x/polymer/web-dynamic/v1/feed/all (requires login): their videos, or
+// with q.All picture posts and forwards as well; one uploader's with q.MID.
+func (c *Client) DynamicVideos(ctx context.Context, q DynamicQuery) (DynamicPage, error) {
 	if err := c.requireLogin(); err != nil {
 		return DynamicPage{}, err
 	}
+	// A mixed feed page can contain only posts hidden by the 视频 filter.
+	seen := make(map[string]bool)
+	for {
+		seen[q.Offset] = true
+		page, err := c.dynamicPage(ctx, q)
+		if err != nil || q.All || len(page.Items) > 0 || !page.HasMore {
+			return page, err
+		}
+		if seen[page.NextOffset] {
+			page.HasMore = false
+			return page, nil
+		}
+		q.Offset = page.NextOffset
+	}
+}
+
+func (c *Client) dynamicPage(ctx context.Context, q DynamicQuery) (DynamicPage, error) {
+	offset := strings.TrimSpace(q.Offset)
+	// The server's video filter excludes followed series. Keep episodes and
+	// UP videos in feed order and filter non-video cards locally (#589).
 	params := map[string]string{
-		"type":            "video",
+		"type":            "all",
 		"timezone_offset": "-480",
 	}
-	if strings.TrimSpace(offset) != "" {
-		params["offset"] = strings.TrimSpace(offset)
+	if !q.All && q.MID > 0 {
+		params["type"] = "video"
+	}
+	if q.MID > 0 {
+		params["host_mid"] = strconv.FormatInt(q.MID, 10)
+	}
+	if offset != "" {
+		params["offset"] = offset
 	}
 	data, _, err := c.getAPI(ctx, "/x/polymer/web-dynamic/v1/feed/all", params, false, "https://t.bilibili.com/")
 	if err != nil {
 		return DynamicPage{}, err
 	}
-	type rawDynamicArchive struct {
-		AID          flexInt64 `json:"aid"`
-		BVID         string    `json:"bvid"`
-		Title        string    `json:"title"`
-		Cover        string    `json:"cover"`
-		Desc         string    `json:"desc"`
-		DurationText string    `json:"duration_text"`
-		Stat         struct {
-			Play    flexString `json:"play"`
-			Danmaku flexString `json:"danmaku"`
-		} `json:"stat"`
-	}
 	var payload struct {
-		HasMore bool   `json:"has_more"`
-		Offset  string `json:"offset"`
-		Items   []struct {
-			Type    string `json:"type"`
-			Modules struct {
-				Author struct {
-					MID     flexInt64 `json:"mid"`
-					Name    string    `json:"name"`
-					Face    string    `json:"face"`
-					PubTS   flexInt64 `json:"pub_ts"`
-					PubTime string    `json:"pub_time"`
-				} `json:"module_author"`
-				Dynamic struct {
-					Major struct {
-						Archive   *rawDynamicArchive `json:"archive"`
-						UGCSeason *rawDynamicArchive `json:"ugc_season"`
-					} `json:"major"`
-				} `json:"module_dynamic"`
-			} `json:"modules"`
-		} `json:"items"`
+		HasMore bool             `json:"has_more"`
+		Offset  string           `json:"offset"`
+		Items   []rawDynamicItem `json:"items"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return DynamicPage{}, err
 	}
+	includeText := q.All && q.IncludeText
 	out := make([]Video, 0, len(payload.Items))
-	for _, it := range payload.Items {
-		arc := it.Modules.Dynamic.Major.Archive
-		if arc == nil {
-			arc = it.Modules.Dynamic.Major.UGCSeason
+	for i := range payload.Items {
+		if v, ok := payload.Items[i].card(includeText); ok && (q.All || v.BVID != "" || v.EPID > 0) {
+			out = append(out, v)
 		}
-		if arc == nil || strings.TrimSpace(arc.BVID) == "" {
-			continue
-		}
-		var pub time.Time
-		if it.Modules.Author.PubTS > 0 {
-			pub = time.Unix(int64(it.Modules.Author.PubTS), 0)
-		}
-		out = append(out, Video{
-			AID:      int64(arc.AID),
-			BVID:     strings.TrimSpace(arc.BVID),
-			Title:    cleanHTMLText(arc.Title),
-			Cover:    NormalizeImageURL(arc.Cover),
-			Desc:     strings.TrimSpace(arc.Desc),
-			Duration: parseClockDuration(arc.DurationText),
-			PubDate:  pub,
-			PubText:  strings.TrimSpace(it.Modules.Author.PubTime),
-			Owner: Author{
-				MID:    int64(it.Modules.Author.MID),
-				Name:   strings.TrimSpace(it.Modules.Author.Name),
-				Avatar: NormalizeImageURL(it.Modules.Author.Face),
-			},
-			Stat: Stat{
-				View:    parseCNCount(string(arc.Stat.Play)),
-				Danmaku: parseCNCount(string(arc.Stat.Danmaku)),
-			},
-		})
 	}
 	return DynamicPage{
 		Items:      out,
 		NextOffset: strings.TrimSpace(payload.Offset),
 		HasMore:    payload.HasMore && payload.Offset != "" && payload.Offset != offset,
 	}, nil
+}
+
+// DynamicUps lists the followed uploaders of 动态's side panel, as the web's
+// /x/polymer/web-dynamic/v1/portal orders them, those with new posts first.
+func (c *Client) DynamicUps(ctx context.Context) ([]DynamicUp, error) {
+	if err := c.requireLogin(); err != nil {
+		return nil, err
+	}
+	data, _, err := c.getAPI(ctx, "/x/polymer/web-dynamic/v1/portal", map[string]string{"up_list_more": "0"}, false, "https://t.bilibili.com/")
+	if err != nil {
+		return nil, err
+	}
+	type rawUp struct {
+		MID       flexInt64 `json:"mid"`
+		Name      string    `json:"uname"`
+		Face      string    `json:"face"`
+		HasUpdate bool      `json:"has_update"`
+	}
+	var payload struct {
+		UpList json.RawMessage `json:"up_list"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, err
+	}
+	// up_list is a list, or an object holding it in items.
+	var ups []rawUp
+	if json.Unmarshal(payload.UpList, &ups) != nil {
+		var wrapped struct {
+			Items []rawUp `json:"items"`
+		}
+		if err := json.Unmarshal(payload.UpList, &wrapped); err != nil {
+			return nil, err
+		}
+		ups = wrapped.Items
+	}
+	out := make([]DynamicUp, 0, len(ups))
+	for _, u := range ups {
+		if u.MID > 0 {
+			out = append(out, DynamicUp{
+				Author:  Author{MID: int64(u.MID), Name: strings.TrimSpace(u.Name), Avatar: NormalizeImageURL(u.Face)},
+				Updated: u.HasUpdate,
+			})
+		}
+	}
+	return out, nil
 }
 
 // History fetches cloud watch history via /x/web-interface/history/cursor
@@ -256,46 +538,51 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 	if page < 1 {
 		page = 1
 	}
-	params := map[string]string{
-		"media_id": strconv.FormatInt(folderID, 10),
-		"pn":       itoa(page),
-		"ps":       "20",
-		"platform": "web",
-	}
-	data, _, err := c.getAPI(ctx, "/x/v3/fav/resource/list", params, false, defaultReferer)
+	p, err := c.collectionPage(ctx, Collection{ID: folderID}, 0, page)
 	if err != nil {
 		return nil, false, err
 	}
-	var payload struct {
-		HasMore bool `json:"has_more"`
-		Medias  []struct {
-			ID       flexInt64 `json:"id"`
-			BVID     string    `json:"bvid"`
-			Title    string    `json:"title"`
-			Cover    string    `json:"cover"`
-			Intro    string    `json:"intro"`
-			Duration flexInt64 `json:"duration"`
-			PubTime  flexInt64 `json:"pubtime"`
-			Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
-			Upper    struct {
-				MID  flexInt64 `json:"mid"`
-				Name string    `json:"name"`
-				Face string    `json:"face"`
-			} `json:"upper"`
-			CntInfo struct {
-				Play    flexInt64 `json:"play"`
-				Danmaku flexInt64 `json:"danmaku"`
-				Collect flexInt64 `json:"collect"`
-			} `json:"cnt_info"`
-		} `json:"medias"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false, err
-	}
+	return p.videos(), p.more((page-1)*20 + len(p.Medias)), nil
+}
+
+type favPage struct {
+	Info    rawCollection `json:"info"`
+	HasMore *flexBool     `json:"has_more"`
+	Medias  []struct {
+		ID       flexInt64 `json:"id"`
+		CID      flexInt64 `json:"cid"`
+		BVID     string    `json:"bvid"`
+		LegacyBV string    `json:"bv_id"`
+		Title    string    `json:"title"`
+		Cover    string    `json:"cover"`
+		Intro    string    `json:"intro"`
+		Duration flexInt64 `json:"duration"`
+		PubTime  flexInt64 `json:"pubtime"`
+		Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
+		Upper    struct {
+			MID  flexInt64 `json:"mid"`
+			Name string    `json:"name"`
+			Face string    `json:"face"`
+		} `json:"upper"`
+		CntInfo struct {
+			Play    flexInt64 `json:"play"`
+			Danmaku flexInt64 `json:"danmaku"`
+			Collect flexInt64 `json:"collect"`
+		} `json:"cnt_info"`
+	} `json:"medias"`
+}
+
+func (payload favPage) videos() []Video {
 	out := make([]Video, 0, len(payload.Medias))
 	for _, m := range payload.Medias {
-		if m.BVID == "" || m.Title == "已失效视频" {
+		bvid := strings.TrimSpace(cmp.Or(m.BVID, m.LegacyBV))
+		if m.ID <= 0 && bvid == "" {
 			continue
+		}
+		title := cleanHTMLText(m.Title)
+		invalid := int64(m.Attr) != 0 || title == "已失效视频" || bvid == ""
+		if title == "" && invalid {
+			title = "已失效视频"
 		}
 		var pub time.Time
 		if m.PubTime > 0 {
@@ -303,12 +590,14 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 		}
 		out = append(out, Video{
 			AID:      int64(m.ID),
-			BVID:     strings.TrimSpace(m.BVID),
-			Title:    cleanHTMLText(m.Title),
+			CID:      int64(m.CID),
+			BVID:     bvid,
+			Title:    title,
 			Cover:    NormalizeImageURL(m.Cover),
 			Desc:     strings.TrimSpace(m.Intro),
 			Duration: time.Duration(int64(m.Duration)) * time.Second,
 			PubDate:  pub,
+			Invalid:  invalid,
 			Owner: Author{
 				MID:    int64(m.Upper.MID),
 				Name:   strings.TrimSpace(m.Upper.Name),
@@ -321,7 +610,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 			},
 		})
 	}
-	return out, payload.HasMore && len(out) > 0, nil
+	return out
 }
 
 // WatchLater fetches the signed-in user's "稍后再看" queue (/x/v2/history/toview).
@@ -502,6 +791,8 @@ func (c *Client) SpaceVideos(ctx context.Context, mid int64, page int, order, fa
 					VideoReview flexInt64 `json:"video_review"`
 					Comment     flexInt64 `json:"comment"`
 					Description string    `json:"description"`
+					Charging    bool      `json:"is_charging_arc"`
+					ElecBadge   string    `json:"elec_arc_badge"` // "充电专属"
 				} `json:"vlist"`
 			} `json:"list"`
 			Page struct {
@@ -522,7 +813,12 @@ func (c *Client) SpaceVideos(ctx context.Context, mid int64, page int, order, fa
 			if it.Created > 0 {
 				pub = time.Unix(int64(it.Created), 0)
 			}
+			badge := strings.TrimSpace(it.ElecBadge)
+			if badge == "" && it.Charging {
+				badge = "充电专属"
+			}
 			out = append(out, Video{
+				PayBadge: badge,
 				AID:      int64(it.AID),
 				BVID:     strings.TrimSpace(it.BVID),
 				Title:    cleanHTMLText(it.Title),
@@ -716,5 +1012,5 @@ func parseCNCount(s string) int64 {
 	if err != nil {
 		return 0
 	}
-	return int64(v * mult)
+	return int64(math.Round(v * mult))
 }

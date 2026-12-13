@@ -13,21 +13,25 @@ import (
 	"net/url"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	tsProbeMaxBytes  = 128 << 10 // 128 KiB initial probe window
-	tsProbeTimeout   = 3 * time.Second
-	maxTSSegmentSize = 64 << 20 // 64 MiB safety cap for a single TS segment
-	hevcTimescale    = 90000
-	aacFrameSamples  = 1024
+	tsProbeMaxBytes     = 128 << 10
+	tsHEVCProbeMaxBytes = 8 << 20
+	tsProbeTimeout      = 3 * time.Second
+	tsHEVCProbeTimeout  = 8 * time.Second
+	maxTSSegmentSize    = 64 << 20
+	hevcTimescale       = 90000
+	aacFrameSamples     = 1024
 )
 
 // enableHEVCToFMP4 controls whether the local proxy probes HLS TS playlists on
-// macOS to transparently remux HEVC-in-MPEG-TS into fMP4 for AVFoundation.
-var enableHEVCToFMP4 = runtime.GOOS == "darwin" || runtime.GOOS == "ios"
+// macOS, iOS, and Windows to transparently remux HEVC-in-MPEG-TS into fMP4 for
+// AVFoundation and Media Foundation.
+var enableHEVCToFMP4 = runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "windows"
 
 // aacSampleRates maps MPEG-4 ADTS sampling_frequency_index to Hz.
 var aacSampleRates = [...]uint32{
@@ -152,6 +156,7 @@ func (c *mp3ConfigInfo) fmp4Config() *fmp4AudioConfig {
 // tsDemuxResult holds demuxed video/audio samples and codec headers from an
 // MPEG-TS buffer.
 type tsDemuxResult struct {
+	havePMT  bool
 	hasHEVC  bool
 	videoPID uint16
 	audioPID uint16
@@ -180,23 +185,37 @@ type tsAudioSample struct {
 	data   []byte // raw AAC frame without ADTS header, or complete MP3 frame
 }
 
-// probeTSHasHEVC parses an MPEG-TS buffer (typically the first 128 KiB of the
-// first HLS segment) to check whether it carries HEVC (PMT stream_type 0x24)
-// and, if so, builds the corresponding tsFMP4Plan (including init.mp4).
 func probeTSHasHEVC(tsData []byte) (*tsFMP4Plan, bool, error) {
+	plan, hasHEVC, _, err := probeTS(tsData, true)
+	return plan, hasHEVC, err
+}
+
+func probeTS(tsData []byte, complete bool) (plan *tsFMP4Plan, hasHEVC, needMore bool, err error) {
 	res, err := demuxTS(tsData, true)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
+	}
+	if !res.havePMT {
+		if !complete {
+			return nil, false, true, nil
+		}
+		return nil, false, false, nil
 	}
 	if !res.hasHEVC {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if len(res.sps) == 0 || len(res.pps) == 0 {
-		return nil, true, errors.New("media: HEVC TS probe missing SPS/PPS")
+		if !complete {
+			return nil, true, true, nil
+		}
+		return nil, true, false, errors.New("media: HEVC TS probe missing SPS/PPS")
+	}
+	if !complete && res.audioPID != 0 && res.aacCfg == nil && res.mp3Cfg == nil {
+		return nil, true, true, nil
 	}
 	spsInfo, err := parseHEVCSPS(res.sps)
 	if err != nil {
-		return nil, true, fmt.Errorf("media: parse HEVC SPS: %w", err)
+		return nil, true, false, fmt.Errorf("media: parse HEVC SPS: %w", err)
 	}
 	var audioCfg *fmp4AudioConfig
 	if res.aacCfg != nil {
@@ -206,9 +225,9 @@ func probeTSHasHEVC(tsData []byte) (*tsFMP4Plan, bool, error) {
 	}
 	initMP4, err := buildInitMP4(res.vps, res.sps, res.pps, spsInfo, audioCfg)
 	if err != nil {
-		return nil, true, fmt.Errorf("media: build init.mp4: %w", err)
+		return nil, true, false, fmt.Errorf("media: build init.mp4: %w", err)
 	}
-	plan := &tsFMP4Plan{
+	plan = &tsFMP4Plan{
 		videoPID: res.videoPID,
 		audioPID: res.audioPID,
 		width:    spsInfo.width,
@@ -220,7 +239,7 @@ func probeTSHasHEVC(tsData []byte) (*tsFMP4Plan, bool, error) {
 		plan.sampleRate = audioCfg.sampleRate
 		plan.channels = audioCfg.channels
 	}
-	return plan, true, nil
+	return plan, true, false, nil
 }
 
 // remuxTSToFMP4 remuxes a single MPEG-TS segment into an ISO-BMFF fMP4 media
@@ -392,10 +411,11 @@ func demuxTSMode(data []byte, probeOnly, audioOnly bool) (*tsDemuxResult, error)
 
 	res := &tsDemuxResult{}
 	var pmtPID uint16
-	havePMT := false
 
 	var vPES []byte
 	var aPES []byte
+	var aacTail []byte
+	var aacTailPTS int64
 	var mp3Tail []byte
 	var mp3TailPTS int64
 
@@ -518,39 +538,77 @@ func demuxTSMode(data []byte, probeOnly, audioOnly bool) (*tsDemuxResult, error)
 			}
 			return
 		}
+		buf := payload
+		basePTS := pts
+		if len(aacTail) > 0 {
+			combined := make([]byte, len(aacTail)+len(payload))
+			copy(combined, aacTail)
+			copy(combined[len(aacTail):], payload)
+			buf = combined
+			basePTS = aacTailPTS
+			aacTail = nil
+		}
 		off := 0
-		frameIdx := 0
-		for off+7 <= len(payload) {
-			// Scan forward to ADTS syncword 0xFFF.
-			if payload[off] != 0xFF || (payload[off+1]&0xF0) != 0xF0 {
+		synced := true
+		var elapsedTicks int64
+		for off+7 <= len(buf) {
+			if buf[off] != 0xFF || (buf[off+1]&0xF6) != 0xF0 {
+				synced = false
 				off++
 				continue
 			}
-			cfg, hdrLen, frameLen, ok := parseADTSHeader(payload[off:])
+			cfg, hdrLen, frameLen, ok := parseADTSHeader(buf[off:])
 			if !ok {
+				synced = false
+				off++
+				continue
+			}
+			if res.aacCfg != nil && (cfg.sampleRate != res.aacCfg.sampleRate || cfg.channels != res.aacCfg.channels) {
+				synced = false
+				off++
+				continue
+			}
+			if off > 0 && off+frameLen+2 <= len(buf) {
+				if buf[off+frameLen] != 0xFF || (buf[off+frameLen+1]&0xF6) != 0xF0 {
+					synced = false
+					off++
+					continue
+				}
+			}
+			if off+frameLen > len(buf) {
+				if !synced && res.aacCfg == nil {
+					off++
+					continue
+				}
+				if off == 0 && res.aacCfg == nil {
+					c := cfg
+					res.aacCfg = &c
+				}
+				aacTail = append([]byte(nil), buf[off:]...)
+				aacTailPTS = basePTS + elapsedTicks
 				break
 			}
 			if res.aacCfg == nil {
 				c := cfg
 				res.aacCfg = &c
 			}
-			if off+frameLen > len(payload) {
-				break
-			}
 			if !probeOnly && frameLen > hdrLen {
-				framePTS := pts
-				if cfg.sampleRate > 0 && frameIdx > 0 {
-					framePTS = pts + int64(frameIdx)*aacFrameSamples*hevcTimescale/int64(cfg.sampleRate)
-				}
-				raw := append([]byte(nil), payload[off+hdrLen:off+frameLen]...)
+				raw := append([]byte(nil), buf[off+hdrLen:off+frameLen]...)
 				res.audioSamps = append(res.audioSamps, tsAudioSample{
-					pts90k: framePTS,
+					pts90k: basePTS + elapsedTicks,
 					dur:    aacFrameSamples,
 					data:   raw,
 				})
 			}
+			if cfg.sampleRate > 0 {
+				elapsedTicks += int64(aacFrameSamples) * hevcTimescale / int64(cfg.sampleRate)
+			}
 			off += frameLen
-			frameIdx++
+			synced = true
+		}
+		if off < len(buf) && off+7 > len(buf) {
+			aacTail = append([]byte(nil), buf[off:]...)
+			aacTailPTS = basePTS + elapsedTicks
 		}
 	}
 
@@ -588,10 +646,10 @@ func demuxTSMode(data []byte, probeOnly, audioOnly bool) (*tsDemuxResult, error)
 			}
 			continue
 		}
-		if pmtPID != 0 && pid == pmtPID && !havePMT {
+		if pmtPID != 0 && pid == pmtPID && !res.havePMT {
 			vPID, aPID, aTyp, hasHEVC := parsePMT(payload, pusi)
 			if vPID != 0 || aPID != 0 {
-				havePMT = true
+				res.havePMT = true
 				res.hasHEVC = hasHEVC
 				res.videoPID = vPID
 				res.audioPID = aPID
@@ -602,7 +660,7 @@ func demuxTSMode(data []byte, probeOnly, audioOnly bool) (*tsDemuxResult, error)
 			}
 			continue
 		}
-		if !havePMT || !res.hasHEVC && !audioOnly {
+		if !res.havePMT || !res.hasHEVC && !audioOnly {
 			continue
 		}
 
@@ -638,15 +696,17 @@ func findTSSync(data []byte) int {
 	if len(data) < tsPacketSize {
 		return -1
 	}
-	limit := len(data) - tsPacketSize
-	if limit > tsPacketSize*4 {
-		limit = tsPacketSize * 4
-	}
-	for i := 0; i <= limit; i++ {
-		if data[i] != 0x47 {
-			continue
+	if len(data) < 3*tsPacketSize {
+		for i := 0; i <= len(data)-tsPacketSize; i++ {
+			if data[i] == 0x47 && (i+tsPacketSize >= len(data) || data[i+tsPacketSize] == 0x47) {
+				return i
+			}
 		}
-		if i+tsPacketSize >= len(data) || data[i+tsPacketSize] == 0x47 {
+		return -1
+	}
+	limit := min(len(data)-2*tsPacketSize-1, tsDisguisePeek)
+	for i := 0; i <= limit; i++ {
+		if data[i] == 0x47 && data[i+tsPacketSize] == 0x47 && data[i+2*tsPacketSize] == 0x47 {
 			return i
 		}
 	}
@@ -807,7 +867,7 @@ func splitAnnexBNALUs(data []byte) [][]byte {
 }
 
 func parseADTSHeader(b []byte) (cfg aacConfigInfo, hdrLen, frameLen int, ok bool) {
-	if len(b) < 7 || b[0] != 0xFF || (b[1]&0xF0) != 0xF0 {
+	if len(b) < 7 || b[0] != 0xFF || (b[1]&0xF6) != 0xF0 {
 		return cfg, 0, 0, false
 	}
 	protectionAbsent := (b[1] & 0x01) != 0
@@ -1364,7 +1424,7 @@ func buildFMP4Init(videoTrak []byte, audioCfg *fmp4AudioConfig) []byte {
 	return out
 }
 
-func buildHVCC(vps, sps, pps []byte, spsInfo hevcSPSInfo) []byte {
+func buildHVCCRecord(vps, sps, pps []byte, spsInfo hevcSPSInfo) []byte {
 	var buf bytes.Buffer
 	buf.WriteByte(1) // configurationVersion
 	buf.WriteByte((spsInfo.profileSpace << 6) | (spsInfo.tierFlag << 5) | (spsInfo.profileIDC & 0x1F))
@@ -1399,7 +1459,11 @@ func buildHVCC(vps, sps, pps []byte, spsInfo hevcSPSInfo) []byte {
 	}
 	cfg := buf.Bytes()
 	lowerHEVCLevel(cfg, int(spsInfo.width), int(spsInfo.height))
-	return buildMP4Box("hvcC", cfg)
+	return cfg
+}
+
+func buildHVCC(vps, sps, pps []byte, spsInfo hevcSPSInfo) []byte {
+	return buildMP4Box("hvcC", buildHVCCRecord(vps, sps, pps, spsInfo))
 }
 
 func buildESDS(asc [2]byte) []byte {
@@ -1627,19 +1691,48 @@ func uint64Bytes(v uint64) []byte {
 // HLS Playlist Detection, Probing & Rewriting for HEVC-in-TS -> fMP4
 // ---------------------------------------------------------------------------
 
+// parseHLSByteRangeAttr parses an RFC 8216 #EXT-X-BYTERANGE:<n>[@<o>] value and
+// updates nextStart[uriKey] to the byte following the resolved range.
+func parseHLSByteRangeAttr(spec string, nextStart map[string]int64, uriKey string) (start, end int64, ok bool) {
+	lenStr, offStr, hasOff := strings.Cut(strings.TrimSpace(spec), "@")
+	n, err := strconv.ParseInt(strings.TrimSpace(lenStr), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, 0, false
+	}
+	if hasOff {
+		off, err := strconv.ParseInt(strings.TrimSpace(offStr), 10, 64)
+		if err != nil || off < 0 {
+			return 0, 0, false
+		}
+		start = off
+	} else {
+		start = nextStart[uriKey]
+	}
+	end = start + n - 1
+	nextStart[uriKey] = end + 1
+	return start, end, true
+}
+
 // firstMediaSegmentURL returns the resolved URL of the first media segment in
 // an HLS media playlist, or "" if the playlist is a master playlist, already
 // uses fMP4 (#EXT-X-MAP), or is encrypted (#EXT-X-KEY).
 func firstMediaSegmentURL(body string, base *url.URL) string {
+	u, _, _, _ := firstMediaSegmentRange(body, base)
+	return u
+}
+
+func firstMediaSegmentRange(body string, base *url.URL) (segURL string, brStart, brEnd int64, hasBR bool) {
 	if !strings.Contains(body, "#EXTINF:") {
-		return ""
+		return "", 0, 0, false
 	}
 	if strings.Contains(body, "#EXT-X-MAP:") {
-		return ""
+		return "", 0, 0, false
 	}
 	sc := bufio.NewScanner(strings.NewReader(body))
 	sc.Buffer(make([]byte, 64*1024), maxPlaylistBytes)
 	afterExtinf := false
+	pendingBR := ""
+	nextStart := make(map[string]int64)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -1647,12 +1740,16 @@ func firstMediaSegmentURL(body string, base *url.URL) string {
 		}
 		if strings.HasPrefix(line, "#EXT-X-KEY:") {
 			if !strings.Contains(strings.ToUpper(line), "METHOD=NONE") {
-				return ""
+				return "", 0, 0, false
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "#EXTINF:") {
 			afterExtinf = true
+			continue
+		}
+		if afterExtinf && strings.HasPrefix(line, "#EXT-X-BYTERANGE:") {
+			pendingBR = strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
 			continue
 		}
 		if strings.HasPrefix(line, "#") {
@@ -1661,16 +1758,22 @@ func firstMediaSegmentURL(body string, base *url.URL) string {
 		if afterExtinf {
 			ref, err := url.Parse(line)
 			if err != nil {
-				return ""
+				return "", 0, 0, false
 			}
 			abs := base.ResolveReference(ref)
 			if abs.Scheme != "http" && abs.Scheme != "https" {
-				return ""
+				return "", 0, 0, false
 			}
-			return abs.String()
+			absStr := abs.String()
+			if pendingBR != "" {
+				if s, e, ok := parseHLSByteRangeAttr(pendingBR, nextStart, absStr); ok {
+					return absStr, s, e, true
+				}
+			}
+			return absStr, 0, 0, false
 		}
 	}
-	return ""
+	return "", 0, 0, false
 }
 
 // rewriteM3U8ToFMP4 rewrites an HLS media playlist so AVFoundation fetches
@@ -1701,6 +1804,8 @@ func (route *proxyRoute) rewriteM3U8ToFMP4(body string, base *url.URL, proxyAddr
 	wroteVersion := false
 	wroteMap := false
 	seq := 0
+	pendingBR := ""
+	nextStart := make(map[string]int64)
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
 		trimmed := strings.TrimSpace(line)
@@ -1722,6 +1827,11 @@ func (route *proxyRoute) rewriteM3U8ToFMP4(body string, base *url.URL, proxyAddr
 			}
 			out.WriteString(line)
 			out.WriteByte('\n')
+		case strings.HasPrefix(trimmed, "#EXT-X-BYTERANGE:"):
+			// Strip raw TS byte-range offsets from the remuxed fMP4 playlist so
+			// players read each seg.m4s (moof+mdat) from byte 0, and pass the
+			// signed byte range to the proxy's upstream TS fetch instead.
+			pendingBR = strings.TrimPrefix(trimmed, "#EXT-X-BYTERANGE:")
 		case strings.HasPrefix(trimmed, "#"):
 			if strings.Contains(line, `URI="`) {
 				line = m3u8URIAttr.ReplaceAllStringFunc(line, func(m string) string {
@@ -1734,20 +1844,33 @@ func (route *proxyRoute) rewriteM3U8ToFMP4(body string, base *url.URL, proxyAddr
 		default:
 			ref, err := url.Parse(trimmed)
 			if err != nil {
+				pendingBR = ""
 				out.WriteString(trimmed)
 				out.WriteByte('\n')
 				continue
 			}
 			abs := base.ResolveReference(ref)
 			if !route.allowSubTarget(abs) {
+				pendingBR = ""
 				out.WriteString(trimmed)
 				out.WriteByte('\n')
 				continue
 			}
 			absStr := abs.String()
+			brParam := ""
+			if pendingBR != "" {
+				if s, e, ok := parseHLSByteRangeAttr(pendingBR, nextStart, absStr); ok {
+					brParam = fmt.Sprintf("%d-%d", s, e)
+				}
+				pendingBR = ""
+			}
 			enc := base64.RawURLEncoding.EncodeToString([]byte(absStr))
-			sig := route.signTarget(absStr)
-			fmt.Fprintf(&out, "http://%s/s/%s/seg.m4s?u=%s&s=%s&seq=%d\n", proxyAddr, token, enc, sig, seq)
+			sig := route.signTargetRange(absStr, brParam)
+			if brParam != "" {
+				fmt.Fprintf(&out, "http://%s/s/%s/seg.m4s?u=%s&br=%s&s=%s&seq=%d\n", proxyAddr, token, enc, brParam, sig, seq)
+			} else {
+				fmt.Fprintf(&out, "http://%s/s/%s/seg.m4s?u=%s&s=%s&seq=%d\n", proxyAddr, token, enc, sig, seq)
+			}
 			seq++
 		}
 	}
@@ -1822,7 +1945,7 @@ func (route *proxyRoute) rewritePlaylist(ctx context.Context, playlistText strin
 		return route.rewriteM3U8ToFMP4(playlistText, base, proxyAddr, token)
 	}
 
-	segURL := firstMediaSegmentURL(playlistText, base)
+	segURL, brStart, brEnd, hasBR := firstMediaSegmentRange(playlistText, base)
 	if segURL == "" {
 		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
 	}
@@ -1831,66 +1954,68 @@ func (route *proxyRoute) rewritePlaylist(ctx context.Context, playlistText strin
 		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, tsProbeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, segURL, nil)
-	if err != nil {
-		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
-	}
-	route.applyHeaders(req.Header, req.URL)
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", tsProbeMaxBytes-1))
-
-	resp, err := fetch(route.client, req)
-	if err != nil {
-		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
-	}
-	head, err := io.ReadAll(io.LimitReader(resp.Body, tsProbeMaxBytes*2))
-	if err != nil || len(head) < tsPacketSize {
-		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
-	}
-
-	plan, hasHEVC, err := probeTSHasHEVC(head)
-	// High-bitrate HEVC live streams (原画/蓝光/超清) often have a >128 KiB initial
-	// IDR keyframe before the first AAC audio PES packet appears. When the PMT
-	// declares an audioPID but 128 KiB didn't reach any audio frame, widen the
-	// probe window to 1 MiB so init.mp4 never drops the audio track.
-	if err == nil && hasHEVC && plan != nil && plan.audioPID != 0 && !plan.hasAudio {
-		const widenedProbeBytes = 1 << 20
-		if req2, rerr := http.NewRequestWithContext(probeCtx, http.MethodGet, segURL, nil); rerr == nil {
-			route.applyHeaders(req2.Header, req2.URL)
-			req2.Header.Set("Range", fmt.Sprintf("bytes=0-%d", widenedProbeBytes-1))
-			if resp2, ferr := fetch(route.client, req2); ferr == nil {
-				if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
-					if bigHead, berr := io.ReadAll(io.LimitReader(resp2.Body, widenedProbeBytes*2)); berr == nil && len(bigHead) > len(head) {
-						if bigPlan, bigHEVC, perr := probeTSHasHEVC(bigHead); perr == nil && bigHEVC && bigPlan != nil && bigPlan.hasAudio {
-							plan = bigPlan
-						}
-					}
-				}
-				resp2.Body.Close()
+	const firstReadCap = tsProbeMaxBytes * 2
+	head, completeFirst, ok := func() ([]byte, bool, bool) {
+		probeCtx, cancel := context.WithTimeout(ctx, tsProbeTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, segURL, nil)
+		if err != nil {
+			return nil, false, false
+		}
+		route.applyHeaders(req.Header, req.URL)
+		if hasBR {
+			probeEnd := min(brEnd, brStart+tsProbeMaxBytes-1)
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", brStart, probeEnd))
+		} else {
+			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", tsProbeMaxBytes-1))
+		}
+		resp, err := fetch(route.client, req)
+		if err != nil {
+			return nil, false, false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, false, false
+		}
+		if hasBR && resp.StatusCode == http.StatusOK {
+			if _, err := io.CopyN(io.Discard, resp.Body, brStart); err != nil {
+				return nil, false, false
 			}
 		}
+		limit := int64(firstReadCap)
+		if hasBR {
+			limit = min(limit, brEnd-brStart+1)
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		if err != nil || len(b) < tsPacketSize {
+			return nil, false, false
+		}
+		return b, isProbeResponseComplete(resp, len(b), int(limit), brStart, brEnd, hasBR), true
+	}()
+	if !ok {
+		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
+	}
+
+	plan, hasHEVC, needMore, err := probeTS(head, completeFirst)
+	if err == nil && needMore {
+		plan, hasHEVC, head, err = route.extendHEVCProbe(ctx, segURL, head, brStart, brEnd, hasBR)
 	}
 	if err != nil || !hasHEVC || plan == nil {
 		if err == nil && !hasHEVC && cacheable {
-			// An incomplete probe can also return !hasHEVC. Require a complete
-			// PMT identifying AVC before treating it as a negative result.
-			var otherVideo bool
-			_, foundAVC := tsStreams(head[findTSSync(head):], func(streamType byte) bool {
-				otherVideo = otherVideo || (streamType != tsStreamAVC && isVideoStreamType(streamType))
-				return streamType == tsStreamAVC
-			})
-			if foundAVC && !otherVideo {
-				route.mu.Lock()
-				if route.avcProbeGeneration == nil {
-					route.avcProbeGeneration = make(map[string]string)
+			if syncOff := findTSSync(head); syncOff >= 0 {
+				var otherVideo bool
+				_, foundAVC := tsStreams(head[syncOff:], func(streamType byte) bool {
+					otherVideo = otherVideo || (streamType != tsStreamAVC && isVideoStreamType(streamType))
+					return streamType == tsStreamAVC
+				})
+				if foundAVC && !otherVideo {
+					route.mu.Lock()
+					if route.avcProbeGeneration == nil {
+						route.avcProbeGeneration = make(map[string]string)
+					}
+					route.avcProbeGeneration[key] = generation
+					route.mu.Unlock()
 				}
-				route.avcProbeGeneration[key] = generation
-				route.mu.Unlock()
 			}
 		}
 		return route.rewriteM3U8(playlistText, base, proxyAddr, token)
@@ -1901,6 +2026,98 @@ func (route *proxyRoute) rewritePlaylist(ctx context.Context, playlistText strin
 	route.hevcRemux = plan
 	route.mu.Unlock()
 	return route.rewriteM3U8ToFMP4(playlistText, base, proxyAddr, token)
+}
+
+func isProbeResponseComplete(resp *http.Response, headLen, readCap int, brStart, brEnd int64, hasBR bool) bool {
+	if hasBR && int64(headLen) >= brEnd-brStart+1 {
+		return true
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if resp.ContentLength >= 0 {
+			return int64(headLen) >= resp.ContentLength
+		}
+		return headLen < readCap
+	case http.StatusPartialContent:
+		if rStart, rEnd, total, ok := parseContentRange(resp.Header.Get("Content-Range")); ok {
+			if !hasBR && rStart == 0 && int64(headLen) >= total {
+				return true
+			}
+			return rEnd+1 >= total && int64(headLen) >= rEnd-rStart+1
+		}
+		return headLen < tsProbeMaxBytes
+	default:
+		return false
+	}
+}
+
+func (route *proxyRoute) extendHEVCProbe(ctx context.Context, segURL string, head []byte, brStart, brEnd int64, hasBR bool) (*tsFMP4Plan, bool, []byte, error) {
+	baseStart := int64(0)
+	if hasBR {
+		baseStart = brStart
+	}
+	nextStart := baseStart + int64(len(head))
+	maxEnd := baseStart + tsHEVCProbeMaxBytes - 1
+	if hasBR && brEnd < maxEnd {
+		maxEnd = brEnd
+	}
+	if nextStart > maxEnd {
+		plan, hasHEVC, _, err := probeTS(head, true)
+		return plan, hasHEVC, head, err
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, tsHEVCProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, segURL, nil)
+	if err != nil {
+		plan, hasHEVC, _, perr := probeTS(head, true)
+		return plan, hasHEVC, head, perr
+	}
+	route.applyHeaders(req.Header, req.URL)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", nextStart, maxEnd))
+
+	resp, err := fetch(route.client, req)
+	if err != nil {
+		plan, hasHEVC, _, perr := probeTS(head, true)
+		return plan, hasHEVC, head, perr
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if rStart, _, _, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && rStart != nextStart {
+			plan, hasHEVC, _, perr := probeTS(head, true)
+			return plan, hasHEVC, head, perr
+		}
+	case http.StatusOK:
+		if _, err := io.CopyN(io.Discard, resp.Body, nextStart); err != nil {
+			plan, hasHEVC, _, perr := probeTS(head, true)
+			return plan, hasHEVC, head, perr
+		}
+	default:
+		plan, hasHEVC, _, perr := probeTS(head, true)
+		return plan, hasHEVC, head, perr
+	}
+
+	rem := maxEnd - nextStart + 1
+	chunk := make([]byte, 64<<10)
+	for rem > 0 {
+		want := min(int64(len(chunk)), rem)
+		n, rerr := io.ReadFull(resp.Body, chunk[:want])
+		if n > 0 {
+			head = append(head, chunk[:n]...)
+			rem -= int64(n)
+			plan, hasHEVC, needMore, perr := probeTS(head, false)
+			if perr != nil || !needMore {
+				return plan, hasHEVC, head, perr
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	plan, hasHEVC, _, perr := probeTS(head, true)
+	return plan, hasHEVC, head, perr
 }
 
 func serveBytesWithRange(w http.ResponseWriter, r *http.Request, contentType string, data []byte) {

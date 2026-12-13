@@ -43,6 +43,12 @@ type streamPlayer struct {
 	// position last moved on.
 	diagReady bool
 	diagMoved time.Time
+
+	// Upstream byte progress while waiting for a picture (#408).
+	// progressFn overrides live.BytesProgress in unit tests.
+	progressFn func() (int64, time.Time)
+	lastBytes  int64
+	lastByteAt time.Time
 }
 
 // diagStall is the shortest stall MYDOUYIN_VIDEO_DIAG logs: a few frames.
@@ -56,10 +62,12 @@ var errNoPicture = errors.New("media: the stream sent no picture for 20 s")
 // vodStallReload is how long an on-demand video may show no new picture
 // before the feed opens it again: past the slowest start on a working line,
 // 9.9 s in 36 (#121). vodReloadGap keeps a reopened stream to its own
-// noPictureFor.
+// noPictureFor. vodSlowMaxWait caps how long a slow VOD actively receiving
+// upstream bytes may wait for a picture before reload / error kicks in (#408).
 const (
 	vodStallReload = 10 * time.Second
 	vodReloadGap   = 30 * time.Second
+	vodSlowMaxWait = 60 * time.Second
 )
 
 const livePictureTimeout = 5 * time.Second
@@ -101,10 +109,17 @@ func (p *streamPlayer) Err() error {
 	if p.err != nil {
 		return p.err
 	}
-	if p.engine != nil {
+	if p.engine == nil {
+		return nil
+	}
+	if p.live == nil {
 		return p.engine.Err()
 	}
-	return nil
+	_, err := p.live.Frame()
+	if err == io.EOF {
+		return nil // engine playback handles the end separately
+	}
+	return err
 }
 func (p *streamPlayer) Size() (int, int) {
 	if p.engine != nil {
@@ -119,7 +134,9 @@ func (p *streamPlayer) Close() {
 		p.layer = nil
 	}
 	p.bitmap = nil
-	p.live.Close()
+	if p.live != nil {
+		p.live.Close()
+	}
 }
 
 func (p *streamPlayer) enableNative() {
@@ -162,12 +179,14 @@ func (p *streamPlayer) update() {
 	now := time.Now()
 	if p.paused || now.Sub(p.lastUpdate) > time.Second {
 		p.waitFrom = now
+		p.resetByteProgress()
 	}
 	p.lastUpdate = now
 	f, err := p.live.Frame()
 	if err == io.EOF && p.loop {
 		err = p.live.Rewind()
 		p.waitFrom = now
+		p.resetByteProgress()
 	}
 	if err != nil {
 		p.err = err
@@ -180,32 +199,56 @@ func (p *streamPlayer) update() {
 			p.bitmap.Update(f.Image)
 		}
 		p.waitFrom = now
+		p.resetByteProgress()
 		if errors.Is(p.err, errNoPicture) {
 			p.err = nil
 		}
-	} else if p.native && (p.layer == nil || p.layer.Ready() || p.layer.Hidden()) { // no pixels to wait for before mounting or while hidden
+	} else if (p.native && (p.layer == nil || p.layer.Ready() || p.layer.Hidden())) ||
+		(!p.room && p.width == 0 && p.height == 0 && p.audioOnlyAdvancing()) { // no pixels to wait for before mounting, while hidden, or for audio-only playback
 		p.waitFrom = now
+		p.resetByteProgress()
 		if errors.Is(p.err, errNoPicture) {
 			p.err = nil
 		}
-	} else if now.Sub(p.waitFrom) > noPictureFor {
-		p.err = errNoPicture
+	} else {
+		p.noteByteProgress(now)
+		if p.noPictureWait(now) > noPictureFor {
+			p.err = errNoPicture
+		}
 	}
+}
+
+func (p *streamPlayer) audioOnlyAdvancing() bool {
+	if p.live == nil {
+		return false
+	}
+	pos := p.live.Position()
+	advancing := p.hasPos && pos != p.lastPos && pos > 0
+	p.lastPos, p.hasPos = pos, true
+	return advancing
 }
 
 // watch fails an engine's player that has played where it shows with no
 // picture for noPictureFor: none yet, a stream stuck buffering, or a video
 // with sound that stands still. MyGo
 // learns both only as it draws the player, so watch runs as video does.
-func (p *streamPlayer) watch(now time.Time) {
-	e := p.engine
+func (p *streamPlayer) watch(c *ui.Context) {
+	e, now := p.engine, c.Now()
 	// MyGo holds a muted video still while it is out of sight or the
 	// desktop asks for less motion, so only one with sound must move on.
-	ready, buffering, mustAdvance, pos := e.Ready(), e.Buffering(), e.Playing() && !e.Muted(), e.Position()
+	ready, buffering, playing, pos := e.Ready(), e.Buffering(), e.Playing(), e.Position()
+	mustAdvance := playing && !e.Muted()
 	if media.VideoDiag() {
 		p.diag(now, ready, buffering, mustAdvance, pos)
 	}
-	p.watchState(now, ready, buffering, mustAdvance, pos)
+	p.watchState(now, ready, buffering, mustAdvance, pos, e.PictureCount())
+	if !p.paused {
+		if ready && !playing && !e.Ended() && e.Err() == nil {
+			c.After(time.Second / 30) // No MF wakeups while the picture waits for sound.
+		} else {
+			c.After(500 * time.Millisecond)
+		}
+	}
 }
 
 // diag logs, for MYDOUYIN_VIDEO_DIAG, the picture becoming ready and each
@@ -235,36 +278,89 @@ func (p *streamPlayer) diag(now time.Time, ready, buffering, mustAdvance bool, p
 // watchState takes whether the video must be moving on: Media Foundation
 // reports no buffering while it waits on a stream that stopped sending,
 // so a video that must move on and does not is not playing, whatever the
-// engine reports.
-func (p *streamPlayer) watchState(now time.Time, ready, buffering, mustAdvance bool, pos time.Duration) {
+// engine reports. pictures is how many pictures the engine has shown: a
+// new one is playing, though the position stands where a seek Media
+// Foundation never confirmed holds it (#310).
+func (p *streamPlayer) watchState(now time.Time, ready, buffering, mustAdvance bool, pos time.Duration, pictures uint64) {
 	advancing := p.hasPos && pos != p.lastPos
 	p.lastPos, p.hasPos = pos, true
-	playing := ready && (advancing || !buffering && !mustAdvance)
+	newPicture := pictures != p.lastPictures
+	p.lastPictures = pictures
+	playing := ready && (advancing || newPicture || !buffering && !mustAdvance)
+	if !p.room && !ready && advancing && pos > 0 {
+		// Audio-only streams never deliver a video frame so ready stays false (#437).
+		playing = true
+	}
 	timeout, stall := noPictureFor, errNoPicture
 	if p.room && ready && !p.engine.Muted() {
 		// MF's audio clock can advance while it presents the same texture.
-		pictures := p.engine.PictureCount()
-		playing = pictures != p.lastPictures
-		p.lastPictures = pictures
+		playing = newPicture
 		timeout, stall = livePictureTimeout, errLivePictureStalled
 	}
 	if p.paused || now.Sub(p.lastUpdate) > time.Second || playing {
 		p.waitFrom = now
+		p.resetByteProgress()
 		if (p.err == errNoPicture || p.err == errLivePictureStalled) && playing {
 			p.err = nil
 		}
+	} else {
+		p.noteByteProgress(now)
 	}
 	p.lastUpdate = now
-	if p.err == nil && now.Sub(p.waitFrom) >= timeout {
+	if p.err == nil && p.noPictureWait(now) >= timeout {
 		p.err = stall
 	}
 }
 
+func (p *streamPlayer) bytesProgress() (int64, time.Time) {
+	if p.progressFn != nil {
+		return p.progressFn()
+	}
+	if p.live != nil {
+		return p.live.BytesProgress()
+	}
+	return 0, time.Time{}
+}
+
+func (p *streamPlayer) resetByteProgress() {
+	p.lastBytes, _ = p.bytesProgress()
+	p.lastByteAt = time.Time{}
+}
+
+func (p *streamPlayer) noteByteProgress(now time.Time) {
+	if p.room {
+		return
+	}
+	if b, _ := p.bytesProgress(); b > p.lastBytes {
+		p.lastBytes = b
+		p.lastByteAt = now
+	}
+}
+
+// noPictureWait returns how long p has waited without a new picture. For VOD
+// streams actively receiving upstream bytes, only zero-byte idle time counts
+// up to vodSlowMaxWait so 50-150 KB/s links are not killed by the 10 s stall
+// reopen while genuinely dead connections still reopen at 10 s (#408).
+func (p *streamPlayer) noPictureWait(now time.Time) time.Duration {
+	if p.waitFrom.IsZero() || now.Before(p.waitFrom) {
+		return 0
+	}
+	total := now.Sub(p.waitFrom)
+	if p.room || p.lastByteAt.IsZero() || total >= vodSlowMaxWait {
+		return total
+	}
+	if now.Before(p.lastByteAt) {
+		return 0
+	}
+	return now.Sub(p.lastByteAt)
+}
+
 // pictureWait is how long p had played with no new picture when it last
-// moved on: it does not grow while nothing shows it.
+// moved on: it does not grow while nothing shows it, nor while a slow VOD
+// is actively downloading bytes up to vodSlowMaxWait.
 func pictureWait(p videoPlayer) time.Duration {
 	if s, ok := p.(*streamPlayer); ok {
-		return s.lastUpdate.Sub(s.waitFrom)
+		return s.noPictureWait(s.lastUpdate)
 	}
 	return 0
 }
@@ -283,10 +379,7 @@ func video(c *ui.Context, p videoPlayer) ui.Element {
 		if s.engine != nil {
 			s.syncEngine()
 			element := ui.Video(c, s.engine)
-			s.watch(c.Now())
-			if !s.paused {
-				c.After(500 * time.Millisecond) // MF can stop waking the window on a stall.
-			}
+			s.watch(c)
 			return element
 		}
 		s.update()

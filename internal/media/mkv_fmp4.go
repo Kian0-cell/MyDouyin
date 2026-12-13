@@ -36,7 +36,11 @@ const (
 	ebmlIDTrackType            uint32 = 0x83
 	ebmlIDFlagEnabled          uint32 = 0xB9
 	ebmlIDFlagDefault          uint32 = 0x88
+	ebmlIDFlagForced           uint32 = 0x55AA
 	ebmlIDDefaultDuration      uint32 = 0x23E383
+	ebmlIDTrackName            uint32 = 0x536E
+	ebmlIDLanguage             uint32 = 0x22B59C
+	ebmlIDLanguageIETF         uint32 = 0x22B59D
 	ebmlIDCodecID              uint32 = 0x86
 	ebmlIDCodecPrivate         uint32 = 0x63A2
 	ebmlIDVideo                uint32 = 0xE0
@@ -124,6 +128,10 @@ type mkvPlan struct {
 	durationSec    float64
 	video          mkvTrack
 	audio          *mkvTrack
+	audioTracks    []AudioTrack
+	subTracks      []SubtitleTrack
+	subTrackSpecs  map[uint64]mkvSubTrackSpec
+	subs           *mkvSubtitleStore
 	initMP4        []byte
 	segments       []mkvSegment
 
@@ -154,6 +162,10 @@ type mkvTrack struct {
 	defaultDuration uint64 // nanoseconds
 	flagDefault     bool
 	flagEnabled     bool
+	flagForced      bool
+	name            string
+	language        string
+	languageIETF    string
 
 	// Video fields
 	width        uint16
@@ -170,8 +182,9 @@ type mkvTrack struct {
 	frameSamples uint32
 	audioConfig  []byte // dac3/dec3 box read from the first frame
 
-	// Optional ContentCompression header stripping (algo 3)
-	stripPrefix []byte
+	// Optional ContentCompression: header stripping (algo 3) or zlib (algo 0)
+	stripPrefix    []byte
+	zlibCompressed bool
 }
 
 type mkvCue struct {
@@ -206,8 +219,14 @@ func isMKVHeader(head []byte) bool {
 
 // newMKVPlan parses the EBML/Matroska structure from head (fetching Tracks or
 // Cues via HTTP Range when they lie beyond head), builds init.mp4, and plans
-// Cluster-aligned VOD HLS segments.
+// Cluster-aligned VOD HLS segments using the default audio track.
 func newMKVPlan(ctx, life context.Context, client *http.Client, source string, hdrs map[string]string, head []byte, total int64) (*mkvPlan, error) {
+	return newMKVPlanWithAudio(ctx, life, client, source, hdrs, head, total, 0)
+}
+
+// newMKVPlanWithAudio is newMKVPlan selecting wantAudio (Matroska TrackNumber)
+// when non-zero and present among supported audio tracks.
+func newMKVPlanWithAudio(ctx, life context.Context, client *http.Client, source string, hdrs map[string]string, head []byte, total int64, wantAudio uint64) (*mkvPlan, error) {
 	if !isMKVHeader(head) {
 		return nil, errors.New("media: not an EBML/MKV stream")
 	}
@@ -348,11 +367,25 @@ func newMKVPlan(ctx, life context.Context, client *http.Client, source string, h
 	}
 	durationSec := durationTicks * float64(timestampScale) / 1e9
 
-	// Parse Tracks and select primary supported video + audio track.
+	// Parse Tracks and select primary supported video + requested/default audio track.
 	tracks := parseMKVTracks(tracksPayload)
-	videoTrack, audioTrack, err := selectMKVTracks(tracks)
+	sel, err := planMKVTracks(tracks, wantAudio)
 	if err != nil {
 		return nil, err
+	}
+	videoTrack, audioTrack := sel.video, sel.audio
+	audioInfos := make([]AudioTrack, len(sel.audioTracks))
+	for i, tr := range sel.audioTracks {
+		audioInfos[i] = buildAudioTrackInfo(tr, i)
+	}
+	subInfos := make([]SubtitleTrack, len(sel.subtitleTracks))
+	var subSpecs map[uint64]mkvSubTrackSpec
+	if len(sel.subtitleTracks) > 0 {
+		subSpecs = make(map[uint64]mkvSubTrackSpec, len(sel.subtitleTracks))
+		for i, tr := range sel.subtitleTracks {
+			subInfos[i] = buildSubtitleTrackInfo(tr, i)
+			subSpecs[tr.number] = newMKVSubTrackSpec(tr)
+		}
 	}
 
 	// 4. Fetch Cues if not already in head.
@@ -440,9 +473,45 @@ func newMKVPlan(ctx, life context.Context, client *http.Client, source string, h
 		durationSec:    durationSec,
 		video:          videoTrack,
 		audio:          audioTrack,
+		audioTracks:    audioInfos,
+		subTracks:      subInfos,
+		subTrackSpecs:  subSpecs,
+		subs:           newMKVSubtitleStore(subInfos),
 		initMP4:        initMP4,
 		segments:       segments,
 	}, nil
+}
+
+func (p *mkvPlan) trackInfo() (audio []AudioTrack, activeAudio uint64, subs []SubtitleTrack) {
+	if p == nil {
+		return nil, 0, nil
+	}
+	if len(p.audioTracks) > 0 {
+		audio = make([]AudioTrack, len(p.audioTracks))
+		copy(audio, p.audioTracks)
+	}
+	if p.audio != nil {
+		activeAudio = p.audio.number
+	}
+	if len(p.subTracks) > 0 {
+		subs = make([]SubtitleTrack, len(p.subTracks))
+		copy(subs, p.subTracks)
+	}
+	return audio, activeAudio, subs
+}
+
+func (p *mkvPlan) subtitleAt(trackNum uint64, at time.Duration) string {
+	if p == nil || p.subs == nil {
+		return ""
+	}
+	return p.subs.active(trackNum, at)
+}
+
+func (p *mkvPlan) subtitleCues(trackNum uint64) []SubtitleCue {
+	if p == nil || p.subs == nil {
+		return nil
+	}
+	return p.subs.cues(trackNum)
 }
 
 // masterPlaylist is the stream's one variant, declared with its codecs and
@@ -825,8 +894,16 @@ func parseMKVTracks(data []byte) []mkvTrack {
 				tr.flagEnabled = ebmlUint(cp) != 0
 			case ebmlIDFlagDefault:
 				tr.flagDefault = ebmlUint(cp) != 0
+			case ebmlIDFlagForced:
+				tr.flagForced = ebmlUint(cp) != 0
 			case ebmlIDDefaultDuration:
 				tr.defaultDuration = ebmlUint(cp)
+			case ebmlIDTrackName:
+				tr.name = strings.TrimSpace(ebmlString(cp))
+			case ebmlIDLanguage:
+				tr.language = strings.TrimSpace(ebmlString(cp))
+			case ebmlIDLanguageIETF:
+				tr.languageIETF = strings.TrimSpace(ebmlString(cp))
 			case ebmlIDCodecID:
 				tr.codecID = ebmlString(cp)
 			case ebmlIDCodecPrivate:
@@ -894,7 +971,9 @@ func parseMKVTracks(data []byte) []mkvTrack {
 								settings = append([]byte(nil), ccp...)
 							}
 						})
-						if algo == 3 && len(settings) > 0 {
+						if algo == 0 {
+							tr.zlibCompressed = true
+						} else if algo == 3 && len(settings) > 0 {
 							tr.stripPrefix = settings
 						}
 					})
@@ -1030,9 +1109,26 @@ func (t *mkvTrack) videoRange() string {
 	return ""
 }
 
+type mkvTrackSelection struct {
+	video          mkvTrack
+	audio          *mkvTrack
+	audioTracks    []mkvTrack
+	subtitleTracks []mkvTrack
+}
+
 func selectMKVTracks(tracks []mkvTrack) (video mkvTrack, audio *mkvTrack, err error) {
+	sel, err := planMKVTracks(tracks, 0)
+	if err != nil {
+		return video, nil, err
+	}
+	return sel.video, sel.audio, nil
+}
+
+func planMKVTracks(tracks []mkvTrack, wantAudio uint64) (mkvTrackSelection, error) {
+	var sel mkvTrackSelection
 	var bestVideo *mkvTrack
 	var bestAudio *mkvTrack
+	var pickedAudio *mkvTrack
 	var highBitAVC bool
 	var otherAudio []string
 
@@ -1103,6 +1199,11 @@ func selectMKVTracks(tracks []mkvTrack) (video mkvTrack, audio *mkvTrack, err er
 			if tr.channels == 0 {
 				tr.channels = 2
 			}
+			sel.audioTracks = append(sel.audioTracks, tr)
+			if wantAudio != 0 && tr.number == wantAudio {
+				cp := tr
+				pickedAudio = &cp
+			}
 			if bestAudio == nil {
 				cp := tr
 				bestAudio = &cp
@@ -1110,19 +1211,31 @@ func selectMKVTracks(tracks []mkvTrack) (video mkvTrack, audio *mkvTrack, err er
 				cp := tr
 				bestAudio = &cp
 			}
+		case 17: // Subtitle
+			if isSupportedMKVTextSubtitleCodec(tr.codecID) {
+				sel.subtitleTracks = append(sel.subtitleTracks, tr)
+			} else if tr.codecID != "" {
+				VideoDiagf("MKV: skipping unsupported subtitle track %d (%s)", tr.number, tr.codecID)
+			}
 		}
 	}
 
 	if bestVideo == nil {
 		if highBitAVC {
-			return video, nil, fmt.Errorf("%w: MKV video is 10-bit (or 4:2:2/4:4:4) H.264", ErrNeedsExternalPlayer)
+			return sel, fmt.Errorf("%w: MKV video is 10-bit (or 4:2:2/4:4:4) H.264", ErrNeedsExternalPlayer)
 		}
-		return video, nil, errors.New("media: MKV has no supported HEVC or H.264 video track")
+		return sel, errors.New("media: MKV has no supported HEVC or H.264 video track")
 	}
 	if bestAudio == nil && len(otherAudio) > 0 {
-		return video, nil, fmt.Errorf("%w: MKV audio is %s", ErrNeedsExternalPlayer, strings.Join(otherAudio, ", "))
+		return sel, fmt.Errorf("%w: MKV audio is %s", ErrNeedsExternalPlayer, strings.Join(otherAudio, ", "))
 	}
-	return *bestVideo, bestAudio, nil
+	sel.video = *bestVideo
+	if pickedAudio != nil {
+		sel.audio = pickedAudio
+	} else {
+		sel.audio = bestAudio
+	}
+	return sel, nil
 }
 
 func parseMKVCues(data []byte, segDataOff int64, videoTrackNum uint64, timestampScale uint64) []mkvCue {
@@ -1413,9 +1526,10 @@ func isMKVTopLevelID(id uint32) bool {
 }
 
 // walkMKVBlocks calls fn with each Block of the Clusters in data, in order,
-// with its Cluster's timestamp, whether it is a SimpleBlock and, for a
-// BlockGroup's, whether it references no other. data may end mid-Cluster.
-func walkMKVBlocks(data []byte, fn func(blk []byte, clusterTime uint64, isSimple, groupKey bool)) {
+// with its Cluster's timestamp, whether it is a SimpleBlock, whether a
+// BlockGroup's block references no other, and its optional BlockDuration.
+// data may end mid-Cluster.
+func walkMKVBlocks(data []byte, fn func(blk []byte, clusterTime uint64, isSimple, groupKey bool, blockDur uint64, hasDur bool)) {
 	pos := 0
 	for pos < len(data) {
 		id, idLen, ok := readEBMLID(data[pos:])
@@ -1473,20 +1587,25 @@ func walkMKVBlocks(data []byte, fn func(blk []byte, clusterTime uint64, isSimple
 			case ebmlIDTimestamp:
 				clusterTime = ebmlUint(cp)
 			case ebmlIDSimpleBlock:
-				fn(cp, clusterTime, true, false)
+				fn(cp, clusterTime, true, false, 0, false)
 			case ebmlIDBlockGroup:
 				var blk []byte
+				var blockDur uint64
+				hasDur := false
 				hasRef := false
 				iterEBMLChildren(cp, func(bgID uint32, bgP []byte) {
 					switch bgID {
 					case ebmlIDBlock:
 						blk = bgP
+					case ebmlIDBlockDuration:
+						blockDur = ebmlUint(bgP)
+						hasDur = true
 					case ebmlIDReferenceBlock:
 						hasRef = true
 					}
 				})
 				if len(blk) > 0 {
-					fn(blk, clusterTime, false, !hasRef)
+					fn(blk, clusterTime, false, !hasRef, blockDur, hasDur)
 				}
 			}
 			cpos = cPayEnd
@@ -1498,7 +1617,7 @@ func walkMKVBlocks(data []byte, fn func(blk []byte, clusterTime uint64, isSimple
 // firstMKVFrame is the first frame of track in the Clusters of data, or nil.
 func firstMKVFrame(data []byte, track *mkvTrack) []byte {
 	var frame []byte
-	walkMKVBlocks(data, func(blk []byte, _ uint64, _, _ bool) {
+	walkMKVBlocks(data, func(blk []byte, _ uint64, _, _ bool, _ uint64, _ bool) {
 		num, n, _, ok := readEBMLVINT(blk)
 		if frame != nil || !ok || num != track.number || len(blk) < n+3 {
 			return
@@ -1513,9 +1632,13 @@ func firstMKVFrame(data []byte, track *mkvTrack) []byte {
 func (p *mkvPlan) remuxClustersToFMP4(data []byte, seqNum uint32) ([]byte, error) {
 	var videoSamps []mkvVideoSample
 	var audioSamps []mkvAudioSample
-	walkMKVBlocks(data, func(blk []byte, clusterTime uint64, isSimple, groupKey bool) {
-		p.parseMKVBlock(blk, clusterTime, isSimple, groupKey, &videoSamps, &audioSamps)
+	var subBatch []mkvCollectedCue
+	walkMKVBlocks(data, func(blk []byte, clusterTime uint64, isSimple, groupKey bool, blockDur uint64, hasDur bool) {
+		p.parseMKVBlock(blk, clusterTime, isSimple, groupKey, blockDur, hasDur, &videoSamps, &audioSamps, &subBatch)
 	})
+	if len(subBatch) > 0 && p.subs != nil {
+		p.subs.addBatch(subBatch)
+	}
 
 	if len(videoSamps) == 0 {
 		return nil, errors.New("media: MKV segment has no video samples")
@@ -1656,14 +1779,19 @@ func (p *mkvPlan) remuxClustersToFMP4(data []byte, seqNum uint32) ([]byte, error
 	return out, nil
 }
 
-func (p *mkvPlan) parseMKVBlock(blk []byte, clusterTime uint64, isSimple, blockGroupKey bool, videoSamps *[]mkvVideoSample, audioSamps *[]mkvAudioSample) {
+func (p *mkvPlan) parseMKVBlock(blk []byte, clusterTime uint64, isSimple, blockGroupKey bool, blockDur uint64, hasDur bool, videoSamps *[]mkvVideoSample, audioSamps *[]mkvAudioSample, subBatch *[]mkvCollectedCue) {
 	trackNum, tnLen, _, ok := readEBMLVINT(blk)
 	if !ok || len(blk) < tnLen+3 {
 		return
 	}
 	isVideo := trackNum == p.video.number
 	isAudio := p.audio != nil && trackNum == p.audio.number
-	if !isVideo && !isAudio {
+	var subSpec mkvSubTrackSpec
+	isSub := false
+	if !isVideo && !isAudio && len(p.subTrackSpecs) > 0 {
+		subSpec, isSub = p.subTrackSpecs[trackNum]
+	}
+	if !isVideo && !isAudio && !isSub {
 		return
 	}
 
@@ -1680,6 +1808,38 @@ func (p *mkvPlan) parseMKVBlock(blk []byte, clusterTime uint64, isSimple, blockG
 	}
 
 	ptsNS := (int64(clusterTime) + int64(relTime)) * int64(p.timestampScale)
+
+	if isSub {
+		if ptsNS < 0 {
+			ptsNS = 0
+		}
+		start := time.Duration(ptsNS)
+		var dur time.Duration
+		switch {
+		case hasDur && blockDur > 0:
+			dur = time.Duration(int64(blockDur) * int64(p.timestampScale))
+		case subSpec.defaultDuration > 0:
+			dur = time.Duration(subSpec.defaultDuration)
+		default:
+			dur = mkvDefaultSubDuration
+		}
+		if dur <= 0 {
+			dur = mkvDefaultSubDuration
+		}
+		end := start + dur
+		for _, f := range frames {
+			if len(f) == 0 {
+				continue
+			}
+			if text := decodeMKVSubtitlePayload(subSpec, f); text != "" {
+				*subBatch = append(*subBatch, mkvCollectedCue{
+					trackNum: trackNum,
+					cue:      SubtitleCue{Start: start, End: end, Text: text},
+				})
+			}
+		}
+		return
+	}
 
 	if isVideo {
 		frameStepNS := int64(p.video.defaultDuration)

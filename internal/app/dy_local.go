@@ -358,7 +358,7 @@ func (a *app) renameLocalCategory(old, name string) bool {
 // deleteLocalCategory takes category name away, and every video out of it.
 func (a *app) deleteLocalCategory(name string) {
 	l := &a.lv
-	l.store.Categories = slices.DeleteFunc(l.store.Categories, func(c string) bool { return c == name })
+	l.store.Categories = slices.DeleteFunc(slices.Clone(l.store.Categories), func(c string) bool { return c == name })
 	for path, st := range l.store.Videos {
 		if slices.Contains(st.Categories, name) {
 			st.Categories = slices.DeleteFunc(slices.Clone(st.Categories), func(c string) bool { return c == name })
@@ -500,7 +500,7 @@ func (a *app) addLocalFolders(paths []string) {
 
 func (a *app) removeLocalFolder(dir string) {
 	l := &a.lv
-	l.store.Folders = slices.DeleteFunc(l.store.Folders, func(f string) bool { return f == dir })
+	l.store.Folders = slices.DeleteFunc(slices.Clone(l.store.Folders), func(f string) bool { return f == dir })
 	l.save()
 	a.reloadLocal()
 }
@@ -550,7 +550,7 @@ func (a *app) localHeader(c *ui.Context) {
 				a.pickLocalFolders()
 			}
 			if len(l.store.Folders) > 0 && ui.Button(c.Key("local-folders"), tl("管理文件夹")).Clicked() {
-				a.openSettings(settingsPlay)
+				a.openModeSettings(modeDouyin)
 			}
 		})
 	})
@@ -609,6 +609,7 @@ func (a *app) localGrid(c *ui.Context, p *page) {
 	cols := max(2, int((inner+16)/(180+16)))
 	rows := (len(p.list) + cols - 1) / cols
 	p.gridList.KeepOffset = true
+	a.registerBackToTopList(&p.gridList)
 	ui.List(c.Key("local-grid"), &p.gridList, rows+1, func(row int) {
 		if row == rows {
 			ui.Row(c.Key("local-foot")).Padding(24, 0, 32, 0).Justify(ui.Center).Children(func() {
@@ -685,7 +686,7 @@ func (a *app) localCard(c *ui.Context, p *page, i int, s *slot) ui.Element {
 
 // localCaption is over a local video in place of 抖音's: its name, its
 // folder and how often it played.
-func (a *app) localCaption(c *ui.Context, s *slot, alpha float32, active bool) bool {
+func (a *app) localCaption(c *ui.Context, s *slot, stageH, alpha float32, active bool) bool {
 	if alpha <= 0.01 && !active {
 		return false
 	}
@@ -697,6 +698,7 @@ func (a *app) localCaption(c *ui.Context, s *slot, alpha float32, active bool) b
 	}
 	shadow := ui.RGBA(0, 0, 0, 0.4)
 	st := a.lv.store.Videos[path]
+	hovered := false
 	col.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, iconFolder).Size(15, 15).TextColor(white)
@@ -712,9 +714,9 @@ func (a *app) localCaption(c *ui.Context, s *slot, alpha float32, active bool) b
 				}
 			})
 		}
-		ui.Text(c, tl(s.v.Desc)).FontSize(14).TextColor(ui.RGBA(255, 255, 255, 0.88)).MaxLines(2).TextShadow(0, 1, 2, shadow).Selectable()
+		a.captionDesc(c, a.cur(), s, s.v.Desc, true, stageH, &hovered)
 	})
-	return col.Hovered()
+	return hovered || col.Hovered()
 }
 
 // localRail is the rail beside a local video: 喜欢, 收藏 and 分类 kept here,
@@ -873,15 +875,16 @@ func (a *app) localDialogs(c *ui.Context) {
 		field := func(key string, text *string, placeholder string) ui.Element {
 			return ui.TextInput(c.Key(key), text).Grow(1).Height(32).Placeholder(tl(placeholder)).Label(tl(placeholder))
 		}
+		cats, drafts := l.store.Categories, l.drafts
 		ui.Scroll(c.Key("local-manage-list")).Shrink(1).MinHeight(0).Gap(8).Children(func() {
-			for i, name := range l.store.Categories {
+			for i, name := range cats {
 				ui.Row(c.Key(fmt.Sprint("cat", i))).Gap(8).AlignItems(ui.Center).Children(func() {
-					in := field("local-rename", &l.drafts[i], "分类名称")
+					in := field("local-rename", &drafts[i], "分类名称")
 					ui.Text(c, tl(fmt.Sprintf("%d 个视频", counts[name]))).FontSize(12).TextColor(pal.faint).Width(64)
-					rename := ui.Button(c.Key("local-rename-ok"), tl("改名")).Disabled(l.drafts[i] == name).Clicked()
-					if (rename || in.Submitted()) && l.drafts[i] != name && !a.renameLocalCategory(name, l.drafts[i]) {
+					rename := ui.Button(c.Key("local-rename-ok"), tl("改名")).Disabled(drafts[i] == name).Clicked()
+					if (rename || in.Submitted()) && drafts[i] != name && !a.renameLocalCategory(name, drafts[i]) {
 						a.toast = "分类名不能为空，也不能和已有的重复"
-						l.drafts[i] = name
+						drafts[i] = name
 					}
 					if ui.Button(c.Key("local-delete"), tl("删除")).Label(tl("删除分类「" + name + "」")).Clicked() {
 						a.deleteLocalCategory(name)
@@ -898,25 +901,6 @@ func (a *app) localDialogs(c *ui.Context) {
 				} else {
 					a.toast = "分类名不能为空，也不能和已有的重复"
 				}
-			}
-		})
-	})
-}
-
-// localSettings is 本地's folders, in 设置 → 播放.
-func (a *app) localSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
-	l := &a.lv
-	group("本地视频", func() {
-		for _, dir := range l.store.Folders {
-			row(dir, "", func() {
-				if ui.Button(c.Key("local-remove:"+dir), tl("移除")).Clicked() {
-					a.removeLocalFolder(dir)
-				}
-			})
-		}
-		row("添加文件夹", "抖音左侧栏「本地」里刷这些文件夹（含子文件夹）的视频，优先放播放次数少的", func() {
-			if ui.Button(c.Key("local-settings-add"), tl("选择…")).Disabled(l.picking).Clicked() {
-				a.pickLocalFolders()
 			}
 		})
 	})

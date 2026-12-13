@@ -1,17 +1,21 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"douyin/internal/dy"
@@ -28,22 +32,91 @@ var (
 	dyLiveHeaders  = map[string]string{"Referer": "https://live.douyin.com/", "User-Agent": "Mozilla/5.0"}
 )
 
+// dyAPI is the subset of *dy.Client used by feeds, personal center, search, live rooms, and follow writes.
+type dyAPI interface {
+	Feed() ([]dy.Video, error)
+	Picks(tab int) dy.Pager[dy.Video]
+	FollowFeed() dy.Pager[dy.Video]
+	FollowLive() ([]dy.Video, error)
+	History() dy.Pager[dy.Video]
+	Self() (dy.User, error)
+	Following(secUID string) dy.Pager[dy.User]
+	Liked(secUID string) dy.Pager[dy.Video]
+	Collected() dy.Pager[dy.Video]
+	CollectedMixes() dy.Pager[dy.CollectedMix]
+	MixVideos(string) dy.Pager[dy.Video]
+	WatchLater() dy.Pager[dy.Video]
+	MyPosts(secUID string) dy.Pager[dy.Video]
+	LiveRoom(ctx context.Context, webRID string) (dy.Video, error)
+	SearchGeneralElseVideos(keyword string) dy.Pager[dy.Video]
+	SearchLive(keyword string) dy.Pager[dy.Video]
+	SearchUsers(keyword string) ([]dy.User, error)
+	Profile(secUID string) (dy.User, error)
+	Posts(secUID string) dy.Pager[dy.Video]
+	SetFollowed(uid, secUID string, on bool) (int, error)
+}
+
+type dyQRStage int
+
+const (
+	dyQRStageCreator dyQRStage = iota
+	dyQRStageSSO
+	dyQRStageWeb
+)
+
+type dyQRSession struct {
+	id              string
+	startedAt       time.Time
+	expiresAt       time.Time
+	stage           dyQRStage
+	stageStartedAt  time.Time
+	stageEmptyPolls int
+	gotQR           bool
+	ssoToken        string
+	ssoQRURL        string
+}
+
+const (
+	dyQRCreatorFallbackPolls = 2
+	dyQRCreatorFallbackWait  = 5 * time.Second
+	dyQRSSOFallbackPolls     = 2
+	dyQRSSOFallbackWait      = 6 * time.Second
+	dyQRStageEvalTimeout     = 12 * time.Second
+	dyQREmptyTimeout         = 20 * time.Second
+	dyFollowLiveTimeout      = 4 * time.Second
+	dyLiveFreshTTL           = 2 * time.Minute
+	dyDislikesFile           = "douyin-disliked.json"
+	maxDouyinDislikes        = 500
+)
+
 // dyMode is MyDouyin: dy's client, its writes through the broker's page
 // (companion, else the TV's WebView, else ErrNeedCompanion).
 type dyMode struct {
 	base
-	e      *env
-	c      *dy.Client
-	pages  *cursorPages[dy.Video]
-	notes  *cursorPages[dy.Comment]
-	videos *videoCache
+	e         *env
+	c         *dy.Client
+	testAPI   dyAPI
+	qrEval    func(ctx context.Context, pageURL, js string) (WebResult, error)
+	pages     *cursorPages[dy.Video]
+	userPages *cursorPages[dy.User]
+	mixPages  *cursorPages[dy.CollectedMix]
+	mixes     *adaptCache[Detail]
+	notes     *cursorPages[dy.Comment]
+	videos    *videoCache
+	users     *userCache
 
 	mu             sync.Mutex
 	account        string
+	selfSecUID     string
 	cookieFileInfo os.FileInfo
 	cookieSignedIn bool
-	qrSession      string
-	qrExpires      time.Time
+	qr             dyQRSession
+	disliked       []string // newest first, replaced only after a successful write
+
+	usersVerifyUntil atomic.Int64
+	liveVerifyUntil  atomic.Int64
+	nowFunc          func() time.Time
+	generalBlockedFn func() bool
 }
 
 func newDYMode(e *env) (adapter, error) {
@@ -52,11 +125,45 @@ func newDYMode(e *env) (adapter, error) {
 		return nil, ErrUpstream(fmt.Errorf("抖音初始化失败：%w", err))
 	}
 	c.SetWeb(e.Web("douyin"))
-	m := &dyMode{e: e, c: c, pages: newCursorPages[dy.Video](), notes: newCursorPages[dy.Comment](), videos: newVideoCache()}
-	if m.signedIn() {
-		c.KeepReplyPage()
+	var disliked []string
+	if raw, err := os.ReadFile(filepath.Join(e.dataDir, dyDislikesFile)); err == nil && json.Unmarshal(raw, &disliked) != nil {
+		disliked = nil
 	}
-	return m, nil
+	return &dyMode{
+		disliked:  disliked[:min(len(disliked), maxDouyinDislikes)],
+		e:         e,
+		c:         c,
+		pages:     newCursorPages[dy.Video](),
+		userPages: newCursorPages[dy.User](),
+		mixPages:  newCursorPages[dy.CollectedMix](),
+		mixes:     newAdaptCache[Detail](8),
+		notes:     newCursorPages[dy.Comment](),
+		videos:    newVideoCache(),
+		users:     newUserCache(),
+	}, nil
+}
+
+func (m *dyMode) ensureUserPages() *cursorPages[dy.User] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.userPages == nil {
+		m.userPages = newCursorPages[dy.User]()
+	}
+	return m.userPages
+}
+
+func (m *dyMode) generalVerifyBlocked() bool {
+	if m.generalBlockedFn != nil {
+		return m.generalBlockedFn()
+	}
+	return m.c != nil && m.c.GeneralBlocked()
+}
+
+func (m *dyMode) api() dyAPI {
+	if m.testAPI != nil {
+		return m.testAPI
+	}
+	return m.c
 }
 
 // signedIn reuses the parsed login state while the cookie file is unchanged.
@@ -97,9 +204,15 @@ func (m *dyMode) Info(context.Context) ModeInfo {
 
 func dyErr(err error) error {
 	var ce *Error
+	var forbidden *dy.VideoForbiddenError
 	switch {
 	case err == nil || errors.As(err, &ce):
 		return err
+	case errors.As(err, &forbidden):
+		if forbidden.SignedIn {
+			return ErrNeedLogin("抖音拒绝了视频详情请求（403），登录可能已失效。请在设置中重新扫码登录或连接客厅伴侣")
+		}
+		return ErrUpstream(errors.New("抖音拒绝了视频详情请求（403）。请返回刷新推荐列表重试，或在设置中扫码登录抖音"))
 	case errors.Is(err, dy.ErrNeedLogin):
 		return ErrNeedLogin("抖音说没登录：请重新导入 Cookie，或用电脑端「客厅伴侣」同步登录")
 	case errors.Is(err, dy.ErrVerify):
@@ -113,32 +226,102 @@ func dyErr(err error) error {
 
 var dyChannels = []ChannelTab{
 	{ID: "recommend", Title: "推荐", Kind: "short_feed"},
+	{ID: "picks", Title: "精选", Kind: "grid"},
 	{ID: "follow", Title: "关注", Kind: "grid"},
+	{ID: "follow_live", Title: "关注直播", Kind: "live"},
 	{ID: "live", Title: "直播", Kind: "live"},
 	{ID: "history", Title: "历史", Kind: "grid"},
+	{ID: "mine", Title: "我的", Kind: "mine"},
 }
 
-func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) { return dyChannels, nil }
+func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) {
+	if m.e != nil && m.e.settings != nil && m.e.settings.Get().HideDouyinPicks {
+		out := make([]ChannelTab, 0, len(dyChannels)-1)
+		for _, ch := range dyChannels {
+			if ch.ID != "picks" {
+				out = append(out, ch)
+			}
+		}
+		return out, nil
+	}
+	return append([]ChannelTab(nil), dyChannels...), nil
+}
+
+func dyPicksFilter() FilterGroup {
+	opts := make([]FilterOption, 0, len(dy.Tabs))
+	for _, t := range dy.Tabs {
+		v := ""
+		if t.ID != 0 {
+			v = strconv.Itoa(t.ID)
+		}
+		opts = append(opts, FilterOption{Value: v, Label: t.Name})
+	}
+	return FilterGroup{Key: "tab", Label: "分类", Options: opts}
+}
+
+func dyPicksTab(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	for _, t := range dy.Tabs {
+		if t.ID == id {
+			return id
+		}
+	}
+	return 0
+}
 
 func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
-	var start func() dy.Pager[dy.Video]
+	if secUID, ok := strings.CutPrefix(q.Channel, "author:"); ok {
+		return m.authorFeed(ctx, strings.TrimSpace(secUID), q.Cursor)
+	}
+	if q.Channel == "mine" {
+		return m.mineFeed(ctx, q)
+	}
+	if q.Channel == "follow_live" {
+		if !m.signedIn() {
+			return FeedPage{}, ErrNeedLogin("登录抖音后查看关注直播")
+		}
+		rooms, err := m.fetchFollowLive(ctx)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		return FeedPage{Items: m.followLiveCards(rooms)}, nil
+	}
+	var (
+		pageKey = q.Channel
+		filters []FilterGroup
+		start   func() dy.Pager[dy.Video]
+	)
 	switch q.Channel {
 	case "", "recommend":
-		start = func() dy.Pager[dy.Video] { return m.c.Feed }
-	case "follow", "history":
+		start = func() dy.Pager[dy.Video] { return m.api().Feed }
+	case "picks":
+		tabID := dyPicksTab(q.Filter.Get("tab"))
+		pageKey = fmt.Sprintf("picks:%d", tabID)
+		filters = []FilterGroup{dyPicksFilter()}
+		start = func() dy.Pager[dy.Video] { return m.api().Picks(tabID) }
+	case "follow":
 		if !m.signedIn() {
-			return FeedPage{}, ErrNeedLogin("登录抖音后查看" + map[string]string{"follow": "关注", "history": "观看历史"}[q.Channel])
+			return FeedPage{}, ErrNeedLogin("登录抖音后查看关注")
 		}
-		start = m.c.FollowFeed
-		if q.Channel == "history" {
-			start = m.c.History
+		start = m.api().FollowFeed
+	case "history":
+		if !m.signedIn() {
+			return FeedPage{}, ErrNeedLogin("登录抖音后查看观看历史")
 		}
+		start = m.api().History
 	case "live":
 		start = m.c.LiveRooms
 	default:
 		return FeedPage{}, errNotFound("抖音没有这个频道：" + q.Channel)
 	}
-	vs, next, err := m.pages.page(ctx, q.Channel, q.Cursor, start)
+	vs, next, err := m.pages.page(ctx, pageKey, q.Cursor, start)
 	if err != nil {
 		return FeedPage{}, dyErr(err)
 	}
@@ -149,16 +332,580 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			vs[i].AuthorFollow = max(vs[i].AuthorFollow, 1)
 		}
 	}
-	skipLive := q.Channel != "live" && m.e.settings.Get().SkipLive
-	return FeedPage{Items: shortCards(m.e, ModeDouyin, m.videos, vs, skipLive), NextCursor: next, HasMore: next != ""}, nil
+	recommended := q.Channel == "" || q.Channel == "recommend" || q.Channel == "picks"
+	items := shortCards(m.e, ModeDouyin, m.videos, vs, recommended && m.e.settings.Get().SkipLive)
+	if recommended {
+		m.mu.Lock()
+		disliked := m.disliked
+		m.mu.Unlock()
+		items = slices.DeleteFunc(items, func(card MediaCard) bool { return slices.Contains(disliked, card.ID) })
+	}
+	if q.Channel == "picks" {
+		for i := range items {
+			items[i].Aspect = Aspect16x9
+			if v, ok := m.videos.get(items[i].ID); ok && v.WideCover != "" {
+				items[i].Cover = m.e.ImageURL(ModeDouyin, v.WideCover)
+			}
+		}
+	}
+	if q.Channel == "follow" && q.Cursor == "" {
+		liveCtx, cancel := context.WithTimeout(ctx, dyFollowLiveTimeout)
+		rooms, liveErr := m.fetchFollowLive(liveCtx)
+		cancel()
+		if liveErr == nil && len(rooms) > 0 {
+			liveCards := m.followLiveCards(rooms)
+			items = prependUniqueCards(liveCards, items)
+		}
+	}
+	if q.Channel == "history" && q.Cursor == "" {
+		if liveCards := m.localLiveHistoryCards(); len(liveCards) > 0 {
+			items = prependUniqueCards(liveCards, items)
+		}
+	}
+	return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
+}
+
+func dyMineFilter() FilterGroup {
+	return FilterGroup{
+		Key:   "tab",
+		Label: "个人中心",
+		Options: []FilterOption{
+			{Value: "", Label: "关注的人"},
+			{Value: "likes", Label: "喜欢"},
+			{Value: "collect", Label: "收藏"},
+			{Value: "mix", Label: "合集"},
+			{Value: "watch_later", Label: "稍后再看"},
+			{Value: "public_posts", Label: "公开作品"},
+			{Value: "posts", Label: "我的作品"},
+		},
+	}
+}
+
+func (m *dyMode) selfSecUIDForFeed(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	sec := m.selfSecUID
+	m.mu.Unlock()
+	if sec != "" {
+		return sec, nil
+	}
+	type answer struct {
+		user dy.User
+		err  error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		u, err := m.api().Self()
+		got <- answer{u, err}
+	})
+	select {
+	case a := <-got:
+		if a.err != nil {
+			return "", a.err
+		}
+		if a.user.ID == "" {
+			return "", dy.ErrNeedLogin
+		}
+		m.mu.Lock()
+		m.selfSecUID = a.user.ID
+		if m.account == "" && a.user.Name != "" {
+			m.account = a.user.Name
+		}
+		m.mu.Unlock()
+		return a.user.ID, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *dyMode) clearSelfSecUID() {
+	m.mu.Lock()
+	m.selfSecUID = ""
+	m.mu.Unlock()
+}
+
+// mineFeed serves the TV 抖音个人中心 ("我的") channel: following creators list,
+// likes, favorites, watch later, and own posts (#575).
+func (m *dyMode) mineFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	if !m.signedIn() {
+		return FeedPage{}, ErrNeedLogin("登录抖音后查看个人中心")
+	}
+	filters := []FilterGroup{dyMineFilter()}
+	tab := strings.TrimSpace(q.Filter.Get("tab"))
+	switch tab {
+	case "", "following":
+		secUID, err := m.selfSecUIDForFeed(ctx)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		us, next, err := m.ensureUserPages().page(ctx, "mine:following", q.Cursor, func() dy.Pager[dy.User] {
+			return m.api().Following(secUID)
+		})
+		if err != nil {
+			if errors.Is(err, dy.ErrNeedLogin) {
+				m.clearSelfSecUID()
+			}
+			return FeedPage{}, dyErr(err)
+		}
+		for i := range us {
+			us[i].FollowStatus = max(us[i].FollowStatus, 1)
+		}
+		items := dyUserCards(m.e, m.videos, m.users, us, true)
+		return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
+	case "mix":
+		ms, next, err := m.mixPages.page(ctx, "mine:mix", q.Cursor, m.api().CollectedMixes)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		items := make([]MediaCard, 0, len(ms))
+		for _, mix := range ms {
+			items = append(items, m.mixCard(mix))
+		}
+		return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
+	case "likes", "collect", "watch_later", "posts", "public_posts":
+		var start func() dy.Pager[dy.Video]
+		switch tab {
+		case "likes":
+			secUID, err := m.selfSecUIDForFeed(ctx)
+			if err != nil {
+				return FeedPage{}, dyErr(err)
+			}
+			start = func() dy.Pager[dy.Video] { return m.api().Liked(secUID) }
+		case "collect":
+			start = m.api().Collected
+		case "watch_later":
+			start = m.api().WatchLater
+		case "posts", "public_posts":
+			secUID, err := m.selfSecUIDForFeed(ctx)
+			if err != nil {
+				return FeedPage{}, dyErr(err)
+			}
+			start = func() dy.Pager[dy.Video] { return m.api().MyPosts(secUID) }
+		}
+		vs, next, err := m.pages.page(ctx, "mine:"+tab, q.Cursor, start)
+		if tab == "public_posts" {
+			for err == nil {
+				vs = slices.DeleteFunc(slices.Clone(vs), func(v dy.Video) bool { return !v.Public })
+				if len(vs) > 0 || next == "" {
+					break
+				}
+				vs, next, err = m.pages.page(ctx, "mine:"+tab, next, nil)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, dy.ErrNeedLogin) {
+				m.clearSelfSecUID()
+			}
+			return FeedPage{}, dyErr(err)
+		}
+		items := shortCards(m.e, ModeDouyin, m.videos, vs, false)
+		return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
+	default:
+		return FeedPage{}, errNotFound("个人中心没有这个分组：" + tab)
+	}
+}
+
+func (m *dyMode) fetchFollowLive(ctx context.Context) ([]dy.Video, error) {
+	type answer struct {
+		rooms []dy.Video
+		err   error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		rooms, err := m.api().FollowLive()
+		got <- answer{rooms, err}
+	})
+	select {
+	case a := <-got:
+		return a.rooms, a.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (m *dyMode) followLiveCards(rooms []dy.Video) []MediaCard {
+	out := make([]MediaCard, 0, len(rooms))
+	seen := make(map[string]bool, len(rooms))
+	for _, r := range rooms {
+		if r.Live == nil {
+			continue
+		}
+		r.AuthorFollow = max(r.AuthorFollow, 1)
+		if strings.TrimSpace(r.Desc) == "" && r.Author != "" {
+			r.Desc = r.Author + "的直播"
+		}
+		if r.Cover == "" {
+			r.Cover = firstNonEmptyString(r.Poster, r.Avatar)
+		}
+		id := cardID(r)
+		if id == "" || id == "live:" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		m.videos.put(id, r)
+		card := shortCard(m.e, ModeDouyin, r)
+		card.Badge = "直播中"
+		if card.Subtitle == "" {
+			card.Subtitle = "直播中"
+		}
+		out = append(out, card)
+	}
+	return out
+}
+
+func (m *dyMode) localLiveHistoryCards() []MediaCard {
+	if m.e == nil || m.e.hub == nil {
+		return nil
+	}
+	recent := m.e.hub.Recent(0)
+	var out []MediaCard
+	seen := map[string]bool{}
+	for _, it := range recent {
+		if it.Source != hub.Douyin || (!it.Live && !strings.HasPrefix(it.ID, "live:")) {
+			continue
+		}
+		rid := strings.TrimPrefix(it.ID, "live:")
+		if rid == "" || seen[it.ID] {
+			continue
+		}
+		seen[it.ID] = true
+		v := dy.Video{
+			ID:       it.ID,
+			Desc:     firstNonEmptyString(it.Title, it.Author+"的直播"),
+			Author:   it.Author,
+			AuthorID: it.UID,
+			Cover:    it.Cover,
+			Poster:   it.Cover,
+			Live:     &dy.Live{RoomID: rid, WebRID: rid},
+		}
+		m.videos.put(it.ID, v)
+		card := shortCard(m.e, ModeDouyin, v)
+		card.IsLive = true
+		card.Badge = "直播"
+		if card.Subtitle == "" {
+			card.Subtitle = "直播"
+		}
+		out = append(out, card)
+	}
+	return out
+}
+
+func prependUniqueCards(head, tail []MediaCard) []MediaCard {
+	if len(head) == 0 {
+		return tail
+	}
+	out := make([]MediaCard, 0, len(head)+len(tail))
+	seen := make(map[string]bool, len(head)+len(tail))
+	for _, c := range head {
+		if c.ID != "" && seen[c.ID] {
+			continue
+		}
+		if c.ID != "" {
+			seen[c.ID] = true
+		}
+		out = append(out, c)
+	}
+	for _, c := range tail {
+		if c.ID != "" && seen[c.ID] {
+			continue
+		}
+		if c.ID != "" {
+			seen[c.ID] = true
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+const (
+	dySearchInitialMinVideos = 12
+	dySearchAuxTimeout       = 6 * time.Second
+	dySearchAuxCooldown      = 10 * time.Minute
+)
+
+func (m *dyMode) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m *dyMode) auxBlocked(until *atomic.Int64) bool {
+	return m.now().UnixNano() < until.Load()
+}
+
+func (m *dyMode) markAuxVerify(until *atomic.Int64) {
+	until.Store(m.now().Add(dySearchAuxCooldown).UnixNano())
+}
+
+func (m *dyMode) resetAuxVerify() {
+	m.usersVerifyUntil.Store(0)
+	m.liveVerifyUntil.Store(0)
 }
 
 func (m *dyMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
-	vs, next, err := m.pages.page(ctx, "search:"+q, cursor, func() dy.Pager[dy.Video] { return m.c.Search(q) })
+	cards, next, err := m.searchVideos(ctx, q, cursor, 1, 2)
 	if err != nil {
 		return SearchSection{}, dyErr(err)
 	}
-	return SearchSection{Items: shortCards(m.e, ModeDouyin, m.videos, vs, false), NextCursor: next}, nil
+	return SearchSection{Kind: "video", Items: cards, NextCursor: next}, nil
+}
+
+func (m *dyMode) SearchMulti(ctx context.Context, q, cursor string) ([]SearchSection, error) {
+	if cursor != "" {
+		if strings.HasPrefix(cursor, "search-live:") {
+			vs, next, err := m.pages.page(ctx, "search-live:"+q, cursor, nil)
+			if err != nil {
+				if errors.Is(err, dy.ErrVerify) {
+					m.markAuxVerify(&m.liveVerifyUntil)
+				}
+				return nil, dyErr(err)
+			}
+			return []SearchSection{{
+				Source: ModeDouyin, Kind: "live", Label: "直播",
+				Items: shortCards(m.e, ModeDouyin, m.videos, vs, false), NextCursor: next,
+			}}, nil
+		}
+		cards, next, err := m.searchVideos(ctx, q, cursor, 1, 2)
+		if err != nil {
+			return nil, dyErr(err)
+		}
+		return []SearchSection{{
+			Source: ModeDouyin, Kind: "video", Label: "视频",
+			Items: cards, NextCursor: next,
+		}}, nil
+	}
+
+	// Run primary video search first instead of fanning out 3 signed Douyin
+	// search endpoints simultaneously, which trips Douyin's per-cookie anti-bot
+	// verification on consecutive searches (#459, #575).
+	wasGeneralBlocked := m.generalVerifyBlocked()
+	videoCards, videoNext, videoErr := m.searchVideos(ctx, q, "", dySearchInitialMinVideos, 2)
+	if errors.Is(videoErr, dy.ErrVerify) || errors.Is(videoErr, dy.ErrNeedLogin) {
+		if len(videoCards) == 0 {
+			return nil, dyErr(videoErr)
+		}
+		failure := asError(dyErr(videoErr))
+		return []SearchSection{{
+			Source: ModeDouyin, Kind: "video", Label: "视频", Items: videoCards, NextCursor: videoNext,
+			Error: failure.Message, ErrorCode: failure.Code,
+		}}, nil
+	}
+	trippedGeneralVerify := !wasGeneralBlocked && m.generalVerifyBlocked()
+
+	auxCtx, auxCancel := context.WithTimeout(ctx, dySearchAuxTimeout)
+	defer auxCancel()
+
+	var (
+		userCards   []MediaCard
+		usersErr    error
+		liveCards   []MediaCard
+		liveNext    string
+		liveErr     error
+		seenLiveIDs = map[string]bool{}
+	)
+	appendLive := func(cards []MediaCard) {
+		for _, c := range cards {
+			if c.ID != "" && !seenLiveIDs[c.ID] {
+				seenLiveIDs[c.ID] = true
+				liveCards = append(liveCards, c)
+			}
+		}
+	}
+
+	// If SearchGeneral just tripped ErrVerify on this search and fell back to
+	// Search, skip auxiliary endpoints for this search so we don't trigger a
+	// second verification immediately; also skip SearchLive when signed out on
+	// the real client since SearchLive requires login (#575).
+	skipLiveThisSearch := trippedGeneralVerify || (m.testAPI == nil && !m.signedIn())
+	if !trippedGeneralVerify && !m.auxBlocked(&m.usersVerifyUntil) && auxCtx.Err() == nil {
+		us, err := m.fetchUsers(auxCtx, q)
+		if err != nil {
+			usersErr = err
+			if errors.Is(err, dy.ErrVerify) {
+				m.markAuxVerify(&m.usersVerifyUntil)
+				skipLiveThisSearch = true
+			} else if errors.Is(err, dy.ErrNeedLogin) {
+				skipLiveThisSearch = true
+			}
+		} else {
+			userCards = dyUserCards(m.e, m.videos, m.users, us, m.signedIn())
+			var userLives []dy.Video
+			for _, u := range us {
+				if u.Live != nil {
+					userLives = append(userLives, *u.Live)
+				}
+			}
+			if len(userLives) > 0 {
+				appendLive(shortCards(m.e, ModeDouyin, m.videos, userLives, false))
+			}
+		}
+	}
+
+	if !skipLiveThisSearch && !m.auxBlocked(&m.liveVerifyUntil) && auxCtx.Err() == nil {
+		vs, next, err := m.pages.page(auxCtx, "search-live:"+q, "", func() dy.Pager[dy.Video] { return m.api().SearchLive(q) })
+		if err != nil {
+			liveErr = err
+			if errors.Is(err, dy.ErrVerify) {
+				m.markAuxVerify(&m.liveVerifyUntil)
+			}
+		} else {
+			appendLive(shortCards(m.e, ModeDouyin, m.videos, vs, false))
+			liveNext = next
+		}
+	}
+
+	var sections []SearchSection
+	if len(userCards) > 0 {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "user", Label: "用户", Items: userCards})
+	}
+	if len(liveCards) > 0 {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "live", Label: "直播", Items: liveCards, NextCursor: liveNext})
+	}
+	if videoErr == nil && (len(videoCards) > 0 || len(sections) == 0) {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "video", Label: "视频", Items: videoCards, NextCursor: videoNext})
+	}
+	if len(sections) == 0 {
+		for _, err := range []error{videoErr, liveErr, usersErr} {
+			if err != nil {
+				return nil, dyErr(err)
+			}
+		}
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "video", Label: "视频", Items: []MediaCard{}})
+	}
+	return sections, nil
+}
+
+func (m *dyMode) fetchUsers(ctx context.Context, q string) ([]dy.User, error) {
+	type answer struct {
+		users []dy.User
+		err   error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		us, err := m.api().SearchUsers(q)
+		got <- answer{us, err}
+	})
+	select {
+	case a := <-got:
+		return a.users, a.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (m *dyMode) fetchProfile(ctx context.Context, secUID string) (dy.User, error) {
+	type answer struct {
+		user dy.User
+		err  error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		u, err := m.api().Profile(secUID)
+		got <- answer{u, err}
+	})
+	select {
+	case a := <-got:
+		return a.user, a.err
+	case <-ctx.Done():
+		return dy.User{}, ctx.Err()
+	}
+}
+
+func (m *dyMode) searchVideos(ctx context.Context, q, cursor string, minItems, maxFetches int) ([]MediaCard, string, error) {
+	return m.collectVideoPages(ctx, "search:"+q, cursor, func() dy.Pager[dy.Video] { return m.api().SearchGeneralElseVideos(q) }, minItems, maxFetches)
+}
+
+func (m *dyMode) collectVideoPages(ctx context.Context, key, cursor string, start func() dy.Pager[dy.Video], minItems, maxFetches int) ([]MediaCard, string, error) {
+	var out []MediaCard
+	seen := map[string]bool{}
+	cur := cursor
+	for range max(maxFetches, 1) {
+		vs, next, err := m.pages.page(ctx, key, cur, start)
+		if err != nil {
+			if len(out) > 0 {
+				if errors.Is(err, dy.ErrVerify) || errors.Is(err, dy.ErrNeedLogin) {
+					return out, cur, err
+				}
+				return out, cur, nil
+			}
+			return nil, "", err
+		}
+		for _, c := range shortCards(m.e, ModeDouyin, m.videos, vs, false) {
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				out = append(out, c)
+			}
+		}
+		cur = next
+		if cur == "" || len(out) >= minItems {
+			break
+		}
+	}
+	return out, cur, nil
+}
+
+func (m *dyMode) authorFeed(ctx context.Context, secUID, cursor string) (FeedPage, error) {
+	if secUID == "" {
+		return FeedPage{}, errBadRequest("缺少作者 ID")
+	}
+	key := "author:" + secUID
+	start := func() dy.Pager[dy.Video] { return m.api().Posts(secUID) }
+	if cursor != "" {
+		cards, next, err := m.collectVideoPages(ctx, key, cursor, start, 1, 2)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		return FeedPage{Items: cards, NextCursor: next, HasMore: next != ""}, nil
+	}
+
+	var (
+		prof    dy.User
+		profErr error
+		cards   []MediaCard
+		next    string
+		postErr error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		prof, profErr = m.fetchProfile(ctx, secUID)
+	}()
+	go func() {
+		defer wg.Done()
+		cards, next, postErr = m.collectVideoPages(ctx, key, "", start, 1, 2)
+	}()
+	wg.Wait()
+
+	var hero *MediaCard
+	var shelves []Shelf
+	if profErr == nil && prof.ID != "" {
+		h := dyUserCard(m.e, m.videos, m.users, prof, m.signedIn())
+		hero = &h
+		if prof.Live != nil && cardID(*prof.Live) != "" && cardID(*prof.Live) != "live:" {
+			shelves = append(shelves, Shelf{
+				ID:     "live",
+				Title:  "正在直播",
+				Aspect: Aspect9x16,
+				Items:  []MediaCard{shortCard(m.e, ModeDouyin, *prof.Live)},
+			})
+		}
+	} else if cached, ok := m.users.get(secUID); ok {
+		h := dyUserCard(m.e, m.videos, m.users, cached, m.signedIn())
+		hero = &h
+	} else if len(cards) > 0 {
+		v, _ := m.videos.get(cards[0].ID)
+		u := dy.User{ID: secUID, Name: firstNonEmptyString(v.Author, cards[0].Author), UID: v.AuthorUID, Avatar: v.Avatar, FollowStatus: v.AuthorFollow}
+		h := dyUserCard(m.e, m.videos, m.users, u, m.signedIn())
+		hero = &h
+	}
+	if postErr != nil && hero == nil {
+		return FeedPage{}, dyErr(postErr)
+	}
+	if cards == nil {
+		cards = []MediaCard{}
+	}
+	return FeedPage{Hero: hero, Shelves: shelves, Items: cards, NextCursor: next, HasMore: next != ""}, nil
 }
 
 func (m *dyMode) Suggest(_ context.Context, q string) ([]string, error) { return m.c.Suggest(q) }
@@ -177,27 +924,158 @@ func (m *dyMode) Hot(context.Context) ([]string, error) {
 
 // video is id's video: the one a list brought, else read again.
 func (m *dyMode) video(ctx context.Context, id string) (dy.Video, error) {
+	v, _, err := m.lookupVideo(ctx, id)
+	return v, err
+}
+
+func (m *dyMode) lookupVideo(ctx context.Context, id string) (dy.Video, bool, error) {
 	if v, ok := m.videos.get(id); ok {
-		return v, nil
+		return v, false, nil
 	}
 	if rid, ok := strings.CutPrefix(id, "live:"); ok {
-		v, err := m.c.LiveRoom(ctx, rid)
+		v, err := m.api().LiveRoom(ctx, rid)
 		if errors.Is(err, dy.ErrLiveEnded) {
-			return dy.Video{}, errNotFound("主播已下播")
+			return dy.Video{}, true, errNotFound("主播已下播")
 		}
-		return v, err
+		if err == nil {
+			if v.Live != nil && v.Live.FetchedAt.IsZero() {
+				v.Live.FetchedAt = m.now()
+			}
+			m.videos.put(cardID(v), v)
+			if id != cardID(v) {
+				m.videos.put(id, v)
+			}
+		}
+		return v, true, err
 	}
 	v, err := m.c.Video(id)
 	if err == nil {
 		m.videos.put(cardID(v), v)
 	}
-	return v, err
+	return v, false, err
+}
+
+func (m *dyMode) refreshLiveRoom(ctx context.Context, prev dy.Video, rid, reqID string) (dy.Video, error) {
+	fresh, ferr := m.api().LiveRoom(ctx, rid)
+	if errors.Is(ferr, dy.ErrLiveEnded) {
+		return dy.Video{}, errNotFound("主播已下播")
+	}
+	if ferr != nil {
+		return dy.Video{}, ferr
+	}
+	if fresh.Author == "" {
+		fresh.Author = prev.Author
+	}
+	if fresh.AuthorID == "" {
+		fresh.AuthorID = prev.AuthorID
+	}
+	if fresh.AuthorUID == "" {
+		fresh.AuthorUID = prev.AuthorUID
+	}
+	fresh.AuthorFollow = max(fresh.AuthorFollow, prev.AuthorFollow)
+	if fresh.Avatar == "" {
+		fresh.Avatar = prev.Avatar
+	}
+	if fresh.Cover == "" {
+		fresh.Cover = firstNonEmptyString(prev.Cover, prev.Poster)
+	}
+	if fresh.Desc == "" {
+		fresh.Desc = prev.Desc
+	}
+	if fresh.Live != nil && fresh.Live.FetchedAt.IsZero() {
+		fresh.Live.FetchedAt = m.now()
+	}
+	m.videos.put(cardID(fresh), fresh)
+	if reqID != "" && reqID != cardID(fresh) {
+		m.videos.put(reqID, fresh)
+	}
+	return fresh, nil
+}
+
+func (m *dyMode) mixCard(mix dy.CollectedMix) MediaCard {
+	badge := "合集"
+	if mix.Updated > 0 && mix.Updated != mix.Total {
+		badge += fmt.Sprintf(" · 更新至%d集", mix.Updated)
+	} else if mix.Total > 0 {
+		badge += fmt.Sprintf(" · 共%d集", mix.Total)
+	}
+	return MediaCard{Source: ModeDouyin, ID: "mix:" + mix.ID, Title: mix.Name, Author: mix.Author, AuthorID: mix.AuthorID,
+		Cover: m.e.ImageURL(ModeDouyin, mix.Cover), CoverFormat: "auto", Aspect: Aspect9x16, Badge: badge,
+		TotalEpisodes: max(mix.Total, mix.Updated), Extra: map[string]any{}}
+}
+
+func (m *dyMode) mixDetail(ctx context.Context, id string) (Detail, error) {
+	if id == "" {
+		return Detail{}, errBadRequest("缺少合集 ID")
+	}
+	if d, ok := m.mixes.get(id); ok {
+		return d, nil
+	}
+	next := m.api().MixVideos(id)
+	var card MediaCard
+	var eps []Episode
+	seen := map[string]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return Detail{}, err
+		}
+		vs, err := next()
+		if err != nil {
+			return Detail{}, dyErr(err)
+		}
+		if len(vs) == 0 {
+			break
+		}
+		for _, v := range vs {
+			if v.ID == "" || seen[v.ID] {
+				continue
+			}
+			seen[v.ID] = true
+			if len(eps) == 0 {
+				card = m.mixCard(dy.CollectedMix{
+					Mix:    dy.Mix{ID: id, Name: adaptFirst(v.Mix.Name, v.Desc), Updated: v.Mix.Updated},
+					Author: v.Author, AuthorID: v.AuthorID, Cover: v.Cover,
+				})
+			}
+			m.videos.put(v.ID, v)
+			ref, _ := strconv.ParseInt(v.ID, 10, 64)
+			number := cmp.Or(v.Mix.Episode, len(eps)+1)
+			eps = append(eps, Episode{
+				Index: number, ID: v.ID, Ref: ref, Title: fmt.Sprintf("第%d集", number),
+				DurationSec: int(v.Duration.Seconds()), Extra: map[string]any{},
+			})
+		}
+	}
+	if len(eps) == 0 {
+		return Detail{}, errNotFound("合集内没有可播放的视频")
+	}
+	// The player indexes the available episodes from zero, even when a number is missing.
+	slices.SortStableFunc(eps, func(a, b Episode) int { return cmp.Compare(a.Index, b.Index) })
+	for i := range eps {
+		eps[i].Index = i
+	}
+	d := collectionDetail(card, eps)
+	m.mixes.put(id, d)
+	return d, nil
 }
 
 func (m *dyMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
+	if id, ok := strings.CutPrefix(q.ID, "mix:"); ok {
+		return m.mixDetail(ctx, id)
+	}
 	v, err := m.video(ctx, q.ID)
 	if err != nil {
 		return Detail{}, dyErr(err)
+	}
+	if v.Mix.ID != "" {
+		if d, err := m.mixDetail(ctx, v.Mix.ID); err == nil {
+			for _, ep := range d.Routes[0].Episodes {
+				if ep.ID == v.ID {
+					d.ResumeEpisodeIndex = ep.Index
+					return d, nil
+				}
+			}
+		}
 	}
 	return shortDetail(m.e, ModeDouyin, v, m.signedIn()), nil
 }
@@ -313,21 +1191,94 @@ func (m *dyMode) PostComment(ctx context.Context, videoID, text, replyID, replyT
 }
 
 func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
-	v, err := m.video(ctx, req.ID)
+	videoID := req.ID
+	var collection Detail
+	var ep Episode
+	mixID, mix := strings.CutPrefix(req.ID, "mix:")
+	if !mix {
+		mixID, mix = strings.CutPrefix(req.RouteID, "mix:")
+		if mix && req.EpisodeID == "" {
+			req.EpisodeID = req.ID
+		}
+	}
+	if mix {
+		var err error
+		collection, err = m.mixDetail(ctx, mixID)
+		if err != nil {
+			return PlaySession{}, err
+		}
+		ep = collectionEpisode(collection, req)
+		videoID = ep.ID
+	}
+	v, refreshed, err := m.lookupVideo(ctx, videoID)
 	if err != nil {
 		return PlaySession{}, dyErr(err)
 	}
-	s := shortSession(m.e, ModeDouyin, v, m.signedIn())
 	if v.Live != nil {
-		rid := strings.TrimPrefix(cardID(v), "live:")
-		if err := playLive(ctx, scope, &s, v, req.Quality, media.StreamOptions{Headers: dyLiveHeaders}); err != nil {
-			return PlaySession{}, dyErr(err)
+		rid := firstNonEmptyString(v.Live.WebRID, strings.TrimPrefix(cardID(v), "live:"), v.Live.RoomID)
+		canRefresh := (m.testAPI != nil || m.c != nil) && rid != ""
+		noStreams := v.Live.HLS == "" && v.Live.H264HLS == "" && len(v.Live.Streams) == 0
+		stale := !v.Live.FetchedAt.IsZero() && m.now().Sub(v.Live.FetchedAt) > dyLiveFreshTTL
+		if !refreshed && canRefresh && (noStreams || stale) {
+			fresh, ferr := m.refreshLiveRoom(ctx, v, rid, req.ID)
+			if ferr != nil {
+				if noStreams {
+					return PlaySession{}, dyErr(ferr)
+				}
+				var ce *Error
+				if errors.As(ferr, &ce) && ce.Status == http.StatusNotFound {
+					return PlaySession{}, ferr
+				}
+			} else {
+				v = fresh
+				refreshed = true
+			}
 		}
-		s.Danmaku = DanmakuInfo{Supported: true, Mode: "live", WSEndpoint: "/api/v1/danmaku/ws?source=douyin&roomId=" + rid}
+		s := shortSession(m.e, ModeDouyin, v, m.signedIn())
+		playErr := playLive(ctx, scope, &s, v, req.Quality, media.StreamOptions{Headers: dyLiveHeaders})
+		if playErr != nil && !refreshed && canRefresh && ctx.Err() == nil {
+			fresh, ferr := m.refreshLiveRoom(ctx, v, rid, req.ID)
+			if ferr != nil {
+				var ce *Error
+				if errors.As(ferr, &ce) && ce.Status == http.StatusNotFound {
+					return PlaySession{}, ferr
+				}
+				if errors.Is(ferr, dy.ErrVerify) {
+					return PlaySession{}, dyErr(ferr)
+				}
+				return PlaySession{}, dyErr(playErr)
+			}
+			v = fresh
+			s = shortSession(m.e, ModeDouyin, v, m.signedIn())
+			playErr = playLive(ctx, scope, &s, v, req.Quality, media.StreamOptions{Headers: dyLiveHeaders})
+		}
+		if playErr != nil {
+			return PlaySession{}, dyErr(playErr)
+		}
+		if m.e != nil && m.e.hub != nil {
+			m.e.hub.Record(hub.Item{
+				Source:    hubSource(ModeDouyin),
+				ID:        cardID(v),
+				Title:     firstNonEmptyString(v.Desc, v.Author+"的直播"),
+				Author:    v.Author,
+				UID:       v.AuthorID,
+				Cover:     firstNonEmptyString(v.Cover, v.Poster, v.Avatar),
+				Live:      true,
+				WatchedAt: m.now(),
+			})
+		}
+		s.Danmaku = DanmakuInfo{Supported: true, Mode: "live", WSEndpoint: "/api/v1/danmaku/ws?source=douyin&roomId=" + strings.TrimPrefix(cardID(v), "live:")}
 		return s, nil
 	}
+	s := shortSession(m.e, ModeDouyin, v, m.signedIn())
 	if err := playVOD(ctx, scope, &s, v, req.Quality, m.e.settings.Get().PreferredQuality, media.StreamOptions{Headers: dyVideoHeaders}); err != nil {
 		return PlaySession{}, dyErr(err)
+	}
+	if mix {
+		setCollection(&s, collection, ep)
+	} else if v.Mix.ID != "" {
+		// Let short-feed viewers opt in without fetching an entire series on every swipe.
+		s.Routes = []RouteRef{{ID: "mix:" + v.Mix.ID, Name: adaptFirst(v.Mix.Name, "合集")}}
 	}
 	s.Danmaku = DanmakuInfo{Supported: true, Mode: "vod", Endpoint: "/api/v1/danmaku?source=douyin&id=" + v.ID}
 	return s, nil
@@ -426,7 +1377,36 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 	return nil
 }
 
+func (m *dyMode) dislike(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := append([]string{id}, m.disliked...)
+	if i := slices.Index(m.disliked, id); i >= 0 {
+		ids = slices.Delete(ids, i+1, i+2)
+	}
+	ids = ids[:min(len(ids), maxDouyinDislikes)]
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(m.e.dataDir, dyDislikesFile), raw); err != nil {
+		return err
+	}
+	m.disliked = ids
+	return nil
+}
+
 func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error) {
+	if in.Action == "dislike" {
+		if in.ID == "" {
+			return PlayActions{}, errBadRequest("缺少视频 ID")
+		}
+		if err := m.dislike(in.ID); err != nil {
+			return PlayActions{}, ErrUpstream(fmt.Errorf("保存不感兴趣失败：%w", err))
+		}
+		v, _ := m.videos.get(in.ID)
+		return shortActions(v, m.signedIn()), nil
+	}
 	if !m.signedIn() {
 		return PlayActions{}, ErrNeedLogin("登录抖音后才能点赞、收藏、关注")
 	}
@@ -442,13 +1422,26 @@ func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error
 			v.Saved = in.On
 		}
 	case "follow":
-		sec := in.AuthorID
-		if sec == "" {
-			sec = v.AuthorID
+		userIDFromCard, _ := strings.CutPrefix(in.ID, "user:")
+		sec := firstNonEmptyString(in.AuthorID, v.AuthorID, userIDFromCard)
+		uid := v.AuthorUID
+		if uid == "" && sec != "" {
+			if u, ok := m.users.get(sec); ok {
+				uid = u.UID
+			}
+		}
+		if uid == "" && sec != "" {
+			if u, perr := m.api().Profile(sec); perr == nil && u.UID != "" {
+				m.users.put(u)
+				uid = u.UID
+			}
 		}
 		var st int
-		if st, err = m.c.SetFollowed(v.AuthorUID, sec, in.On); err == nil {
-			v.AuthorFollow = st
+		if st, err = m.api().SetFollowed(uid, sec, in.On); err == nil {
+			v.AuthorID, v.AuthorUID, v.AuthorFollow = sec, uid, st
+			if sec != "" {
+				m.users.setFollow(sec, st)
+			}
 		}
 	default:
 		return PlayActions{}, ErrUnsupported("抖音没有这个操作：" + in.Action)
@@ -467,7 +1460,11 @@ func (m *dyMode) Report(_ context.Context, r ProgressReport) error {
 	if !m.signedIn() || strings.HasPrefix(r.ID, "live:") {
 		return nil
 	}
-	v, ok := m.videos.get(r.ID)
+	id := r.ID
+	if strings.HasPrefix(id, "mix:") {
+		id = adaptID(r.Ref)
+	}
+	v, ok := m.videos.get(id)
 	if !ok {
 		return nil
 	}
@@ -481,78 +1478,312 @@ func (m *dyMode) Auth(context.Context) AuthState {
 	return AuthState{SignedIn: m.signedIn(), Account: acc, CanQR: m.e.bridge != nil && m.e.bridge.Connected(), CanImport: true}
 }
 
+func (m *dyMode) evalQR(ctx context.Context, pageURL, js string) (WebResult, error) {
+	if m.qrEval != nil {
+		return m.qrEval(ctx, pageURL, js)
+	}
+	return bridgeEval(ctx, m.e.bridge, pageURL, js, false)
+}
+
 func (m *dyMode) QRStart(context.Context) (QRStart, error) {
-	if m.e.bridge == nil || !m.e.bridge.Connected() {
+	if m.qrEval == nil && (m.e.bridge == nil || !m.e.bridge.Connected()) {
 		return QRStart{}, ErrUnsupported("抖音扫码需要电视 WebView，请稍后重试，或通过手机助手导入 Cookie")
 	}
 	const lifetime = 180
+	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.qrSession = randHex(12)
-	m.qrExpires = time.Now().Add(lifetime * time.Second)
-	return QRStart{SessionID: m.qrSession, ExpiresInSec: lifetime, Hint: "打开抖音 App，点左上角的扫一扫"}, nil
+	m.qr = dyQRSession{
+		id:             randHex(12),
+		startedAt:      now,
+		expiresAt:      now.Add(lifetime * time.Second),
+		stage:          dyQRStageCreator,
+		stageStartedAt: now,
+	}
+	return QRStart{SessionID: m.qr.id, ExpiresInSec: lifetime, Hint: "打开抖音 App，点左上角的扫一扫"}, nil
 }
+
+const dyQRFallbackFailMessage = "电视 WebView 无法获取抖音二维码，请改用下方「网页登录」、左侧「手机遥控 / 扫码导入」或「桌面伴侣」同步登录"
 
 func (m *dyMode) QRPoll(ctx context.Context, id string) (QRPoll, error) {
 	expired := QRPoll{Status: QRExpired, Message: "二维码已过期，请刷新"}
+	now := m.now()
 	m.mu.Lock()
-	active := id != "" && id == m.qrSession && time.Now().Before(m.qrExpires)
+	sess := m.qr
+	active := id != "" && id == sess.id && now.Before(sess.expiresAt)
 	m.mu.Unlock()
 	if !active {
 		return expired, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, webEvalTimeout)
-	defer cancel()
-	// The consumer site can serve a phone-only login form in Android WebView.
-	page := "https://creator.douyin.com/?tv_login=" + id
-	r, err := bridgeEval(ctx, m.e.bridge, page, dy.LoginStateJS, false)
+
+	// Try up to 3 stages in one poll when falling through from a broken/empty stage
+	// (e.g. creator.douyin.com React bundle failing on Android 9/10 WebViews ->
+	// sso.douyin.com direct QR API -> www.douyin.com/user/self). Each stage gets
+	// its own bounded eval deadline so a slow/hung earlier stage does not exhaust
+	// the context before fallback stages run (#574).
+	for range 3 {
+		if ctx.Err() != nil {
+			return QRPoll{Status: QRFailed, Message: "抖音登录页打不开：" + ctx.Err().Error()}, nil
+		}
+		m.mu.Lock()
+		sess = m.qr
+		active = id != "" && id == sess.id && m.now().Before(sess.expiresAt)
+		m.mu.Unlock()
+		if !active {
+			return expired, nil
+		}
+
+		stageCtx, stageCancel := context.WithTimeout(ctx, dyQRStageEvalTimeout)
+		var (
+			res   QRPoll
+			empty bool
+			err   error
+		)
+		switch sess.stage {
+		case dyQRStageCreator:
+			res, empty, err = m.pollWebQRStage(stageCtx, id, "https://creator.douyin.com/?tv_login="+id)
+		case dyQRStageSSO:
+			res, empty, err = m.pollSSOQRStage(stageCtx, id, sess)
+		default:
+			res, empty, err = m.pollWebQRStage(stageCtx, id, dy.LoginURL)
+		}
+		stageCancel()
+		if err != nil {
+			// A broken/unreachable page on an earlier stage falls through to the next stage
+			// instead of immediately aborting QR login.
+			if sess.stage < dyQRStageWeb && !sess.gotQR {
+				if m.advanceQRStage(id, sess.stage, true) {
+					continue
+				}
+			}
+			return QRPoll{Status: QRFailed, Message: "抖音登录页打不开：" + err.Error()}, nil
+		}
+		if !empty {
+			return res, nil
+		}
+
+		now = m.now()
+		m.mu.Lock()
+		if m.qr.id != id {
+			m.mu.Unlock()
+			return expired, nil
+		}
+		if !m.qr.gotQR && now.Sub(m.qr.startedAt) >= dyQREmptyTimeout {
+			m.qr = dyQRSession{}
+			m.mu.Unlock()
+			return QRPoll{Status: QRFailed, Message: dyQRFallbackFailMessage}, nil
+		}
+		m.qr.stageEmptyPolls++
+		emptyPolls := m.qr.stageEmptyPolls
+		stageElapsed := now.Sub(m.qr.stageStartedAt)
+		stage := m.qr.stage
+		gotQR := m.qr.gotQR
+		m.mu.Unlock()
+
+		if !gotQR {
+			switch stage {
+			case dyQRStageCreator:
+				if emptyPolls >= dyQRCreatorFallbackPolls || stageElapsed >= dyQRCreatorFallbackWait {
+					if m.advanceQRStage(id, dyQRStageCreator, false) {
+						continue
+					}
+				}
+			case dyQRStageSSO:
+				if emptyPolls >= dyQRSSOFallbackPolls || stageElapsed >= dyQRSSOFallbackWait {
+					if m.advanceQRStage(id, dyQRStageSSO, false) {
+						continue
+					}
+				}
+			case dyQRStageWeb:
+				if emptyPolls >= 3 && stageElapsed >= dyQRCreatorFallbackWait {
+					m.mu.Lock()
+					if m.qr.id == id {
+						m.qr = dyQRSession{}
+					}
+					m.mu.Unlock()
+					return QRPoll{Status: QRFailed, Message: dyQRFallbackFailMessage}, nil
+				}
+			}
+		}
+		return QRPoll{Status: QRWaiting, Message: "正在获取抖音二维码…"}, nil
+	}
+	return QRPoll{Status: QRWaiting, Message: "正在获取抖音二维码…"}, nil
+}
+
+func (m *dyMode) advanceQRStage(id string, from dyQRStage, clearSSO bool) bool {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.qr.id != id || m.qr.stage != from || from >= dyQRStageWeb {
+		return false
+	}
+	m.qr.stage = from + 1
+	m.qr.stageStartedAt = now
+	m.qr.stageEmptyPolls = 0
+	if clearSSO {
+		m.qr.ssoToken, m.qr.ssoQRURL = "", ""
+	}
+	return true
+}
+
+func (m *dyMode) pollWebQRStage(ctx context.Context, id, page string) (QRPoll, bool, error) {
+	r, err := m.evalQR(ctx, page, dy.LoginStateJS)
 	if err != nil {
-		return QRPoll{Status: QRFailed, Message: "抖音登录页打不开：" + err.Error()}, nil
+		return QRPoll{}, false, err
 	}
 	var st struct {
 		Src                      string
 		Scanned, Expired, Verify bool
 	}
 	if err := json.Unmarshal(r.Value, &st); err != nil {
-		return QRPoll{}, err
+		return QRPoll{}, true, nil
 	}
 	if st.Verify {
-		return QRPoll{Status: QRFailed, Message: "抖音要求额外验证。请在手机或电脑完成验证后重试，或通过手机助手导入登录态。"}, nil
+		return QRPoll{Status: QRFailed, Message: "抖音要求额外验证。请在手机或电脑完成验证后重试，或通过手机助手导入登录态。"}, false, nil
 	}
 	if st.Src == "" && slices.ContainsFunc(r.Cookies, func(c webCookie) bool { return c.Name == "sessionid" && c.Value != "" }) {
-		confirmed, err := bridgeEval(ctx, m.e.bridge, dy.LoginURL, dy.LoginCheckJS, false)
-		if err == nil && string(confirmed.Value) == `"valid"` {
-			cs := make([]dy.Cookie, 0, len(confirmed.Cookies))
-			for _, c := range confirmed.Cookies {
-				cs = append(cs, dy.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
-			}
-			if !dy.LoggedIn(cs) {
-				return QRPoll{Status: QRWaiting, Message: "正在同步抖音主站登录态…"}, nil
-			}
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if id != m.qrSession || time.Now().After(m.qrExpires) {
-				return expired, nil
-			}
-			if err := m.c.SaveCookies(cs); err != nil {
-				return QRPoll{Status: QRFailed, Message: "无法保存抖音登录态：" + err.Error()}, nil
-			}
-			m.qrSession, m.account = "", ""
-			m.c.KeepReplyPage()
-			go func() { _ = m.c.RefreshGuard() }()
-			return QRPoll{Status: QRConfirmed, Message: "抖音登录成功"}, nil
+		if res, ok := m.confirmWebCookies(ctx, id); ok {
+			return res, false, nil
 		}
 	}
 	if st.Scanned {
-		return QRPoll{Status: QRScanned, Message: "已扫码，请在手机上确认登录"}, nil
+		return QRPoll{Status: QRScanned, Message: "已扫码，请在手机上确认登录"}, false, nil
 	}
 	if st.Expired {
-		return QRPoll{Status: QRWaiting, Message: "二维码已过期，正在刷新"}, nil
+		return QRPoll{Status: QRWaiting, Message: "二维码已过期，正在刷新"}, false, nil
 	}
 	if st.Src == "" {
-		return QRPoll{Status: QRWaiting, Message: "正在获取抖音二维码…"}, nil
+		return QRPoll{}, true, nil
 	}
-	return QRPoll{Status: QRWaiting, QRURL: st.Src}, nil
+	m.mu.Lock()
+	if m.qr.id == id {
+		m.qr.gotQR = true
+	}
+	m.mu.Unlock()
+	return QRPoll{Status: QRWaiting, QRURL: st.Src}, false, nil
+}
+
+func (m *dyMode) pollSSOQRStage(ctx context.Context, id string, sess dyQRSession) (QRPoll, bool, error) {
+	ssoPage := "https://sso.douyin.com/?tv_login=" + id
+	if sess.ssoToken == "" {
+		r, err := m.evalQR(ctx, ssoPage, dy.SSOGetQRCodeJS)
+		if err != nil {
+			return QRPoll{}, false, err
+		}
+		var got struct {
+			OK          bool   `json:"ok"`
+			Token       string `json:"token"`
+			QRCode      string `json:"qrcode"`
+			QRCodeURL   string `json:"qrcodeUrl"`
+			ErrorCode   int    `json:"errorCode"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal(r.Value, &got) != nil || !got.OK || got.Token == "" {
+			return QRPoll{}, true, nil
+		}
+		qrURL := strings.TrimSpace(got.QRCode)
+		if qrURL != "" && !strings.HasPrefix(qrURL, "data:image/") {
+			qrURL = "data:image/png;base64," + qrURL
+		}
+		if qrURL == "" {
+			qrURL = strings.TrimSpace(got.QRCodeURL)
+		}
+		if qrURL == "" {
+			return QRPoll{}, true, nil
+		}
+		m.mu.Lock()
+		if m.qr.id == id {
+			m.qr.ssoToken = got.Token
+			m.qr.ssoQRURL = qrURL
+			m.qr.gotQR = true
+		}
+		m.mu.Unlock()
+		return QRPoll{Status: QRWaiting, QRURL: qrURL}, false, nil
+	}
+
+	r, err := m.evalQR(ctx, ssoPage, dy.SSOCheckQRCodeJS(sess.ssoToken))
+	if err != nil {
+		return QRPoll{Status: QRWaiting, QRURL: sess.ssoQRURL}, false, nil
+	}
+	var chk struct {
+		OK          bool   `json:"ok"`
+		Status      string `json:"status"`
+		RedirectURL string `json:"redirectUrl"`
+		ErrorCode   int    `json:"errorCode"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(r.Value, &chk) != nil {
+		return QRPoll{Status: QRWaiting, QRURL: sess.ssoQRURL}, false, nil
+	}
+	switch chk.Status {
+	case "2":
+		return QRPoll{Status: QRScanned, Message: "已扫码，请在手机上确认登录"}, false, nil
+	case "3":
+		if isAllowedDouyinRedirect(chk.RedirectURL) {
+			_, _ = m.evalQR(ctx, chk.RedirectURL, "return true")
+		}
+		if res, ok := m.confirmWebCookies(ctx, id); ok {
+			return res, false, nil
+		}
+		return QRPoll{Status: QRWaiting, Message: "正在同步抖音主站登录态…"}, false, nil
+	case "4":
+		m.mu.Lock()
+		if m.qr.id == id {
+			m.qr.ssoToken, m.qr.ssoQRURL = "", ""
+		}
+		m.mu.Unlock()
+		return QRPoll{Status: QRFailed, Message: "手机端已取消登录，请刷新二维码重试"}, false, nil
+	case "5":
+		m.mu.Lock()
+		if m.qr.id == id {
+			m.qr.ssoToken, m.qr.ssoQRURL = "", ""
+		}
+		m.mu.Unlock()
+		return QRPoll{Status: QRWaiting, Message: "二维码已过期，正在刷新"}, false, nil
+	default:
+		if strings.Contains(chk.Description, "验证") {
+			return QRPoll{Status: QRFailed, Message: "抖音要求额外验证。请在手机或电脑完成验证后重试，或通过手机助手导入登录态。"}, false, nil
+		}
+		return QRPoll{Status: QRWaiting, QRURL: sess.ssoQRURL}, false, nil
+	}
+}
+
+func (m *dyMode) confirmWebCookies(ctx context.Context, id string) (QRPoll, bool) {
+	expired := QRPoll{Status: QRExpired, Message: "二维码已过期，请刷新"}
+	confirmed, err := m.evalQR(ctx, dy.LoginURL, dy.LoginCheckJS)
+	if err != nil || string(confirmed.Value) != `"valid"` {
+		return QRPoll{}, false
+	}
+	cs := make([]dy.Cookie, 0, len(confirmed.Cookies))
+	for _, c := range confirmed.Cookies {
+		cs = append(cs, dy.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
+	}
+	if !dy.LoggedIn(cs) {
+		return QRPoll{Status: QRWaiting, Message: "正在同步抖音主站登录态…"}, true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id != m.qr.id || m.now().After(m.qr.expiresAt) {
+		return expired, true
+	}
+	if m.c != nil {
+		if err := m.c.SaveCookies(cs); err != nil {
+			return QRPoll{Status: QRFailed, Message: "无法保存抖音登录态：" + err.Error()}, true
+		}
+	}
+	m.qr, m.account, m.selfSecUID = dyQRSession{}, "", ""
+	m.resetAuxVerify()
+	return QRPoll{Status: QRConfirmed, Message: "抖音登录成功"}, true
+}
+
+func isAllowedDouyinRedirect(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "douyin.com" || strings.HasSuffix(host, ".douyin.com") ||
+		host == "bytedance.com" || strings.HasSuffix(host, ".bytedance.com")
 }
 
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
@@ -574,25 +1805,25 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
-	// Mirror desktop post-login / post-verify session sync:
-	// keep replies routed through the verified page session during cooldown
-	// and refresh official ticket_guard material asynchronously.
-	m.c.KeepReplyPage()
 	go func() { _ = m.c.RefreshGuard() }()
-	acc := ""
+	acc, secUID := "", ""
 	if u, err := m.c.Self(); err == nil {
 		acc = u.Name
+		secUID = u.ID
 	}
 	m.mu.Lock()
 	m.account = acc
+	m.selfSecUID = secUID
 	m.mu.Unlock()
+	m.resetAuxVerify()
 	return AuthState{SignedIn: true, Account: acc, CanImport: true}, nil
 }
 
 func (m *dyMode) Logout(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.account, m.qrSession = "", ""
+	m.account, m.selfSecUID, m.qr = "", "", dyQRSession{}
+	m.resetAuxVerify()
 	return m.c.Logout()
 }
 
@@ -609,13 +1840,27 @@ func (m *dyMode) Recent(context.Context) ([]hub.Item, error) {
 
 func (m *dyMode) Trim() {
 	m.pages.clear()
+	if m.mixPages != nil {
+		m.mixPages.clear()
+		m.mixes.clear()
+	}
+	if m.userPages != nil {
+		m.userPages.clear()
+	}
 	m.notes.clear()
-	// Keep m.videos metadata intact so swiping back to already-fetched cards
-	// does not miss cache and trigger /aweme/v1/web/aweme/detail/ 403.
+	// Visible cards still need their stream URLs after the TV/mobile drops idle pages.
+	m.videos.trim(128)
+	m.users.clear()
 }
 
 func (m *dyMode) Close() {
 	m.pages.pending.Wait()
+	if m.mixPages != nil {
+		m.mixPages.pending.Wait()
+	}
+	if m.userPages != nil {
+		m.userPages.pending.Wait()
+	}
 	m.notes.pending.Wait()
 }
 
@@ -711,8 +1956,9 @@ func (p *cursorPages[T]) clear() {
 // videoCache keeps the videos lists brought, by card id, so playing one
 // needs no second read.
 type videoCache struct {
-	mu sync.Mutex
-	m  map[string]dy.Video
+	mu     sync.Mutex
+	m      map[string]dy.Video
+	recent []string // oldest first
 }
 
 const keepVideos = 400
@@ -723,22 +1969,175 @@ func (c *videoCache) get(id string) (dy.Video, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.m[id]
+	if ok {
+		c.touch(id)
+	}
 	return v, ok
+}
+
+func (c *videoCache) touch(id string) {
+	if i := slices.Index(c.recent, id); i >= 0 {
+		c.recent = slices.Delete(c.recent, i, i+1)
+	}
+	c.recent = append(c.recent, id)
 }
 
 func (c *videoCache) put(id string, v dy.Video) {
 	c.mu.Lock()
-	if len(c.m) >= keepVideos {
-		clear(c.m)
-	}
+	defer c.mu.Unlock()
 	c.m[id] = v
+	c.touch(id)
+	c.trimLocked(keepVideos)
+}
+
+func (c *videoCache) trimLocked(keep int) {
+	if n := len(c.recent) - keep; n > 0 {
+		for _, id := range c.recent[:n] {
+			delete(c.m, id)
+		}
+		c.recent = slices.Delete(c.recent, 0, n)
+	}
+}
+
+func (c *videoCache) trim(keep int) {
+	c.mu.Lock()
+	c.trimLocked(keep)
 	c.mu.Unlock()
 }
 
-func (c *videoCache) clear() {
+func (c *videoCache) clear() { c.trim(0) }
+
+type userCache struct {
+	mu sync.Mutex
+	m  map[string]dy.User
+}
+
+const keepUsers = 200
+
+func newUserCache() *userCache { return &userCache{m: map[string]dy.User{}} }
+
+func (c *userCache) get(secUID string) (dy.User, bool) {
+	if c == nil || secUID == "" {
+		return dy.User{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	u, ok := c.m[secUID]
+	return u, ok
+}
+
+func (c *userCache) put(u dy.User) {
+	if c == nil || u.ID == "" {
+		return
+	}
+	c.mu.Lock()
+	if len(c.m) >= keepUsers {
+		clear(c.m)
+	}
+	c.m[u.ID] = u
+	c.mu.Unlock()
+}
+
+func (c *userCache) setFollow(secUID string, status int) {
+	if c == nil || secUID == "" {
+		return
+	}
+	c.mu.Lock()
+	if u, ok := c.m[secUID]; ok {
+		u.FollowStatus = status
+		c.m[secUID] = u
+	}
+	c.mu.Unlock()
+}
+
+func (c *userCache) clear() {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	clear(c.m)
 	c.mu.Unlock()
+}
+
+func dyUserCards(e *env, videos *videoCache, users *userCache, us []dy.User, signedIn bool) []MediaCard {
+	out := make([]MediaCard, 0, len(us))
+	seen := map[string]bool{}
+	for _, u := range us {
+		if u.ID == "" || seen[u.ID] {
+			continue
+		}
+		seen[u.ID] = true
+		out = append(out, dyUserCard(e, videos, users, u, signedIn))
+	}
+	return out
+}
+
+func dyUserCard(e *env, videos *videoCache, users *userCache, u dy.User, signedIn bool) MediaCard {
+	users.put(u)
+	extra := map[string]any{
+		"kind":      "user",
+		"uid":       u.UID,
+		"handle":    u.Handle,
+		"place":     u.Place,
+		"signature": u.Signature,
+		"followers": u.Followers,
+		"following": u.Following,
+		"liked":     u.Liked,
+		"works":     u.Works,
+		"followed":  u.FollowStatus > 0,
+		"canFollow": signedIn && (u.UID != "" || u.ID != ""),
+	}
+	badge := ""
+	if u.Live != nil {
+		if rid := cardID(*u.Live); rid != "" && rid != "live:" {
+			if videos != nil {
+				videos.put(rid, *u.Live)
+			}
+			badge = "直播中"
+			extra["liveId"] = rid
+		}
+	}
+	return MediaCard{
+		Source:      ModeDouyin,
+		ID:          "user:" + u.ID,
+		Title:       u.Name,
+		Subtitle:    dyUserSummary(u),
+		Author:      u.Name,
+		AuthorID:    u.ID,
+		Cover:       e.ImageURL(ModeDouyin, u.Avatar),
+		CoverFormat: "auto",
+		Aspect:      Aspect3x4,
+		Badge:       badge,
+		Extra:       extra,
+	}
+}
+
+func dyUserSummary(u dy.User) string {
+	var parts []string
+	if u.Followers > 0 {
+		parts = append(parts, formatCNCount(u.Followers)+"粉丝")
+	}
+	if u.Works > 0 {
+		parts = append(parts, fmt.Sprintf("%d作品", u.Works))
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " · ")
+	}
+	if u.Handle != "" {
+		return "抖音号 " + u.Handle
+	}
+	return strings.TrimSpace(u.Signature)
+}
+
+func formatCNCount(n int) string {
+	switch {
+	case n >= 100_000_000:
+		return fmt.Sprintf("%.1f亿", float64(n)/100_000_000)
+	case n >= 10_000:
+		return fmt.Sprintf("%.1f万", float64(n)/10_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }
 
 // cardID is v's id on the TV: a live room's by the address it reopens at
@@ -774,11 +2173,15 @@ func shortCards(e *env, mode Mode, cache *videoCache, vs []dy.Video, skipLive bo
 }
 
 func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
+	extra := map[string]any{"likes": v.Likes, "comments": v.Comments}
+	if v.Avatar != "" {
+		extra["authorAvatar"] = e.ImageURL(mode, v.Avatar)
+	}
 	c := MediaCard{
 		Source: mode, ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
 		Cover: e.ImageURL(mode, firstNonEmptyString(v.Cover, v.Poster)), CoverFormat: "auto",
 		Aspect: Aspect9x16, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
-		Extra: map[string]any{"likes": v.Likes, "comments": v.Comments},
+		Extra: extra,
 	}
 	if !c.IsVertical {
 		c.Aspect = Aspect16x9
@@ -853,7 +2256,8 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 
 func shortSession(e *env, mode Mode, v dy.Video, signed bool) PlaySession {
 	s := PlaySession{
-		ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorAvatar: e.ImageURL(mode, v.Avatar), Cover: e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
+		ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
+		Cover:  e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
 		IsLive: v.Live != nil, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
 		Actions: shortActions(v, signed), Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{},
 		Subtitles: []Subtitle{},
@@ -911,8 +2315,10 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 	}
 	pick, ok := vodQuality(v, quality)
 	u := v.PlayURL
+	backups := v.PlayBackupURLs
 	if ok {
 		u = pick.URL
+		backups = pick.BackupURLs
 	}
 	s.Qualities = append(s.Qualities, Quality{ID: smartQuality, Label: smartQuality, Active: !ok})
 	for _, q := range v.Qualities {
@@ -922,6 +2328,10 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 		return ErrUnsupported("这个作品没有可播放的视频")
 	}
 	opts.Loudness = v.Loudness
+	s.setVolumeGain(v.Loudness)
+	if len(backups) > 0 {
+		opts.FallbackSources = backups
+	}
 	lu, err := scope.Stream(ctx, u, opts, true)
 	if err != nil {
 		return err
@@ -930,10 +2340,58 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 	return nil
 }
 
-// playLive exposes the room's HLS: the stream quality names, else the
-// H.264 one the room advertises, else any; then its FLV, which the proxy
-// serves as HLS (a TikTok room may have only FLV); each tried until one
-// answers.
+// livePreferH264 reports whether live stream selection should prioritize H.264
+// variants over HEVC/ByteVC1. Swapped in tests to exercise both device classes.
+var livePreferH264 = func() bool { return !media.SupportsHEVCHardware() }
+
+var liveQualityRanks = map[string]int{
+	"原画": 6,
+	"蓝光": 5,
+	"超清": 4,
+	"高清": 3,
+	"标清": 2,
+	"流畅": 1,
+}
+
+func liveStreamRank(st dy.LiveStream) int {
+	if r := liveQualityRanks[st.Name]; r > 0 {
+		return r
+	}
+	return st.Level
+}
+
+// matchLiveStreamIndex finds the stream index matching want: exact name first,
+// else the finest available tier at or below want's rank, else 0 (highest).
+func matchLiveStreamIndex(streams []dy.LiveStream, want string) int {
+	if want == "" || len(streams) == 0 {
+		return -1
+	}
+	for i, st := range streams {
+		if st.Name == want {
+			return i
+		}
+	}
+	wantRank := liveQualityRanks[want]
+	if wantRank > 0 {
+		bestIdx := -1
+		bestRank := -1
+		for i, st := range streams {
+			r := liveStreamRank(st)
+			if r > 0 && r <= wantRank && r > bestRank {
+				bestIdx, bestRank = i, r
+			}
+		}
+		if bestIdx >= 0 {
+			return bestIdx
+		}
+	}
+	return 0
+}
+
+// playLive exposes the room's stream through the loopback proxy. On HEVC-capable
+// devices (Android TV, etc.), it selects the requested quality (or finest-first
+// stream, e.g. 原画) trying FLV (auto-reconnecting fMP4-HLS) and HLS variants
+// before falling down to lower tiers. H.264-only devices prioritize H.264 first.
 func playLive(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, quality string, opts media.StreamOptions) error {
 	l := v.Live
 	var cands []string
@@ -946,37 +2404,58 @@ func playLive(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video,
 			}
 		}
 	}
-	for _, st := range l.Streams {
-		if quality != "" && st.Name == quality {
-			add(st.URL, st.BackupURL)
-			add(st.FLV, st.BackupFLV)
+	addStream := func(st dy.LiveStream) {
+		add(st.FLV, st.URL, st.BackupFLV, st.BackupURL)
+	}
+
+	idx := matchLiveStreamIndex(l.Streams, quality)
+	if livePreferH264() {
+		if idx >= 0 {
+			addStream(l.Streams[idx])
 		}
-	}
-	// Default to the highest available live quality (原画 / 蓝光 / 超清, which are
-	// ordered first in l.Streams) instead of forcing low-bitrate H264HLS first.
-	for _, st := range l.Streams {
-		add(st.URL, st.BackupURL)
-	}
-	add(l.HLS)
-	add(l.H264HLS)
-	for _, st := range l.Streams {
-		if st.H264 {
-			add(st.URL, st.BackupURL)
+		add(l.H264HLS)
+		for _, st := range l.Streams {
+			if st.H264 {
+				addStream(st)
+			}
 		}
-	}
-	for _, st := range l.Streams {
-		add(st.FLV, st.BackupFLV)
+		add(l.HLS)
+		for _, st := range l.Streams {
+			addStream(st)
+		}
+	} else {
+		if idx >= 0 {
+			addStream(l.Streams[idx])
+			for _, st := range l.Streams[idx+1:] {
+				addStream(st)
+			}
+			for _, st := range l.Streams[:idx] {
+				addStream(st)
+			}
+		} else {
+			for _, st := range l.Streams {
+				addStream(st)
+			}
+		}
+		add(l.HLS, l.H264HLS)
 	}
 	if len(cands) == 0 {
 		return ErrUnsupported("这个直播间没有可播放的流")
 	}
 	var err error
-	for _, u := range cands[:min(len(cands), 4)] {
+	for _, u := range cands[:min(len(cands), 8)] {
+		if ctx.Err() != nil {
+			break
+		}
 		var lu string
 		if lu, err = scope.Stream(ctx, u, opts, false); err == nil {
 			s.StreamURL, s.StreamType = lu, streamType(lu)
 			for _, st := range l.Streams {
-				s.Qualities = append(s.Qualities, Quality{ID: st.Name, Label: st.Name, Active: u == st.URL || u == st.BackupURL || u == st.FLV || u == st.BackupFLV})
+				s.Qualities = append(s.Qualities, Quality{
+					ID:     st.Name,
+					Label:  st.Name,
+					Active: u == st.URL || u == st.BackupURL || u == st.FLV || u == st.BackupFLV,
+				})
 			}
 			return nil
 		}

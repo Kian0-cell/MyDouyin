@@ -42,7 +42,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build MyDouyin (${{ matrix.platform }})
+      - name: Build XoDouyin (${{ matrix.platform }})
         shell: bash
         run: |
           go tool mygo build -platform "${{ matrix.platform }}" -o build/release
@@ -81,6 +81,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-          name: MyDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           body_path: RELEASE_NOTES.md
           files: all-dist/*

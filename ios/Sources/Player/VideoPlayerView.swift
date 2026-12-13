@@ -2300,7 +2300,7 @@ struct VideoPlayerView: View {
             }
             let (tmpURL, _) = try await URLSession.shared.download(for: req)
             let safeName = card.id.replacingOccurrences(of: "/", with: "_")
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("MyDouyin-\(safeName).mp4")
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("XoDouyin-\(safeName).mp4")
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.moveItem(at: tmpURL, to: dest)
             shareItems = [dest]
@@ -3033,7 +3033,7 @@ struct VideoPlayerView: View {
     private func updateNowPlayingInfo(session: PlaySession) {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: session.title,
-            MPMediaItemPropertyArtist: session.author ?? card.author ?? "MyDouyin",
+            MPMediaItemPropertyArtist: session.author ?? card.author ?? "XoDouyin",
             MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : Double(playbackRate),
             MPNowPlayingInfoPropertyIsLiveStream: session.isLive
         ]

@@ -13,8 +13,10 @@ r2_only=0
 github_only=0
 dry_run=0
 site=1
+no_prune=0
 version_override=""
 r2_jobs=${R2_JOBS:-8}
+script_dir=$(cd "$(dirname "$0")" && pwd)
 
 die() { printf 'publish-release: %s\n' "$*" >&2; exit 1; }
 
@@ -37,6 +39,7 @@ Options:
   --jobs <N>        Max concurrent R2 uploads per phase (default: R2_JOBS or 8)
   --dry-run         Print planned uploads without mutating R2 or GitHub
   --no-site         Skip deploying the site to Cloudflare Pages
+  --no-prune        Skip pruning older release versions in R2 after upload
   -h, --help        Show this help
 EOF
 }
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --github-only) github_only=1 ;;
     --dry-run) dry_run=1 ;;
     --no-site) site=0 ;;
+    --no-prune) no_prune=1 ;;
     --version)
       [[ $# -ge 2 ]] || die "missing value for --version"
       version_override=$2; shift ;;
@@ -85,9 +89,23 @@ all_files=()
 
 collect_file() {
   local f=$1
-  local base seen
+  local base parent seen
   base=$(basename "$f")
-  # Both darwin-arm64 and darwin-amd64 get the same install.sh; R2 and GitHub
+  case "$base" in
+    SOURCE_COMMIT|.DS_Store|*.app|*.exe.sig) return 0 ;;
+  esac
+  # Only windows-amd64 publishes its unversioned bare stage MyDouyin.exe to
+  # GitHub Releases. Other Windows arches (e.g. windows-arm64) ship their
+  # versioned installer/archive and would collide on the bare basename or
+  # serve an ARM64 binary under the legacy x64 MyDouyin.exe name.
+  if [[ $base == *.exe && $base != *[0-9].[0-9]* ]]; then
+    parent=$(basename "$(dirname "$f")")
+    if [[ $parent == windows-* && $parent != windows-amd64 ]]; then
+      return 0
+    fi
+  fi
+  # Both darwin-arm64 and darwin-amd64 get the same install.sh, and both
+  # windows-amd64 and windows-arm64 get the same install.ps1; R2 and GitHub
   # assets are keyed by name, so publish one and refuse names that differ.
   for seen in ${all_files[@]+"${all_files[@]}"}; do
     [[ $(basename "$seen") == "$base" ]] || continue
@@ -95,8 +113,7 @@ collect_file() {
     return 0
   done
   case "$base" in
-    SOURCE_COMMIT|.DS_Store|*.app|*.exe.sig) return 0 ;;
-    update-*.json|SHA256SUMS|install.sh|install.ps1)
+    update-*.json|companion-latest.json|SHA256SUMS|install.sh|install.ps1|install-companion.sh)
       mutable_files+=("$f")
       all_files+=("$f")
       ;;
@@ -209,6 +226,17 @@ publish_r2() {
   fi
   upload_r2_batch "public, max-age=31536000, immutable" ${immutable_files[@]+"${immutable_files[@]}"}
   upload_r2_batch "no-cache" ${mutable_files[@]+"${mutable_files[@]}"}
+  if [[ $no_prune -eq 0 && ${R2_PRUNE:-1} != 0 && -f "$script_dir/prune-r2.go" ]]; then
+    local has_s3
+    has_s3=$(python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])) if os.path.isfile(sys.argv[1]) else {}; ep=os.environ.get("R2_S3_ENDPOINT") or d.get("updates",{}).get("s3",{}).get("endpoint",""); print("1" if ep else "0")' "$repo/mygo.json")
+    if [[ $has_s3 == 1 ]]; then
+      if [[ $dry_run -eq 1 ]]; then
+        printf '[dry-run] R2 prune release artifacts older than %s in %s/%s\n' "$version" "$bucket" "$prefix"
+      else
+        GOWORK=off go run "$script_dir/prune-r2.go" -config "$repo/mygo.json" -scope release -bucket "$bucket" -prefix "$prefix" -version "$version"
+      fi
+    fi
+  fi
   if [[ $dry_run -eq 0 ]]; then
     printf 'Cloudflare R2 updated: %s/\n' "$public_url"
   fi

@@ -50,14 +50,31 @@ class RemoteMachineTest {
     }
 
     @Test
-    fun menuOpensModePickerAndBackRestoresTheZone() {
+    fun menuOpensContextMenuAndBackOrMenuRestoresTheZoneAndCanReachModePicker() {
         val d = Driver(RemoteState.BrowseRail).down(MENU)
-        assertEquals(RemoteState.ModePicker(RemoteState.BrowseRail), d.state)
+        assertEquals(RemoteState.Modal(ModalKind.CONTEXT_MENU, RemoteState.BrowseRail), d.state)
         d.down(BACK)
         assertEquals(RemoteState.BrowseRail, d.state)
-        d.down(MENU).intent(UiIntent.ModeChosen)
+        d.down(MENU).down(MENU)
+        assertEquals(RemoteState.BrowseRail, d.state)
+        d.down(MENU).intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseRail), d.state)
+        d.intent(UiIntent.ModeChosen)
         assertEquals(RemoteState.BrowseContent, d.state)
-        assertEquals(listOf(Effect.FocusRail, Effect.FocusContent), d.effects)
+        assertEquals(listOf(Effect.FocusRail, Effect.FocusRail, Effect.FocusContent), d.effects)
+    }
+
+    @Test
+    fun openModePickerFromPlayerClosesPlayerAndEntersModePicker() {
+        val long = Driver(RemoteState.LongPlayer(false, RemoteState.BrowseContent))
+            .intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseContent), long.state)
+        assertEquals(listOf(Effect.ClosePlayer), long.effects)
+
+        val shorts = Driver(RemoteState.ShortFeed(RemoteState.BrowseContent))
+            .intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseContent), shorts.state)
+        assertEquals(listOf(Effect.ClosePlayer), shorts.effects)
     }
 
     @Test
@@ -139,13 +156,29 @@ class RemoteMachineTest {
 
     @Test
     fun livePlayerKeepsChannelListAndChannelStep() {
-        val live = Driver(RemoteState.LongPlayer(true, RemoteState.BrowseContent)).down(CHANNEL_DOWN).down(OK)
+        val live = Driver(RemoteState.LongPlayer(true, RemoteState.BrowseContent)).down(CHANNEL_DOWN).tap(OK)
         assertEquals(LongPhase.ChannelList, (live.state as RemoteState.LongPlayer).phase)
         live.intent(UiIntent.PickedFromList)
         assertEquals(LongPhase.Playing, (live.state as RemoteState.LongPlayer).phase)
         live.down(RIGHT)
         assertEquals("live has no seek", LongPhase.ChannelList, (live.state as RemoteState.LongPlayer).phase)
         assertEquals(listOf(Effect.ChannelStep(1)), live.effects)
+    }
+
+    @Test
+    fun liveUpDownChangeChannelOncePerPressAndHeldOkOpensSettings() {
+        val live = Driver(RemoteState.LongPlayer(true, RemoteState.BrowseContent))
+        live.down(DOWN).down(DOWN, repeat = 1).up(DOWN).tap(UP)
+        assertEquals(LongPhase.Playing, (live.state as RemoteState.LongPlayer).phase)
+        assertEquals(listOf(Effect.ChannelStep(1), Effect.ChannelStep(-1)), live.effects)
+
+        live.down(OK).down(OK, repeat = 1).up(OK)
+        assertEquals(LongPhase.BottomDrawer, (live.state as RemoteState.LongPlayer).phase)
+        listOf(UP, DOWN).forEach { live.down(it); assertFalse("settings keep ${it.name}", live.lastConsumed) }
+        live.tap(BACK).tap(OK)
+        assertEquals(LongPhase.ChannelList, (live.state as RemoteState.LongPlayer).phase)
+        listOf(UP, DOWN).forEach { live.down(it); assertFalse("channel list keeps ${it.name}", live.lastConsumed) }
+        assertEquals("no step while a panel is open", 2, live.effects.size)
     }
 
     @Test
@@ -225,14 +258,60 @@ class RemoteMachineTest {
 
     @Test
     fun okOnACardPicksTheRightLayer() {
-        fun card(source: Mode, live: Boolean = false, vertical: Boolean = false, episodes: Int = 0) =
-            MediaCard(source = source, id = "x", isLive = live, isVertical = vertical, totalEpisodes = episodes)
+        fun card(source: Mode, live: Boolean = false, vertical: Boolean = false, episodes: Int = 0, id: String = "x") =
+            MediaCard(source = source, id = id, isLive = live, isVertical = vertical, totalEpisodes = episodes)
+        assertEquals(OpenAction.CREATOR, openActionFor(card(Mode.DOUYIN, id = "user:sec-1")))
+        assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.DOUYIN, live = true)))
         assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.BILI, live = true)))
+        assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.LIVE)))
         assertEquals(OpenAction.SHORT_FEED, openActionFor(card(Mode.HONGGUO)))
         assertEquals(OpenAction.SHORT_FEED, openActionFor(card(Mode.YOUTUBE, vertical = true)))
         assertEquals(OpenAction.LONG_PLAYER, openActionFor(card(Mode.BILI)))
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.BILI, episodes = 12)))
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.TVBOX)))
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.RENREN)))
+        assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.FANQIE)))
+        assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.XIMALAYA)))
+        assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.XIMALAYA, episodes = 240)))
+    }
+
+    @Test
+    fun creatorSheetRoundTripsWithShortFeedAndClosesPlayerWhenOpenedFromPlayback() {
+        val fromBrowse = Driver(RemoteState.BrowseContent)
+            .intent(UiIntent.OpenCreator)
+            .intent(UiIntent.PlayShort)
+        assertEquals(RemoteState.ShortFeed(RemoteState.CreatorSheet), fromBrowse.state)
+        fromBrowse.down(BACK)
+        assertEquals(RemoteState.CreatorSheet, fromBrowse.state)
+        fromBrowse.down(BACK)
+        assertEquals(RemoteState.BrowseContent, fromBrowse.state)
+        assertEquals(listOf(Effect.ClosePlayer, Effect.FocusContent), fromBrowse.effects)
+
+        val fromPlayer = Driver(RemoteState.ShortFeed(RemoteState.BrowseContent))
+            .intent(UiIntent.OpenCreator)
+        assertEquals(RemoteState.CreatorSheet, fromPlayer.state)
+        assertEquals(listOf(Effect.ClosePlayer), fromPlayer.effects)
+    }
+
+    @Test
+    fun readerTurnsPagesAndOpensItsPanelOnAHeldOk() {
+        val d = Driver(RemoteState.DetailSheet).intent(UiIntent.OpenReader)
+        assertEquals(RemoteState.Reader(RemoteState.DetailSheet), d.state)
+        d.down(RIGHT).down(DOWN).down(CHANNEL_DOWN).down(LEFT).down(UP).tap(OK)
+        assertEquals(listOf(+1, +1, +1, -1, -1, +1).map { Effect.PageStep(it) }, d.effects)
+        d.effects.clear()
+
+        d.down(OK).down(OK, repeat = 1).up(OK)
+        assertTrue("a held OK opens the panel without turning a page", (d.state as RemoteState.Reader).menu)
+        assertEquals(emptyList<Effect>(), d.effects)
+        d.down(DOWN)
+        assertFalse("the panel's buttons take the arrows", d.lastConsumed)
+        d.down(BACK)
+        assertFalse((d.state as RemoteState.Reader).menu)
+        d.down(MENU)
+        assertTrue((d.state as RemoteState.Reader).menu)
+        d.down(MENU).down(BACK)
+        assertEquals(RemoteState.DetailSheet, d.state)
+        assertEquals(listOf(Effect.CloseReader), d.effects)
     }
 }

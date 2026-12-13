@@ -109,7 +109,6 @@ func load() {
 		libCF = mustDlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 		libCG = mustDlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
 		libAppKit = mustDlopen("/System/Library/Frameworks/AppKit.framework/AppKit")
-		libWebKit = mustDlopen("/System/Library/Frameworks/WebKit.framework/WebKit")
 		libCarbon = mustDlopen("/System/Library/Frameworks/Carbon.framework/Carbon")
 		libCoreServices = mustDlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices")
 		// Optional frameworks, loaded so their classes are registered.
@@ -214,6 +213,9 @@ func class(name string) id {
 	if ok {
 		return c
 	}
+	if webKitClass(name) {
+		openWebKit()
+	}
 	c = id(objc.GetClass(name))
 	if c == 0 {
 		panic("mygo: Objective-C class " + name + " not found")
@@ -225,7 +227,15 @@ func class(name string) id {
 }
 
 // hasClass reports whether a class exists (for APIs of newer macOS versions).
-func hasClass(name string) bool { return objc.GetClass(name) != 0 }
+func hasClass(name string) bool {
+	if webKitClass(name) {
+		if !webViewBuilt {
+			return false
+		}
+		openWebKit()
+	}
+	return objc.GetClass(name) != 0
+}
 
 // send sends a message whose arguments are integers or pointers. Go
 // pointers converted in the call, as in uintptr(unsafe.Pointer(&x)), are
@@ -489,6 +499,17 @@ func callBlock(block uintptr, args ...uintptr) {
 	a[0] = block
 	n := copy(a[1:], args)
 	purego.SyscallN(lit[2], a[:n+1]...)
+}
+
+// callBlockRect invokes an Objective-C block taking a single NSRect argument.
+func callBlockRect(block uintptr, r NSRect) {
+	if block == 0 {
+		return
+	}
+	lit := *(**[3]uintptr)(unsafe.Pointer(&block))
+	var fn func(block uintptr, r NSRect)
+	purego.RegisterFunc(&fn, lit[2])
+	fn(block, r)
 }
 
 // newBlock creates a block backed by a Go function. The function must take

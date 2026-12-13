@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +50,17 @@ func (c *Core) routes() http.Handler {
 	}
 	mode := func(pattern string, fn endpoint) { h(pattern, c.usingModes(fn)) }
 	h("GET /api/v1/health", c.health)
+	h("GET /api/v1/update", c.checkUpdate)
+	h("GET /api/v1/update/download", c.downloadStatus)
+	h("POST /api/v1/update/download", c.startDownload)
+	h("DELETE /api/v1/update/download", c.cancelDownload)
 	mode("GET /api/v1/modes", c.listModes)
+	mux.HandleFunc("GET /api/v1/modes/{mode}/icon", c.modeIcon)
+	mode("POST /api/v1/modes/{mode}/ai_search", c.modeAISearch)
+	mode("GET /api/v1/plugins", c.listPlugins)
+	h("POST /api/v1/plugins", c.installPlugin)
+	h("DELETE /api/v1/plugins/{id}", c.removePlugin)
+	mode("POST /api/v1/plugins/{id}/verify", c.verifyPlugin)
 	mux.HandleFunc("GET /api/v1/image", c.image)
 	mode("GET /api/v1/modes/{mode}/channels", c.channels)
 	mode("GET /api/v1/modes/{mode}/feed", c.feed)
@@ -63,6 +74,7 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
 	mode("POST /api/v1/play", c.play)
+	h("DELETE /api/v1/play/{id}", c.closePlay)
 	h("POST /api/v1/play/progress", c.progress)
 	mode("POST /api/v1/play/interact", c.interact)
 	mode("GET /api/v1/danmaku", c.danmaku)
@@ -70,13 +82,17 @@ func (c *Core) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/subtitle", c.subtitle)
 	mux.HandleFunc("GET /api/v1/danmaku/ws", c.liveDanmaku)
 	mode("GET /api/v1/hub/history", c.history)
-	h("DELETE /api/v1/hub/history", c.deleteHistory)
+	mode("DELETE /api/v1/hub/history", c.deleteHistory)
 	mode("GET /api/v1/tvbox/sources", c.tvSources)
 	mode("POST /api/v1/tvbox/sources", c.tvAddSource)
 	mode("DELETE /api/v1/tvbox/sources/{id}", c.tvRemoveSource)
 	mode("POST /api/v1/tvbox/sources/{id}/activate", c.tvActivate)
 	mode("GET /api/v1/tvbox/disk/list", c.tvDiskList)
 	mode("GET /api/v1/tvbox/live/groups", c.tvLiveGroups)
+	mode("GET /api/v1/fanqie/chapter", c.fqChapter)
+	mode("POST /api/v1/fanqie/progress", c.fqProgress)
+	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
+	mode("POST /api/v1/hongguo/sync", c.hgSync)
 	mode("GET /api/v1/auth/status", c.authStatus)
 	mode("POST /api/v1/auth/{mode}/qr/start", c.qrStart)
 	mode("GET /api/v1/auth/{mode}/qr/poll", c.qrPoll)
@@ -96,6 +112,8 @@ func (c *Core) routes() http.Handler {
 	h("DELETE /api/v1/companion/pair", c.compUnpair)
 	h("GET /api/v1/companion/status", c.compStatus)
 	h("POST /api/v1/companion/sync", c.compSync)
+	h("POST /api/v1/companion/activate", c.compActivate)
+	h("DELETE /api/v1/companion/saved/{id}", c.compRemoveSaved)
 	mux.HandleFunc("GET /api/v1/events", c.ws(c.env.events.serve))
 	mux.HandleFunc("GET /api/v1/native/bridge", c.ws(c.env.bridge.serve))
 	return c.auth(mux)
@@ -151,7 +169,7 @@ func decodeBody(r *http.Request, v any) error {
 }
 
 func (c *Core) pathMode(r *http.Request) (Mode, adapter, error) {
-	m, ok := parseMode(r.PathValue("mode"))
+	m, ok := c.parseMode(r.PathValue("mode"))
 	if !ok {
 		return "", nil, errNotFound("未知模式：" + r.PathValue("mode"))
 	}
@@ -161,7 +179,7 @@ func (c *Core) pathMode(r *http.Request) (Mode, adapter, error) {
 
 func (c *Core) health(*http.Request) (any, error) {
 	return map[string]any{
-		"ok": true, "version": version, "remoteWebUrl": c.info.RemoteWebURL,
+		"ok": true, "version": version, "remoteWebUrl": c.remoteWebURL(),
 		"companionOnline": c.env.companion() != nil,
 	}, nil
 }
@@ -212,11 +230,15 @@ func (c *Core) edgeSpeed(r *http.Request) (any, error) {
 // modeInfo is m's card; its client tells whether it is signed in, so a mode
 // neither built nor with a saved login answers from its static card only.
 func (c *Core) modeInfo(ctx context.Context, m Mode) ModeInfo {
-	info := modeMeta[m]
+	info := c.modeMetaOf(m)
 	a := c.signInMode(m)
 	if a == nil {
 		info.Ready = true
-		info.NeedsProxy = m == ModeYouTube || m == ModeTikTok
+		if pm, ok := c.pluginManifest(m); ok {
+			info.NeedsProxy = pm.Network.ProxyPolicy == "proxy"
+		} else {
+			info.NeedsProxy = m == ModeYouTube || m == ModeTikTok
+		}
 		return info
 	}
 	live := a.Info(ctx)
@@ -225,8 +247,9 @@ func (c *Core) modeInfo(ctx context.Context, m Mode) ModeInfo {
 }
 
 func (c *Core) listModes(r *http.Request) (any, error) {
-	out := make([]ModeInfo, 0, len(modes))
-	for _, m := range modes {
+	all := c.allModes()
+	out := make([]ModeInfo, 0, len(all))
+	for _, m := range all {
 		out = append(out, c.modeInfo(r.Context(), m))
 	}
 	return map[string]any{"modes": out}, nil
@@ -399,24 +422,32 @@ func (c *Core) search(r *http.Request) (any, error) {
 		return nil, errBadRequest("缺少搜索词")
 	}
 	mode := q.Get("mode")
-	targets := modes
+	targets := c.allModes()
+	singleMode := false
 	if mode != "" && mode != "all" {
-		m, ok := parseMode(mode)
+		m, ok := c.parseMode(mode)
 		if !ok {
 			return nil, errNotFound("未知模式：" + mode)
 		}
 		targets = []Mode{m}
+		singleMode = true
 	}
-	c.env.hub.RecordSearch(text, searchSource(mode))
+	cursor := q.Get("cursor")
+	if cursor == "" {
+		c.env.hub.RecordSearch(text, c.searchSource(mode))
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
 	defer cancel()
+	if singleMode {
+		return map[string]any{"sections": c.searchModeMulti(ctx, targets[0], text, cursor)}, nil
+	}
 	out := make([]SearchSection, len(targets))
 	var wg sync.WaitGroup
 	for i, m := range targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i] = c.searchMode(ctx, m, text, q.Get("cursor"))
+			out[i] = c.searchMode(ctx, m, text, cursor)
 		}()
 	}
 	wg.Wait()
@@ -425,15 +456,61 @@ func (c *Core) search(r *http.Request) (any, error) {
 
 // searchSource is the hub's source for a search's mode; "all" keeps no
 // mode, which the hub files under its first.
-func searchSource(mode string) hub.Source {
-	if m, ok := parseMode(mode); ok {
+func (c *Core) searchSource(mode string) hub.Source {
+	if m, ok := c.parseMode(mode); ok {
 		return hubSource(m)
 	}
 	return ""
 }
 
+func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []SearchSection {
+	label := c.modeMetaOf(m).Label
+	c.profileMu.RLock()
+	a, err := c.modeLocked(m)
+	if err != nil {
+		c.profileMu.RUnlock()
+		return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: err.Error()}}
+	}
+	ms, ok := a.(multiSearcher)
+	if !ok {
+		c.profileMu.RUnlock()
+		return []SearchSection{c.searchMode(ctx, m, q, cursor)}
+	}
+	type answer struct {
+		sections []SearchSection
+		err      error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		defer c.profileMu.RUnlock() // Search can outlive the request timeout.
+		secs, err := ms.SearchMulti(ctx, q, cursor)
+		got <- answer{secs, err}
+	}()
+	select {
+	case ans := <-got:
+		if ans.err != nil {
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error(), ErrorCode: asError(ans.err).Code}}
+		}
+		if len(ans.sections) == 0 {
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}}}
+		}
+		for i := range ans.sections {
+			ans.sections[i].Source = m
+			if ans.sections[i].Label == "" {
+				ans.sections[i].Label = label
+			}
+			if ans.sections[i].Items == nil {
+				ans.sections[i].Items = []MediaCard{}
+			}
+		}
+		return ans.sections
+	case <-ctx.Done(): // Douyin's searches take no context
+		return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: hub.ErrTimeout}}
+	}
+}
+
 func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchSection {
-	sec := SearchSection{Source: m, Label: modeMeta[m].Label}
+	sec := SearchSection{Source: m, Label: c.modeMetaOf(m).Label}
 	c.profileMu.RLock()
 	a, err := c.modeLocked(m)
 	if err != nil {
@@ -455,6 +532,7 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 	case ans := <-got:
 		if ans.err != nil {
 			sec.Error = ans.err.Error()
+			sec.ErrorCode = asError(ans.err).Code
 			return sec
 		}
 		sec.Items, sec.NextCursor = ans.s.Items, ans.s.NextCursor
@@ -470,7 +548,7 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 func (c *Core) suggest(r *http.Request) (any, error) {
 	q := r.URL.Query()
 	text := strings.TrimSpace(q.Get("q"))
-	m, ok := parseMode(q.Get("mode"))
+	m, ok := c.parseMode(q.Get("mode"))
 	if !ok {
 		m = c.env.settings.Get().DefaultMode
 	}
@@ -514,6 +592,13 @@ func (c *Core) play(r *http.Request) (any, error) {
 		scope.release()
 		return nil, err
 	}
+	if r.Context().Err() != nil {
+		scope.release()
+		return nil, r.Context().Err()
+	}
+	if s.IsLive {
+		scope.markLive()
+	}
 	s.SessionID, s.Source = scope.id, req.Source
 	if s.ID == "" {
 		s.ID = req.ID
@@ -523,6 +608,15 @@ func (c *Core) play(r *http.Request) (any, error) {
 	}
 	c.addSession(scope)
 	return s, nil
+}
+
+func (c *Core) closePlay(r *http.Request) (any, error) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		return nil, errBadRequest("缺少 session id")
+	}
+	c.closeSession(id)
+	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) progress(r *http.Request) (any, error) {
@@ -536,7 +630,7 @@ func (c *Core) progress(r *http.Request) (any, error) {
 	if p.Source == "" {
 		p.Source = p.Card.Source
 	}
-	if _, ok := parseMode(string(p.Source)); !ok || p.ID == "" {
+	if _, ok := c.parseMode(string(p.Source)); !ok || p.ID == "" {
 		return nil, errBadRequest("缺少 source 或 id")
 	}
 	it := hub.Item{
@@ -547,13 +641,17 @@ func (c *Core) progress(r *http.Request) (any, error) {
 	}
 	c.env.hub.Record(it)
 	c.profileMu.RLock()
-	if a := c.modes[p.Source].loaded(); a != nil {
-		go func() {
+	var loadedAdapter adapter
+	if l := c.lazyModeOf(p.Source); l != nil {
+		loadedAdapter = l.loaded()
+	}
+	if loadedAdapter != nil {
+		go func(a adapter) {
 			defer c.profileMu.RUnlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			_ = a.Report(ctx, p)
-		}()
+		}(loadedAdapter)
 	} else {
 		c.profileMu.RUnlock()
 	}
@@ -587,7 +685,7 @@ func (c *Core) interact(r *http.Request) (any, error) {
 
 func (c *Core) danmaku(r *http.Request) (any, error) {
 	q := r.URL.Query()
-	m, ok := parseMode(q.Get("source"))
+	m, ok := c.parseMode(q.Get("source"))
 	if !ok {
 		return nil, errBadRequest("缺少 source")
 	}
@@ -665,7 +763,7 @@ func (c *Core) sendDanmaku(r *http.Request) (any, error) {
 
 func (c *Core) liveDanmaku(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	m, ok := parseMode(q.Get("source"))
+	m, ok := c.parseMode(q.Get("source"))
 	if !ok {
 		writeError(w, errBadRequest("缺少 source"))
 		return
@@ -722,18 +820,26 @@ func (c *Core) history(r *http.Request) (any, error) {
 
 // mergedHistory is the hub's log with the sites' histories of the modes
 // already built, as the desktop's hub page shows it, less what the TV
-// deleted.
+// deleted and desktop-only sources outside the TV's Mode set.
 func (c *Core) mergedHistory(ctx context.Context) []hub.Item {
+	all := c.allModes()
 	var ps []hub.Provider
-	for _, m := range modes {
-		if a := c.modes[m].loaded(); a != nil {
-			ps = append(ps, recentProvider{m: m, a: a})
+	for _, m := range all {
+		if l := c.lazyModeOf(m); l != nil {
+			if a := l.loaded(); a != nil {
+				ps = append(ps, recentProvider{m: m, a: a})
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	server, _ := hub.RecentAll(ctx, ps)
-	return c.hidden.filter(c.env.hub.Visible(hub.Merge(c.env.hub.Recent(0), server)))
+	items := c.hidden.filter(c.env.hub.Visible(hub.Merge(c.env.hub.Recent(0), server)))
+	return slices.DeleteFunc(items, func(it hub.Item) bool {
+		m, ok := parseModeIn(string(it.Source), all)
+		// The desktop's custom book sources (src:<source>:<book>) have no TV reader.
+		return !ok || m == ModeFanqie && strings.HasPrefix(it.ID, "src:")
+	})
 }
 
 type recentProvider struct {
@@ -750,7 +856,7 @@ func (p recentProvider) Search(context.Context, string) ([]hub.Item, error) {
 // itemCard is a hub item as a card.
 func (c *Core) itemCard(it hub.Item) MediaCard {
 	m := Mode(it.Source)
-	meta := modeMeta[m]
+	meta := c.modeMetaOf(m)
 	card := MediaCard{
 		Source: m, ID: it.ID, Title: it.Title, Author: it.Author, AuthorID: it.UID,
 		Cover: c.env.ImageURL(m, it.Cover), CoverFormat: "auto", Aspect: Aspect16x9,
@@ -761,8 +867,30 @@ func (c *Core) itemCard(it hub.Item) MediaCard {
 	if meta.IsVertical {
 		card.Aspect = Aspect9x16
 	}
-	if m == ModeHongguo {
+	switch m {
+	case ModeHongguo:
 		card.CoverFormat, card.Aspect = "heic", Aspect3x4
+	case ModeFanqie:
+		card.Aspect = Aspect3x4
+		if it.Episode > 0 {
+			card.Subtitle = "读到第 " + strconv.Itoa(it.Episode) + " 章"
+		}
+	case ModeXimalaya:
+		card.Aspect = Aspect3x4
+		if it.Episode > 0 {
+			card.Subtitle = "听到第 " + strconv.Itoa(it.Episode) + " 集"
+		}
+	default:
+		if pm, ok := c.pluginManifest(m); ok {
+			if pm.IsVertical {
+				card.Aspect = Aspect9x16
+			} else {
+				card.Aspect = Aspect2x3
+			}
+			if it.Episode > 0 {
+				card.Subtitle = "看到第 " + strconv.Itoa(it.Episode) + " 集"
+			}
+		}
 	}
 	if !it.WatchedAt.IsZero() {
 		at := it.WatchedAt.UTC()
@@ -778,20 +906,32 @@ func (c *Core) deleteHistory(r *http.Request) (any, error) {
 	case src == "" && id == "":
 		c.env.hub.Clear("")
 	case id == "":
-		m, ok := parseMode(src)
+		m, ok := c.parseMode(src)
 		if !ok {
 			return nil, errNotFound("未知模式：" + src)
 		}
 		c.env.hub.Clear(hubSource(m))
 	default:
 		c.hidden.hide(hub.Item{Source: hub.Source(src), ID: id}.Key())
+		if m, ok := c.parseMode(src); ok {
+			var a adapter
+			if l := c.lazyModeOf(m); l != nil {
+				a = l.loaded()
+			}
+			if a == nil && m == ModeHongguo {
+				a, _ = c.modeLocked(m)
+			}
+			if hr, ok := a.(historyRemover); ok {
+				_ = hr.RemoveHistory(id)
+			}
+		}
 	}
 	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) authStatus(r *http.Request) (any, error) {
 	out := map[Mode]AuthState{}
-	for _, m := range modes {
+	for _, m := range c.allModes() {
 		if a := c.signInMode(m); a != nil {
 			out[m] = a.Auth(r.Context())
 		} else {
@@ -881,9 +1021,24 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 		return cur, err
 	}
 	if old.ProxyURL != cur.ProxyURL {
-		for _, l := range c.modes {
+		if c.plugins != nil {
+			_ = c.plugins.SetProxy(cur.ProxyURL)
+		}
+		for _, l := range c.snapshotLazyModes() {
 			if a := l.loaded(); a != nil {
-				_ = a.SetProxy(cur.ProxyURL)
+				if _, isPlugin := a.(*pluginMode); !isPlugin {
+					_ = a.SetProxy(cur.ProxyURL)
+				}
+			}
+		}
+	}
+	if old.ProxyURL != cur.ProxyURL || old.TVBoxUseProxy != cur.TVBoxUseProxy {
+		if l := c.lazyModeOf(ModeTVBox); l != nil {
+			if tv, ok := l.loaded().(*tvboxMode); ok {
+				_ = tv.applyProxySettings(cur)
+				if old.TVBoxUseProxy != cur.TVBoxUseProxy {
+					tv.Trim()
+				}
 			}
 		}
 	}

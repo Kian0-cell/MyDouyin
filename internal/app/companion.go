@@ -5,36 +5,130 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/companion"
 	"douyin/internal/dy"
+	"douyin/internal/fq"
 	"douyin/internal/hub"
+	"douyin/internal/tiktok"
 	"douyin/internal/yt"
 )
 
-// 客厅伴侣服务: the desktop serves paired MyDouyin TVs on the LAN (package
-// companion): its config and sign-ins, the watch history, its YouTube
-// signer, its Douyin and TikTok pages, and its TVBox engine. Off by default.
+const (
+	companionModeOff    = "off"
+	companionModeServer = "server"
+	companionModeClient = "client"
+)
+
+// 客厅伴侣服务: the desktop either serves paired MyDouyin TVs on the LAN
+// ("server"), connects as a client to an external companion such as a NAS
+// headless companion or another desktop ("client"), or stays off ("off").
 type companionSvc struct {
-	on      bool // the setting
-	srv     *companion.Server
-	err     string
-	code    string
-	codeExp time.Time
+	mode       string // "off", "server", or "client"
+	on         bool   // mirrors mode == "server" for backward compatibility
+	srv        *companion.Server
+	err        string
+	code       string
+	codeExp    time.Time
+	fw         companionFirewall
+	lanAddrs   []string
+	lanAddrsAt time.Time
+
+	cli companionClientState
 }
 
-// setCompanion turns the service on or off, now and in the settings.
-func (a *app) setCompanion(on bool) {
-	a.comp.on = on
-	if !on {
-		a.stopCompanion()
-		return
+func normalizeCompanionMode(mode string, legacyOn bool) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case companionModeServer:
+		return companionModeServer
+	case companionModeClient:
+		return companionModeClient
+	case companionModeOff:
+		return companionModeOff
+	default:
+		if legacyOn {
+			return companionModeServer
+		}
+		return companionModeOff
 	}
+}
+
+func (c *companionSvc) effectiveMode() string {
+	return normalizeCompanionMode(c.mode, c.on)
+}
+
+func companionModeLabel(mode string) string {
+	switch mode {
+	case companionModeServer:
+		return "作为伴侣服务端"
+	case companionModeClient:
+		return "连接外部伴侣"
+	default:
+		return "关闭"
+	}
+}
+
+func companionModeFromLabel(label string) string {
+	switch label {
+	case "作为伴侣服务端":
+		return companionModeServer
+	case "连接外部伴侣":
+		return companionModeClient
+	default:
+		return companionModeOff
+	}
+}
+
+// companionFirewall is whether Windows Firewall lets TVs reach the
+// service (#336): unknown until checked, and where the check failed.
+type companionFirewall int
+
+const (
+	fwUnknown companionFirewall = iota
+	fwAllowed
+	fwBlocked
+	fwAsking // the UAC prompt to allow it is up
+)
+
+// setCompanion turns the local companion server on or off (backward-compatible
+// wrapper over setCompanionMode).
+func (a *app) setCompanion(on, byUser bool) {
+	a.setCompanionMode(onOff(on, companionModeServer, companionModeOff), byUser)
+}
+
+// setCompanionMode switches between "off", "server", and "client", always
+// stopping the previous role cleanly before starting the new one.
+func (a *app) setCompanionMode(mode string, byUser bool) {
+	mode = normalizeCompanionMode(mode, false)
+	a.comp.mode = mode
+	a.comp.on = mode == companionModeServer
+
+	if mode != companionModeServer {
+		a.stopCompanionServer()
+	}
+	if mode != companionModeClient {
+		a.stopCompanionClient()
+	}
+
+	switch mode {
+	case companionModeServer:
+		a.startCompanionServer(byUser)
+	case companionModeClient:
+		a.startCompanionClient()
+	}
+	a.tvSyncCompanionEngine()
+}
+
+func (a *app) startCompanionServer(byUser bool) {
 	if a.comp.srv != nil {
 		return
 	}
@@ -43,25 +137,89 @@ func (a *app) setCompanion(on bool) {
 		dir = filepath.Dir(a.settingsFile)
 	}
 	name, _ := os.Hostname()
-	srv := companion.NewServer(companion.ServerConfig{StateDir: dir, Name: name}, a.companionHandlers())
+	srv := companion.NewServer(companion.ServerConfig{StateDir: dir, Name: name, Port: companionPortOverride()}, a.companionHandlers())
 	if err := srv.Start(); err != nil {
 		a.comp.err = "客厅伴侣服务没能启动：" + err.Error()
 		return
 	}
 	a.comp.srv, a.comp.err = srv, ""
+	a.checkCompanionFirewall(byUser)
 }
 
-func (a *app) stopCompanion() {
+// checkCompanionFirewall learns whether Windows Firewall lets TVs reach the
+// service and, with allow, has it let them, which asks for administrator
+// rights.
+func (a *app) checkCompanionFirewall(allow bool) {
+	if allow {
+		a.comp.fw = fwAsking
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		ok, err := companion.FirewallAllowed(ctx)
+		var allowErr error
+		if err == nil && !ok && allow {
+			if allowErr = companion.AllowFirewall(ctx); allowErr == nil {
+				ok, err = companion.FirewallAllowed(ctx)
+			}
+		}
+		a.post(func() {
+			switch {
+			case err != nil:
+				log.Printf("companion: firewall: %v", err)
+				a.comp.fw = fwUnknown
+			case ok:
+				a.comp.fw = fwAllowed
+			default:
+				a.comp.fw = fwBlocked
+			}
+			if allowErr != nil {
+				log.Printf("companion: allow through the firewall: %v", allowErr)
+				a.toast = "没有放行 Windows 防火墙：" + allowErr.Error()
+			}
+		})
+	}()
+}
+
+func (a *app) stopCompanionServer() {
 	if a.comp.srv != nil {
 		a.comp.srv.Close()
 		a.comp.srv = nil
 	}
 	a.comp.code = ""
+	a.comp.err = ""
+}
+
+func (a *app) stopCompanion() {
+	a.stopCompanionServer()
+	a.stopCompanionClient()
+}
+
+func (a *app) companionStatusPill() (string, bool) {
+	switch a.comp.effectiveMode() {
+	case companionModeServer:
+		if a.comp.srv != nil {
+			return "服务端运行中", true
+		}
+		return "启动失败", false
+	case companionModeClient:
+		if c := a.comp.cli.client; c != nil {
+			if _, paired := c.Paired(); paired {
+				if c.Online() || a.comp.cli.online {
+					return "已连接", true
+				}
+				return "离线缓存", false
+			}
+		}
+		return "待配对", false
+	default:
+		return "未开启", false
+	}
 }
 
 func (a *app) companionHandlers() companion.Handlers {
 	return companion.Handlers{
-		Export:    companionExport,
+		Export:    a.companionExport,
 		History:   a.hub,
 		YTPrepare: a.companionYT,
 		WebEval:   a.companionWebEval,
@@ -75,6 +233,10 @@ func (a *app) companionHandlers() companion.Handlers {
 var companionFiles = map[string][]string{
 	companion.PartConfig: {
 		"Douyin/settings.json",
+		"Douyin/live-follows.json",
+		"Douyin/ximalaya-subs.json",
+		"Douyin/dongpian-history.json",
+		"Douyin/fanqie/fanqie-shelf.json",
 		"Douyin/tvbox/tvbox-state.json",
 		"Douyin/tvbox/tvbox-favorites.json",
 		"Douyin/tvbox/tvbox-history.json",
@@ -86,24 +248,86 @@ var companionFiles = map[string][]string{
 		"Douyin/renren-session.json",
 		"Douyin/hongguo-session.json",
 		"Douyin/hongguo-device.json",
+		"Douyin/ximalaya-session.json",
+		"Douyin/dongpian-session.json",
+		"Douyin/huya-cookies.json",
+		"Douyin/douyu-cookies.json",
 		"Douyin/cookies.json",
-		"TikTok/cookies.json",
 	},
 }
 
-func companionExport(_ context.Context, parts []string) (companion.Export, error) {
-	root, err := os.UserConfigDir()
+const (
+	companionFanqieSessionPath = "Douyin/fanqie/fanqie-session.json"
+	companionTikTokCookiesPath = "TikTok/cookies.json"
+)
+
+// companionFanqieSessionFn reads the desktop's persisted Fanqie web session
+// JSON for companion export. Swapped in tests so unit tests never trigger OS
+// keychain prompts.
+var companionFanqieSessionFn = readDesktopFanqieSession
+
+func readDesktopFanqieSession() (string, error) {
+	if testing.Testing() {
+		return "", fq.ErrSecretNotFound
+	}
+	return fqSystemSecrets.Get(fq.AuthSecretKey)
+}
+
+func companionExport(ctx context.Context, parts []string) (companion.Export, error) {
+	return companionExportWithPlugins(ctx, parts, nil)
+}
+
+func (a *app) companionExport(ctx context.Context, parts []string) (companion.Export, error) {
+	return companionExportWithPlugins(ctx, parts, a.pluginIDs())
+}
+
+func companionExportWithPlugins(_ context.Context, parts []string, extraPluginIDs []string) (companion.Export, error) {
+	root, err := appUserConfigDir()
 	if err != nil {
 		return companion.Export{}, err
 	}
 	var out companion.Export
+	seenPath := map[string]bool{}
+	addFile := func(rel string) {
+		if seenPath[rel] {
+			return
+		}
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			return // not signed in there, or never set up
+		}
+		seenPath[rel] = true
+		out.Files = append(out.Files, companion.File{Path: rel, Data: b})
+	}
 	for _, part := range parts {
 		for _, rel := range companionFiles[part] {
-			b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-			if err != nil {
-				continue // not signed in there, or never set up
+			addFile(rel)
+		}
+		switch part {
+		case companion.PartConfig:
+			for _, id := range extraPluginIDs {
+				if cleanID := sanitizePluginFileID(id); cleanID != "" {
+					addFile("Douyin/" + cleanID + "-history.json")
+				}
 			}
-			out.Files = append(out.Files, companion.File{Path: rel, Data: b})
+		case companion.PartSessions:
+			for _, id := range extraPluginIDs {
+				if cleanID := sanitizePluginFileID(id); cleanID != "" {
+					addFile("Douyin/" + cleanID + "-session.json")
+				}
+			}
+			if companionFanqieSessionFn != nil {
+				if raw, err := companionFanqieSessionFn(); err == nil && strings.TrimSpace(raw) != "" {
+					if encoded, err := fq.EncodeFileSecret(fq.AuthSecretKey, raw); err == nil {
+						out.Files = append(out.Files, companion.File{Path: companionFanqieSessionPath, Data: encoded})
+					}
+				}
+			}
+			if raw, err := tiktok.ExportPersistedCookiesJSON(); err == nil && len(raw) > 0 {
+				out.Files = append(out.Files, companion.File{Path: companionTikTokCookiesPath, Data: raw})
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("companion: export tiktok cookies: %v", err)
+			}
 		}
 	}
 	return out, nil
@@ -226,19 +450,36 @@ func fmtClock(d time.Duration) string {
 }
 
 // companionRows are the settings' rows of 客厅伴侣服务.
-func (a *app) companionRows(c *ui.Context, row func(label, note string, control func())) {
-	row("客厅伴侣服务", "让同一局域网的 MyDouyin 电视版同步这台电脑的订阅、登录和观看记录，并代算 YouTube、抖音、TikTok 签名", func() {
-		on := a.comp.on
-		if ui.Switch(c.Key("companion"), &on).Label(tl("客厅伴侣服务开关")).Changed() {
-			a.setCompanion(on)
-		}
+func (a *app) companionRows(c *ui.Context, row func(label, note string, control func()), seg func(key, label, cur string, opts []string, onPick func(string))) {
+	mode := a.comp.effectiveMode()
+	row("伴侣角色", "作为服务端向电视同步本机配置，或作为客户端连接外部伴侣（如 NAS / 另一台电脑）", func() {
+		seg("companion-mode", "客厅伴侣角色", companionModeLabel(mode), []string{"关闭", "作为伴侣服务端", "连接外部伴侣"}, func(picked string) {
+			a.setCompanionMode(companionModeFromLabel(picked), true)
+		})
 	})
+	if mode == companionModeClient {
+		a.companionClientRows(c, row)
+		return
+	}
+	if mode != companionModeServer {
+		return
+	}
 	if a.comp.err != "" {
 		row(a.comp.err, "", nil)
 	}
 	srv := a.comp.srv
 	if srv == nil {
 		return
+	}
+	switch a.comp.fw {
+	case fwAsking:
+		row("正在请求放行 Windows 防火墙", "在弹出的「用户账户控制」窗口里点「是」", nil)
+	case fwBlocked:
+		row("Windows 防火墙没有放行客厅伴侣", "电视会找不到这台电脑；点「放行」，再在弹出的窗口里点「是」", func() {
+			if ui.Button(c.Key("companion-firewall"), tl("放行")).Clicked() {
+				a.checkCompanionFirewall(true)
+			}
+		})
 	}
 	note := "在电视侧边栏的「桌面伴侣」里输入，5 分钟内有效"
 	code := a.comp.code
@@ -252,7 +493,7 @@ func (a *app) companionRows(c *ui.Context, row func(label, note string, control 
 	})
 	devs := srv.Devices()
 	label := fmt.Sprintf("已配对 %d 台电视，在线 %d 台", len(devs), srv.Online())
-	row(label, fmt.Sprintf("端口 %d", srv.Port()), nil)
+	row(label, a.companionAddrNote(srv.Port()), nil)
 	for _, d := range devs {
 		row(d.Name, "配对于 "+d.PairedAt.Format("2006-01-02 15:04"), func() {
 			if ui.Button(c.Key("companion-forget:"+d.ID), tl("解除配对")).Clicked() {
@@ -264,4 +505,43 @@ func (a *app) companionRows(c *ui.Context, row func(label, note string, control 
 			}
 		})
 	}
+}
+
+func (a *app) companionAddrNote(port int) string {
+	if a.comp.lanAddrsAt.IsZero() || time.Since(a.comp.lanAddrsAt) >= 5*time.Second {
+		a.comp.lanAddrs = companion.LocalLANAddrs()
+		a.comp.lanAddrsAt = time.Now()
+	}
+	return companionAddressNote(a.comp.lanAddrs, port)
+}
+
+func companionPortOverride() int {
+	raw := strings.TrimSpace(os.Getenv("MYDOUYIN_COMPANION_PORT"))
+	if raw == "" {
+		return 0
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func companionAddressNote(addrs []string, port int) string {
+	const maxShown = 3
+	shown := make([]string, 0, maxShown)
+	for _, ip := range addrs {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		shown = append(shown, fmt.Sprintf("%s:%d", ip, port))
+		if len(shown) >= maxShown {
+			break
+		}
+	}
+	if len(shown) == 0 {
+		return fmt.Sprintf("端口 %d", port)
+	}
+	return tl("地址") + " " + strings.Join(shown, " / ")
 }

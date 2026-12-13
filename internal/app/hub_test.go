@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,8 +15,11 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/hg"
 	"douyin/internal/hub"
+	"douyin/internal/live/livehub"
 	"douyin/internal/rr"
 	"douyin/internal/tiktok"
+	"douyin/internal/tvbox"
+	"douyin/internal/xm"
 	"douyin/internal/yt"
 
 	"github.com/egoist/mygo/ui"
@@ -33,6 +39,11 @@ func newHubApp(t *testing.T) *app {
 	a.newBiliService = func(bili.Config) bili.Service { return &stubBiliService{} }
 	a.newYTService = func(yt.Config) yt.Service { return &stubYTService{} }
 	a.newRRService = func(rr.Config) rr.Service { return &stubRRService{} }
+	a.newTVService = func(tvbox.Config) tvbox.Service { return &fakeTVService{} }
+	a.newFQService = newOfflineFQService
+	a.newXMService = func(xm.Config) xm.Service { return newFakeXMService() }
+	a.newLiveService = func(livehub.Config, *livehub.Hub) liveService { return newStubLiveBackend() }
+	registerFakeDPPlugin(a)
 	tt, err := tiktok.New()
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +144,45 @@ func TestHubHistoryClear(t *testing.T) {
 	clear("确认清空")
 	if tt.HasText("抖音看过的视频") || len(a.hub.Recent(0)) != 0 {
 		t.Fatalf("after clearing all: texts = %q", tt.Texts())
+	}
+}
+
+func TestHubDouyinHistoryAutoNext(t *testing.T) {
+	a := newHubApp(t)
+	a.autoNext = true
+	a.c, _ = fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("aweme_id")
+		fmt.Fprintf(w, `{"status_code":0,"aweme_detail":{"aweme_id":%q,"desc":%q,"video":{"play_addr":{"url_list":["https://127.0.0.1:1/aweme/v1/play/?id=%s"]}}}}`, id, "视频"+id, id)
+	})
+	a.hubUI = hubUIState{open: true, items: []hub.Item{
+		{Source: hub.Douyin, ID: "1", Title: "上一条"},
+		{Source: hub.Douyin, ID: "2", Title: "从这里开始"},
+		{Source: hub.Bili, ID: "bv"},
+		{Source: hub.Douyin, ID: "live:3", Live: true},
+		{Source: hub.Douyin, ID: "4", Title: "下一条"},
+	}}
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click("从这里开始"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	drain(t, a, func() bool {
+		return a.toast != "" || len(a.pages) > 1 && a.cur().list[a.cur().idx].v.Desc == "视频2"
+	})
+	if a.toast != "" {
+		t.Fatal(a.toast)
+	}
+	p := a.cur()
+	s := p.list[p.idx]
+	a.release(s)
+	ready(t, s)
+	defer a.back()
+	s.lastAt = 30 * time.Second
+	tt.Frame()
+	drain(t, a, func() bool { return p.list[p.idx].v.Desc == "视频4" })
+	if got := p.list[p.idx].v.ID; got != "4" {
+		t.Fatalf("after first loop playing %q, want next Douyin video 4", got)
 	}
 }
 
@@ -251,7 +301,7 @@ func TestRecentSearchRowsAppearWhenEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("最近搜索") || !tt.HasText("猫猫") {
+	if !tt.HasText("搜索历史") || !tt.HasText("猫猫") {
 		t.Fatalf("texts = %q", tt.Texts())
 	}
 }
@@ -296,11 +346,11 @@ func TestForgetRecentSearches(t *testing.T) {
 	if tt.HasText("猫猫") || !tt.HasText("狗狗") {
 		t.Fatalf("after ×: %q", tt.Texts())
 	}
-	if err := tt.Click("清空最近搜索"); err != nil {
+	if err := tt.Click("清空搜索历史"); err != nil {
 		t.Fatalf("清空: %v", err)
 	}
 	tt.Frame()
-	if len(a.hub.Searches(0)) != 0 || tt.HasText("最近搜索") {
+	if len(a.hub.Searches(0)) != 0 || tt.HasText("搜索历史") {
 		t.Fatalf("after 清空: %+v %q", a.hub.Searches(0), tt.Texts())
 	}
 }
@@ -514,5 +564,66 @@ func TestHubForgetPausedYouTubeDoesNotResurrectOnReopen(t *testing.T) {
 	got := a.hub.Recent(0)
 	if len(got) != 1 || got[0].ID != "yt1" || got[0].Progress != 35*time.Second {
 		t.Fatalf("resumed local log = %+v", got)
+	}
+}
+
+func TestHubFanqieFormattingAndNoClock(t *testing.T) {
+	if !hubPortrait(hub.Fanqie) {
+		t.Fatal("hubPortrait(hub.Fanqie) = false, want true")
+	}
+	if got := hubSourceColor(hub.Fanqie); got != fanqieAccent {
+		t.Fatalf("hubSourceColor(hub.Fanqie) = %v, want fanqieAccent", got)
+	}
+	if got := modeHubSource(modeFanqie); got != hub.Fanqie {
+		t.Fatalf("modeHubSource(modeFanqie) = %v, want hub.Fanqie", got)
+	}
+
+	it := hub.Item{
+		Source:   hub.Fanqie,
+		ID:       "7143038691944959011",
+		Title:    "十日终焉",
+		Author:   "杀虫队队员",
+		Episode:  5,
+		Ref:      7143038691944959005,
+		Duration: 90 * time.Second, // even if malformed data carried clocks, Fanqie must never render them
+		Progress: 90 * time.Second,
+	}
+	if got := hubItemSub(it); got != "杀虫队队员 · 第 5 章" {
+		t.Fatalf("hubItemSub = %q, want %q", got, "杀虫队队员 · 第 5 章")
+	}
+	if got := hubItemSub(hub.Item{Source: hub.Fanqie, ID: "1", Episode: 5}); got != "第 5 章" {
+		t.Fatalf("hubItemSub without author = %q, want %q", got, "第 5 章")
+	}
+	if got := hubProgressText(it); got != "" {
+		t.Fatalf("hubProgressText(Fanqie) = %q, want empty", got)
+	}
+
+	a := newHubApp(t)
+	a.hub.Record(it)
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click("历史"); err != nil {
+		t.Fatal(err)
+	}
+	drainPost(t, a)
+	tt.Frame()
+	texts := tt.Texts()
+	panelIdx := slices.Index(texts, "观看历史")
+	if panelIdx < 0 {
+		t.Fatalf("hub panel header missing: %q", texts)
+	}
+	panelTexts := texts[panelIdx:]
+	if !slices.Contains(panelTexts, "十日终焉") || !slices.Contains(panelTexts, "番茄 · 杀虫队队员 · 第 5 章") {
+		t.Fatalf("missing Fanqie chapter text: %q", panelTexts)
+	}
+	for _, s := range panelTexts {
+		for _, bad := range []string{"第 5 集", "00:00", "01:30", "已看完"} {
+			if strings.Contains(s, bad) {
+				t.Fatalf("unexpected video-clock/episode text %q in panel texts %q", bad, panelTexts)
+			}
+		}
+	}
+	if a.hubImages(hub.Fanqie) == nil || a.hubImages(hub.Fanqie) != a.fq.img {
+		t.Fatalf("hubImages(hub.Fanqie) did not return a.fq.img after hubEnsureWatched")
 	}
 }

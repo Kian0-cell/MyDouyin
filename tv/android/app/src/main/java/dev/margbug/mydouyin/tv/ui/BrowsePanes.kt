@@ -44,7 +44,10 @@ import dev.margbug.mydouyin.tv.core.ChannelTab
 import dev.margbug.mydouyin.tv.core.FeedPage
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.Shelf
+import dev.margbug.mydouyin.tv.core.WebLoginSite
+import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -56,11 +59,48 @@ private val RowPivot = PivotSpec(0.2f)
 /** What a channel shows depends on its kind (contract §5 ChannelTab). */
 @Composable
 fun ChannelPane(vm: AppViewModel, tab: ChannelTab) {
-    when {
-        tab.kind == ChannelKind.SOURCES -> SourcesPane(vm)
-        tab.kind == ChannelKind.DISK -> DiskPane(vm)
-        tab.kind == ChannelKind.LIVE && vm.mode == Mode.TVBOX -> LivePane(vm)
-        else -> FeedPane(vm, tab)
+    val info = vm.modeInfo()
+    val searchable = modeSupportsSearch(vm.mode, info)
+    Column(Modifier.fillMaxSize()) {
+        if (searchable && !LocalCompactTouch.current) {
+            ModeSearchBar(vm, info, tab)
+        }
+        Box(Modifier.weight(1f).fillMaxSize()) {
+            when {
+                tab.kind == ChannelKind.SOURCES -> SourcesPane(vm)
+                tab.kind == ChannelKind.DISK -> DiskPane(vm)
+                tab.kind == ChannelKind.LIVE && vm.mode == Mode.TVBOX -> LivePane(vm)
+                else -> FeedPane(vm, tab)
+            }
+        }
+    }
+}
+
+/** Compact right-pane top bar offering direct single-platform search (#469). */
+@Composable
+internal fun ModeSearchBar(vm: AppViewModel, info: ModeInfo, tab: ChannelTab) {
+    val isTv = LocalIsTv.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, end = 4.dp, bottom = if (isTv) 4.dp else 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "${info.label} · ${tab.title}",
+            style = if (isTv) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            color = TvColors.textDim,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+        )
+        PillButton(
+            text = modeSearchButtonLabel(info),
+            onClick = { vm.openModeSearch() },
+            leading = "⌕",
+            onFocus = { if (it) vm.onNonCardContentFocused() },
+        )
     }
 }
 
@@ -85,25 +125,27 @@ private fun FeedPane(vm: AppViewModel, tab: ChannelTab) {
 fun HeroBackdrop(vm: AppViewModel) {
     val hero = vm.hero ?: return
     Crossfade(hero, label = "backdrop") { card ->
+        val ground = TvColors.ground
         Box(Modifier.fillMaxSize()) {
-            Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.68f).fillMaxHeight(0.62f).align(Alignment.TopEnd), alpha = 0.55f)
-            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.25f to Color.Black, 0.6f to Color(0x99000000), 1f to Color.Transparent)))
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to Color.Transparent, 0.62f to Color.Black)))
+            Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.68f).fillMaxHeight(0.62f).align(Alignment.TopEnd), alpha = if (TvColors.isDark) 0.55f else 0.28f)
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.25f to ground, 0.6f to ground.copy(alpha = 0.6f), 1f to Color.Transparent)))
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to Color.Transparent, 0.62f to ground)))
         }
     }
 }
 
 @Composable
-private fun HeroHeader(card: MediaCard?) {
-    Column(Modifier.fillMaxWidth().height(176.dp).padding(top = 8.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
+private fun HeroHeader(card: MediaCard?, compact: Boolean = false) {
+    Column(Modifier.fillMaxWidth().height(if (compact) 136.dp else 176.dp).padding(top = 4.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
         if (card == null) return@Column
         Text(card.title, style = MaterialTheme.typography.headlineMedium, color = TvColors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
         val meta = listOf(card.score.takeIf { it.isNotEmpty() }?.let { "★ $it" }, card.badge, card.author, card.subtitle)
             .filter { !it.isNullOrEmpty() }.joinToString("  ·  ")
         if (meta.isNotEmpty()) Text(meta, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, maxLines = 2, modifier = Modifier.padding(top = 6.dp))
         if (card.progressSec > 0) {
+            val verb = if (card.source == Mode.XIMALAYA) "听到" else "看到"
             Text(
-                "看到 ${formatTime(card.progressSec.toLong())}" + if (card.totalEpisodes > 0) " · 第 ${card.episode.coerceAtLeast(1)}/${card.totalEpisodes} 集" else "",
+                "$verb ${formatTime(card.progressSec.toLong())}" + if (card.totalEpisodes > 0) " · 第 ${card.episode.coerceAtLeast(1)}/${card.totalEpisodes} 集" else "",
                 style = MaterialTheme.typography.labelMedium,
                 color = TvColors.text,
                 modifier = Modifier.padding(top = 8.dp),
@@ -117,22 +159,31 @@ private fun HeroHeader(card: MediaCard?) {
 @Composable
 private fun ShelvesFeed(vm: AppViewModel, key: String, page: FeedPage) {
     val isTv = LocalIsTv.current
-    val horizontal = !vm.mode.vertical
+    val horizontal = !vm.modeInfo().isVertical
     val continueRow = vm.history.valueOrNull?.filter { it.source == vm.mode && it.progressSec > 0 }.orEmpty()
     val shelves = buildList {
         if (horizontal && continueRow.isNotEmpty()) add(Shelf("continue", "继续观看", Aspect.LANDSCAPE, continueRow.take(20)))
         addAll(page.shelves.filter { it.items.isNotEmpty() })
         if (page.items.isNotEmpty()) add(Shelf("all", "全部", page.items.first().aspect, page.items))
     }
+    if (shelves.isEmpty()) {
+        StatusMessage("这里还没有内容")
+        return
+    }
     Column(Modifier.fillMaxSize()) {
-        if (isTv && horizontal) HeroHeader(vm.hero ?: page.hero ?: shelves.firstOrNull()?.items?.firstOrNull())
+        if (isTv && horizontal) {
+            HeroHeader(
+                card = vm.hero ?: page.hero ?: shelves.firstOrNull()?.items?.firstOrNull(),
+                compact = modeSupportsSearch(vm.mode, vm.modeInfo()),
+            )
+        }
         CompositionLocalProvider(LocalBringIntoViewSpec provides ColumnPivot) {
             LazyColumn(
                 Modifier.fillMaxSize().focusRestorer(),
                 contentPadding = PaddingValues(top = 12.dp, bottom = if (isTv) 120.dp else 20.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                itemsIndexed(shelves, key = { _, s -> s.id }) { row, shelf -> ShelfRow(vm, key, shelf, first = row == 0) }
+                itemsIndexed(shelves, key = { i, s -> "${s.id}:$i" }) { row, shelf -> ShelfRow(vm, key, shelf, first = row == 0) }
             }
         }
     }
@@ -141,7 +192,7 @@ private fun ShelvesFeed(vm: AppViewModel, key: String, page: FeedPage) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShelfRow(vm: AppViewModel, key: String, shelf: Shelf, first: Boolean) {
-    val aspect = if (vm.mode.vertical && shelf.aspect == Aspect.LANDSCAPE) Aspect.VERTICAL else shelf.aspect
+    val aspect = if (vm.modeInfo().isVertical && shelf.aspect == Aspect.LANDSCAPE) Aspect.VERTICAL else shelf.aspect
     Column {
         SectionTitle(shelf.title)
         CompositionLocalProvider(LocalBringIntoViewSpec provides RowPivot) {
@@ -156,7 +207,7 @@ private fun ShelfRow(vm: AppViewModel, key: String, shelf: Shelf, first: Boolean
                         card = card,
                         aspect = aspect,
                         onClick = { vm.openCard(card, shelf.items, if (shelf.id == "all") key else null) },
-                        onFocused = { vm.onCardFocused(card, focusKey) },
+                        onFocused = { vm.onCardFocused(card, focusKey, shelf.items, if (shelf.id == "all") key else null) },
                         restoreFocus = vm.restoreFocusKey == focusKey || (first && i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
                         onRestored = { vm.restoreFocusKey = null },
                     )
@@ -166,18 +217,33 @@ private fun ShelfRow(vm: AppViewModel, key: String, shelf: Shelf, first: Boolean
     }
 }
 
-/** Filterable, paging grid: 4 landscape or 6 portrait cards per row. */
+internal fun gridFeedAspect(
+    mode: Mode,
+    isVerticalMode: Boolean,
+    tab: ChannelTab,
+    items: List<MediaCard>,
+): Aspect = when {
+    mode == Mode.DOUYIN && tab.id == "picks" -> Aspect.LANDSCAPE
+    items.isNotEmpty() && items.all { it.aspect == Aspect.LANDSCAPE } -> Aspect.LANDSCAPE
+    isVerticalMode -> Aspect.VERTICAL
+    items.isNotEmpty() -> items.first().aspect
+    else -> Aspect.LANDSCAPE
+}
+
+internal fun touchGridColumns(availableWidth: Dp, aspect: Aspect, spacing: Dp): Int = when {
+    availableWidth < 240.dp -> 1
+    availableWidth < CompactTouchWidth -> 2
+    else -> tabletColumns(availableWidth - 12.dp, cardWidth(aspect), spacing)
+}
+
+/** Filterable, paging grid: 4 landscape or 6 portrait cards per row on TV. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedPage, state: FeedState) {
     val items = page.items.ifEmpty { page.shelves.flatMap { it.items } }
-    val aspect = when {
-        vm.mode.vertical -> Aspect.VERTICAL
-        items.isNotEmpty() -> items.first().aspect
-        else -> Aspect.LANDSCAPE
-    }
     val isTv = LocalIsTv.current
     val mode = vm.mode
+    val aspect = gridFeedAspect(mode, vm.modeInfo().isVertical, tab, items)
     Column(Modifier.fillMaxSize()) {
         if (page.filters.isNotEmpty()) {
             Column(Modifier.padding(bottom = 8.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -185,7 +251,7 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(group.label, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.width(56.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp, horizontal = 4.dp)) {
-                            items(group.options, key = { it.value }) { opt ->
+                            itemsIndexed(group.options, key = { i, opt -> "${opt.value}:$i" }) { _, opt ->
                                 val selected = (state.filter[group.key] ?: group.options.first().value) == opt.value
                                 PillButton(opt.label, { vm.setFilter(group.key, opt.value) }, selected = selected)
                             }
@@ -194,14 +260,37 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                 }
             }
         }
+        if (mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "reservations" && items.isNotEmpty()) {
+            Text(
+                text = if (isTv) "按菜单键或长按确定键可移除「已上线」或取消预约" else "长按卡片可移除「已上线」或取消预约",
+                style = MaterialTheme.typography.labelMedium,
+                color = TvColors.textDim,
+                modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
+            )
+        }
+        // A page left with less than a row once live rooms and 图文 are dropped fetches the next
+        // at once: a TV loads more only as focus nears the end, which one card never asks for (#377).
+        if (page.hasMore && items.size < 6) LaunchedEffect(key, page.nextCursor) { vm.loadMore(mode, tab.id) }
         if (items.isEmpty()) {
-            StatusMessage("这里还没有内容")
+            val empty = gridEmptyState(mode, tab.id, state.filter, vm.isSignedIn(Mode.FANQIE))
+            if (empty.showFanqieLoginActions) {
+                StatusMessage(
+                    empty.message,
+                    actionLabel = if (!isTv && WebLoginSite.forMode(Mode.FANQIE) != null) "网页登录" else "登录番茄小说",
+                    onAction = { vm.startLogin(Mode.FANQIE, preferWeb = !isTv) },
+                    secondLabel = "桌面伴侣同步",
+                    onSecond = { vm.showPage(Page.COMPANION) },
+                )
+            } else {
+                StatusMessage(empty.message)
+            }
             return@Column
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val columns = if (isTv) {
                 if (aspect == Aspect.LANDSCAPE) 4 else 6
-            } else tabletColumns(maxWidth - 12.dp, cardWidth(aspect), 16.dp)
+            } else touchGridColumns(maxWidth, aspect, 16.dp)
+            val inset = if (LocalCompactTouch.current) 0.dp else 6.dp
             val grid = rememberLazyGridState()
             if (!isTv && page.hasMore) {
                 LaunchedEffect(grid, key, page.nextCursor, columns, items.size) {
@@ -218,19 +307,31 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                     columns = GridCells.Fixed(columns),
                     modifier = Modifier.fillMaxSize().focusRestorer(),
                     state = grid,
-                    contentPadding = PaddingValues(top = 10.dp, bottom = if (isTv) 120.dp else 20.dp, start = 6.dp, end = 6.dp),
+                    contentPadding = PaddingValues(top = 10.dp, bottom = if (isTv) 120.dp else 20.dp, start = inset, end = inset),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     itemsIndexed(items, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, card ->
                         val focusKey = "$key/grid/${card.id}/$i"
+                        val cardLongClick: (() -> Unit)? = when {
+                            card.isHongguoReservation -> ({ vm.openCardMenu(card, focusKey, items, key) })
+                            mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "recent" -> ({
+                                vm.openCardMenu(card, focusKey, items, key)
+                            })
+                            mode == Mode.DOUYIN && (tab.id == "recommend" || tab.id == "picks") &&
+                                !card.isLive && !card.isCollection -> ({
+                                vm.openCardMenu(card, focusKey, items, key)
+                            })
+                            else -> null
+                        }
                         MediaCardView(
                             card = card,
                             aspect = aspect,
                             width = null,
                             onClick = { vm.openCard(card, items, key) },
+                            onLongClick = cardLongClick,
                             onFocused = {
-                                vm.onCardFocused(card, focusKey)
+                                vm.onCardFocused(card, focusKey, items, key)
                                 if (isTv && nearGridEnd(i, items.size, columns)) vm.loadMore(mode, tab.id)
                             },
                             restoreFocus = vm.restoreFocusKey == focusKey || (i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
@@ -241,6 +342,54 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
             }
         }
     }
+}
+
+internal data class GridEmptyState(
+    val message: String,
+    val showFanqieLoginActions: Boolean = false,
+)
+
+internal fun gridEmptyState(
+    mode: Mode,
+    tabId: String,
+    filter: Map<String, String>,
+    fanqieSignedIn: Boolean,
+): GridEmptyState {
+    if (mode == Mode.FANQIE && tabId == "shelf") {
+        val comic = filter["kind"] == "comic"
+        return when {
+            comic && !fanqieSignedIn -> GridEmptyState(
+                message = "还没有同步番茄漫剧收藏。登录番茄小说账号可同步云端漫剧收藏。",
+                showFanqieLoginActions = true,
+            )
+            comic -> GridEmptyState(message = "暂无番茄漫剧收藏")
+            !fanqieSignedIn -> GridEmptyState(
+                message = "书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。",
+                showFanqieLoginActions = true,
+            )
+            else -> GridEmptyState(message = "这里还没有内容")
+        }
+    }
+    if (mode == Mode.BILI && tabId == "dynamic") {
+        return GridEmptyState(
+            message = if (filter["type"] == "video") "暂无关注 UP 主的新视频" else "暂无关注 UP 主的新动态",
+        )
+    }
+    if (mode == Mode.DOUYIN && tabId == "mine") {
+        return GridEmptyState(
+            message = when (filter["tab"].orEmpty()) {
+                "", "following" -> "还没有关注的创作者"
+                "likes" -> "还没有喜欢的视频"
+                "collect" -> "还没有收藏的视频"
+                "mix" -> "还没有收藏的合集"
+                "watch_later" -> "稍后再看还是空的"
+                "public_posts" -> "没有标记为公开的作品"
+                "posts" -> "还没有发布作品"
+                else -> "这里还没有内容"
+            },
+        )
+    }
+    return GridEmptyState(message = "这里还没有内容")
 }
 
 internal fun tabletColumns(width: Dp, cardWidth: Dp, spacing: Dp): Int =

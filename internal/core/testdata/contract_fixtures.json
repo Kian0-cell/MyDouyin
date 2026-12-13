@@ -1,4 +1,15 @@
 {
+  "activateCompanionRequest": {
+    "peerId": "peer-2"
+  },
+  "activateCompanionResult": {
+    "ok": true,
+    "peerId": "peer-2",
+    "peerName": "MyDouyin NAS",
+    "online": false,
+    "appliedSnapshot": true,
+    "lastSyncAt": "2026-12-02T10:00:00Z"
+  },
   "authStatus": {
     "modes": {
       "bili": {
@@ -6,6 +17,12 @@
         "account": "user1",
         "canQr": true,
         "canImport": false
+      },
+      "live": {
+        "signedIn": false,
+        "account": "",
+        "canQr": false,
+        "canImport": true
       }
     }
   },
@@ -72,11 +89,47 @@
       "handoff",
       "history"
     ],
+    "host": "192.168.1.10",
     "lastSyncAt": "2026-12-03T18:00:00Z",
     "online": true,
     "paired": true,
     "peerId": "peer-1",
-    "peerName": "书房电脑"
+    "peerName": "书房电脑",
+    "port": 43220,
+    "saved": [
+      {
+        "peerId": "peer-1",
+        "peerName": "书房电脑",
+        "host": "192.168.1.10",
+        "port": 43220,
+        "version": "1",
+        "active": true,
+        "online": true,
+        "capabilities": [
+          "handoff",
+          "history"
+        ],
+        "lastSyncAt": "2026-12-03T18:00:00Z",
+        "hasSnapshot": true,
+        "snapshotFiles": 3
+      },
+      {
+        "peerId": "peer-2",
+        "peerName": "MyDouyin NAS",
+        "host": "192.168.1.20",
+        "port": 43220,
+        "version": "1",
+        "active": false,
+        "online": false,
+        "capabilities": [
+          "export",
+          "tvbox-engine"
+        ],
+        "lastSyncAt": "2026-12-02T10:00:00Z",
+        "hasSnapshot": true,
+        "snapshotFiles": 2
+      }
+    ]
   },
   "danmakuPage": {
     "items": [
@@ -306,6 +359,17 @@
         "signedIn": false,
         "needsLogin": false,
         "needsProxy": false
+      },
+      {
+        "id": "live",
+        "name": "MyLive",
+        "label": "聚合直播",
+        "accentColor": "#10B981",
+        "isVertical": false,
+        "ready": true,
+        "signedIn": false,
+        "needsLogin": false,
+        "needsProxy": false
       }
     ]
   },
@@ -335,6 +399,8 @@
     "title": "标题",
     "subtitle": "第1集",
     "author": "UP主",
+    "authorId": "12345",
+    "authorAvatar": "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg\u0026source=bili",
     "cover": "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fc.jpg\u0026source=bili",
     "isLive": false,
     "isVertical": false,
@@ -343,6 +409,7 @@
     "streamType": "hls",
     "headers": {},
     "audioUrl": "",
+    "volumeGain": 0.75,
     "durationSec": 620,
     "resumePositionSec": 145,
     "skipIntroSec": 0,
@@ -442,10 +509,33 @@
     "pollIntervalSec": 5,
     "hint": "请扫码登录"
   },
+  "readChapter": {
+    "bookId": "7200000000000000001",
+    "bookTitle": "四季",
+    "itemId": "7200000000000000102",
+    "title": "第二章 落雪",
+    "index": 1,
+    "total": 3,
+    "prevId": "7200000000000000101",
+    "nextId": "7200000000000000103",
+    "paragraphs": [
+      "落雪了。",
+      "天黑了。"
+    ],
+    "paragraph": 1,
+    "locked": false,
+    "notice": "这一章用了番茄的加密字体，有些字显示不出来"
+  },
+  "readProgress": {
+    "bookId": "7200000000000000001",
+    "itemId": "7200000000000000102",
+    "paragraph": 1
+  },
   "searchResponse": {
     "sections": [
       {
         "source": "bili",
+        "kind": "video",
         "label": "B站",
         "items": [
           {
@@ -479,7 +569,9 @@
   "settings": {
     "theme": "dark",
     "proxyUrl": "",
+    "tvboxUseProxy": false,
     "skipLive": false,
+    "hideDouyinPicks": true,
     "autoNext": true,
     "danmaku": true,
     "danmakuDensity": 1,
@@ -493,10 +585,30 @@
     "subtitleBilingual": true,
     "subtitleSize": 1,
     "oledBlack": false,
+    "shortVideoScale": "fit_center",
     "skipIntroOutro": true,
+    "loudnessNorm": true,
+    "defaultSpeed": 1,
     "tiktokRegion": "US",
     "defaultMode": "tvbox",
-    "preferredQuality": "1080P"
+    "preferredQuality": "1080P",
+    "hiddenModes": [
+      "tiktok"
+    ],
+    "newModesDisabled": true,
+    "knownModes": [
+      "tvbox",
+      "bili",
+      "hongguo",
+      "renren",
+      "youtube",
+      "douyin",
+      "tiktok",
+      "live",
+      "fanqie",
+      "ximalaya",
+      "dongpian"
+    ]
   },
   "startCoreConfig": {
     "deviceId": "android-tv-uuid",
@@ -524,6 +636,21 @@
     "suggestions": [
       "三体"
     ]
+  },
+  "tvDownload": {
+    "state": "ready",
+    "asset": "mydouyin-tv-0.2.91-arm64-v8a.apk",
+    "done": 18145861,
+    "total": 18145861,
+    "path": "/data/user/0/dev.margbug.mydouyin.tv/cache/core/update/1/mydouyin-tv-0.2.91-arm64-v8a.apk",
+    "error": ""
+  },
+  "tvUpdate": {
+    "current": "0.2.90",
+    "latest": "0.2.91",
+    "newer": true,
+    "notes": "- 修复九宫格输入",
+    "asset": "mydouyin-tv-0.2.91-arm64-v8a.apk"
   },
   "tvboxSources": {
     "activeSubId": "sub-1",

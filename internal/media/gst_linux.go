@@ -226,6 +226,7 @@ func (w *WarmVideo) OpenContext(ctx context.Context, _ bool) (*Live, error) {
 		return nil, err
 	}
 	l := newLive(vp, rel, true, w.loudness)
+	l.route = localProxy.routeOf(pu)
 	l.subtitleInput.url = pu
 	return l, nil
 }
@@ -237,6 +238,7 @@ type Live struct {
 	mu            sync.Mutex
 	vp            *ui.VideoPlayer
 	release       func()
+	route         *proxyRoute
 	vod           bool
 	paused        bool
 	closed        bool
@@ -271,6 +273,7 @@ func newLive(vp *ui.VideoPlayer, release func(), vod bool, opts StreamOptions) *
 	if l.normEnabled {
 		l.applyVolumeLocked()
 	}
+	noteLiveOpen()
 	VideoDiagf("player open vod=%v", vod)
 	return l
 }
@@ -338,8 +341,23 @@ func openStreamOptions(ctx context.Context, source string, opts StreamOptions, v
 		release, input = rel, proxyURL
 	}
 	l := newLive(vp, release, vod, opts)
+	if !isLocal {
+		l.route = localProxy.routeOf(input)
+	}
 	l.subtitleInput.url = input
 	return l, nil
+}
+
+// BytesProgress returns total upstream bytes received on this stream's
+// loopback proxy route and the timestamp of the last received chunk (#408).
+func (l *Live) BytesProgress() (int64, time.Time) {
+	if l == nil {
+		return 0, time.Time{}
+	}
+	l.mu.Lock()
+	r := l.route
+	l.mu.Unlock()
+	return r.progress()
 }
 
 func openVideoURL(pu string) (*ui.VideoPlayer, error) {
@@ -475,7 +493,7 @@ func (l *Live) SetVolume(volume float64) {
 	if l.closed || l.vp == nil {
 		return
 	}
-	l.userVol = max(0, min(1, volume))
+	l.userVol = max(0, min(MaxVolumeGain, volume))
 	l.applyVolumeLocked()
 }
 
@@ -583,6 +601,7 @@ func (l *Live) Close() error {
 		return nil
 	}
 	l.closed = true
+	noteLiveClose()
 	vp := l.vp
 	l.vp = nil
 	rel := l.release

@@ -29,7 +29,7 @@ func (a *app) ytView(c *ui.Context) {
 		a.topRight(c)
 		ui.Column(c.Key("yt-shell")).Fill().Children(func() {
 			a.ytTopBar(c, y)
-			ui.Column(c.Key("yt-main-body")).Grow(1).MinHeight(0).PaddingStart(contentLeft).Children(func() {
+			ui.Column(c.Key("yt-main-body")).Grow(1).MinHeight(0).PaddingStart(a.pageLeft()).Children(func() {
 				if top := y.top(); top != nil {
 					switch top.kind {
 					case ytPageSearch:
@@ -55,6 +55,7 @@ func (a *app) ytView(c *ui.Context) {
 				}
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
 }
 
@@ -235,7 +236,7 @@ func (a *app) ytErrorBanner(c *ui.Context, key, msg string, onRetry func()) {
 		Background(pal.raised).Border(1, pal.accent.Alpha(0.32)).Children(func() {
 		ui.Text(c, tl(msg)).FontSize(13).TextColor(pal.text).MaxLines(3).Grow(1).Shrink(1).MinWidth(0)
 		if ui.Button(c.Key("yt-proxy-cfg:"+key), tl("代理设置")).Clicked() {
-			a.openSettings(settingsAccount)
+			a.openSettings(settingsNetwork)
 		}
 		if ui.Button(c.Key("yt-retry:"+key), tl("重试")).Clicked() && onRetry != nil {
 			onRetry()
@@ -497,6 +498,7 @@ func (a *app) ytVideoGrid(c *ui.Context, y *ytApp, key string, l *ytVideoList, e
 		return row
 	}
 
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("yt-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()

@@ -74,7 +74,7 @@ jobs:
           fi
           mkdir -p dist Payload
           cp -R ios/build/MyDouyin.app Payload/MyDouyin.app
-          IPA_NAME="MyDouyin-${TAG}-ios-arm64-unsigned.ipa"
+          IPA_NAME="XoDouyin-${TAG}-ios-arm64-unsigned.ipa"
           zip -qry "dist/${IPA_NAME}" Payload
           rm -rf Payload
           ls -lh dist/
@@ -90,6 +90,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-          name: MyDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           body_path: RELEASE_NOTES.md
           files: dist/*.ipa

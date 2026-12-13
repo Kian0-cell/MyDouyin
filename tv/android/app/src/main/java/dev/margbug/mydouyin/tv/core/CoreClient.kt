@@ -78,6 +78,15 @@ class CoreClient(
     // --- modes & browsing ---
 
     suspend fun health(): Health = get(v1("health"))
+
+    // --- app update (#304) ---
+
+    /** [abis] is Build.SUPPORTED_ABIS, preferred first; the core picks the APK for them. */
+    suspend fun checkUpdate(abis: List<String>): TvUpdate = get(v1("update").addQueryParameter("abis", abis.joinToString(",")))
+    suspend fun startUpdateDownload(asset: String): TvDownload = post(v1("update", "download"), mapOf("asset" to asset))
+    suspend fun updateDownload(): TvDownload = get(v1("update", "download"))
+    suspend fun cancelUpdateDownload(): TvDownload = send("DELETE", v1("update", "download"))
+
     suspend fun modes(): List<ModeInfo> = get<ModesResponse>(v1("modes")).modes
     suspend fun channels(mode: Mode): List<ChannelTab> = get<ChannelsResponse>(v1("modes", mode.id, "channels")).channels
 
@@ -120,6 +129,10 @@ class CoreClient(
     // --- playback ---
 
     suspend fun play(request: PlayRequest): PlaySession = post(v1("play"), request)
+    suspend fun closePlay(sessionId: String) {
+        if (sessionId.isBlank()) return
+        send<Unit>("DELETE", v1("play", sessionId))
+    }
     suspend fun reportProgress(report: ProgressReport) { post<ProgressReport, Unit>(v1("play", "progress"), report) }
     suspend fun interact(request: InteractRequest): PlayActions = post(v1("play", "interact"), request)
 
@@ -147,6 +160,7 @@ class CoreClient(
     // --- MyTV sources, disks, live ---
 
     suspend fun tvboxSources(): TvboxSources = get(v1("tvbox", "sources"))
+    suspend fun addSource(request: AddSourceRequest): AddSourceResult = post(v1("tvbox", "sources"), request)
     suspend fun deleteSource(id: String, kind: String) {
         send<Unit>("DELETE", v1("tvbox", "sources", id).addQueryParameter("kind", kind))
     }
@@ -154,6 +168,25 @@ class CoreClient(
     suspend fun diskList(sourceId: String, path: String): List<DiskEntry> =
         get<DiskListing>(v1("tvbox", "disk", "list").addQueryParameter("sourceId", sourceId).addQueryParameter("path", path)).entries
     suspend fun liveGroups(): List<LiveGroup> = get<LiveGroups>(v1("tvbox", "live", "groups")).groups
+
+    /** An empty [item] is where the book was left, else its first chapter. */
+    suspend fun readChapter(book: String, item: String = ""): ReadChapter =
+        get(v1("fanqie", "chapter").addQueryParameter("book", book).addQueryParameter("item", item))
+    suspend fun saveReadProgress(p: ReadProgress) { post<ReadProgress, Map<String, Boolean>>(v1("fanqie", "progress"), p) }
+
+    // --- Hongguo ---
+
+    suspend fun deleteHongguoReservation(itemId: String, seriesId: String, online: Boolean) {
+        send<Unit>(
+            "DELETE",
+            v1("hongguo", "reservations")
+                .addQueryParameter("itemId", itemId)
+                .addQueryParameter("seriesId", seriesId)
+                .addQueryParameter("online", online.toString()),
+        )
+    }
+
+    suspend fun syncHongguo() { post<Map<String, String>, Unit>(v1("hongguo", "sync"), emptyMap()) }
 
     // --- accounts ---
 
@@ -182,6 +215,11 @@ class CoreClient(
     suspend fun companionStatus(): CompanionStatus = get(v1("companion", "status"))
     suspend fun companionSync() { post<Map<String, String>, Unit>(v1("companion", "sync"), emptyMap()) }
     suspend fun unpair() { send<Unit>("DELETE", v1("companion", "pair")) }
+    suspend fun activateCompanion(peerId: String): ActivateCompanionResult =
+        post(v1("companion", "activate"), ActivateCompanionRequest(peerId))
+    suspend fun removeSavedCompanion(peerId: String) {
+        send<Unit>("DELETE", v1("companion", "saved", peerId))
+    }
 
     // --- events ---
 

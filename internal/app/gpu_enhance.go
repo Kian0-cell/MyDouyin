@@ -279,6 +279,19 @@ func (a *app) applySuperResMode() {
 	default:
 		uivideo.SetSuperResMode(uivideo.SuperResOff)
 	}
+	st := strings.TrimSpace(a.superResStrength)
+	if st == "" {
+		st = "medium"
+		a.superResStrength = st
+	}
+	switch st {
+	case "light":
+		uivideo.SetSuperResStrength(uivideo.SuperResLight)
+	case "strong":
+		uivideo.SetSuperResStrength(uivideo.SuperResStrong)
+	default:
+		uivideo.SetSuperResStrength(uivideo.SuperResMedium)
+	}
 }
 
 func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
@@ -289,12 +302,12 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 	if a.superResMode == "" {
 		a.applySuperResMode()
 	}
-	group("内置显卡超分（免外置播放器 · D3D11 硬件管线）", func() {
+	group("内置显卡超分（D3D11 硬件 2× + FidelityFX CAS 锐化）", func() {
 		options := []struct{ id, label string }{
 			{"auto", "自动识别显卡（推荐）"},
-			{"rtx", "NVIDIA RTX VSR"},
-			{"intel", "Intel VSR"},
-			{"hq", "通用 D3D11 2× 锐化"},
+			{"rtx", "NVIDIA RTX VSR + CAS"},
+			{"intel", "Intel VSR + CAS"},
+			{"hq", "通用 D3D11 + CAS"},
 			{"off", "关闭"},
 		}
 		labels := make([]string, len(options))
@@ -305,13 +318,40 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 				curLabel = opt.label
 			}
 		}
-		row("内置超分引擎", "直接在主窗口播放器内通过 D3D11 VideoProcessor 实现 2× 硬件超分，无需任何外置播放器，切换后下一帧实时生效", func() {
-			if trSelect(c.Key("builtin-vsr-mode"), &curLabel, labels).Width(175).Label(tl("内置超分引擎")).Changed() {
+		row("内置超分引擎", "主窗口播放器内直连 D3D11 硬件 2× 升频与 GPU FidelityFX CAS 自适应锐化，无需外置播放器，切换下一帧即刻对比生效", func() {
+			if trSelect(c.Key("builtin-vsr-mode"), &curLabel, labels).Width(185).Label(tl("内置超分引擎")).Changed() {
 				for _, opt := range options {
 					if opt.label == curLabel {
 						a.superResMode = opt.id
 						a.applySuperResMode()
+						a.saveSettings()
 						a.toast = "内置硬件超分已切换为：" + opt.label
+						break
+					}
+				}
+			}
+		})
+		strengthOpts := []struct{ id, label string }{
+			{"light", "轻度"},
+			{"medium", "标准（推荐）"},
+			{"strong", "强效"},
+		}
+		strengthLabels := make([]string, len(strengthOpts))
+		curStrength := strengthOpts[1].label
+		for i, opt := range strengthOpts {
+			strengthLabels[i] = opt.label
+			if opt.id == a.superResStrength {
+				curStrength = opt.label
+			}
+		}
+		row("CAS 锐化与细节强度", "控制 GPU FidelityFX CAS 自适应锐化与中间调微对比度增强力度，强效档肉眼清晰度提升最明显", func() {
+			if trSelect(c.Key("builtin-vsr-strength"), &curStrength, strengthLabels).Width(150).Label(tl("CAS 锐化强度")).Changed() {
+				for _, opt := range strengthOpts {
+					if opt.label == curStrength {
+						a.superResStrength = opt.id
+						a.applySuperResMode()
+						a.saveSettings()
+						a.toast = "超分锐化强度已切换为：" + opt.label
 						break
 					}
 				}
@@ -321,11 +361,161 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 		if gpuName == "" {
 			gpuName = "自动探测中"
 		}
-		row("当前显卡与实时状态", gpuName+" · 运行状态："+uivideo.ActiveSuperResBackend(), func() {
+		st := uivideo.ActiveSuperResStats()
+		row("当前显卡与实时管线", gpuName+" · "+st.Backend, func() {
 			if ui.Button(c.Key("builtin-vsr-rescan"), tl("刷新状态")).Clicked() {
 				a.ext.gpuScanned = false
 			}
 		})
+	})
+}
+
+// superResBadge renders a live GPU Super-Resolution status badge in the
+// top-right corner of the video stage so users can immediately verify whether
+// D3D11 VSR + FidelityFX CAS is active and click to A/B compare live.
+func (a *app) superResBadge(c *ui.Context) {
+	if runtime.GOOS != "windows" || a.clear {
+		return
+	}
+	if a.superResMode == "" {
+		a.applySuperResMode()
+	}
+	st := uivideo.ActiveSuperResStats()
+	enabled := a.superResMode != "off"
+
+	label := "超分关"
+	if enabled {
+		if st.Active && st.Badge != "" {
+			label = st.Badge
+		} else {
+			label = "超分待命"
+		}
+	}
+	tip := st.Backend + " · 点击切换超分模式或对比原画"
+	if !enabled {
+		tip = "内置 D3D11 超分 + FidelityFX CAS 已关闭 · 点击开启"
+	}
+
+	topPad := float32(14)
+	if a.theater {
+		topPad = 16
+	}
+	wrap := ui.Column(c.Key("vsr-badge-wrap")).Absolute().Top(topPad).Right(14).AlignItems(ui.End).Gap(6).ZIndex(22)
+	wrap.Children(func() {
+		bg := ui.RGBA(12, 16, 22, 0.62)
+		border := ui.RGBA(255, 255, 255, 0.16)
+		dotColor := ui.RGBA(160, 170, 185, 0.55)
+		textColor := ui.RGBA(255, 255, 255, 0.68)
+		if enabled && st.Active {
+			bg = ui.RGBA(8, 34, 44, 0.78)
+			border = ui.RGBA(56, 224, 248, 0.55)
+			dotColor = ui.RGB(34, 211, 238)
+			textColor = ui.RGB(232, 252, 255)
+		} else if enabled {
+			bg = ui.RGBA(18, 28, 38, 0.72)
+			border = ui.RGBA(56, 224, 248, 0.30)
+			dotColor = ui.RGBA(56, 224, 248, 0.85)
+			textColor = ui.RGBA(225, 245, 255, 0.90)
+		}
+
+		btn := ui.ButtonBase(c.Key("vsr-badge-btn")).Height(26).PaddingX(10).Radius(13).
+			Background(bg).Border(1, border).AlignItems(ui.Center).
+			FocusRing(false).Tooltip(tl(tip)).Label(tl("超分状态徽章：" + label))
+		btn.Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(dotColor)
+				ui.Text(c, tl(label)).FontSize(11).FontWeight(700).TextColor(textColor).SingleLine()
+				if enabled && st.Active && st.CASActive {
+					ui.Box(c).Padding(1, 4).Radius(4).Background(ui.RGBA(34, 211, 238, 0.20)).Children(func() {
+						ui.Text(c, "CAS").FontSize(9).FontWeight(700).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+					})
+				}
+			})
+		})
+		if btn.Clicked() {
+			a.superResMenuOpen = !a.superResMenuOpen
+		}
+
+		if a.superResMenuOpen {
+			panel := ui.Column(c.Key("vsr-badge-menu")).Width(248).Padding(10, 12).Gap(8).Radius(12).
+				Background(ui.RGBA(18, 20, 26, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.14))
+			panel.Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, tl("D3D11 内置显卡超分")).FontSize(12).FontWeight(700).TextColor(white).Grow(1)
+					closeBtn := ui.ButtonBase(c.Key("vsr-menu-close")).Padding(2, 6).Radius(5).
+						Background(ui.RGBA(255, 255, 255, 0.08)).FocusRing(false).Label(tl("关闭超分菜单"))
+					closeBtn.Children(func() {
+						ui.Text(c, tl("收起")).FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
+					})
+					if closeBtn.Clicked() {
+						a.superResMenuOpen = false
+					}
+				})
+				ui.Text(c, tl(st.Backend)).FontSize(11).TextColor(ui.RGB(103, 232, 249))
+
+				ui.Text(c, tl("超分引擎")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+				modes := []struct{ id, name string }{
+					{"auto", "自动 (推荐)"},
+					{"rtx", "RTX VSR"},
+					{"intel", "Intel VSR"},
+					{"hq", "通用 D3D11"},
+					{"off", "关闭 (原画)"},
+				}
+				ui.Row(c).Gap(5).Wrap().Children(func() {
+					for _, m := range modes {
+						active := a.superResMode == m.id
+						b := ui.ButtonBase(c.Key("vsr-m:" + m.id)).Height(24).PaddingX(8).Radius(6).
+							AlignItems(ui.Center).FocusRing(false).Label(tl("超分模式：" + m.name))
+						if active {
+							b.Background(ui.RGBA(34, 211, 238, 0.24)).Border(1, ui.RGBA(34, 211, 238, 0.75))
+						} else {
+							b.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+						}
+						b.Children(func() {
+							ui.Text(c, tl(m.name)).FontSize(11).FontWeight(onOff(active, 700, 500)).
+								TextColor(onOff(active, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.80))).SingleLine()
+						})
+						if b.Clicked() {
+							a.superResMode = m.id
+							a.applySuperResMode()
+							a.saveSettings()
+							a.toast = "超分已切换：" + m.name
+						}
+					}
+				})
+
+				if a.superResMode != "off" {
+					ui.Text(c, tl("FidelityFX CAS 锐化强度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+					strengths := []struct{ id, name string }{
+						{"light", "轻度"},
+						{"medium", "标准"},
+						{"strong", "强效"},
+					}
+					ui.Row(c).Gap(6).Children(func() {
+						for _, s := range strengths {
+							active := a.superResStrength == s.id
+							b := ui.ButtonBase(c.Key("vsr-s:" + s.id)).Height(24).PaddingX(10).Radius(6).
+								AlignItems(ui.Center).FocusRing(false).Label(tl("锐化强度：" + s.name))
+							if active {
+								b.Background(pal.accent.Alpha(0.28)).Border(1, pal.accent.Alpha(0.85))
+							} else {
+								b.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+							}
+							b.Children(func() {
+								ui.Text(c, tl(s.name)).FontSize(11).FontWeight(onOff(active, 700, 500)).
+									TextColor(onOff(active, white, ui.RGBA(255, 255, 255, 0.80))).SingleLine()
+							})
+							if b.Clicked() {
+								a.superResStrength = s.id
+								a.applySuperResMode()
+								a.saveSettings()
+								a.toast = "CAS 锐化强度：" + s.name
+							}
+						}
+					})
+				}
+			})
+		}
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/hg"
 	"douyin/internal/hub"
+	livepkg "douyin/internal/live"
 	"douyin/internal/rr"
 	"douyin/internal/yt"
 
@@ -43,13 +45,17 @@ func (a *app) recordItem(it hub.Item) {
 	a.hub.Record(it)
 	a.hubRev++
 	a.hubLast = it
+	a.companionClientHistoryChanged()
 }
 
 // currentHubSource is the hub source the active mode stands for.
-func (a *app) currentHubSource() hub.Source { return modeHubSource(a.mode) }
+func (a *app) currentHubSource() hub.Source { return a.modeHubSource(a.mode) }
 
 // modeHubSource is the hub source m stands for.
 func modeHubSource(m appMode) hub.Source {
+	if m.isPlugin() {
+		return hub.Source(m.String())
+	}
 	switch m {
 	case modeHongguo:
 		return hub.Hongguo
@@ -63,8 +69,58 @@ func modeHubSource(m appMode) hub.Source {
 		return hub.Renren
 	case modeTVBox:
 		return hub.TVBox
+	case modeFanqie:
+		return hub.Fanqie
+	case modeLive:
+		return hub.Live
+	case modeXimalaya:
+		return hub.Ximalaya
 	}
 	return hub.Douyin
+}
+
+func (a *app) modeHubSource(m appMode) hub.Source {
+	if m.isPlugin() {
+		return hub.Source(a.resolvePluginID(m))
+	}
+	return modeHubSource(m)
+}
+
+var builtinHubSources = []hub.Source{
+	hub.Douyin,
+	hub.Hongguo,
+	hub.TikTok,
+	hub.Bili,
+	hub.YouTube,
+	hub.Renren,
+	hub.TVBox,
+	hub.Fanqie,
+	hub.Live,
+	hub.Ximalaya,
+}
+
+func (a *app) allHubSources() []hub.Source {
+	pms := a.pluginManifests()
+	out := make([]hub.Source, 0, len(builtinHubSources)+len(pms))
+	out = append(out, builtinHubSources...)
+	for _, m := range pms {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		src := hub.Source(id)
+		if !slices.Contains(out, src) {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+func (a *app) hubSourceLabel(src hub.Source) string {
+	if m, ok := a.lookupPluginManifest(string(src)); ok {
+		return pluginDisplayLabel(m)
+	}
+	return src.Label()
 }
 
 // shortVideoSource is whose feed the shared short-video surface is showing.
@@ -114,54 +170,108 @@ func (a *app) hubEverywhereRow(c *ui.Context, q string) {
 	})
 }
 
+const (
+	hubRecentCollapsedLimit = 10
+	hubRecentExpandedLimit  = 30
+)
+
+func hubRecentChipStyle(src ui.Color, hovered bool) (bg, border ui.Color) {
+	base := onOff(pal.dark, ui.Hex("#242630"), ui.Hex("#f3f4f8"))
+	tint := onOff(pal.dark, float32(0.14), 0.08)
+	bdAlpha := onOff(pal.dark, float32(0.30), 0.28)
+	if hovered {
+		tint = onOff(pal.dark, float32(0.24), 0.16)
+		bdAlpha = onOff(pal.dark, float32(0.58), 0.54)
+	}
+	return base.Mix(src, tint), src.Alpha(bdAlpha)
+}
+
 // hubRecentRows lists, for an empty search box, the recent searches every
-// mode shares. pick runs a chosen word in this mode.
+// mode shares as wrapping color-coded chips (#545). pick runs a chosen word
+// in this mode.
 func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
 	if a.hub == nil {
 		return
 	}
-	recent := a.hub.Searches(6)
+	recent := a.hub.Searches(hubRecentExpandedLimit)
 	if len(recent) == 0 {
+		a.hubUI.recentExpanded = false
 		return
 	}
+	hasMore := len(recent) > hubRecentCollapsedLimit
+	if !hasMore {
+		a.hubUI.recentExpanded = false
+	}
+	shown := recent
+	if hasMore && !a.hubUI.recentExpanded {
+		shown = recent[:hubRecentCollapsedLimit]
+	}
+
 	ui.Row(c.Key("hub-recent-head")).Margin(2, 8, 2, 8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl("最近搜索")).FontSize(12).FontWeight(600).TextColor(pal.faint).Grow(1)
-		hubPressText(c, "hub-recent-clear", "清空", "清空最近搜索", func() { a.hub.ForgetSearch("") })
-	})
-	for _, s := range recent {
-		text := s.Text
-		row := ui.Row(c.Key("hub-recent:" + text)).Height(32).PaddingX(8).Gap(8).Radius(8).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(text))
-		hovered := row.Hovered()
-		if hovered {
-			row.Background(pal.hover)
-		}
-		row.HandleInput(func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-				pick(text)
-				return true
-			}
-			return false
+		ui.Text(c, tl("搜索历史")).FontSize(12).FontWeight(600).TextColor(pal.faint).Grow(1)
+		hubPressText(c, "hub-recent-clear", "清空", "清空搜索历史", func() {
+			a.hubUI.recentExpanded = false
+			a.hub.ForgetSearch("")
 		})
-		row.Children(func() {
-			ui.Icon(c, iconHistory).Size(12, 12).TextColor(pal.faint)
-			ui.Text(c, tl(text)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-			ui.Text(c, tl(s.Source.Label())).FontSize(11).TextColor(pal.faint).SingleLine()
-			x := ui.Box(c.Key("hub-forget:" + text)).Width(18).Height(18).Radius(9).Center().
-				Cursor(ui.CursorPointer).Label(tl("删除 " + text)).Opacity(onOff(hovered, float32(1), 0)).KeepFocus()
-			if x.Hovered() {
-				x.Background(pal.tabHoverBg)
-			}
-			x.HandleInput(func(ev ui.InputEvent) bool {
+	})
+	ui.Row(c.Key("hub-recent-chips")).Wrap().Gap(6).Padding(4, 8, 8, 8).AlignItems(ui.Center).Children(func() {
+		for _, s := range shown {
+			text := s.Text
+			srcColor := a.hubSourceColor(s.Source)
+			srcLabel := a.hubSourceLabel(s.Source)
+			chip := ui.Row(c.Key("hub-recent:"+text)).Height(28).Padding(0, 5, 0, 9).Gap(5).Radius(8).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(text)).Tooltip(tl(srcLabel))
+			hovered := chip.Hovered()
+			bg, bd := hubRecentChipStyle(srcColor, hovered)
+			chip.Background(bg).Border(1, bd)
+			chip.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-					a.hub.ForgetSearch(text)
+					pick(text)
 					return true
 				}
 				return false
 			})
-			x.Children(func() { ui.Icon(c, iconClose).Size(10, 10).TextColor(pal.muted) })
-		})
-	}
+			chip.Children(func() {
+				ui.Box(c).Width(6).Height(6).Radius(3).Shrink(0).Background(srcColor)
+				ui.Text(c, tl(text)).FontSize(12.5).TextColor(pal.text).SingleLine().MaxWidth(160)
+				x := ui.Box(c.Key("hub-forget:" + text)).Width(16).Height(16).Radius(8).Center().Shrink(0).
+					Cursor(ui.CursorPointer).Label(tl("删除 " + text)).KeepFocus()
+				if x.Hovered() {
+					x.Background(pal.tabHoverBg)
+				}
+				x.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						a.hub.ForgetSearch(text)
+						return true
+					}
+					return false
+				})
+				x.Children(func() {
+					ui.Icon(c, iconClose).Size(9, 9).TextColor(onOff(hovered || x.Hovered(), pal.text, pal.faint))
+				})
+			})
+		}
+		if hasMore {
+			toggleText := onOff(a.hubUI.recentExpanded, "收起", "展开更多")
+			toggleLabel := onOff(a.hubUI.recentExpanded, "收起搜索历史", "展开更多搜索历史")
+			toggle := ui.Row(c.Key("hub-recent-toggle")).Height(28).Padding(0, 9, 0, 9).Gap(3).Radius(8).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(toggleLabel)).KeepFocus()
+			thov := toggle.Hovered()
+			toggle.Background(onOff(thov, pal.hover, ui.Transparent)).Border(1, pal.hairline)
+			toggle.HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+					a.hubUI.recentExpanded = !a.hubUI.recentExpanded
+					return true
+				}
+				return false
+			})
+			toggle.Children(func() {
+				ui.Text(c, tl(toggleText)).FontSize(12).TextColor(onOff(thov, pal.text, pal.muted)).SingleLine()
+				ui.Icon(c, iconChevronDown).Size(10, 10).TextColor(onOff(thov, pal.text, pal.faint)).
+					Rotate(onOff(a.hubUI.recentExpanded, float32(180), 0))
+			})
+		}
+	})
 }
 
 // hubPressText is a small text that acts on the press, as the dropdown's
@@ -214,6 +324,8 @@ type hubUIState struct {
 	clearAsk bool
 	clearFor hub.Source
 
+	recentExpanded bool
+
 	query     string
 	sections  []hub.Section       // one per source searched, in hub.Sources order
 	pending   map[hub.Source]bool // sources whose answer has not come yet
@@ -248,6 +360,20 @@ func (a *app) hubCheckpointActive() {
 	case modeTVBox:
 		if a.tv != nil && a.tv.player != nil && !a.tv.player.paused {
 			a.tvCheckpoint(true)
+		}
+	case modeFanqie:
+		if top := a.fq.top(); top != nil && top.kind == fqPageReader {
+			a.fqReaderCheckpoint()
+		}
+	case modeXimalaya:
+		if a.xm != nil && a.xmActivelyPlaying() {
+			a.xmCheckpoint(true)
+		}
+	default:
+		if a.mode.isPlugin() {
+			if p := a.activePlugin(); p != nil && p.player != nil && !p.player.paused {
+				a.pluginCheckpointFor(p, true)
+			}
 		}
 	}
 }
@@ -312,8 +438,20 @@ func (a *app) hubEnsureWatched() {
 		if _, err := os.Stat(filepath.Join(dir, "hongguo-history.json")); err == nil {
 			seen[hub.Hongguo] = true
 		}
+		if hp := a.xmHistoryPath(); hp != "" {
+			if _, err := os.Stat(hp); err == nil {
+				seen[hub.Ximalaya] = true
+			}
+		}
+		for _, m := range a.pluginManifests() {
+			if hp := a.pluginHistoryPath(m.ID); hp != "" {
+				if _, err := os.Stat(hp); err == nil {
+					seen[hub.Source(m.ID)] = true
+				}
+			}
+		}
 	}
-	for _, src := range hub.Sources() {
+	for _, src := range a.allHubSources() {
 		if seen[src] && src != hub.TikTok { // TikTok has no history of its own and shares the app's images
 			a.hubEnsure(src)
 		}
@@ -330,7 +468,7 @@ func (a *app) openHubSearch(q string) {
 	if a.hub != nil {
 		a.hub.RecordSearch(q, a.currentHubSource())
 	}
-	for _, src := range hub.Sources() {
+	for _, src := range a.allHubSources() {
 		a.hubEnsure(src)
 	}
 	a.hubUI.searchGen++
@@ -372,7 +510,7 @@ func (a *app) hubSetSection(sec hub.Section) {
 	}
 	a.hubUI.sections = append(a.hubUI.sections, sec)
 	order := map[hub.Source]int{}
-	for i, src := range hub.Sources() {
+	for i, src := range a.allHubSources() {
 		order[src] = i
 	}
 	secs := a.hubUI.sections
@@ -415,6 +553,24 @@ func (a *app) hubImages(src hub.Source) *images {
 		if a.tv != nil {
 			return a.tv.img
 		}
+	case hub.Fanqie:
+		if a.fq != nil {
+			return a.fq.img
+		}
+	case hub.Live:
+		if a.ml != nil {
+			return a.ml.img
+		}
+	case hub.Ximalaya:
+		if a.xm != nil {
+			return a.xm.img
+		}
+	default:
+		if a.plugins != nil {
+			if pa := a.plugins[string(src)]; pa != nil && pa.img != nil {
+				return pa.img
+			}
+		}
 	}
 	return a.img
 }
@@ -429,7 +585,7 @@ func (a *app) sweepModeImages(hubWasOpen bool) {
 		return
 	}
 	seen := map[*images]bool{a.img: true}
-	for _, src := range hub.Sources() {
+	for _, src := range a.allHubSources() {
 		if im := a.hubImages(src); im != nil && !seen[im] {
 			im.sweep()
 			seen[im] = true
@@ -459,7 +615,7 @@ func (a *app) hubOpenItem(it hub.Item) {
 	case hub.TikTok:
 		a.switchMode(modeTikTok)
 		if tt := a.ensureTikTokClient(); tt != nil {
-			a.openVideoByID(it.ID, tt.Video)
+			a.hubOpenShort(it, tt.Video)
 		}
 	case hub.Hongguo:
 		a.switchMode(modeHongguo)
@@ -471,14 +627,46 @@ func (a *app) hubOpenItem(it hub.Item) {
 		a.switchMode(modeRenren)
 	case hub.TVBox:
 		a.switchMode(modeTVBox)
+	case hub.Fanqie:
+		a.switchMode(modeFanqie)
+	case hub.Live:
+		a.switchMode(modeLive)
+	case hub.Ximalaya:
+		a.switchMode(modeXimalaya)
 	default:
+		if m, ok := a.lookupPluginManifest(string(it.Source)); ok {
+			a.activePluginID = m.ID
+			a.switchMode(pluginMode(m.ID))
+			break
+		}
 		a.switchMode(modeDouyin)
 		if it.Live || a.c == nil {
 			return
 		}
-		a.openVideoByID(it.ID, a.c.Video)
+		a.hubOpenShort(it, a.c.Video)
 	}
 	a.hubResume(it)
+}
+
+func (a *app) hubOpenShort(it hub.Item, fetch func(string) (dy.Video, error)) {
+	if a.hubUI.mode == hubPanelHistory {
+		p := &page{title: "观看历史", idx: -1, done: true}
+		for _, row := range a.hubUI.items {
+			if row.Source != it.Source || row.Live || row.ID == "" || a.hubUI.unfinished && !row.Unfinished() {
+				continue
+			}
+			if row.ID == it.ID {
+				p.idx = len(p.list)
+			}
+			v := dy.Video{ID: row.ID, Desc: row.Title, Author: row.Author, Cover: row.Cover, Duration: row.Duration}
+			p.list = append(p.list, &slot{v: v, resolve: fetch})
+		}
+		if p.idx >= 0 {
+			a.open(p)
+			return
+		}
+	}
+	a.openVideoByID(it.ID, fetch)
 }
 
 // hubResume opens a long-video entry in its own mode's player, at the position
@@ -493,7 +681,7 @@ func (a *app) hubResume(it hub.Item) {
 			a.biliOpenPGCAt(season, it.Ref, it.Title, it.Cover, it.Progress)
 			return
 		}
-		a.biliOpenVideoAt(bili.Video{BVID: it.ID, Title: it.Title, Cover: it.Cover, Duration: it.Duration}, it.Progress)
+		a.biliOpenVideoAt(bili.Video{BVID: it.ID, CID: it.Ref, Title: it.Title, Cover: it.Cover, Duration: it.Duration}, it.Progress)
 	case hub.YouTube:
 		a.ytOpenVideoAt(yt.Video{ID: it.ID, Title: it.Title, Author: it.Author, Cover: it.Cover}, it.Progress)
 	case hub.Renren:
@@ -504,7 +692,44 @@ func (a *app) hubResume(it hub.Item) {
 		a.rrOpenDramaAt(rr.Drama{ID: it.ID, Title: it.Title, CoverURL: it.Cover}, epSID, it.Episode, it.Progress)
 	case hub.TVBox:
 		a.tvHubOpen(it)
+	case hub.Fanqie:
+		a.fqHubOpen(it)
+	case hub.Live:
+		a.liveHubOpen(it)
+	case hub.Ximalaya:
+		a.xmHubOpen(it)
+	default:
+		if m, ok := a.lookupPluginManifest(string(it.Source)); ok {
+			a.pluginHubOpen(m.ID, it)
+		}
 	}
+}
+
+func (a *app) liveHubOpen(it hub.Item) {
+	plat, roomID, ok := liveDecodeHubID(it.ID)
+	if !ok {
+		return
+	}
+	l := a.ensureLive()
+	slotIdx := l.targetPlaySlot()
+	if a.split.on && a.split.side == modeLive {
+		slotIdx = l.focusedPlaySlot()
+	}
+	a.liveOpenRoomInSlot(slotIdx, plat, roomID, it.Title, it.Author, it.Cover, "")
+}
+
+func (a *app) liveHubSearchNative(q string) {
+	l := a.ensureLive()
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return
+	}
+	if parsed := livepkg.ParseInput(q, ""); parsed.OK || parsed.NeedsShortResolve {
+		l.rawInput = q
+		a.liveSubmitInput()
+		return
+	}
+	l.searchQuery = q
 }
 
 // hubOpenNative runs q's search in src's own mode and page, which knows its
@@ -531,7 +756,22 @@ func (a *app) hubOpenNative(src hub.Source, q string) {
 	case hub.TVBox:
 		a.switchMode(modeTVBox)
 		a.tvSearch(q)
+	case hub.Fanqie:
+		a.switchMode(modeFanqie)
+		a.fqSearch(q)
+	case hub.Live:
+		a.switchMode(modeLive)
+		a.liveHubSearchNative(q)
+	case hub.Ximalaya:
+		a.switchMode(modeXimalaya)
+		a.xmSearch(q)
 	default:
+		if m, ok := a.lookupPluginManifest(string(src)); ok {
+			a.activePluginID = m.ID
+			a.switchMode(pluginMode(m.ID))
+			a.pluginSearch(m.ID, q)
+			return
+		}
 		a.switchMode(modeDouyin)
 		a.query = q
 		a.search(q)
@@ -543,8 +783,12 @@ func (a *app) hubOverlay(c *ui.Context) {
 	if !a.hubUI.open {
 		return
 	}
-	w, h := c.Size()
-	panelW := min(hubPanelMaxW, w-64)
+	w, _ := c.Size()
+	marginX := float32(64)
+	if w < 640 {
+		marginX = 24
+	}
+	panelW, panelH, topPad := dialogSafeSize(c, hubPanelMaxW, 720, marginX, 56)
 	cols := 1
 	if panelW >= hubTwoColMinW {
 		cols = 2
@@ -555,7 +799,10 @@ func (a *app) hubOverlay(c *ui.Context) {
 	}
 	ui.DialogBase(c.Key("hub"), &a.hubUI.open, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
-		panel.Width(panelW).Height(min(720, h-56)).Radius(16).Clip().Background(pal.popover).
+		if topPad > 0 {
+			back.Padding(topPad, 0, 16, 0)
+		}
+		panel.Width(panelW).Height(panelH).Radius(16).Clip().Background(pal.popover).
 			Border(1, pal.popoverBd).Shadow(0, 24, 64, -12, pal.cardShadow).Label(tl(title))
 		dlgTheme := *c.Theme()
 		dlgTheme.Background = pal.popover
@@ -602,7 +849,7 @@ func (a *app) hubClearControl(c *ui.Context) {
 	}
 	scope := "全部"
 	if u.filter != "" {
-		scope = u.filter.Label()
+		scope = a.hubSourceLabel(u.filter)
 	}
 	ui.Text(c, tl("清空"+scope+"观看记录？各网站账号里的历史不受影响")).FontSize(12).TextColor(pal.faint).SingleLine()
 	hubPressText(c, "hub-clear-no", "取消", "取消", func() { u.clearAsk = false })
@@ -672,10 +919,10 @@ func (a *app) hubFilters(c *ui.Context) {
 			}
 		}
 		chip("all", "全部", a.hubUI.filter == "", allN, func() { a.hubUI.filter = "" })
-		for _, src := range hub.Sources() {
+		for _, src := range a.allHubSources() {
 			s := src
 			if counts[s] > 0 || a.hubUI.filter == s {
-				chip(string(s), s.Label(), a.hubUI.filter == s, counts[s], func() { a.hubUI.filter = s })
+				chip(string(s), a.hubSourceLabel(s), a.hubUI.filter == s, counts[s], func() { a.hubUI.filter = s })
 			}
 		}
 		ui.Box(c).Grow(1)
@@ -856,8 +1103,9 @@ func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 			pending := a.hubUI.pending[sec.Source]
 			found = found || len(sec.Items) > 0
 			ui.Row(c.Key("hub-sec:"+string(sec.Source))).Height(40).Padding(8, 22, 0, 22).Gap(8).AlignItems(ui.Center).Children(func() {
-				hubSourceDot(c, sec.Source)
-				ui.Text(c, tl(sec.Source.Label())).FontSize(13.5).FontWeight(700).TextColor(pal.strong)
+				srcLabel := a.hubSourceLabel(sec.Source)
+				a.hubSourceDot(c, sec.Source)
+				ui.Text(c, tl(srcLabel)).FontSize(13.5).FontWeight(700).TextColor(pal.strong)
 				switch {
 				case pending:
 					ui.Text(c, tl("搜索中…")).FontSize(12).TextColor(pal.faint)
@@ -877,11 +1125,11 @@ func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 						a.openLogin()
 					}
 				case !pending && sec.Err != "":
-					if hubTextButton(c, "hub-retry:"+string(src), "重试", "重试"+src.Label()) {
+					if hubTextButton(c, "hub-retry:"+string(src), "重试", "重试"+srcLabel) {
 						a.retryHubSearch(src)
 					}
 				case len(sec.Items) > 0:
-					if hubTextButton(c, "hub-more:"+string(src), "在"+src.Label()+"查看全部", "在"+src.Label()+"查看全部") {
+					if hubTextButton(c, "hub-more:"+string(src), "在"+srcLabel+"查看全部", "在"+srcLabel+"查看全部") {
 						a.hubOpenNative(src, a.hubUI.query)
 					}
 				}
@@ -920,10 +1168,23 @@ const (
 )
 
 func hubPortrait(src hub.Source) bool {
-	return src == hub.Douyin || src == hub.TikTok || src == hub.Hongguo || src == hub.Renren || src == hub.TVBox
+	if _, ok := knownPluginManifest(string(src)); ok {
+		return true
+	}
+	return src == hub.Douyin || src == hub.TikTok || src == hub.Hongguo || src == hub.Renren || src == hub.TVBox || src == hub.Dongpian || src == hub.Fanqie || src == hub.Ximalaya
+}
+
+func (a *app) hubPortrait(src hub.Source) bool {
+	if _, ok := a.lookupPluginManifest(string(src)); ok {
+		return true
+	}
+	return hubPortrait(src)
 }
 
 func hubSourceColor(src hub.Source) ui.Color {
+	if m, ok := knownPluginManifest(string(src)); ok {
+		return parsePluginAccent(m.EffectiveAccent())
+	}
 	switch src {
 	case hub.Hongguo:
 		return hongguoAccent
@@ -937,12 +1198,27 @@ func hubSourceColor(src hub.Source) ui.Color {
 		return renrenAccent
 	case hub.TVBox:
 		return tvboxAccent
+	case hub.Fanqie:
+		return fanqieAccent
+	case hub.Live:
+		return liveAccent
+	case hub.Ximalaya:
+		return ximalayaAccent
+	case hub.Dongpian:
+		return defaultPluginAccent
 	}
 	return douyinAccent
 }
 
-func hubSourceDot(c *ui.Context, src hub.Source) {
-	ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(hubSourceColor(src))
+func (a *app) hubSourceColor(src hub.Source) ui.Color {
+	if m, ok := a.lookupPluginManifest(string(src)); ok {
+		return parsePluginAccent(m.EffectiveAccent())
+	}
+	return hubSourceColor(src)
+}
+
+func (a *app) hubSourceDot(c *ui.Context, src hub.Source) {
+	ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(a.hubSourceColor(src))
 }
 
 // hubRow is one entry: its thumbnail, title, site and author or episode, how
@@ -970,8 +1246,8 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 					t.Padding(0, 22, 0, 0)
 				}
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					hubSourceDot(c, it.Source)
-					meta := it.Source.Label()
+					a.hubSourceDot(c, it.Source)
+					meta := a.hubSourceLabel(it.Source)
 					if sub := hubItemSub(it); sub != "" {
 						meta += " · " + sub
 					}
@@ -982,7 +1258,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 					return
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, tl(p)).FontSize(12).TextColor(hubSourceColor(it.Source)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					ui.Text(c, tl(p)).FontSize(12).TextColor(a.hubSourceColor(it.Source)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					if when != "" {
 						ui.Text(c, tl(when)).FontSize(12).TextColor(pal.faint).SingleLine().Shrink(0)
 					}
@@ -1014,26 +1290,28 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 func (a *app) hubThumb(c *ui.Context, it hub.Item) {
 	ui.Box(c.Key("thumb")).Width(hubThumbW).Height(hubThumbH).Shrink(0).Radius(8).Clip().Background(pal.well).Children(func() {
 		if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
-			if hubPortrait(it.Source) {
+			if a.hubPortrait(it.Source) {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Blur(12).Opacity(0.6)
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Contain).Transition(coverFade)
 			} else {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 			}
 		}
-		if it.Live {
-			liveBadge(c)
-		} else if it.Duration > 0 {
-			ui.Row(c).Absolute().Bottom(6).Right(6).Height(17).PaddingX(5).Radius(5).
-				AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.6)).Children(func() {
-				ui.Text(c, tl(clock(it.Duration))).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.92))
-			})
-		}
-		if it.Progress > 0 && it.Duration > 0 && !it.Live {
-			frac := min(1, float32(it.Progress)/float32(it.Duration))
-			ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(255, 255, 255, 0.3)).Children(func() {
-				ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).Background(hubSourceColor(it.Source))
-			})
+		if it.Source != hub.Fanqie {
+			if it.Live {
+				liveBadge(c)
+			} else if it.Duration > 0 {
+				ui.Row(c).Absolute().Bottom(6).Right(6).Height(17).PaddingX(5).Radius(5).
+					AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.6)).Children(func() {
+					ui.Text(c, tl(clock(it.Duration))).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.92))
+				})
+			}
+			if it.Progress > 0 && it.Duration > 0 && !it.Live {
+				frac := min(1, float32(it.Progress)/float32(it.Duration))
+				ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(255, 255, 255, 0.3)).Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).Background(a.hubSourceColor(it.Source))
+				})
+			}
 		}
 	})
 }
@@ -1057,13 +1335,20 @@ func hubItemSub(it hub.Item) string {
 		parts = append(parts, s)
 	}
 	if it.Episode > 0 {
-		parts = append(parts, fmt.Sprintf("第 %d 集", it.Episode))
+		if it.Source == hub.Fanqie {
+			parts = append(parts, fmt.Sprintf("第 %d 章", it.Episode))
+		} else {
+			parts = append(parts, fmt.Sprintf("第 %d 集", it.Episode))
+		}
 	}
 	return strings.Join(parts, " · ")
 }
 
 // hubProgressText says how far an entry was watched, as B站's history does.
 func hubProgressText(it hub.Item) string {
+	if it.Source == hub.Fanqie {
+		return ""
+	}
 	switch {
 	case it.Live:
 		return "直播"

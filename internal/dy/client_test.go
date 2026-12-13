@@ -1,6 +1,7 @@
 package dy
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -551,11 +552,17 @@ func (v verifyRT) RoundTrip(*http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
 }
 
-// An answer held back for Douyin's verification is ErrVerify. Replies held
-// back from the client are asked of the page, which may have passed the
-// verification in a run before (#256): its answer comes without the
-// verification shown, and the page is asked from then on, the client not.
-// Held back in the page too, they are ErrVerify, for the app to show it.
+type verifiedWeb struct{ *fakeWeb }
+
+func (w verifiedWeb) EvalVerified(ctx context.Context, js string) ([]byte, error) {
+	return w.fakeWeb.Eval(ctx, js)
+}
+
+func (w verifiedWeb) Eval(context.Context, string) ([]byte, error) {
+	return nil, errors.New("comment read tried to open a new page")
+}
+
+// Only a completed verification authorizes use of the existing page.
 func TestVerifyHeldBack(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir) // the guard material and cookies are the user's
@@ -570,21 +577,18 @@ func TestVerifyHeldBack(t *testing.T) {
 		t.Fatalf("held back, no page: %v", err)
 	}
 	w := &fakeWeb{replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"回复一"}],"cursor":1,"has_more":0}`)}}
-	c.SetWeb(w)
-	sent := n
+	c.SetWeb(verifiedWeb{w})
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
+		t.Fatalf("unverified: err=%v, page calls=%d", err, len(w.scripts))
+	}
+	c.KeepReplyPage()
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent+1 || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
-		t.Fatalf("passed in the page before: %v %v, the client asked %d times", rs, err, n-sent)
+	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || len(w.scripts) != 1 {
+		t.Fatalf("verified: %v %v, page calls=%d", rs, err, len(w.scripts))
 	}
-	sent = n
-	if _, err := c.Replies("1", "3")(); err != nil || n != sent || len(w.scripts) != 2 {
-		t.Fatalf("next replies: %v, the client asked %d times, the page %d", err, n-sent, len(w.scripts))
-	}
-
 	c.ResetReplyPage()
-	w.replies, w.scripts = []string{`{"http":200,"text":"","verify":true}`}, nil
 	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 1 {
-		t.Fatalf("held back in the page too: %v, the page asked %d times", err, len(w.scripts))
+		t.Fatalf("closed page reopened: err=%v, page calls=%d", err, len(w.scripts))
 	}
 }
 
@@ -672,6 +676,107 @@ func TestSearchLive(t *testing.T) {
 	}
 }
 
+// generalReply is 综合's first page in the shape recorded 2026-12-08: a card
+// of accounts, a video, a 合集 card of two, a 图文 post, related words.
+const generalReply = `{"status_code":0,"has_more":1,"cursor":10,"extra":{"logid":"L1"},"data":[
+	{"type":4,"user_list":[{"user_info":{"nickname":"庆余年官方"}}]},
+	{"type":1,"aweme_info":{"aweme_id":"1","desc":"一","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+	{"type":16,"aweme_mix_info":{"mix_items":[
+		{"aweme_id":"2","desc":"二","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}},
+		{"aweme_id":"3","desc":"三","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}]}},
+	{"type":1,"aweme_info":{"aweme_id":"4","aweme_type":68,"images":[{"url_list":["https://x/p.jpg"],"width":3,"height":4}]}},
+	{"type":6,"related_word_list":[{"related_word":"庆余年第二季"}]}]}`
+
+// 综合 lists its videos, those of its 合集 cards and its 图文 posts in order,
+// leaving its accounts and related words out (#358); the next page carries
+// the search_id the first gave.
+func TestSearchGeneral(t *testing.T) {
+	var asked []*http.Request
+	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r)
+		body := generalReply
+		if len(asked) > 1 {
+			body = `{"status_code":0,"has_more":0,"cursor":20,"data":[{"type":1,"aweme_info":{"aweme_id":"5","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?5"]}}}}]}`
+		}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "sessionid=s"})
+	next := c.SearchGeneral("庆余年")
+	var ids []string
+	for range 3 {
+		vs, err := next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range vs {
+			ids = append(ids, v.ID)
+		}
+	}
+	if fmt.Sprint(ids) != "[1 2 3 4 5]" || len(asked) != 2 {
+		t.Fatalf("got %v in %d requests", ids, len(asked))
+	}
+	q, q2 := asked[0].URL.Query(), asked[1].URL.Query()
+	if asked[0].URL.Path != generalSearchPath || q.Get("search_channel") != "aweme_general" || q.Get("keyword") != "庆余年" || q2.Get("offset") != "10" || q2.Get("search_id") != "L1" {
+		t.Fatalf("asked %s then %s", asked[0].URL, asked[1].URL)
+	}
+}
+
+// Held back on 综合's first page, SearchGeneralElseVideos falls back to 视频
+// and puts 综合 on cooldown so consecutive searches go straight to 视频 without
+// poking the throttled endpoint again. Held back on a later page, it seamlessly
+// continues on 视频 without duplicating already-returned videos (#459).
+func TestSearchGeneralElseVideos(t *testing.T) {
+	video := `{"status_code":0,"has_more":0,"cursor":10,"data":[
+		{"aweme_info":{"aweme_id":"1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+		{"aweme_info":{"aweme_id":"7","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}]}`
+	generalHeld := true
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var paths []string
+	c := &Client{
+		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			body := video
+			if r.URL.Path == generalSearchPath {
+				body = generalReply
+				if generalHeld || r.URL.Query().Get("offset") != "0" {
+					body = searchHeld
+				}
+			}
+			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+		signer:        sign.New(ua),
+		replyCooldown: 5 * time.Minute,
+		nowFunc:       func() time.Time { return now },
+	}
+	c.login.Store(&login{cookie: "sessionid=s"})
+
+	// First search: general held back -> falls back to search/item.
+	vs, err := c.SearchGeneralElseVideos("猫")()
+	if err != nil || len(vs) != 2 || vs[1].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, searchPath}) {
+		t.Fatalf("held back at first: %v %v, asked %v", vs, err, paths)
+	}
+
+	// Second search during cooldown: skips general/search/single completely and goes straight to search/item.
+	paths = nil
+	vs, err = c.SearchGeneralElseVideos("狗")()
+	if err != nil || len(vs) != 2 || fmt.Sprint(paths) != fmt.Sprint([]string{searchPath}) {
+		t.Fatalf("during cooldown: %v %v, asked %v", vs, err, paths)
+	}
+
+	// After cooldown expires, general succeeds on page 1 (4 items including ID "1")
+	// and hits verify on page 2 -> seamlessly falls back to search/item, deduplicating ID "1".
+	now = now.Add(6 * time.Minute)
+	generalHeld, paths = false, nil
+	next := c.SearchGeneralElseVideos("猫")
+	if vs, err := next(); err != nil || len(vs) != 4 {
+		t.Fatalf("综合 page 1: %v %v", vs, err)
+	}
+	vs, err = next()
+	if err != nil || len(vs) != 1 || vs[0].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, generalSearchPath, searchPath}) {
+		t.Fatalf("held back on page 2: vs=%v err=%v asked=%v", vs, err, paths)
+	}
+}
+
 // The live list goes on past a page of rooms already shown, as one with no
 // login gets often, and ends after three such pages in a row.
 func TestLiveRoomsPastRepeats(t *testing.T) {
@@ -729,6 +834,83 @@ func testGuard(t *testing.T) {
 type funcRT func(*http.Request) (*http.Response, error)
 
 func (f funcRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+const videoDetailReply = `{"aweme_detail":{"aweme_id":"42","video":{"play_addr":{"url_list":["https://cdn/aweme/v1/play/42"]}}}}`
+
+func TestVideoUsesVerifiedPage(t *testing.T) {
+	n := 0
+	c := &Client{http: &http.Client{Transport: verifyRT{&n}}, signer: sign.New(ua), configDir: t.TempDir()}
+	c.login.Store(&login{cookie: "sessionid=test"})
+	web := &fakeWeb{replies: []string{reply(videoDetailReply), `{"http":403}`}}
+	c.SetWeb(web)
+	if _, err := c.Video("42"); !errors.Is(err, ErrVerify) || len(web.scripts) != 0 {
+		t.Fatalf("unverified page: %v, calls=%d", err, len(web.scripts))
+	}
+	c.KeepReplyPage()
+	if v, err := c.Video("42"); err != nil || v.ID != "42" || len(web.scripts) != 1 {
+		t.Fatalf("verified page: %v, calls=%d", err, len(web.scripts))
+	}
+	_, err := c.Video("42")
+	if denied, ok := errors.AsType[*VideoForbiddenError](err); !ok || !denied.SignedIn {
+		t.Fatalf("page refused: %v", err)
+	}
+}
+
+func TestVideoRefreshesOnlyGuestDeviceOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		status                  int
+		verify, signed, blocked bool
+	}{
+		{name: "403", status: 403},
+		{name: "empty", status: 200},
+		{name: "verify", status: 200, verify: true},
+		{name: "still forbidden", status: 403, blocked: true},
+		{name: "signed in", status: 403, signed: true, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests, registrations := 0, 0
+			c := &Client{configDir: t.TempDir(), signer: sign.New(ua)}
+			initial := "ttwid=old"
+			if tc.signed {
+				initial += "; sessionid=test"
+			}
+			c.login.Store(&login{cookie: initial})
+			c.http = &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				status, body := 200, ""
+				switch r.URL.Path {
+				case "/ttwid/union/register/":
+					registrations++
+					h.Set("Set-Cookie", "ttwid=new; Path=/")
+				case "/aweme/v1/web/aweme/detail/":
+					requests++
+					if requests == 1 || tc.blocked {
+						status = tc.status
+						if tc.verify {
+							h.Set("X-Vc-Bdturing-Parameters", "verify")
+						}
+					} else if r.Header.Get("Cookie") == "ttwid=new" {
+						body = videoDetailReply
+					}
+				default:
+					return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			v, err := c.Video("42")
+			if tc.signed {
+				if registrations != 0 || requests != 1 || c.cookies().cookie != initial || err == nil {
+					t.Fatalf("account changed or retried: registrations=%d requests=%d err=%v", registrations, requests, err)
+				}
+				return
+			}
+			if registrations != 1 || requests != 2 || (err != nil) != tc.blocked || !tc.blocked && v.PlayURL != "https://cdn/aweme/v1/play/42" {
+				t.Fatalf("registrations=%d requests=%d video=%s err=%v", registrations, requests, v.ID, err)
+			}
+		})
+	}
+}
 
 func TestCheckLogin(t *testing.T) {
 	var gotQuery, gotCookie, gotUIFID string
@@ -812,11 +994,11 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 		replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"网页回复"}],"cursor":1,"has_more":0}`)},
 		cookies: []Cookie{{Name: "sessionid", Value: "s"}, {Name: "msToken", Value: "fresh_token"}},
 	}
-	c.SetWeb(w)
+	c.SetWeb(verifiedWeb{w})
 	c.KeepReplyPage() // the page passed Douyin's verification
 
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 0 || len(w.scripts) != 1 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 1 || len(w.scripts) != 1 {
 		t.Fatalf("first fallback: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 	if c.cookies().msToken != "fresh_token" {
@@ -824,21 +1006,20 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 	}
 
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || directCalls != 0 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || directCalls != 2 || len(w.scripts) != 2 {
 		t.Fatalf("during cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
 	holdBack = false
 	now = now.Add(6 * time.Minute)
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 1 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 3 || len(w.scripts) != 2 {
 		t.Fatalf("after cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
-	// Held back again past the cooldown: the page, which passed, answers (#256).
 	holdBack = true
-	if rs, err := c.Replies("1", "2")(); err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || len(w.scripts) != 3 {
-		t.Fatalf("held back past the cooldown: %+v %v, scripts=%d", rs, err, len(w.scripts))
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 2 {
+		t.Fatalf("used expired page: %v, scripts=%d", err, len(w.scripts))
 	}
 	holdBack = false
 	c.KeepReplyPage()
@@ -854,7 +1035,7 @@ func TestPageGetCaptchaFlagReturnsVerify(t *testing.T) {
 	c := &Client{signer: sign.New(ua)}
 	w := &fakeWeb{replies: []string{`{"http":200,"text":"","verify":true}`}}
 	c.SetWeb(w)
-	if _, err := c.pageGet("/aweme/v1/web/comment/list/reply/", "item_id=1"); !errors.Is(err, ErrVerify) {
+	if _, err := c.pageGet("/aweme/v1/web/comment/list/reply/", "item_id=1", w.Eval); !errors.Is(err, ErrVerify) {
 		t.Fatalf("pageGet with verify flag: got %v, want ErrVerify", err)
 	}
 	if len(w.scripts) != 1 || !strings.Contains(w.scripts[0], "captcha_container") {
@@ -862,69 +1043,44 @@ func TestPageGetCaptchaFlagReturnsVerify(t *testing.T) {
 	}
 }
 
-func TestRepliesEmptyDirectFallsBackToPage(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	directCalls := 0
-	c := &Client{
-		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
-			directCalls++
-			// Silent empty 200 OK without X-Vc-Bdturing-Parameters.
-			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
-		})},
-		signer: sign.New(ua),
-	}
-	c.login.Store(&login{cookie: "sessionid=s"})
-	testGuard(t)
-	w := &fakeWeb{
-		// First Eval is RefreshGuard returning null (no material), second Eval is pageGet succeeding.
-		replies: []string{
-			"null",
-			reply(`{"status_code":0,"comments":[{"cid":"r1","text":"页面兜底回复"}],"cursor":1,"has_more":0}`),
-		},
-	}
-	c.SetWeb(w)
-
-	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "页面兜底回复" || directCalls != 1 || len(w.scripts) != 2 {
-		t.Fatalf("fallback on refresh failure: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
-	}
-
-	// Reset cooldown and test when RefreshGuard succeeds with valid guard, second direct call still returns empty.
-	c.ResetReplyPage()
-	guardRaw, err := os.ReadFile(func() string { f, _ := guardFile(); return f }())
-	if err != nil {
-		t.Fatal(err)
-	}
-	w2 := &fakeWeb{
-		replies: []string{
-			string(guardRaw),
-			reply(`{"status_code":0,"comments":[{"cid":"r2","text":"二次空包兜底"}],"cursor":1,"has_more":0}`),
-		},
-	}
-	c.SetWeb(w2)
-	directCalls = 0
-	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "二次空包兜底" || directCalls != 2 || len(w2.scripts) != 2 {
-		t.Fatalf("fallback after double empty direct: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w2.scripts))
-	}
-}
-
-func TestCommentsFallsBackToPageOnVerifyOrEmpty(t *testing.T) {
-	c := &Client{
-		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
-		})},
-		signer: sign.New(ua),
-	}
-	c.login.Store(&login{cookie: "sessionid=s"})
-	w := &fakeWeb{
-		replies: []string{reply(`{"status_code":0,"comments":[{"cid":"c1","text":"页面评论"}],"cursor":1,"has_more":0}`)},
-	}
-	c.SetWeb(w)
-
-	cs, err := c.Comments("v1")()
-	if err != nil || len(cs) != 1 || cs[0].Text != "页面评论" || len(w.scripts) != 1 {
-		t.Fatalf("comments fallback: cs=%+v err=%v scripts=%d", cs, err, len(w.scripts))
+func TestCommentsAndRepliesNativePaging(t *testing.T) {
+	for _, replies := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replies=%t", replies), func(t *testing.T) {
+			var cursors []string
+			c, _ := fakeDouyin(func(r *http.Request) string {
+				if strings.HasSuffix(r.URL.Path, "/reply/") != replies {
+					t.Fatal(r.URL.Path)
+				}
+				cursors = append(cursors, r.URL.Query().Get("cursor"))
+				switch len(cursors) {
+				case 1:
+					return `{"status_code":0,"comments":[{"cid":"1"}],"cursor":20,"has_more":1}`
+				case 2:
+					return ""
+				}
+				return `{"status_code":0,"comments":[{"cid":"2"}],"has_more":0}`
+			})
+			c.configDir = t.TempDir()
+			w := &fakeWeb{replies: []string{"null"}}
+			c.SetWeb(w)
+			next := c.Comments("v")
+			if replies {
+				next = c.Replies("v", "c")
+			}
+			if cs, err := next(); err != nil || len(cs) != 1 || cs[0].ID != "1" {
+				t.Fatalf("first page: %v %v", cs, err)
+			}
+			if _, err := next(); !errors.Is(err, ErrVerify) {
+				t.Fatalf("empty response: %v", err)
+			}
+			c.KeepReplyPage()
+			if cs, err := next(); err != nil || len(cs) != 1 || cs[0].ID != "2" {
+				t.Fatalf("retry: %v %v", cs, err)
+			}
+			if cs, err := next(); err != nil || len(cs) != 0 || !slices.Equal(cursors, []string{"0", "20", "20"}) || len(w.scripts) != 0 || len(w.loads) != 0 {
+				t.Fatalf("end: %v %v, cursors=%v scripts=%d loads=%d", cs, err, cursors, len(w.scripts), len(w.loads))
+			}
+		})
 	}
 }
 
@@ -969,6 +1125,22 @@ func TestVideosCommentSearchPrompt(t *testing.T) {
 		}
 		if vs := videos(list.List); len(vs) != 1 || vs[0].CommentSearch != tc.want {
 			t.Errorf("%s: got %+v, want %+v", tc.name, vs, tc.want)
+		}
+	}
+}
+
+func TestVideosPublicVisibility(t *testing.T) {
+	for status, want := range map[string]bool{
+		`{"private_status":0}`: true, `{"private_status":1}`: false,
+		`{"private_status":2}`: false, `{"private_status":0,"part_see":1}`: false, `{}`: false,
+	} {
+		var list awemeList
+		raw := fmt.Sprintf(`{"aweme_list":[{"aweme_id":"v","status":%s,"video":{"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=v"]}}}]}`, status)
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			t.Fatal(err)
+		}
+		if vs := videos(list.List); len(vs) != 1 || vs[0].Public != want {
+			t.Errorf("visibility %s, want public=%v", status, want)
 		}
 	}
 }
@@ -1059,6 +1231,37 @@ func TestSelf(t *testing.T) {
 	body = `{"status_code":0,"user":{}}`
 	if _, err := c.Self(); !errors.Is(err, ErrNeedLogin) {
 		t.Fatalf("no account: %v", err)
+	}
+}
+
+func TestCollectedMixes(t *testing.T) {
+	c, _ := fakeDouyin(func(r *http.Request) string {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/aweme/v1/web/mix/listcollection/" || q.Get("count") != "20" {
+			t.Fatal("unexpected mix request")
+		}
+		switch q.Get("cursor") {
+		case "0":
+			return `{"cursor":76,"has_more":1,"mix_infos":[{}, {"mix_id":"42","mix_name":"短剧","cover_url":{"url_list":["cover"]},"author":{"nickname":"作者","sec_uid":"sec"},"statis":{"updated_to_episode":7,"total_episode":10}}]}`
+		case "76":
+			return `{"cursor":76,"has_more":true,"mix_infos":[{"mix_id":43,"total_episode":8}]}`
+		default:
+			t.Fatal("wrong cursor")
+			return ""
+		}
+	})
+	next := c.CollectedMixes()
+	first, err := next()
+	want := CollectedMix{Mix: Mix{ID: "42", Name: "短剧", Updated: 7}, Cover: "cover", Author: "作者", AuthorID: "sec", Total: 10}
+	if err != nil || len(first) != 1 || first[0] != want {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := next()
+	if err != nil || len(second) != 1 || second[0].ID != "43" || second[0].Total != 8 {
+		t.Fatalf("second: %+v %v", second, err)
+	}
+	if more, err := next(); err != nil || len(more) > 0 {
+		t.Fatalf("end: %+v %v", more, err)
 	}
 }
 
@@ -1200,4 +1403,365 @@ func TestNewestFirst(t *testing.T) {
 	if s := fmt.Sprint(got); s != "[9 8 7 6 5 4 3 2 1]" {
 		t.Fatalf("gave %s", s)
 	}
+}
+
+// #459: SearchGeneral extracts videos from aweme_list and sub_card_list cards
+// and stops sending page-1-only flags on subsequent pages; SearchGeneralElseVideos
+// tops up from search/item when general ends early with few videos; SearchLive
+// bounds consecutive empty pages; SearchUsers maps verify_check and need_login.
+func TestSearchRobustnessAndTopUp(t *testing.T) {
+	t.Run("sub_card_list and aweme_list extracted and pagination flags updated", func(t *testing.T) {
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Query().Get("offset") == "0" {
+				return `{"status_code":0,"has_more":1,"cursor":10,"extra":{"logid":"L9"},"data":[
+					{"aweme_info":{"aweme_id":"a1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+					{"aweme_list":[{"aweme_id":"a2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}]},
+					{"sub_card_list":[{"card_info":{"aweme_info":{"aweme_id":"a3","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}}}]}
+				]}`
+			}
+			return `{"status_code":0,"has_more":0,"cursor":20,"data":[{"aweme_info":{"aweme_id":"a4","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?4"]}}}}]}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		next := c.SearchGeneral("测试")
+		p1, err := next()
+		if err != nil || len(p1) != 3 {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 1 || p2[0].ID != "a4" {
+			t.Fatalf("p2 = %v, %v", p2, err)
+		}
+		q1, q2 := (*reqs)[0].URL.Query(), (*reqs)[1].URL.Query()
+		if q1.Get("enable_history") != "1" || q1.Get("need_filter_settings") != "1" {
+			t.Fatalf("page 1 flags: %s", (*reqs)[0].URL)
+		}
+		if q2.Get("enable_history") != "0" || q2.Get("need_filter_settings") != "0" {
+			t.Fatalf("page 2 flags: %s", (*reqs)[1].URL)
+		}
+	})
+
+	t.Run("thin general result tops up from search/item without duplicates", func(t *testing.T) {
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Path == generalSearchPath {
+				return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+					{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+					{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}}
+				]}`
+			}
+			return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+				{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}},
+				{"aweme_info":{"aweme_id":"v3","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}},
+				{"aweme_info":{"aweme_id":"v4","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?4"]}}}}
+			]}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		next := c.SearchGeneralElseVideos("稀缺词")
+		p1, err := next()
+		if err != nil || len(p1) != 2 {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 2 || p2[0].ID != "v3" || p2[1].ID != "v4" {
+			t.Fatalf("p2 top-up = %v, %v", p2, err)
+		}
+		if len(*reqs) != 2 || (*reqs)[0].URL.Path != generalSearchPath || (*reqs)[1].URL.Path != searchPath {
+			t.Fatalf("unexpected request sequence: %d", len(*reqs))
+		}
+	})
+
+	t.Run("duplicate general page followed by verify still falls back and starts cooldown", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Path == generalSearchPath {
+				switch r.URL.Query().Get("offset") {
+				case "0":
+					return `{"status_code":0,"has_more":1,"cursor":10,"data":[
+						{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}}
+					]}`
+				case "10":
+					return `{"status_code":0,"has_more":1,"cursor":20,"data":[
+						{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}}
+					]}`
+				default:
+					return searchHeld
+				}
+			}
+			return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+				{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+				{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}}
+			]}`
+		})
+		c.configDir = t.TempDir()
+		c.replyCooldown = 5 * time.Minute
+		c.nowFunc = func() time.Time { return now }
+		c.login.Store(&login{cookie: "sessionid=s"})
+
+		next := c.SearchGeneralElseVideos("猫")
+		p1, err := next()
+		if err != nil || len(p1) != 1 || p1[0].ID != "v1" {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 1 || p2[0].ID != "v2" {
+			t.Fatalf("p2 fallback after duplicate page = %v, %v", p2, err)
+		}
+		if !c.generalBlocked() {
+			t.Fatal("expected general endpoint to enter cooldown after verify_check")
+		}
+		// Saving new cookies clears cooldown so a newly logged-in account can use general search again.
+		if err := c.SaveCookies([]Cookie{{Name: "sessionid", Value: "new-s"}}); err != nil {
+			t.Fatal(err)
+		}
+		if c.generalBlocked() {
+			t.Fatal("SaveCookies should clear general verify cooldown")
+		}
+		if len(*reqs) != 4 || (*reqs)[3].URL.Path != searchPath {
+			t.Fatalf("unexpected request count/path: %d", len(*reqs))
+		}
+	})
+
+	t.Run("SearchLive stops after bounded empty pages", func(t *testing.T) {
+		calls := 0
+		c, _ := fakeDouyin(func(r *http.Request) string {
+			calls++
+			// Ended room every page with has_more=1 would loop forever without an empty-page bound.
+			return fmt.Sprintf(`{"status_code":0,"has_more":1,"cursor":%d,"data":[{"type":1,"lives":{"rawdata":"{\"id_str\":\"1\",\"status\":4}"}}]}`, calls*15)
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		vs, err := c.SearchLive("无直播关键词")()
+		if err != nil || len(vs) != 0 || calls != maxEmptySearchPages {
+			t.Fatalf("empty live search: vs=%v err=%v calls=%d (want %d)", vs, err, calls, maxEmptySearchPages)
+		}
+	})
+
+	t.Run("SearchUsers detects verify_check and need_login", func(t *testing.T) {
+		c, _ := fakeDouyin(func(r *http.Request) string {
+			return `{"status_code":0,"has_more":0,"user_list":[],"search_nil_info":{"search_nil_type":"verify_check"}}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		if _, err := c.SearchUsers("猫"); !errors.Is(err, ErrVerify) {
+			t.Fatalf("verify_check: got %v, want ErrVerify", err)
+		}
+		c2, _ := fakeDouyin(func(r *http.Request) string {
+			return `{"status_code":2483,"user_list":[]}`
+		})
+		c2.login.Store(&login{cookie: "ttwid=t"})
+		if _, err := c2.SearchUsers("猫"); !errors.Is(err, ErrNeedLogin) {
+			t.Fatalf("status 2483: got %v, want ErrNeedLogin", err)
+		}
+	})
+}
+
+// #461: Notices keeps is_mark_read=0 while NoticesRead sends is_mark_read=1
+// only on the first page and populates Notice.ID from nid_str / nid.
+func TestNoticesReadMarksFirstPageOnlyAndDecodesID(t *testing.T) {
+	c, reqs := fakeDouyin(func(r *http.Request) string {
+		if r.URL.Query().Get("max_time") == "0" {
+			return `{"status_code":0,"has_more":1,"max_time":1700000100,"notice_list_v2":[
+				{"nid_str":"n-2","type":41,"create_time":1700000200,"aweme_id":"v2","digg":{"digg_type":1,"from_user":[{"sec_uid":"u1","nickname":"甲"}],"aweme":{"desc":"作品二"}}}
+			]}`
+		}
+		return `{"status_code":0,"has_more":0,"max_time":1700000000,"notice_list_v2":[
+			{"nid":101,"type":33,"create_time":1700000050,"follow":{"from_user":{"sec_uid":"u2","nickname":"乙"}}}
+		]}`
+	})
+	c.login.Store(&login{cookie: "sessionid=s"})
+
+	// Read-only Notices() always keeps is_mark_read=0.
+	ns, err := c.Notices()()
+	if err != nil || len(ns) != 1 || ns[0].ID != "n-2" {
+		t.Fatalf("Notices: %+v, %v", ns, err)
+	}
+	if (*reqs)[0].URL.Query().Get("is_mark_read") != "0" {
+		t.Fatalf("Notices sent is_mark_read=%q, want 0", (*reqs)[0].URL.Query().Get("is_mark_read"))
+	}
+
+	// NoticesRead() sends is_mark_read=1 on page 1 and is_mark_read=0 on page 2.
+	*reqs = nil
+	next := c.NoticesRead()
+	p1, err := next()
+	if err != nil || len(p1) != 1 || p1[0].ID != "n-2" {
+		t.Fatalf("NoticesRead page 1: %+v, %v", p1, err)
+	}
+	p2, err := next()
+	if err != nil || len(p2) != 1 || p2[0].ID != "101" {
+		t.Fatalf("NoticesRead page 2: %+v, %v", p2, err)
+	}
+	if len(*reqs) != 2 || (*reqs)[0].URL.Query().Get("is_mark_read") != "1" || (*reqs)[1].URL.Query().Get("is_mark_read") != "0" {
+		t.Fatalf("NoticesRead flags: p1=%q p2=%q", (*reqs)[0].URL.Query().Get("is_mark_read"), (*reqs)[1].URL.Query().Get("is_mark_read"))
+	}
+}
+
+func TestPostsNewer(t *testing.T) {
+	type mockPost struct {
+		id     string
+		sec    int64
+		pinned bool
+	}
+	baseSec := int64(1790000000)
+	// Build a realistic creator timeline: 2 pinned (old timestamps) +
+	// 50 chronological posts spanning a 90-day empty gap, a 25-post dense burst
+	// inside 1 day, and steady daily posts.
+	pinned := []mockPost{
+		{id: "pin1", sec: baseSec - 500*86400, pinned: true},
+		{id: "pin2", sec: baseSec - 400*86400, pinned: true},
+	}
+	var chrono []mockPost // newest-first
+	// Newest 10 steady daily posts
+	for i := 0; i < 10; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("n%02d", i), sec: baseSec - int64(i)*86400})
+	}
+	// Dense burst: 25 posts inside 1 day (30 minutes apart) after a 5-day gap
+	burstTop := baseSec - 15*86400
+	for i := 0; i < 25; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("b%02d", i), sec: burstTop - int64(i)*1800})
+	}
+	// 90-day empty gap, then 15 older posts 2 days apart
+	oldTop := burstTop - 90*86400
+	for i := 0; i < 15; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("o%02d", i), sec: oldTop - int64(i)*2*86400})
+	}
+
+	encodePost := func(p mockPost) string {
+		top := 0
+		if p.pinned {
+			top = 1
+		}
+		return fmt.Sprintf(`{"aweme_id":%q,"desc":%q,"create_time":%d,"is_top":%d,"video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?id=%s"]}}}`,
+			p.id, p.id, p.sec, top, p.id)
+	}
+
+	servePosts := func(r *http.Request) string {
+		q := r.URL.Query()
+		var maxC, minC int64
+		fmt.Sscan(q.Get("max_cursor"), &maxC)
+		fmt.Sscan(q.Get("min_cursor"), &minC)
+		var out []mockPost
+		hasMore := 0
+		if maxC == 0 {
+			out = append(out, pinned...)
+			lim := min(18, len(chrono))
+			out = append(out, chrono[:lim]...)
+			if len(chrono) > 18 {
+				hasMore = 1
+			}
+		} else {
+			maxSec := maxC / 1000
+			minSec := minC / 1000
+			var matched []mockPost
+			for _, p := range chrono {
+				if p.sec < maxSec && (minC == 0 || p.sec > minSec) {
+					matched = append(matched, p)
+				}
+			}
+			if len(matched) > 18 {
+				out = matched[:18]
+				hasMore = 1
+			} else {
+				out = matched
+			}
+		}
+		var nextMax int64
+		if len(out) > 0 {
+			nextMax = out[len(out)-1].sec * 1000
+		}
+		var items []string
+		for _, p := range out {
+			items = append(items, encodePost(p))
+		}
+		return fmt.Sprintf(`{"status_code":0,"has_more":%d,"max_cursor":%d,"aweme_list":[%s]}`,
+			hasMore, nextMax, strings.Join(items, ","))
+	}
+
+	t.Run("reconstructs full timeline across gap, burst, and pinned posts", func(t *testing.T) {
+		c, _ := fakeDouyin(servePosts)
+		c.login.Store(&login{cookie: "sessionid=s"})
+		c.nowFunc = func() time.Time { return time.Unix(baseSec+3600, 0) }
+
+		// Anchor at o05 (index 40 in chrono)
+		anchor := chrono[40]
+		olderPage, err := c.PostsFrom("au", anchor.sec*1000+1000)()
+		if err != nil || len(olderPage) == 0 || olderPage[0].ID != anchor.id {
+			t.Fatalf("PostsFrom: err=%v len=%d", err, len(olderPage))
+		}
+		hintSpan := olderPage[0].Created.UnixMilli() - olderPage[len(olderPage)-1].Created.UnixMilli()
+		prev := c.PostsNewer("au", anchor.sec*1000, 0, hintSpan)
+
+		got := olderPage
+		steps := 0
+		for {
+			steps++
+			if steps > 20 {
+				t.Fatalf("too many upward pages (%d)", steps)
+			}
+			batch, more, err := prev()
+			if err != nil {
+				t.Fatalf("step %d: %v", steps, err)
+			}
+			got = append(batch, got...)
+			if !more {
+				break
+			}
+		}
+		// Ground truth from pinned + chrono[0..end]
+		var want []string
+		for _, p := range pinned {
+			want = append(want, p.id)
+		}
+		for _, p := range chrono {
+			want = append(want, p.id)
+		}
+		var gotIDs []string
+		for _, v := range got {
+			gotIDs = append(gotIDs, v.ID)
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("reconstructed %d items, want %d:\n got=%v\nwant=%v", len(gotIDs), len(want), gotIDs, want)
+		}
+		// Subsequent call stays cleanly done.
+		if vs, more, err := prev(); err != nil || more || len(vs) != 0 {
+			t.Fatalf("after done: vs=%d more=%v err=%v", len(vs), more, err)
+		}
+	})
+
+	t.Run("stops at ceilMs without fetching max_cursor=0 and MyPostsNewer drops strategy", func(t *testing.T) {
+		c, reqs := fakeDouyin(servePosts)
+		c.login.Store(&login{cookie: "sessionid=s"})
+		c.nowFunc = func() time.Time { return time.Unix(baseSec+3600, 0) }
+
+		anchor := chrono[40]
+		ceil := chrono[17] // oldest item of page 1
+		prev := c.MyPostsNewer("me", anchor.sec*1000, ceil.sec*1000, 10*86400*1000)
+
+		var got []Video
+		for {
+			batch, more, err := prev()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(batch, got...)
+			if !more {
+				break
+			}
+		}
+		for _, r := range *reqs {
+			if r.URL.Query().Get("max_cursor") == "0" {
+				t.Fatalf("unexpected max_cursor=0 request with ceilMs set: %s", r.URL.RawQuery)
+			}
+			if r.URL.Query().Has("publish_video_strategy_type") {
+				t.Fatalf("MyPostsNewer sent publish_video_strategy_type: %s", r.URL.RawQuery)
+			}
+		}
+		// Should cover chrono[17..39] inclusive of ceil (chrono[17]) and exclusive of anchor (chrono[40]).
+		var want, gotIDs []string
+		for _, p := range chrono[17:40] {
+			want = append(want, p.id)
+		}
+		for _, v := range got {
+			gotIDs = append(gotIDs, v.ID)
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("ceil range mismatch:\n got=%v\nwant=%v", gotIDs, want)
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 
 	"douyin/internal/hub"
 	"douyin/internal/media"
+	"douyin/internal/plugin"
 )
 
 // env is what every mode shares: where data goes, the settings, the hub's
@@ -25,6 +26,7 @@ type env struct {
 	token   string
 
 	settings *settingsStore
+	plugins  *plugin.Registry
 	hub      *hub.Log
 	events   *events
 	bridge   *bridge
@@ -119,18 +121,34 @@ type PlayScope struct {
 	mu       sync.Mutex
 	releases []func()
 	released bool
+	live     bool
 }
 
 func newScope(e *env) *PlayScope {
 	return &PlayScope{e: e, id: "sess-" + randHex(8)}
 }
 
+func (s *PlayScope) markLive() {
+	s.mu.Lock()
+	s.live = true
+	s.mu.Unlock()
+}
+
+func (s *PlayScope) isLive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live
+}
+
 // Stream exposes source through the loopback media proxy for as long as
 // the session lives, and returns the URL the player opens.
 func (s *PlayScope) Stream(ctx context.Context, source string, opts media.StreamOptions, vod bool) (string, error) {
-	u, release, err := media.ExposeProxy(ctx, source, opts, vod)
+	u, release, err := media.ExposeCoreProxy(ctx, source, opts, vod)
 	if err != nil {
 		return "", err
+	}
+	if !vod {
+		s.markLive()
 	}
 	s.onRelease(release)
 	return u, nil

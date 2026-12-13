@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/media"
@@ -392,8 +393,10 @@ func TestYTModeSwitchLazyInitAndPersistence(t *testing.T) {
 		t.Fatalf("expected lazy YT init in Douyin mode, got yt=%v calls=%d", a.yt, initCalls)
 	}
 
-	// Cmd+5 enters MyYouTube mode.
-	tt.Key(ui.Cmd, ui.Key5)
+	// Cmd+3 enters Video Community (MyBili), pressing Cmd+3 again flips to MyYouTube.
+	tt.Key(ui.Cmd, ui.Key3)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.Key3)
 	waitYTPost(t, a, tt, func() bool {
 		return a.yt != nil && a.yt.home.loaded && len(a.yt.home.items) == 1
 	})
@@ -659,7 +662,19 @@ func TestYTDirectVideoURLOpensSABRPlayerWithSubtitlesAndChapters(t *testing.T) {
 }
 
 func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
-	t.Parallel()
+	read, del := overseasCookies, deleteOverseasCookie
+	defer func() { overseasCookies, deleteOverseasCookie = read, del }()
+	overseasCookies = func(_ *mygo.Session, site string) ([]mygo.Cookie, error) {
+		if site != "youtube.com" {
+			t.Errorf("unexpected logout site %q", site)
+		}
+		return []mygo.Cookie{{Name: "SAPISID"}}, nil
+	}
+	cleared := map[mygo.CookiesModule]bool{}
+	deleteOverseasCookie = func(m mygo.CookiesModule, ck mygo.Cookie) error {
+		cleared[m] = ck.Name == "SAPISID"
+		return nil
+	}
 	var pollCount int
 	var openedMu sync.Mutex
 	var openedURL string
@@ -749,8 +764,12 @@ func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
 	a.ytToggleChannelSubscribe(a.yt.top().channel)
 	waitYTPost(t, a, tt, func() bool { return a.yt.top().channel.info.Subscribed })
 
+	a.overseas.session = mygo.NewEphemeralSession()
 	a.ytLogout()
 	waitYTPost(t, a, tt, func() bool { return !a.yt.signedIn })
+	if !cleared[mygo.Cookies] || !cleared[a.overseas.session.Cookies] {
+		t.Fatal("logout must clear both WebView sessions")
+	}
 }
 
 func TestYTPlayerSignerAndIIFEHelpers(t *testing.T) {
@@ -1116,6 +1135,24 @@ func TestYTSignInRefusalOffersVerify(t *testing.T) {
 				t.Fatalf("登录验证 shown = %v, want %v; texts %q", got, tc.verify, tt.Texts())
 			}
 		})
+	}
+}
+
+// Google's verification page sits over the main pane, so it counts as a
+// YouTube dialog: the video under it hides and player keys stop (#339).
+func TestYTModalOpenCountsVerify(t *testing.T) {
+	t.Parallel()
+	a := &app{mode: modeYouTube, yt: &ytApp{verify: &mygo.WebView{}}}
+	if !a.ytModalOpen() {
+		t.Fatal("ytModalOpen() = false with the verification page open")
+	}
+	a.mode = modeBili
+	if a.ytModalOpen() {
+		t.Fatal("ytModalOpen() = true outside YouTube mode")
+	}
+	a.mode, a.yt.verify = modeYouTube, nil
+	if a.ytModalOpen() {
+		t.Fatal("ytModalOpen() = true with no YouTube dialog open")
 	}
 }
 
@@ -1622,6 +1659,35 @@ func TestYTDefaultTheaterOpensWithoutSidePanel(t *testing.T) {
 	ytOpenAndWait(t, a, tt, "second")
 	if a.theater {
 		t.Fatal("with the default off a video opens in the regular layout")
+	}
+}
+
+// 清屏, kept from another mode or the settings, leaves MyYouTube's play bar
+// to the pointer as the other players do: 剧场 hides the Dock and the top
+// bar, so without it nothing shows and nothing leads out (#318).
+func TestYTClearScreenKeepsBarOnHover(t *testing.T) {
+	t.Parallel()
+	for _, theater := range []bool{false, true} {
+		a, tt, _ := ytPlayerHarness(t, filepath.Join(t.TempDir(), "settings.json"), nil, nil)
+		a.ytTheater = theater
+		a.setClear(true)
+		ytOpenAndWait(t, a, tt, "first")
+		tt.Advance(10 * time.Second)
+		tt.Frame()
+		if _, ok := tt.Find("进度"); ok {
+			t.Fatalf("theater %v: 清屏 should start with the bar hidden", theater)
+		}
+		tt.Move(500, 400)
+		tt.Frame()
+		tt.Move(520, 410)
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+		for _, want := range []string{"进度", "倍速", onOff(theater, "退出剧场", "剧场")} {
+			if _, ok := tt.Find(want); !ok {
+				t.Fatalf("theater %v: moving the pointer in 清屏 should show %q, texts %q", theater, want, tt.Texts())
+			}
+		}
 	}
 }
 

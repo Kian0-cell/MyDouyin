@@ -184,7 +184,7 @@ func TestSplitSideBarClearsWindowButtons(t *testing.T) {
 	const winW = 1100
 	tt.Frame()
 	a.splitOpen()
-	labels := []string{"MyHongguo", "副栏搜索", "副栏静音", "交换主副栏", "副栏全屏", "退出副栏全屏", "改为上下分屏", "关闭分屏", "切换浅色主题", "切换深色主题", "窗口置顶", "设置"}
+	labels := []string{"MyHongguo", "副栏搜索", "副栏静音", "交换主副栏", "副栏全屏", "退出副栏全屏", "改为上下分屏", "关闭主栏", "关闭分屏", "切换浅色主题", "切换深色主题", "窗口置顶", "设置"}
 	clearOf := func(name string, bar ui.TitleBar) {
 		t.Helper()
 		tt.SetTitleBar(bar)
@@ -207,6 +207,12 @@ func TestSplitSideBarClearsWindowButtons(t *testing.T) {
 	clearOf("左右, Windows", windows)
 	a.split.percent = float32(100*(winW-280)) / winW // the side as narrow as the divider goes
 	clearOf("左右 at its narrowest, Windows", windows)
+	shot(t, tt, "split-narrow.png")
+	for _, label := range []string{"关闭主栏", "关闭分屏"} {
+		if r, ok := tt.Find(label); !ok || r.X < winW-280 || r.X+r.W > winW || r.W < 20 {
+			t.Errorf("%s out of reach on narrow side pane: %+v", label, r)
+		}
+	}
 	a.split.percent = 50
 	clearOf("左右, macOS", macOS)
 	a.split.zoomed = true
@@ -461,5 +467,32 @@ func TestSplitOpenFromIdleHongguoPicksAnotherMode(t *testing.T) {
 	tt.Frame()
 	if !a.split.on || a.mode != modeHongguo || !sideable(a.split.side) || a.split.side == modeHongguo {
 		t.Fatalf("splitOpen from idle 红果: on=%v main=%v side=%v", a.split.on, a.mode, a.split.side)
+	}
+}
+
+// #339: the side's picture sits above the window's web views, so a dialog of
+// the main pane's mode, 红果's login say, hides it while open.
+func TestSplitSideHidesUnderMainPaneDialogs(t *testing.T) {
+	t.Parallel()
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	a.splitOpen()
+	tt.Frame()
+	if !a.split.on || a.split.side != modeBili {
+		t.Fatalf("setup: on %v, side %v, main %v", a.split.on, a.split.side, a.mode)
+	}
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	if a.splitVideo.off {
+		t.Fatal("the side's picture is hidden with no dialog over it")
+	}
+	a.hg.auth.loginOpen = true
+	tt.Frame()
+	if !a.splitVideo.off {
+		t.Fatal("红果's login over the main pane left the side's picture showing")
+	}
+	a.hgCloseLogin()
+	tt.Frame()
+	if a.splitVideo.off {
+		t.Fatal("the side's picture stayed hidden after the login closed")
 	}
 }

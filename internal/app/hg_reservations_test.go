@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -123,7 +125,7 @@ func TestHGReleaseCheck(t *testing.T) {
 		t.Fatalf("%v; texts=%q", err, tt.Texts())
 	}
 	tt.Frame()
-	for _, s := range []string{"1 部待上线 · 1 部已上线", "已上线 · 共12集", "立即观看", "待上线", "预计12月8日上线", "取消预约", "检查上线"} {
+	for _, s := range []string{"全部 (2)", "待上线 (1)", "已上线 (1)", "已上线 · 共12集", "立即观看", "待上线", "预计12月8日上线", "取消预约", "检查上线"} {
 		if !tt.HasText(s) {
 			t.Fatalf("我的预约 lacks %q: %q", s, tt.Texts())
 		}
@@ -268,4 +270,154 @@ func TestHGReserveSyncsCloudAndCloudOnlineNotifiesOnce(t *testing.T) {
 	if a.toast != "" {
 		t.Fatalf("duplicate toast on second cloud refresh: %q", a.toast)
 	}
+}
+
+// #344: an account with 35 upcoming and 62 online reservations lists all 97
+// under 我的预约, each kind under its own pill, down to the last one.
+func TestHGReservationsListEveryOneByKind(t *testing.T) {
+	t.Parallel()
+	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}}
+	for i := range 35 {
+		acct.upcoming = append(acct.upcoming, hg.CloudReservation{Playable: true,
+			Series: hg.Series{ID: fmt.Sprintf("71%02d", i), Title: fmt.Sprintf("待上线剧%d", i), ReleaseStatus: hg.ReleaseUpcoming}})
+	}
+	for i := range 62 {
+		acct.online = append(acct.online, hg.CloudReservation{Playable: true, Online: true,
+			Series: hg.Series{ID: fmt.Sprintf("72%02d", i), Title: fmt.Sprintf("已上线剧%d", i), EpisodeCount: 80}})
+	}
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	waitUntil(t, a, tt, "cloud reservations", func() bool { return a.hg.auth.resvLoaded })
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+	click := func(s string) {
+		t.Helper()
+		if err := tt.Click(s); err != nil {
+			t.Fatalf("%v; texts=%q", err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	click("我的预约 (97)")
+	for _, s := range []string{"全部 (97)", "待上线 (35)", "已上线 (62)", "待上线剧0"} {
+		if !tt.HasText(s) {
+			t.Fatalf("我的预约 lacks %q: %q", s, tt.Texts())
+		}
+	}
+	click("已上线 (62)")
+	if !tt.HasText("已上线剧0") || tt.HasText("待上线剧0") {
+		t.Fatalf("已上线 shows %q", tt.Texts())
+	}
+	r, _ := tt.Find("已上线剧0")
+	for range 60 {
+		if tt.HasText("已上线剧61") {
+			break
+		}
+		tt.Scroll(r.X+r.W/2, r.Y+r.H/2, 0, 400)
+		tt.Frame()
+	}
+	if !tt.HasText("已上线剧61") {
+		t.Fatalf("the 62nd online reservation is out of reach: %q", tt.Texts())
+	}
+	click("待上线 (35)")
+	if !tt.HasText("待上线剧0") || tt.HasText("已上线剧61") {
+		t.Fatalf("待上线 shows %q", tt.Texts())
+	}
+}
+
+func TestHGCloudReservationDeleteAndClearWatched(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	acct := &fakeHGAccount{
+		loggedIn: true,
+		account:  hg.Account{BizUserID: "1", Name: "追剧达人"},
+		online: []hg.CloudReservation{
+			{ItemID: "910001", Series: hg.Series{ID: "730001", Title: "看完的新季", EpisodeCount: 20}, Online: true, Playable: true},
+			{ItemID: "910002", Series: hg.Series{ID: "730002", Title: "未看的新季", EpisodeCount: 40}, Online: true, Playable: true},
+		},
+		upcoming: []hg.CloudReservation{
+			{ItemID: "920001", Series: hg.Series{ID: "reservation:920001", Title: "待播新季", ReleaseStatus: hg.ReleaseUpcoming}, PublishText: "下月上线"},
+		},
+		hist: []hg.CloudProgress{
+			{Series: hg.Series{ID: "730001", Title: "看完的新季", EpisodeCount: 20}, EpisodeID: "ep20", EpisodeIndex: 20, EpisodeCount: 20, Position: 58 * time.Second, Duration: time.Minute, UpdatedAt: now},
+		},
+	}
+	a, tt := newHGAuthTestApp(t, acct)
+	waitUntil(t, a, tt, "cloud lists loaded", func() bool {
+		return a.hg.auth.resvLoaded && a.hg.auth.histLoaded
+	})
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+	if err := tt.Click("我的预约 (3)"); err != nil {
+		t.Fatalf("%v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	for _, want := range []string{"看完的新季", "已看完", "清理已看完 (1)", "未看的新季", "待播新季", "移除", "取消预约"} {
+		if !tt.HasText(want) {
+			t.Fatalf("我的预约 lacks %q: %q", want, tt.Texts())
+		}
+	}
+
+	// 1. Batch-clear watched online reservations removes 看完的新季 (item_id 910001) and leaves 未看的新季.
+	if err := tt.Click("清理已看完 (1)"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "watched online cleared", func() bool {
+		acct.mu.Lock()
+		defer acct.mu.Unlock()
+		return len(acct.resvDeletes) == 1 && !a.hg.auth.resvDeleting["910001"]
+	})
+	tt.Frame()
+	if tt.HasText("看完的新季") || !tt.HasText("未看的新季") || tt.HasText("清理已看完") {
+		t.Fatalf("after clear watched: %q", tt.Texts())
+	}
+	acct.mu.Lock()
+	gotBatch := acct.resvDeletes[0]
+	acct.mu.Unlock()
+	if !gotBatch.online || !slices.Equal(gotBatch.itemIDs, []string{"910001"}) {
+		t.Fatalf("batch delete call = %+v", gotBatch)
+	}
+
+	// 2. Single-card removal of cloud-only non-playable upcoming reservation.
+	if err := tt.Click("取消预约"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "upcoming reservation deleted", func() bool {
+		acct.mu.Lock()
+		defer acct.mu.Unlock()
+		return len(acct.resvDeletes) == 2 && !a.hg.auth.resvDeleting["920001"]
+	})
+	tt.Frame()
+	if tt.HasText("待播新季") {
+		t.Fatalf("upcoming reservation remained after cancel: %q", tt.Texts())
+	}
+	acct.mu.Lock()
+	gotUpcoming := acct.resvDeletes[1]
+	acct.mu.Unlock()
+	if gotUpcoming.online || !slices.Equal(gotUpcoming.itemIDs, []string{"920001"}) {
+		t.Fatalf("upcoming delete call = %+v", gotUpcoming)
+	}
+
+	// 3. Rollback when server rejects deleting remaining cloud online reservation.
+	acct.mu.Lock()
+	acct.resvDeleteErr = errors.New("network down")
+	acct.mu.Unlock()
+	if err := tt.Click("移除"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "failed delete rolled back", func() bool {
+		return tt.HasText("红果账号移除预约失败：network down") && tt.HasText("未看的新季")
+	})
+
+	// 4. Retry succeeds once error clears.
+	acct.mu.Lock()
+	acct.resvDeleteErr = nil
+	acct.mu.Unlock()
+	if err := tt.Click("移除"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "online reservation deleted", func() bool {
+		return !tt.HasText("未看的新季") && tt.HasText("已移除预约")
+	})
 }

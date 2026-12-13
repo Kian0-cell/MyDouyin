@@ -32,6 +32,7 @@ type web struct {
 	a        *app
 	v        *mygo.WebView
 	signOnly bool // loaded signPage rather than a full Douyin page
+	verified bool // the current document passed interactive verification
 	layout   bool // laid out under the app, for a script that finds things by their place
 	idle     *time.Timer
 	idleGen  int
@@ -59,6 +60,26 @@ var safariUA = func() string {
 	return ""
 }()
 
+// Douyin's security SDK holds back the page's every request, fetches
+// included, until the document has seen a mousemove; held back, a read
+// times out as dy.ErrVerify (#363). A hidden signing page (on macOS or
+// Windows WebView2) or a verification/search page submitted via keyboard
+// never sees a real mousemove on its own, so Douyin held back reads and
+// looped verification (#421).
+//
+// pointerSeenJS, preloaded into each document, notes a move of the real
+// pointer. pointerWarmJS, run once the page's SDKs are ready (page), gives
+// a document that saw none one move at its middle and the SDK 0.3 s to let
+// its requests go; a document that saw one, real or given, gets none, so a
+// captcha the user solves sees only the user's moves.
+var pointerSeenJS, pointerWarmJS = `addEventListener("mousemove", e => { if (e.isTrusted) window.__mdPointerSeen = true; }, { capture: true, passive: true });`,
+	`if (!window.__mdPointerSeen) {
+  window.__mdPointerSeen = true;
+  document.dispatchEvent(new MouseEvent("mousemove", { clientX: Math.round(innerWidth / 2), clientY: Math.round(innerHeight / 2), bubbles: true }));
+  await new Promise(r => setTimeout(r, 300));
+}
+return "";`
+
 // call runs fn on the UI goroutine and waits for it; not from there.
 // On a real window it uses RunOnMain so non-visual state updates (web busy/idle)
 // do not trigger redundant full UI frame redraws.
@@ -80,15 +101,15 @@ func (w *web) open(url string) error {
 	defer w.touch()
 	if w.v != nil {
 		if url != "" {
-			w.signOnly = false
+			w.signOnly, w.verified = false, false
 			return w.v.Page().LoadURL(url)
 		}
 		return nil
 	}
-	if w.a.win == nil {
+	if w.a == nil || w.a.win == nil {
 		return errors.New("窗口还没打开")
 	}
-	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: mygo.PageOptions{UserAgentSuffix: safariUA, Session: w.session.Load()}})
+	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: mygo.PageOptions{UserAgentSuffix: safariUA, Session: w.session.Load(), PreloadScript: pointerSeenJS}})
 	if err != nil {
 		return err
 	}
@@ -119,8 +140,7 @@ func (w *web) expire(gen int) {
 	if gen != w.idleGen || w.v == nil {
 		return
 	}
-	// While the comments show, logged in, their replies and likes go through the page (warm).
-	if w.busy > 0 || w.a.loginOpen || w.layout || w.a.sheet != nil && w.a.signedIn {
+	if !w.warmIdle() {
 		w.touch()
 		return
 	}
@@ -147,7 +167,7 @@ func (w *web) destroy() {
 		w.v.Destroy()
 		w.v = nil
 	}
-	w.signOnly = false
+	w.signOnly, w.verified = false, false
 	w.touch()
 }
 
@@ -232,6 +252,10 @@ func (w *web) page(ctx context.Context) (*mygo.Page, error) {
 		if err == nil {
 			switch state {
 			case "ready":
+				if pointerWarmJS != "" {
+					// Fails only with the document going, which the script after it finds.
+					_, _ = p.EvalContext(ctx, pointerWarmJS)
+				}
 				return p, nil
 			case "fallback":
 				if startedSign && ctx.Err() == nil {
@@ -277,12 +301,20 @@ func (w *web) Eval(ctx context.Context, js string) ([]byte, error) {
 	return []byte(s), err
 }
 
-func (w *web) evalFullPageNow(ctx context.Context, js string) ([]byte, error) {
+// EvalVerified never opens a page. The verified document may have expired
+// while the request was waiting for another operation to finish.
+func (w *web) EvalVerified(ctx context.Context, js string) ([]byte, error) {
+	return w.evalFullPageNow(ctx, js, true)
+}
+
+func (w *web) evalFullPageNow(ctx context.Context, js string, verifiedOnly bool) ([]byte, error) {
 	defer w.use()()
 	var p *mygo.Page
 	var err error
 	w.a.call(func() {
 		switch {
+		case verifiedOnly && (!w.verified || w.v == nil || w.signOnly):
+			err = dy.ErrVerify
 		case w.v == nil:
 			err = errors.New("抖音页面没打开")
 		case w.signOnly:
@@ -489,6 +521,12 @@ func (a *app) startLogin() {
 	}()
 }
 
+type verifyRetry struct {
+	key    any
+	run    func()
+	cancel func()
+}
+
 // login is Douyin's login while it shows: its code, which the page under
 // the app makes and renews, drawn natively, and how the scan goes.
 type login struct {
@@ -496,10 +534,10 @@ type login struct {
 	qr     *ui.Bitmap // the code, drawn
 	status string     // what the scan is at, for the panel
 	qrSlow bool
-	verify bool     // Douyin asks more than the scan: its page shows instead
-	hint   string   // over the page, instead of the usual line: its captcha does not load
-	stop   func()   // ends what waits for the verification (verify), if any
-	retry  []func() // what runs once Douyin's verification is passed
+	verify bool          // Douyin asks more than the scan: its page shows instead
+	hint   string        // over the page, instead of the usual line: its captcha does not load
+	stop   func()        // ends what waits for the verification (verify), if any
+	retry  []verifyRetry // what runs once Douyin's verification is passed or cancelled
 }
 
 // captchaLoadTimeout is how long a captcha may stay hidden before the panel
@@ -548,6 +586,34 @@ func (w *web) captchaState(ctx context.Context) captchaState {
 		return captchaUnknown
 	}
 	return s
+}
+
+type passportVerifyState string
+
+const (
+	passportVerifyPassed      passportVerifyState = "passed"
+	passportVerifyFailed      passportVerifyState = "failed"
+	passportVerifyUnavailable passportVerifyState = "unavailable"
+)
+
+type passportVerifyResult struct {
+	State   passportVerifyState `json:"state"`
+	Message string              `json:"message"`
+}
+
+func (w *web) runPassportVerify(ctx context.Context, decision string) (passportVerifyResult, error) {
+	b, err := w.Eval(ctx, dy.PassportVerifyJS(decision))
+	if err != nil {
+		return passportVerifyResult{}, err
+	}
+	var res passportVerifyResult
+	if err := json.Unmarshal(b, &res); err != nil {
+		return passportVerifyResult{State: passportVerifyUnavailable, Message: err.Error()}, nil
+	}
+	if res.State == "" {
+		res.State = passportVerifyUnavailable
+	}
+	return res, nil
 }
 
 // sessionID is the session cookie of cs, or "".
@@ -643,7 +709,7 @@ func (a *app) pollLogin(gen int) {
 			if inVerify {
 				js = "window.__mdNoTabClick = true;\n" + dy.LoginStateJS
 			}
-			if b, err := a.web.evalFullPageNow(ctx, js); err == nil {
+			if b, err := a.web.evalFullPageNow(ctx, js, false); err == nil {
 				json.Unmarshal(b, &st)
 			}
 			cancel()
@@ -733,7 +799,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 			confirmed = false
 		}
 		stateCtx, cancel := context.WithTimeout(ctx, time.Second)
-		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS)
+		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS, false)
 		cancel()
 		if string(state) == `"shown"` || string(state) == `"hidden"` {
 			break
@@ -760,6 +826,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 		a.signedIn = true
 		a.toast = "已登录"
 		a.loadAccount()
+		a.liveReloadPlatformCells("douyin")
 		go a.c.RefreshGuard()
 	})
 }
@@ -855,6 +922,7 @@ func (a *app) loginPanel(c *ui.Context) {
 	})
 	if wasOpen && !a.loginOpen {
 		verifying := a.login.stop != nil
+		retries := a.login.retry
 		if verifying {
 			a.login.stop()
 		}
@@ -863,6 +931,11 @@ func (a *app) loginPanel(c *ui.Context) {
 		a.login = login{}
 		if verifying { // a verification let go unpassed: its challenge goes with the page
 			a.web.destroy()
+			for _, r := range retries {
+				if r.cancel != nil {
+					r.cancel()
+				}
+			}
 		} else {
 			a.web.touch()
 		}
@@ -881,20 +954,32 @@ func (a *app) loginPanel(c *ui.Context) {
 // left be: once passed, Douyin's scripts would send the held write
 // themselves, and the user, told to send again, would post it twice.
 func (a *app) verify(path string, retry func()) {
+	a.verifyFor(nil, path, retry, nil)
+}
+
+// verifyFor is verify with an optional deduplication key and cancellation hook.
+// It reports whether verification is pending (either newly opened or joined to
+// an active verification panel) so callers can pause automatic retries until
+// retry or onCancel runs (#421).
+func (a *app) verifyFor(key any, path string, retry, onCancel func()) bool {
 	if a.loginOpen {
 		if a.login.verify && a.login.stop != nil { // one verification open already: runs this too once passed
-			a.login.retry = append(a.login.retry, retry)
+			if key != nil && slices.ContainsFunc(a.login.retry, func(r verifyRetry) bool { return r.key == key }) {
+				return true
+			}
+			a.login.retry = append(a.login.retry, verifyRetry{key: key, run: retry, cancel: onCancel})
+			return true
 		}
-		return
+		return false
 	}
 	wasFull := a.web.v != nil && !a.web.signOnly
 	if err := a.web.open(douyinHome); err != nil {
 		a.toast = "验证页打不开：" + err.Error()
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	a.loginOpen, a.web.layout = true, true
-	a.login = login{verify: true, stop: cancel, retry: []func(){retry}}
+	a.login = login{verify: true, stop: cancel, retry: []verifyRetry{{key: key, run: retry, cancel: onCancel}}}
 	a.loginGen++
 	gen := a.loginGen
 	go func() {
@@ -911,9 +996,6 @@ func (a *app) verify(path string, retry func()) {
 		if passed && a.c != nil {
 			a.c.SyncCookies()
 			_ = a.c.RefreshGuard()
-			// Keep replies routed through the just-verified page during cooldown:
-			// Douyin continues holding back direct Go requests right after page verification.
-			a.c.KeepReplyPage()
 		}
 		a.post(func() {
 			if a.loginGen != gen { // closed already
@@ -923,16 +1005,126 @@ func (a *app) verify(path string, retry func()) {
 			a.loginOpen, a.web.layout, a.login = false, false, login{}
 			a.loginGen++
 			if passed {
+				a.web.verified = true
+				if a.c != nil {
+					a.c.KeepReplyPage()
+				}
 				a.web.touch()
-				for _, retry := range retries {
-					retry()
+				for _, r := range retries {
+					if r.run != nil {
+						r.run()
+					}
 				}
 			} else {
 				a.web.destroy() // not its failed challenge for the next try
 				a.toast = "验证没有完成"
+				for _, r := range retries {
+					if r.cancel != nil {
+						r.cancel()
+					}
+				}
 			}
 		})
 	}()
+	return true
+}
+
+// verifyProbePassed reports whether a Douyin verification probe response is a
+// genuine non-verify JSON answer. Douyin's search and comment endpoints often
+// return HTTP 200 with a non-empty JSON body carrying search_nil_type:"verify_check",
+// verify_data, a non-zero status_code, or X-Vc-Bdturing-Parameters while still
+// demanding verification (#421).
+func verifyProbePassed(status int, verifyHeader, body string) bool {
+	if status != 200 || strings.TrimSpace(verifyHeader) != "" || strings.TrimSpace(body) == "" {
+		return false
+	}
+	var r struct {
+		StatusCode    *int            `json:"status_code"`
+		VerifyData    json.RawMessage `json:"verify_data"`
+		SearchNilInfo *struct {
+			Type string `json:"search_nil_type"`
+		} `json:"search_nil_info"`
+		NilInfo *struct {
+			Type string `json:"search_nil_type"`
+		} `json:"nil_info"`
+		FilterDetail *struct {
+			Type string `json:"filter_type"`
+		} `json:"filter_detail"`
+	}
+	if json.Unmarshal([]byte(body), &r) != nil || r.StatusCode == nil || *r.StatusCode != 0 {
+		return false
+	}
+	if verifyDataPresent(r.VerifyData) {
+		return false
+	}
+	if r.SearchNilInfo != nil && strings.Contains(strings.ToLower(r.SearchNilInfo.Type), "verify") {
+		return false
+	}
+	if r.NilInfo != nil && strings.Contains(strings.ToLower(r.NilInfo.Type), "verify") {
+		return false
+	}
+	if r.FilterDetail != nil && strings.Contains(strings.ToLower(r.FilterDetail.Type), "verify") {
+		return false
+	}
+	return true
+}
+
+func verifyDataPresent(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""` && s != "false" && s != "0" && s != "{}" && s != "[]"
+}
+
+// runVerificationLoop probes Douyin's held endpoint whenever no captcha is
+// showing, returning true only once the endpoint yields a genuine non-verify
+// response. If a probe returns a verify challenge (e.g. HTTP 200 with
+// search_nil_type:"verify_check"), it keeps the panel open so the captcha can
+// mount and be solved, then re-probes once the captcha closes (#421).
+func runVerificationLoop(
+	ctx context.Context,
+	pollInterval, retryBackoff time.Duration,
+	stateFn func(context.Context) captchaState,
+	probeFn func(context.Context) bool,
+	hintFn func(string),
+) bool {
+	answer := make(chan bool, 1)
+	inFlight := false
+	sawCaptcha := false
+	var nextProbe time.Time
+	var captcha hiddenCaptcha
+	shownHint := ""
+	for {
+		st := stateFn(ctx)
+		if st == captchaShown || st == captchaHidden {
+			sawCaptcha = true
+		}
+		if !inFlight && st == captchaNone && (sawCaptcha || nextProbe.IsZero() || !time.Now().Before(nextProbe)) {
+			inFlight = true
+			sawCaptcha = false
+			go func() {
+				answer <- probeFn(ctx)
+			}()
+		}
+		if hint := captcha.hint(st == captchaHidden, time.Now()); hint != shownHint {
+			shownHint = hint
+			if hintFn != nil {
+				hintFn(hint)
+			}
+		}
+		select {
+		case ok := <-answer:
+			inFlight = false
+			if ok {
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			nextProbe = time.Now().Add(retryBackoff)
+		case <-ctx.Done():
+			return false
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // passVerification waits while the page's captcha is up, then has the page
@@ -943,37 +1135,30 @@ func (a *app) verify(path string, retry func()) {
 // load, is told over the page (login.hint).
 func (a *app) passVerification(ctx context.Context, gen int, path string) bool {
 	q, _ := json.Marshal(path)
-	answer := make(chan bool, 1)
-	asked := false
-	var captcha hiddenCaptcha
-	shownHint := ""
-	for {
-		st := a.web.captchaState(ctx)
-		if !asked && st == captchaNone {
-			asked = true
-			go func() {
-				b, err := a.web.Eval(ctx, `while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
-const r = await fetch(`+string(q)+`, { credentials: "include" });
-return r.status === 200 && (await r.text()).length > 0;`)
-				answer <- err == nil && string(b) == "true"
-			}()
-		}
-		if hint := captcha.hint(st == captchaHidden, time.Now()); hint != shownHint {
-			shownHint = hint
-			a.post(func() {
-				if a.loginGen == gen {
-					a.login.hint = hint
-				}
-			})
-		}
-		select {
-		case ok := <-answer:
-			return ok
-		case <-ctx.Done():
+	probeJS := `while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
+const r = await fetch(` + string(q) + `, { credentials: "include" });
+return { status: r.status, verifyHeader: r.headers.get("x-vc-bdturing-parameters") || "", text: await r.text() };`
+	return runVerificationLoop(ctx, 500*time.Millisecond, 2*time.Second, a.web.captchaState, func(pctx context.Context) bool {
+		b, err := a.web.Eval(pctx, probeJS)
+		if err != nil {
 			return false
-		case <-time.After(500 * time.Millisecond):
 		}
-	}
+		var res struct {
+			Status       int    `json:"status"`
+			VerifyHeader string `json:"verifyHeader"`
+			Text         string `json:"text"`
+		}
+		if json.Unmarshal(b, &res) != nil {
+			return false
+		}
+		return verifyProbePassed(res.Status, res.VerifyHeader, res.Text)
+	}, func(hint string) {
+		a.post(func() {
+			if a.loginGen == gen {
+				a.login.hint = hint
+			}
+		})
+	})
 }
 
 var _ dy.Web = (*web)(nil)

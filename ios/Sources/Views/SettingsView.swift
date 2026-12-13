@@ -134,10 +134,10 @@ struct SettingsView: View {
                 .liquidGlassCircle(interactive: false)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text("MyDouyin iOS")
+                    Text("XoDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.2.129")
+                    Text("v0.3.0")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)

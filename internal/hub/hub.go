@@ -5,7 +5,9 @@ package hub
 
 import (
 	"context"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -14,23 +16,81 @@ import (
 type Source string
 
 const (
-	Douyin  Source = "douyin"
-	Hongguo Source = "hongguo"
-	TikTok  Source = "tiktok"
-	Bili    Source = "bili"
-	YouTube Source = "youtube"
-	Renren  Source = "renren"
-	TVBox   Source = "tvbox"
+	Douyin   Source = "douyin"
+	Hongguo  Source = "hongguo"
+	TikTok   Source = "tiktok"
+	Bili     Source = "bili"
+	YouTube  Source = "youtube"
+	Renren   Source = "renren"
+	TVBox    Source = "tvbox"
+	Fanqie   Source = "fanqie"
+	Live     Source = "live"
+	Ximalaya Source = "ximalaya"
+	Dongpian Source = "dongpian"
 )
 
-var allSources = []Source{Douyin, Hongguo, TikTok, Bili, YouTube, Renren, TVBox}
+var builtinSources = []Source{Douyin, Hongguo, TikTok, Bili, YouTube, Renren, TVBox, Fanqie, Live, Ximalaya, Dongpian}
 
-// Sources is every mode the hub can list, in the order the UI shows them.
-func Sources() []Source { return append([]Source(nil), allSources...) }
+var (
+	sourceMu       sync.RWMutex
+	dynamicSources []Source
+	dynamicLabels  = map[Source]string{}
+)
+
+// RegisterSource registers or updates a dynamic plugin source and its UI label.
+// It is idempotent: re-registering an existing source updates its label without
+// duplicating it in Sources().
+func RegisterSource(src Source, label string) {
+	src = Source(strings.TrimSpace(string(src)))
+	label = strings.TrimSpace(label)
+	if src == "" {
+		return
+	}
+	sourceMu.Lock()
+	defer sourceMu.Unlock()
+	if label != "" {
+		dynamicLabels[src] = label
+	}
+	if !slices.Contains(builtinSources, src) && !slices.Contains(dynamicSources, src) {
+		dynamicSources = append(dynamicSources, src)
+	}
+}
+
+// UnregisterSource removes a dynamically registered external plugin source.
+// Built-in sources remain in Sources() and revert to their built-in labels.
+func UnregisterSource(src Source) {
+	src = Source(strings.TrimSpace(string(src)))
+	if src == "" {
+		return
+	}
+	sourceMu.Lock()
+	defer sourceMu.Unlock()
+	delete(dynamicLabels, src)
+	dynamicSources = slices.DeleteFunc(dynamicSources, func(s Source) bool { return s == src })
+}
+
+// Sources is every mode the hub can list, in the order the UI shows them:
+// built-ins followed by dynamically registered plugin sources.
+func Sources() []Source {
+	sourceMu.RLock()
+	defer sourceMu.RUnlock()
+	out := make([]Source, 0, len(builtinSources)+len(dynamicSources))
+	out = append(out, builtinSources...)
+	out = append(out, dynamicSources...)
+	return out
+}
 
 // Label is the source's name in the app's chrome.
 func (s Source) Label() string {
+	sourceMu.RLock()
+	lbl := dynamicLabels[s]
+	sourceMu.RUnlock()
+	if lbl != "" {
+		return lbl
+	}
 	switch s {
+	case Douyin, "":
+		return "抖音"
 	case Hongguo:
 		return "红果"
 	case TikTok:
@@ -43,8 +103,17 @@ func (s Source) Label() string {
 		return "人人视频"
 	case TVBox:
 		return "影视"
+	case Fanqie:
+		return "番茄"
+	case Live:
+		return "直播"
+	case Ximalaya:
+		return "喜马拉雅"
+	case Dongpian:
+		return "懂片帝"
+	default:
+		return string(s)
 	}
-	return "抖音"
 }
 
 // Item is one video or series as the hub shows it, whether found by a search

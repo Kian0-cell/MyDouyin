@@ -27,7 +27,7 @@ struct CompanionCardView: View {
                 }
             }
 
-            Text("在电脑端 MyDouyin 设置里开启「客厅伴侣服务」，即可在局域网自动发现并一键同步所有平台账号 Cookie 与配置。")
+            Text("在电脑端 XoDouyin 设置里开启「客厅伴侣服务」，即可在局域网自动发现并一键同步所有平台账号 Cookie 与配置。")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.66))
 

@@ -2,6 +2,8 @@ package dev.margbug.mydouyin.tv.remote
 
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.isDynamicPostCard
+import dev.margbug.mydouyin.tv.core.isUserCard
 
 /** The keys a 5-key remote has, plus the media/channel keys richer remotes add. */
 enum class RemoteKey { UP, DOWN, LEFT, RIGHT, OK, BACK, MENU, PLAY_PAUSE, PLAY, PAUSE, CHANNEL_UP, CHANNEL_DOWN, FAST_FORWARD, REWIND, NEXT, PREVIOUS }
@@ -11,7 +13,7 @@ enum class KeyPhase { DOWN, UP }
 /** One key event. [repeat] counts auto-repeats of a held key (0 for the first DOWN). */
 data class KeyInput(val key: RemoteKey, val phase: KeyPhase = KeyPhase.DOWN, val repeat: Int = 0)
 
-enum class ModalKind { PHONE_REMOTE, LOGIN, LOGOUT }
+enum class ModalKind { PHONE_REMOTE, LOGIN, LOGOUT, SLEEP_TIMER, CONTEXT_MENU, DYNAMIC_POST }
 
 /** Where remote input goes. Focus *inside* a layer (rows, drawers, lists) stays with Compose. */
 sealed interface RemoteState {
@@ -20,6 +22,7 @@ sealed interface RemoteState {
     data object BrowseContent : Browse
     data class ModePicker(val returnTo: Browse) : RemoteState
     data object DetailSheet : RemoteState
+    data object CreatorSheet : RemoteState
     data class Modal(val kind: ModalKind, val returnTo: RemoteState) : RemoteState
     data class LongPlayer(
         val live: Boolean,
@@ -28,6 +31,15 @@ sealed interface RemoteState {
         val pendingOk: Boolean = false,
     ) : RemoteState
     data class ShortFeed(val returnTo: RemoteState, val phase: ShortPhase = ShortPhase.FEED_PLAYING) : RemoteState
+    /** MyFanqie's reader. [overlay] is the settings menu or in-reader TOC; [pendingOk] a pressed OK not yet a tap or a hold. */
+    data class Reader(
+        val returnTo: RemoteState,
+        val overlay: ReaderOverlay = ReaderOverlay.NONE,
+        val pendingOk: Boolean = false,
+    ) : RemoteState {
+        val menu: Boolean get() = overlay == ReaderOverlay.MENU
+        val toc: Boolean get() = overlay == ReaderOverlay.TOC
+    }
 }
 
 sealed interface LongPhase {
@@ -41,13 +53,19 @@ sealed interface LongPhase {
 /** [OPTIONS] is the quality and speed picker, opened from the action dock. */
 enum class ShortPhase { FEED_PLAYING, SPEED_2X, SIDE_DRAWER, ACTION_DOCK, OPTIONS }
 
+/** Mutually exclusive overlays on top of the MyFanqie reader. */
+enum class ReaderOverlay { NONE, MENU, TOC }
+
 /** Things the UI tells the machine that are not keys. */
 sealed interface UiIntent {
     data object FocusedRail : UiIntent
     data object FocusedContent : UiIntent
+    /** A destination was confirmed on the left rail and focus should move into the right-hand content pane. */
+    data object EnterContent : UiIntent
     data object OpenModePicker : UiIntent
     data object ModeChosen : UiIntent
     data object OpenDetail : UiIntent
+    data object OpenCreator : UiIntent
     data class PlayLong(val live: Boolean) : UiIntent
     data object PlayShort : UiIntent
     data object PlayerSurfaceClick : UiIntent
@@ -60,6 +78,14 @@ sealed interface UiIntent {
     data class OpenModal(val kind: ModalKind) : UiIntent
     data object CloseModal : UiIntent
     data object ClosePlayer : UiIntent
+    data object OpenReader : UiIntent
+    /** Opens the reader settings menu. */
+    data object OpenReaderMenu : UiIntent
+    data object CloseReaderMenu : UiIntent
+    /** Opens the in-reader chapter table of contents drawer without closing the reader. */
+    data object OpenReaderToc : UiIntent
+    data object CloseReaderToc : UiIntent
+    data object CloseReader : UiIntent
 }
 
 /** Work the UI performs after a transition. */
@@ -76,6 +102,9 @@ sealed interface Effect {
     data class FeedStep(val delta: Int) : Effect
     data class VideoStep(val delta: Int) : Effect
     data class ChannelStep(val delta: Int) : Effect
+    /** A page down (+1) or up (-1) in the reader; past either end of a chapter it turns to the next or previous one. */
+    data class PageStep(val delta: Int) : Effect
+    data object CloseReader : Effect
 }
 
 /** [consumed] false means the key belongs to Compose focus navigation. */
@@ -94,21 +123,47 @@ object RemoteMachine {
             }
         }
         RemoteState.DetailSheet -> onDown(state, input) {
-            if (it == RemoteKey.BACK) Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent)) else pass(state)
+            when (it) {
+                RemoteKey.BACK -> Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent))
+                RemoteKey.MENU -> Transition(RemoteState.Modal(ModalKind.CONTEXT_MENU, state))
+                else -> pass(state)
+            }
+        }
+        RemoteState.CreatorSheet -> onDown(state, input) {
+            when (it) {
+                RemoteKey.BACK -> Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent))
+                RemoteKey.MENU -> Transition(RemoteState.Modal(ModalKind.CONTEXT_MENU, state))
+                else -> pass(state)
+            }
         }
         is RemoteState.Modal -> onDown(state, input) {
-            if (it == RemoteKey.BACK) closeModal(state) else pass(state)
+            when {
+                it == RemoteKey.BACK -> closeModal(state)
+                it == RemoteKey.MENU && state.kind == ModalKind.CONTEXT_MENU -> closeModal(state)
+                else -> pass(state)
+            }
         }
         is RemoteState.LongPlayer -> longPlayer(state, input)
         is RemoteState.ShortFeed -> shortFeed(state, input)
+        is RemoteState.Reader -> reader(state, input)
     }
 
     fun onIntent(state: RemoteState, intent: UiIntent): Transition = when (intent) {
         UiIntent.FocusedRail -> if (state is RemoteState.BrowseContent) Transition(RemoteState.BrowseRail) else Transition(state)
         UiIntent.FocusedContent -> if (state is RemoteState.BrowseRail) Transition(RemoteState.BrowseContent) else Transition(state)
-        UiIntent.OpenModePicker -> (state as? RemoteState.Browse)?.let { Transition(RemoteState.ModePicker(it)) } ?: Transition(state)
+        UiIntent.EnterContent -> if (state is RemoteState.Browse) Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent)) else Transition(state)
+        UiIntent.OpenModePicker -> openModePicker(state)
         UiIntent.ModeChosen -> Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent))
-        UiIntent.OpenDetail -> Transition(RemoteState.DetailSheet)
+        UiIntent.OpenDetail -> when (baseOf(state)) {
+            is RemoteState.LongPlayer, is RemoteState.ShortFeed -> Transition(RemoteState.DetailSheet, listOf(Effect.ClosePlayer))
+            is RemoteState.Reader -> Transition(RemoteState.DetailSheet, listOf(Effect.CloseReader))
+            else -> Transition(RemoteState.DetailSheet)
+        }
+        UiIntent.OpenCreator -> when (baseOf(state)) {
+            is RemoteState.LongPlayer, is RemoteState.ShortFeed -> Transition(RemoteState.CreatorSheet, listOf(Effect.ClosePlayer))
+            is RemoteState.Reader -> Transition(RemoteState.CreatorSheet, listOf(Effect.CloseReader))
+            else -> Transition(RemoteState.CreatorSheet)
+        }
         is UiIntent.PlayLong -> Transition(RemoteState.LongPlayer(intent.live, returnTarget(state)))
         UiIntent.PlayShort -> Transition(RemoteState.ShortFeed(returnTarget(state)))
         UiIntent.PlayerSurfaceClick -> playerSurfaceClick(state)
@@ -128,6 +183,43 @@ object RemoteMachine {
             is RemoteState.ShortFeed -> Transition(state.returnTo, listOf(Effect.ClosePlayer))
             else -> Transition(state)
         }
+        UiIntent.OpenReader -> if (state is RemoteState.Reader) Transition(state.copy(overlay = ReaderOverlay.NONE)) else Transition(RemoteState.Reader(returnTarget(state)))
+        UiIntent.OpenReaderMenu -> (state as? RemoteState.Reader)?.let { Transition(it.copy(overlay = ReaderOverlay.MENU)) } ?: Transition(state)
+        UiIntent.CloseReaderMenu -> (state as? RemoteState.Reader)?.let { Transition(it.copy(overlay = ReaderOverlay.NONE)) } ?: Transition(state)
+        UiIntent.OpenReaderToc -> (state as? RemoteState.Reader)?.let { Transition(it.copy(overlay = ReaderOverlay.TOC)) } ?: Transition(state)
+        UiIntent.CloseReaderToc -> (state as? RemoteState.Reader)?.let { Transition(it.copy(overlay = ReaderOverlay.NONE)) } ?: Transition(state)
+        UiIntent.CloseReader -> (state as? RemoteState.Reader)?.let { Transition(it.returnTo, listOf(Effect.CloseReader)) } ?: Transition(state)
+    }
+
+    /**
+     * Reading: every arrow, the channel and media keys turn pages (→ ↓ forward, ← ↑ back); a tap of OK
+     * turns forward and a held OK or MENU opens the panel, whose buttons Compose focus walks.
+     */
+    private fun reader(state: RemoteState.Reader, input: KeyInput): Transition {
+        val key = input.key
+        if (state.overlay != ReaderOverlay.NONE) {
+            return onDown(state, input) {
+                if (it == RemoteKey.BACK || it == RemoteKey.MENU) Transition(state.copy(overlay = ReaderOverlay.NONE)) else pass(state)
+            }
+        }
+        if (key == RemoteKey.OK) {
+            return when {
+                input.phase == KeyPhase.UP -> if (state.pendingOk) Transition(state.copy(pendingOk = false), listOf(Effect.PageStep(+1))) else Transition(state)
+                input.repeat > 0 -> if (state.pendingOk) Transition(state.copy(overlay = ReaderOverlay.MENU, pendingOk = false)) else Transition(state)
+                else -> Transition(state.copy(pendingOk = true))
+            }
+        }
+        return onDown(state, input) {
+            when (it) {
+                RemoteKey.RIGHT, RemoteKey.DOWN, RemoteKey.CHANNEL_DOWN, RemoteKey.NEXT, RemoteKey.FAST_FORWARD, RemoteKey.PLAY_PAUSE ->
+                    Transition(state, listOf(Effect.PageStep(+1)))
+                RemoteKey.LEFT, RemoteKey.UP, RemoteKey.CHANNEL_UP, RemoteKey.PREVIOUS, RemoteKey.REWIND ->
+                    Transition(state, listOf(Effect.PageStep(-1)))
+                RemoteKey.MENU -> Transition(state.copy(overlay = ReaderOverlay.MENU))
+                RemoteKey.BACK -> Transition(state.returnTo, listOf(Effect.CloseReader))
+                RemoteKey.OK, RemoteKey.PLAY, RemoteKey.PAUSE -> Transition(state)
+            }
+        }
     }
 
     private fun playerSurfaceClick(state: RemoteState): Transition = when (state) {
@@ -146,11 +238,13 @@ object RemoteMachine {
         else -> Transition(state)
     }
 
-    /** Where a player returns on Back: the detail page it came from, else the content area. */
+    /** Where a player returns on Back: the detail or creator page it came from, else the content area. */
     private fun returnTarget(state: RemoteState): RemoteState = when (state) {
         RemoteState.DetailSheet -> RemoteState.DetailSheet
+        RemoteState.CreatorSheet -> RemoteState.CreatorSheet
         is RemoteState.LongPlayer -> state.returnTo
         is RemoteState.ShortFeed -> state.returnTo
+        is RemoteState.Reader -> state.returnTo
         else -> RemoteState.BrowseContent
     }
 
@@ -161,17 +255,20 @@ object RemoteMachine {
             } else {
                 Transition(state, listOf(Effect.RequestExit))
             }
-            RemoteKey.MENU -> Transition(RemoteState.ModePicker(state))
+            RemoteKey.MENU -> Transition(RemoteState.Modal(ModalKind.CONTEXT_MENU, state))
             else -> pass(state)
         }
     }
 
     private fun longPlayer(state: RemoteState.LongPlayer, input: KeyInput): Transition {
         val key = input.key
-        if (!state.live && state.phase == LongPhase.Playing && key == RemoteKey.OK) {
+        // A tap of OK pauses, or on live opens the channel list; held, it opens the playback settings,
+        // which live reached by ↓ before ↑↓ changed channels (#352).
+        if (state.phase == LongPhase.Playing && key == RemoteKey.OK) {
             return when {
                 input.phase == KeyPhase.UP && state.pendingOk ->
-                    Transition(state.copy(pendingOk = false), listOf(Effect.TogglePlayPause))
+                    if (state.live) Transition(state.copy(phase = LongPhase.ChannelList, pendingOk = false))
+                    else Transition(state.copy(pendingOk = false), listOf(Effect.TogglePlayPause))
                 input.phase == KeyPhase.UP -> pass(state)
                 input.repeat > 0 && state.pendingOk ->
                     Transition(state.copy(phase = LongPhase.BottomDrawer, pendingOk = false))
@@ -185,13 +282,10 @@ object RemoteMachine {
                     RemoteKey.LEFT, RemoteKey.RIGHT ->
                         if (state.live) Transition(state.copy(phase = LongPhase.ChannelList))
                         else Transition(state.copy(phase = LongPhase.SeekPreview(direction(key) * SEEK_STEP_SEC, key), pendingOk = false))
-                    RemoteKey.UP, RemoteKey.DOWN -> when {
-                        state.live -> Transition(state.copy(phase = if (key == RemoteKey.UP) LongPhase.ChannelList else LongPhase.BottomDrawer))
-                        input.repeat > 0 -> Transition(state)
-                        else -> Transition(state, listOf(Effect.VideoStep(if (key == RemoteKey.UP) -1 else 1)))
-                    }
+                    RemoteKey.UP, RemoteKey.DOWN ->
+                        Transition(state, if (input.repeat == 0) listOf(step(state.live, if (key == RemoteKey.UP) -1 else 1)) else emptyList())
                     RemoteKey.MENU -> Transition(state.copy(phase = LongPhase.BottomDrawer, pendingOk = false))
-                    RemoteKey.OK -> Transition(state.copy(phase = LongPhase.ChannelList))
+                    RemoteKey.OK -> Transition(state) // handled above
                     RemoteKey.PLAY_PAUSE -> Transition(state, listOf(Effect.TogglePlayPause))
                     RemoteKey.PLAY -> Transition(state, listOf(Effect.SetPlaying(true)))
                     RemoteKey.PAUSE -> Transition(state, listOf(Effect.SetPlaying(false)))
@@ -288,6 +382,21 @@ object RemoteMachine {
     private fun closeModal(state: RemoteState.Modal) =
         Transition(state.returnTo, listOfNotNull((state.returnTo as? RemoteState.Browse)?.let(::focusOf)))
 
+    private fun openModePicker(state: RemoteState): Transition = when (state) {
+        is RemoteState.Browse -> Transition(RemoteState.ModePicker(state))
+        is RemoteState.ModePicker -> Transition(state)
+        is RemoteState.Modal -> openModePicker(state.returnTo)
+        is RemoteState.LongPlayer, is RemoteState.ShortFeed ->
+            Transition(RemoteState.ModePicker(RemoteState.BrowseContent), listOf(Effect.ClosePlayer))
+        is RemoteState.Reader ->
+            Transition(RemoteState.ModePicker(RemoteState.BrowseContent), listOf(Effect.CloseReader))
+        RemoteState.DetailSheet, RemoteState.CreatorSheet ->
+            Transition(RemoteState.ModePicker(RemoteState.BrowseContent))
+    }
+
+    private fun baseOf(state: RemoteState): RemoteState =
+        if (state is RemoteState.Modal) baseOf(state.returnTo) else state
+
     private fun commitSeek(state: RemoteState.LongPlayer, phase: LongPhase.SeekPreview) =
         Transition(state.copy(phase = LongPhase.Playing), if (phase.offsetSec != 0) listOf(Effect.SeekBy(phase.offsetSec)) else emptyList())
 
@@ -313,10 +422,13 @@ object RemoteMachine {
 }
 
 /** What OK on a card does (contract §6.3 state diagram). */
-enum class OpenAction { DETAIL, LONG_PLAYER, LIVE_PLAYER, SHORT_FEED }
+enum class OpenAction { DETAIL, LONG_PLAYER, LIVE_PLAYER, SHORT_FEED, CREATOR, DYNAMIC_POST }
 
 fun openActionFor(card: MediaCard): OpenAction = when {
-    card.isLive -> OpenAction.LIVE_PLAYER
+    card.isDynamicPostCard -> OpenAction.DYNAMIC_POST
+    card.isUserCard -> OpenAction.CREATOR
+    card.isLive || card.source == Mode.LIVE -> OpenAction.LIVE_PLAYER
+    card.isCollection -> OpenAction.DETAIL
     card.source.vertical || card.isVertical -> OpenAction.SHORT_FEED
     card.source == Mode.BILI || card.source == Mode.YOUTUBE ->
         if (card.totalEpisodes > 1) OpenAction.DETAIL else OpenAction.LONG_PLAYER

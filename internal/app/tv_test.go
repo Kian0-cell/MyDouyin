@@ -56,11 +56,14 @@ type fakeTVService struct {
 	detailCalls []string // site|id
 
 	// ExtraCineService
-	everyfilm  *tvbox.EveryfilmMeta
-	movy       *tvbox.MovyResult
-	movyErr    error
-	onlineSubs []tvbox.SubtitleTrack
-	subHeaders []map[string]string // per FetchSubtitle call
+	everyfilm    *tvbox.EveryfilmMeta
+	everyfilmErr error
+	tmdbMeta     *tvbox.EveryfilmMeta
+	tmdbErr      error
+	movy         *tvbox.MovyResult
+	movyErr      error
+	onlineSubs   []tvbox.SubtitleTrack
+	subHeaders   []map[string]string // per FetchSubtitle call
 
 	siteLog []string // home:key / search:keys
 
@@ -286,10 +289,28 @@ func (f *fakeTVService) FetchSubtitle(_ context.Context, tr tvbox.SubtitleTrack,
 
 func (f *fakeTVService) LookupEveryfilm(_ context.Context, title, year string, isTV bool) (*tvbox.EveryfilmMeta, error) {
 	f.record(fmt.Sprintf("everyfilm:%s|%s|%v", title, year, isTV))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.everyfilmErr != nil {
+		return nil, f.everyfilmErr
+	}
 	if f.everyfilm == nil {
-		return nil, errors.New("not on every.film")
+		return nil, tvbox.ErrEveryfilmNotFound
 	}
 	m := *f.everyfilm
+	return &m, nil
+}
+func (f *fakeTVService) LookupTMDB(_ context.Context, key, title, year string, isTV bool) (*tvbox.EveryfilmMeta, error) {
+	f.record(fmt.Sprintf("tmdbLookup:%s|%s|%s|%v", key, title, year, isTV))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tmdbErr != nil {
+		return nil, f.tmdbErr
+	}
+	if f.tmdbMeta == nil {
+		return nil, tvbox.ErrTMDBNotFound
+	}
+	m := *f.tmdbMeta
 	return &m, nil
 }
 func (f *fakeTVService) FetchMovy4K(_ context.Context, tmdbID int, imdbID, title, _ string, isTV bool, provider string, season, episode int) (*tvbox.MovyResult, error) {
@@ -638,6 +659,65 @@ func TestTVRightClickInSearchResultsSearchesAgain(t *testing.T) {
 	}
 }
 
+func TestTVNetdiskTranscodeAfterPlayerError(t *testing.T) {
+	svc := newFakeTVService()
+	svc.detail.Routes = append(svc.detail.Routes,
+		tvbox.PlayRoute{Flag: "夸克转码", Episodes: []tvbox.Episode{{Name: "第1集", URL: "wrong"}}},
+		tvbox.PlayRoute{Flag: "夸父智能转码", Episodes: []tvbox.Episode{{Name: "第2集", URL: "t2"}}},
+	)
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	a.tvOpenVodAt("alist", svc.detail.Vod, 1, "夸克原画", 0)
+	waitTV(t, a, tt, "original", func() bool { return a.tv.player.pl.vp != nil })
+	_, _, _, fp := opened.last()
+	fp.Seek(6 * time.Minute)
+	fp.setErr(errors.New("stream failed"))
+	waitTV(t, a, tt, "transcoded", func() bool { return a.tv.player.pl.vp != nil && a.tv.player.pl.vp != fp })
+	_, _, plays, _ := svc.snapshot()
+	_, _, _, next := opened.last()
+	if strings.Join(plays, ",") != "夸克原画|q2,夸父智能转码|t2" || next.Position() != 6*time.Minute {
+		t.Fatalf("unexpected routes %v or position %v", plays, next.Position())
+	}
+}
+
+func TestTVNetdiskTranscodeFallback(t *testing.T) {
+	svc := newFakeTVService()
+	svc.detail.Routes = append(svc.detail.Routes,
+		tvbox.PlayRoute{Flag: "115智能转码", Episodes: []tvbox.Episode{{Name: "第2集", URL: "other"}}},
+		tvbox.PlayRoute{Flag: "夸克智能转码", Episodes: []tvbox.Episode{{Name: "第2集.mp4", URL: "t2"}, {Name: "第1集", URL: "t1"}}},
+	)
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	open := a.openTVStream
+	attempts := 0
+	a.openTVStream = func(ctx context.Context, url string, opts media.StreamOptions, muted, vod bool) (players, error) {
+		attempts++
+		if attempts != 2 {
+			return players{}, errors.New("Cannot Open (-12847)")
+		}
+		return open(ctx, url, opts, muted, vod)
+	}
+	a.tvOpenVodAt("alist", svc.detail.Vod, 1, "夸克原画", 8*time.Minute)
+	waitTV(t, a, tt, "fallback", func() bool { return a.tv.player.pl.vp != nil || a.tv.player.errMsg != "" })
+	_, _, plays, _ := svc.snapshot()
+	if got := strings.Join(plays, ","); got != "夸克原画|q2,夸克智能转码|t2" {
+		t.Fatalf("wrong fallback: %s", got)
+	}
+	if _, _, _, fp := opened.last(); fp == nil || fp.Position() != 8*time.Minute {
+		t.Fatal("lost resume position")
+	}
+	a.tvPlayEpisode(0, 0, 0)
+	waitTV(t, a, tt, "both routes failed", func() bool { return a.tv.player.errMsg != "" })
+	_, _, plays, _ = svc.snapshot()
+	if got := strings.Join(plays[2:], ","); got != "夸克原画|q1,夸克智能转码|t1" {
+		t.Fatalf("expected one new attempt per route after switching episodes, got %s", got)
+	}
+}
+
 // Opening a VOD resolves the first route's episode with its headers, loads
 // the Chinese subtitle, saves progress, and moves to the next episode at the end.
 func TestTVPlayEpisodeSubtitleCheckpointAutoNext(t *testing.T) {
@@ -730,31 +810,43 @@ func TestTVHubProviderAndOpenItem(t *testing.T) {
 	}
 }
 
-// A player picked with 选择程序, as a portable mpv detection misses, becomes
-// the one 外部播放 uses and stays after a restart; once its file is gone it
-// drops out.
-func TestTVCustomExternalPlayer(t *testing.T) {
+// #319: MyTV's 外部播放 opens the player 设置 → 通用 chose, though it was
+// chosen before MyTV opened and MyTV's own old choice says IINA.
+func TestTVUsesTheExternalPlayerSettingsChose(t *testing.T) {
 	t.Parallel()
-	svc := newFakeTVService()
-	a, _, _ := newTVTestApp(t, svc)
+	a, tt, _ := newTVTestApp(t, newFakeTVService())
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}, {ID: "mpv", Name: "mpv"}}, true
+	a.ext.id = "mpv"
+	a.ensureTV().state.ExternalPlayerID = "iina"
 	a.switchMode(modeTVBox)
-	bin := filepath.Join(t.TempDir(), "mpv.exe")
-	os.WriteFile(bin, nil, 0o755)
-	a.tvUseCustomPlayer(bin)
-	if got := a.tvHandoffLabel(); got != "用 mpv（自选） 打开" {
+	tvFrames(a, tt, 1)
+	if got := a.tvHandoffLabel(); got != "用 mpv 打开" {
 		t.Fatalf("label = %q", got)
 	}
-	if p, _ := a.tv.tvExternalPlayer(); p.Path != bin {
-		t.Fatalf("player = %+v", p)
+	if a.ext.id != "mpv" {
+		t.Fatalf("MyTV's old choice overrode 设置's: %q", a.ext.id)
 	}
-	if ps := tvbox.DetectExternalPlayers(a.tv.state.CustomPlayerPath); len(ps) == 0 || ps[0].Path != bin {
-		t.Fatalf("saved custom player not found again: %+v", ps)
+}
+
+// A player chosen in MyTV before 设置 → 通用 held the one choice carries over
+// once: 清空 in 设置 afterwards does not bring it back.
+func TestTVOldExternalPlayerChoiceCarriesOver(t *testing.T) {
+	t.Parallel()
+	a, tt, _ := newTVTestApp(t, newFakeTVService())
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}, {ID: "mpv", Name: "mpv"}}, true
+	a.ensureTV().state.ExternalPlayerID = "mpv"
+	a.switchMode(modeTVBox)
+	tvFrames(a, tt, 1)
+	if a.ext.id != "mpv" || a.tvHandoffLabel() != "用 mpv 打开" {
+		t.Fatalf("id %q, label %q", a.ext.id, a.tvHandoffLabel())
 	}
-	os.Remove(bin)
-	for _, p := range tvbox.DetectExternalPlayers(bin) {
-		if p.ID == tvbox.CustomPlayerID {
-			t.Fatalf("a deleted custom player is still listed: %+v", p)
-		}
+	if st := tvbox.NewStore(a.tvDir()).LoadState(); st.ExternalPlayerID != "" {
+		t.Fatalf("MyTV still keeps %q", st.ExternalPlayerID)
+	}
+	a.ext.id = ""
+	tvFrames(a, tt, 1)
+	if a.ext.id != "" {
+		t.Fatalf("the old choice came back: %q", a.ext.id)
 	}
 }
 
@@ -796,14 +888,14 @@ func TestTVExternalPlayerHandoff(t *testing.T) {
 	oldCopy := copyText
 	copyText = func(s string) error { copied = append(copied, s); return nil }
 	defer func() { copyText = oldCopy }()
-	a.tv.extPlayers = nil
+	a.ext.players, a.ext.scanned = nil, true
 	a.tvHandoff(tp, false)
 	if len(copied) != 1 || copied[0] != svc.play.URL {
 		t.Fatalf("copied = %v", copied)
 	}
 
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv"}, {ID: "iina", Name: "IINA"}}
-	a.tvSetExternalPlayer("iina")
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv"}, {ID: "iina", Name: "IINA"}}, true
+	a.ext.id = "iina"
 	if a.tvHandoffLabel() != "用 IINA 打开" {
 		t.Fatalf("label = %q", a.tvHandoffLabel())
 	}
@@ -847,8 +939,10 @@ func TestTVDefaultExternalPlayer(t *testing.T) {
 	a.switchMode(modeTVBox)
 	a.tvAddSubscription("", "http://nas/t4/tok")
 	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}}
-	tvOpenSettings(t, a, tt)
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}}, true
+	a.openSettings(settingsWatch)
+	a.settingsExtAdvOpen = true
+	tvFrames(a, tt, 1)
 	tvClickScrolled(t, a, tt, "默认使用外部播放器打开开关")
 	a.settingsOpen = false
 	if !tvbox.NewStore(a.tvDir()).LoadState().DefaultExternalPlayer {
@@ -918,7 +1012,7 @@ func TestTVDefaultExternalPlayerFallback(t *testing.T) {
 	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
 	a.tvToggleDefaultExternal()
 
-	a.tv.extPlayers = nil
+	a.ext.players, a.ext.scanned = nil, true
 	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1"})
 	waitTV(t, a, tt, "no player: built-in", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
 	tp := a.tv.player
@@ -926,7 +1020,7 @@ func TestTVDefaultExternalPlayerFallback(t *testing.T) {
 		t.Fatalf("texts %v ext=%d", tt.Texts(), tp.ext)
 	}
 
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv"}}
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv"}}, true
 	a.tvPlayEpisode(0, 1, 0)
 	waitTV(t, a, tt, "launching ep2", func() bool { return tp.loading && tp.pl.vp == nil && tp.res != nil })
 	opens := len(opened.urls)
@@ -1101,7 +1195,7 @@ func TestTVRealEndToEndAlistT4Flow(t *testing.T) {
 	// Real external player handoff through media.ExposeProxy serving silent.mp4 without caller needing Referer.
 	var handedURL string
 	var handMu sync.Mutex
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA", Path: "/Applications/IINA.app"}}
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA", Path: "/Applications/IINA.app"}}, true
 	a.launchExternalPlayer = func(_ tvbox.ExternalPlayer, u, _ string, _ map[string]string) error {
 		handMu.Lock()
 		handedURL = u
@@ -2473,6 +2567,143 @@ func TestTVMovy4KSwitch(t *testing.T) {
 	}
 }
 
+func TestTVMovy4KTMDBFallbackSeasonAndDiscoverHint(t *testing.T) {
+	t.Parallel()
+	svc := newFakeTVService()
+	svc.everyfilmErr = errors.New("every.film unreachable")
+	svc.movy = &tvbox.MovyResult{
+		Provider: "Miami",
+		Streams: []tvbox.MovyStream{
+			{Quality: "2160p", Height: 2160, URL: "http://movy/2160.m3u8"},
+		},
+	}
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	a.tv.state.TMDBKey = "good-v4"
+
+	// 1) Noisy movie title falls back to LookupTMDB when every.film fails.
+	svc.detail = &tvbox.VodDetail{
+		Vod: tvbox.Vod{ID: "dune2", Title: "沙丘2 [4K中字]", Year: "2024"},
+		Routes: []tvbox.PlayRoute{
+			{Flag: "HD", Episodes: []tvbox.Episode{{Name: "正片", URL: "d1"}}},
+		},
+	}
+	svc.tmdbMeta = &tvbox.EveryfilmMeta{TMDBID: "693134", OriginalTitle: "Dune: Part Two", Year: "2024"}
+	a.tvOpenVod(tvbox.Vod{SiteKey: "cms", ID: "dune2", Title: "沙丘2 [4K中字]", Year: "2024"})
+	waitTV(t, a, tt, "dune2 playing", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
+
+	if err := tt.Click("4K 海外源"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "dune2 4K", func() bool {
+		u, _, _, _ := opened.last()
+		return u == "http://movy/2160.m3u8" && a.tv.player.movy4K
+	})
+	calls := strings.Join(svc.calls(), "\n")
+	for _, want := range []string{
+		"everyfilm:沙丘2|2024|false",
+		"tmdbLookup:good-v4|沙丘2|2024|false",
+		"movy:693134||沙丘2|false||1|1",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("calls %q missing %q", calls, want)
+		}
+	}
+
+	// 2) Multi-season TV title ("怪奇物语 第四季") resolves via TMDB and passes season 4 to FetchMovy4K.
+	svc.mu.Lock()
+	svc.detail = &tvbox.VodDetail{
+		Vod: tvbox.Vod{ID: "st4", Title: "怪奇物语 第四季", Year: "2022"},
+		Routes: []tvbox.PlayRoute{
+			{Flag: "线路1", Episodes: []tvbox.Episode{{Name: "第01集", URL: "s1"}, {Name: "第02集", URL: "s2"}}},
+		},
+	}
+	svc.tmdbMeta = &tvbox.EveryfilmMeta{TMDBID: "66732", Type: "tv", OriginalTitle: "Stranger Things", Year: "2016"}
+	svc.mu.Unlock()
+	a.tvOpenVod(tvbox.Vod{SiteKey: "cms", ID: "st4", Title: "怪奇物语 第四季", Year: "2022"})
+	waitTV(t, a, tt, "st4 playing", func() bool {
+		return a.tv.player != nil && a.tv.player.vod.ID == "st4" && a.tv.player.pl.vp != nil
+	})
+	tp := a.tv.player
+	a.tvPlayEpisode(tp.routeIdx, 1, 0)
+	waitTV(t, a, tt, "st4 ep2", func() bool { return tp.epIdx == 1 && tp.pl.vp != nil && !tp.movy4K })
+
+	if err := tt.Click("4K 海外源"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "st4 4K", func() bool { return tp.movy4K && !tp.movyLoading })
+	calls = strings.Join(svc.calls(), "\n")
+	for _, want := range []string{
+		"tmdbLookup:good-v4|怪奇物语|2022|true",
+		"movy:66732||怪奇物语|true||4|2",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("calls %q missing %q", calls, want)
+		}
+	}
+
+	// 3) Clicking a TMDB card on Discover remembers its exact TMDB ID for matched domestic search hits.
+	a.tvOpenDiscoverItem(tvbox.DiscoverItem{
+		Source: "tmdb",
+		ID:     "872585",
+		Title:  "奥本海默",
+		Year:   "2023",
+		IsTV:   false,
+	})
+	beforeHint := len(svc.calls())
+	svc.mu.Lock()
+	svc.detail = &tvbox.VodDetail{
+		Vod: tvbox.Vod{ID: "opp", Title: "奥本海默 HD中字", Year: "2023"},
+		Routes: []tvbox.PlayRoute{
+			{Flag: "HD", Episodes: []tvbox.Episode{{Name: "正片", URL: "op1"}}},
+		},
+	}
+	svc.mu.Unlock()
+	a.tvOpenVod(tvbox.Vod{SiteKey: "cms", ID: "opp", Title: "奥本海默 HD中字", Year: "2023"})
+	waitTV(t, a, tt, "opp playing", func() bool {
+		return a.tv.player != nil && a.tv.player.vod.ID == "opp" && a.tv.player.pl.vp != nil
+	})
+	if err := tt.Click("4K 海外源"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "opp 4K", func() bool { return a.tv.player.movy4K && !a.tv.player.movyLoading })
+	recentCalls := strings.Join(svc.calls()[beforeHint:], "\n")
+	if !strings.Contains(recentCalls, "movy:872585||奥本海默|false||1|1") {
+		t.Fatalf("discover hint did not feed FetchMovy4K: %q", recentCalls)
+	}
+	if strings.Contains(recentCalls, "everyfilm:") || strings.Contains(recentCalls, "tmdbLookup:") {
+		t.Fatalf("discover hint should skip network ID lookup, got: %q", recentCalls)
+	}
+
+	// 4) Without a TMDB key, an every.film network failure surfaces an actionable metadata error instead of "没有 TMDB ID".
+	a.tv.state.TMDBKey = ""
+	svc.mu.Lock()
+	svc.everyfilmErr = context.DeadlineExceeded
+	svc.detail = &tvbox.VodDetail{
+		Vod: tvbox.Vod{ID: "dpw", Title: "死侍与金刚狼（4K国英双语）", Year: "2024"},
+		Routes: []tvbox.PlayRoute{
+			{Flag: "HD", Episodes: []tvbox.Episode{{Name: "正片", URL: "dp1"}}},
+		},
+	}
+	svc.mu.Unlock()
+	a.tvOpenVod(tvbox.Vod{SiteKey: "cms", ID: "dpw", Title: "死侍与金刚狼（4K国英双语）", Year: "2024"})
+	waitTV(t, a, tt, "dpw playing", func() bool {
+		return a.tv.player != nil && a.tv.player.vod.ID == "dpw" && a.tv.player.pl.vp != nil
+	})
+	n := len(svc.calls())
+	if err := tt.Click("4K 海外源"); err != nil {
+		t.Fatal(err)
+	}
+	wantToast := "4K 海外源匹配失败：元数据查询失败（请求超时，请稍后重试）"
+	sawMetaFail := false
+	waitTV(t, a, tt, "dpw metadata failure", func() bool {
+		sawMetaFail = sawMetaFail || a.toast == wantToast || tt.HasText(wantToast)
+		return len(svc.calls()) > n && !a.tv.player.movyLoading && sawMetaFail
+	})
+}
+
 // The 字幕 button shows for VOD without site subtitles; 在线搜索字幕 adds the
 // web's tracks once each, and a picked one loads without the stream's headers.
 func TestTVOnlineSubtitleSearch(t *testing.T) {
@@ -2542,9 +2773,7 @@ func TestTVTMDBKeyTest(t *testing.T) {
 		t.Fatal("no link to apply for a TMDB key")
 	}
 	tv.tmdbDraft, tv.tmdbEdited = " good-v4 ", true
-	if err := tt.Click("测试"); err != nil {
-		t.Fatal(err)
-	}
+	tvClickScrolled(t, a, tt, "测试")
 	ok := "✓ v4 Read Access Token 可用"
 	waitTV(t, a, tt, "key ok", func() bool { return tt.HasText(ok) })
 
@@ -2553,9 +2782,7 @@ func TestTVTMDBKeyTest(t *testing.T) {
 	if tt.HasText(ok) {
 		t.Fatal("verdict for the old key still shown")
 	}
-	if err := tt.Click("测试"); err != nil {
-		t.Fatal(err)
-	}
+	tvClickScrolled(t, a, tt, "测试")
 	waitTV(t, a, tt, "key rejected", func() bool { return tt.HasText("✗ TMDB 返回 401：Key 无效") })
 	if calls := strings.Join(svc.calls(), ","); !strings.Contains(calls, "tmdb:good-v4,") || !strings.HasSuffix(calls, "tmdb:bad") {
 		t.Fatalf("calls = %s", calls)
@@ -2715,8 +2942,8 @@ func TestTVCompanionInstallFromBanner(t *testing.T) {
 		t.Fatal(err)
 	}
 	tvFrames(a, tt, 1)
-	if !a.settingsOpen || a.settingsPage != settingsTV {
-		t.Fatalf("banner shortcut: settings=%v page=%v", a.settingsOpen, a.settingsPage)
+	if !a.settingsOpen || a.settingsPage != settingsModes || a.settingsModeGroup != modeGroupVOD || !a.settingsTVAdvOpen {
+		t.Fatalf("banner shortcut: settings=%v page=%v group=%v advOpen=%v", a.settingsOpen, a.settingsPage, a.settingsModeGroup, a.settingsTVAdvOpen)
 	}
 	waitTV(t, a, tt, "progress", func() bool { return tt.HasText("下载中 5.0 / 10.0 MB") })
 	close(svc.installGate)
@@ -2789,14 +3016,71 @@ func TestTVCompanionDownloadLinks(t *testing.T) {
 	}
 }
 
-// tvOpenSettings opens 设置 from MyTV as its gear does, which lands on the
-// MyTV page.
+type versionedFakeTVService struct {
+	*fakeTVService
+	latestVer string
+}
+
+func (v *versionedFakeTVService) CompanionLatestVersion(context.Context) (string, error) {
+	return v.latestVer, nil
+}
+
+func TestTVSiteTimeoutAndCompanionUpdateBanner(t *testing.T) {
+	t.Parallel()
+	spider := tvbox.Site{Key: "moyu", Type: tvbox.SiteSpider}
+	cms := tvbox.Site{Key: "cms", Type: tvbox.SiteCMSJSON}
+	if got := tvSiteTimeout(spider, true); got != tvSpiderInitTimeout {
+		t.Fatalf("spider home timeout = %v, want %v", got, tvSpiderInitTimeout)
+	}
+	if got := tvSiteTimeout(spider, false); got != tvSpiderRequestTimeout {
+		t.Fatalf("spider non-home timeout = %v, want %v", got, tvSpiderRequestTimeout)
+	}
+	if got := tvSiteTimeout(cms, true); got != tvRequestTimeout {
+		t.Fatalf("cms home timeout = %v, want %v", got, tvRequestTimeout)
+	}
+
+	base := newFakeTVService()
+	base.compSt = tvbox.CompanionStatus{
+		Installed:      true,
+		EngineDir:      "/engine",
+		JavaPath:       "/engine/jre/bin/java",
+		PackageVersion: "1.3.1",
+	}
+	base.compNext = tvbox.CompanionStatus{
+		Installed:      true,
+		Running:        true,
+		EngineDir:      "/engine",
+		JavaPath:       "/engine/jre/bin/java",
+		PackageVersion: "1.3.3",
+	}
+	svc := &versionedFakeTVService{fakeTVService: base, latestVer: "1.3.3"}
+	a, tt, _ := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	tv := a.tv
+	tvOpenSettings(t, a, tt)
+	waitTV(t, a, tt, "engine update hint", func() bool {
+		return tt.HasText("v1.3.1") && tt.HasText("发现新版安卓源引擎（v1.3.3），请点击「更新引擎」升级")
+	})
+
+	// Upgrading clears the outdated hint and displays the new package version tag.
+	tvClickScrolled(t, a, tt, "更新引擎")
+	waitTV(t, a, tt, "engine updated to 1.3.3", func() bool {
+		return !tv.compInstallBusy && tt.HasText("v1.3.3") && !tt.HasText("发现新版安卓源引擎（v1.3.3）")
+	})
+	if got := english("发现新版安卓源引擎（v1.3.3），请点击「更新引擎」升级"); !strings.Contains(got, "1.3.3") || hasHan(got) {
+		t.Fatalf("english update banner = %q", got)
+	}
+}
+
+// tvOpenSettings opens 设置 from MyTV as its gear does, which lands on
+// 各模式专属 → 影视剧集 with MyTV's advanced section expanded for engine/TMDB tests.
 func tvOpenSettings(t *testing.T, a *app, tt *ui.Tester) {
 	t.Helper()
 	a.settingsOpen = true
+	a.settingsTVAdvOpen = true
 	tvFrames(a, tt, 1)
-	if a.settingsPage != settingsTV {
-		t.Fatalf("设置 opened on page %v from MyTV, want MyTV", a.settingsPage)
+	if a.settingsPage != settingsModes || a.settingsModeGroup != modeGroupVOD {
+		t.Fatalf("设置 opened on page %v group %v from MyTV, want 各模式专属/影视剧集", a.settingsPage, a.settingsModeGroup)
 	}
 }
 
@@ -2949,7 +3233,7 @@ func TestTVNeedsExternalPlayerAutoHandoff(t *testing.T) {
 	a.switchMode(modeTVBox)
 	a.tvAddSubscription("", "http://nas/t4/tok")
 	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}}
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "iina", Name: "IINA"}}, true
 
 	// With an external player available, ErrNeedsExternalPlayer hands off automatically.
 	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1", Title: "蓝光原盘"})
@@ -2959,7 +3243,7 @@ func TestTVNeedsExternalPlayerAutoHandoff(t *testing.T) {
 	}
 
 	// Without an external player (or after switching back to built-in), it shows a clear hint instead of looping.
-	a.tv.extPlayers = nil
+	a.ext.players, a.ext.scanned = nil, true
 	a.tvUseBuiltIn(a.tv.player)
 	waitTV(t, a, tt, "error hint", func() bool { return a.tv.player.errMsg != "" })
 	if !strings.Contains(a.tv.player.errMsg, "A_TRUEHD") || !strings.Contains(a.tv.player.errMsg, "外部播放器") {
@@ -3108,6 +3392,16 @@ func TestTVExplainErrWindowsWinsock(t *testing.T) {
 	}
 }
 
+// TestTVErrorTextFirewallBlocked: a source whose firewall refuses the
+// address says to change the proxy node, not that a link expired.
+func TestTVErrorTextFirewallBlocked(t *testing.T) {
+	t.Parallel()
+	err := fmt.Errorf("tvbox: 4K 海外源（Vegas）：%w", tvbox.ErrFirewallBlocked)
+	if got := tvErrorText(err); !strings.Contains(got, "防火墙") || !strings.Contains(got, "代理节点") {
+		t.Fatalf("tvErrorText = %q", got)
+	}
+}
+
 func TestTVManualExternalPlayerFailureKeepsPlaying(t *testing.T) {
 	svc := newFakeTVService()
 	a, tt, opened := newTVTestApp(t, svc)
@@ -3123,8 +3417,8 @@ func TestTVManualExternalPlayerFailureKeepsPlaying(t *testing.T) {
 	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1", Title: "测试"})
 	waitTV(t, a, tt, "playing", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
 	_, _, _, fp := opened.last()
-	a.tv.extPlayers = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}
-	a.tvSetExternalPlayer("mpv")
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}, true
+	a.ext.id = "mpv"
 
 	a.tvHandoff(a.tv.player, false)
 	select {
@@ -3144,5 +3438,70 @@ func TestTVManualExternalPlayerFailureKeepsPlaying(t *testing.T) {
 
 	if a.tv.player.paused || !fp.Playing() {
 		t.Fatalf("manual handoff failure paused playback: paused=%v playing=%v", a.tv.player.paused, fp.Playing())
+	}
+}
+
+func TestTVSubscriptionCustomUserAgentAndLivePlayback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var mu sync.Mutex
+	wantUA := "DesktopCustomUA/1.0"
+	var seenPlaylistUAs []string
+
+	var base string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live.m3u" {
+			mu.Lock()
+			seenPlaylistUAs = append(seenPlaylistUAs, r.Header.Get("User-Agent"))
+			expect := wantUA
+			mu.Unlock()
+			if r.Header.Get("User-Agent") != expect {
+				http.Error(w, "forbidden ua", http.StatusForbidden)
+				return
+			}
+			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV-1\n%s/live/cctv1.m3u8\n", base)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	svc := tvbox.New(tvbox.Config{ProfileDir: t.TempDir()})
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+
+	a.tvAddSubscriptionWithUA("自定义UA直播", base+"/live.m3u", "DesktopCustomUA/1.0")
+	waitTV(t, a, tt, "config loaded with custom UA", func() bool {
+		return a.tv.loaded != nil && len(a.tv.loaded.Lives) == 1 && len(a.tv.state.Subscriptions) == 1
+	})
+	sub := a.tv.state.Subscriptions[0]
+	if sub.UserAgent != "DesktopCustomUA/1.0" {
+		t.Fatalf("persisted subscription UA = %q", sub.UserAgent)
+	}
+
+	// Open live channel and verify media.StreamOptions carries the custom User-Agent.
+	a.tvLoadLive(0)
+	waitTV(t, a, tt, "live groups loaded", func() bool { return a.tv.liveLoaded && len(a.tv.liveGroups) == 1 })
+	a.tvOpenLive(a.tv.liveGroups[0].Channels[0])
+	waitTV(t, a, tt, "live stream opened", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
+	_, _, gotHdrs, _ := opened.last()
+	if got := gotHdrs["User-Agent"]; got != "DesktopCustomUA/1.0" {
+		t.Fatalf("live StreamOptions.Headers[User-Agent] = %q, want DesktopCustomUA/1.0", got)
+	}
+
+	// Update UA on existing subscription and confirm reload uses the new UA.
+	mu.Lock()
+	wantUA = "DesktopUpdatedUA/2.0"
+	mu.Unlock()
+	a.tvUpdateSubscriptionUA(sub.ID, "DesktopUpdatedUA/2.0")
+	waitTV(t, a, tt, "config reloaded with updated UA", func() bool {
+		return a.tv.loaded != nil && !a.tv.configLoading && a.tv.activeSub.UserAgent == "DesktopUpdatedUA/2.0"
+	})
+
+	mu.Lock()
+	uas := append([]string(nil), seenPlaylistUAs...)
+	mu.Unlock()
+	if len(uas) < 2 || uas[0] != "DesktopCustomUA/1.0" || uas[len(uas)-1] != "DesktopUpdatedUA/2.0" {
+		t.Fatalf("seenPlaylistUAs = %v", uas)
 	}
 }

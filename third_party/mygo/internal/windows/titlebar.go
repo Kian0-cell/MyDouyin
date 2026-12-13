@@ -38,6 +38,7 @@ const (
 	captionButtonWidth = 46
 	captionHeight      = 32
 	captionGlyphSize   = 10
+	htTransparent      = ^uintptr(0) // HTTRANSPARENT (-1)
 )
 
 type captionButton int
@@ -82,8 +83,11 @@ type captionBar struct {
 	// hot is the index of the button under the pointer and pressed that of
 	// the button pressed, or -1.
 	hot, pressed int
-	tracking     bool // TrackMouseEvent asked for WM_NCMOUSELEAVE
+	tracking     bool // TrackMouseEvent asked for WM_NCMOUSELEAVE: the pointer is over the buttons
 	active       bool // the window is the active window
+	// autoHide conceals the buttons while the pointer is away from them
+	// (SetWindowButtonsAutoHide).
+	autoHide bool
 	// snap is a window over the maximize button the content draws itself
 	// (SetMaximizeButton), 0 until it says where; snapRect is where, in
 	// DIPs, and snapPressed tells that the content has a press from it.
@@ -226,20 +230,123 @@ func (c *captionBar) setHot(i int) {
 	}
 }
 
+// concealed reports whether the buttons paint nothing: they hide while the
+// pointer is away from them, and keep taking it, which brings them back.
+func (c *captionBar) concealed() bool {
+	return c.autoHide && !c.tracking && c.pressed < 0
+}
+
+// SetWindowButtonsAutoHide hides the window controls while the pointer is
+// away from them, or shows them for good.
+func (w *window) SetWindowButtonsAutoHide(on bool) {
+	if c := w.caption; c != nil && c.autoHide != on {
+		c.autoHide = on
+		c.paint()
+	}
+}
+
+func isResizeHit(hit uintptr) bool {
+	switch hit {
+	case htLeft, htRight, htTop, htTopLeft, htTopRight, htBottom, htBottomLeft, htBottomRight:
+		return true
+	}
+	return false
+}
+
+// captionHitTest resolves client coordinates inside the caption buttons window
+// against resize borders and the inset 36×28 DIP visual pills (buttonPlate).
+// When resizable and not maximized, the top resize strip and the right margin
+// outside the close pill yield HTTOP/HTTOPRIGHT/HTRIGHT so window resizing
+// works at the top-right corner (#412). When maximized, the top edge and the
+// rightmost button's right edge extend to the cell border for Fitts'-law hits.
+func captionHitTest(x, y, bw, height int32, dpi, n int, resizable, maximized bool, border, corner int32) (idx int, resize uintptr) {
+	width := bw * int32(n)
+	if bw <= 0 || height <= 0 || n <= 0 || x < 0 || x >= width || y < 0 || y >= height {
+		return -1, 0
+	}
+	pl := buttonPlate(bw, height, dpi)
+	if resizable && !maximized {
+		if y < border {
+			if x >= width-corner {
+				return -1, htTopRight
+			}
+			return -1, htTop
+		}
+		rightStart := max(int32(math.Ceil(float64(width-bw)+pl.x1)), width-border)
+		if x >= rightStart {
+			if y < corner {
+				return -1, htTopRight
+			}
+			return -1, htRight
+		}
+	}
+	i := int(x / bw)
+	relX := x - int32(i)*bw
+	if maximized {
+		cx, cy := float64(relX)+0.5, float64(y)+0.5
+		xMax := pl.x1
+		if i == n-1 {
+			xMax = float64(bw)
+		}
+		if cx >= pl.x0 && cx < xMax && cy < pl.y1 {
+			return i, 0
+		}
+		return -1, 0
+	}
+	if pl.cover(relX, y) >= 0.5 {
+		return i, 0
+	}
+	return -1, 0
+}
+
+// snapResizeHitTest checks whether a window-client coordinate over a custom
+// maximize button (SetMaximizeButton) lies in the top or right resize border
+// of an unmaximized resizable window.
+func snapResizeHitTest(x, y, clientW int32, resizable, maximized bool, border, corner int32) uintptr {
+	if !resizable || maximized || clientW <= 0 || x < 0 || y < 0 {
+		return 0
+	}
+	if y < border {
+		if x < corner {
+			return htTopLeft
+		}
+		if x >= clientW-corner {
+			return htTopRight
+		}
+		return htTop
+	}
+	if x >= clientW-border {
+		if y < corner {
+			return htTopRight
+		}
+		return htRight
+	}
+	return 0
+}
+
+// hitAt resolves the screen position of a non-client mouse message into either
+// a caption button index or a resize hit-test code.
+func (c *captionBar) hitAt(lp uintptr) (int, uintptr) {
+	pt := point{getXParam(lp), getYParam(lp)}
+	procScreenToClient.Call(c.buttons, uintptr(unsafe.Pointer(&pt)))
+	w := c.w
+	dpi := dpiOf(w.hwnd)
+	maximized := w.IsMaximized()
+	resizable := !w.fullScreen && !maximized && w.hasStyle(wsThickFrame)
+	return captionHitTest(
+		pt.X, pt.Y,
+		toPx(captionButtonWidth, dpi), toPx(w.titleBarHeight(), dpi),
+		dpi, len(c.shown),
+		resizable, maximized,
+		resizeBorder(dpi), toPx(resizeCornerSize, dpi),
+	)
+}
+
 // indexAt returns the index of the button at the screen position of a
 // non-client mouse message, or -1.
 func (c *captionBar) indexAt(lp uintptr) int {
-	pt := point{getXParam(lp), getYParam(lp)}
-	procScreenToClient.Call(c.buttons, uintptr(unsafe.Pointer(&pt)))
-	dpi := dpiOf(c.w.hwnd)
-	bw := toPx(captionButtonWidth, dpi)
-	if pt.X < 0 || pt.Y < 0 || pt.Y >= toPx(c.w.titleBarHeight(), dpi) || bw <= 0 {
-		return -1
-	}
-	if i := int(pt.X / bw); i < len(c.shown) {
-		return i
-	}
-	return -1
+	i, _ := c.hitAt(lp)
+	return i
 }
 
 func (c *captionBar) click(b captionButton) {
@@ -268,22 +375,38 @@ func (c *captionBar) click(b captionButton) {
 func (c *captionBar) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool) {
 	w := c.w
 	if hwnd == c.snap {
-		return handleSnap(c, m, lp)
+		return handleSnap(c, m, wp, lp)
 	}
 	switch m {
 	case wmNCHitTest:
-		if i := c.indexAt(lp); i >= 0 && w.buttonEnabled(c.shown[i]) {
-			return c.shown[i].hitTest(), true
+		i, resize := c.hitAt(lp)
+		if resize != 0 {
+			return resize, true
 		}
-		return htClient, true
+		if i >= 0 {
+			if w.buttonEnabled(c.shown[i]) {
+				return c.shown[i].hitTest(), true
+			}
+			return htClient, true
+		}
+		return htTransparent, true
 	case wmNCMouseMove:
-		c.setHot(c.indexAt(lp))
+		if isResizeHit(wp) {
+			c.setHot(-1)
+			return 0, false
+		}
 		if !c.tracking {
 			tme := trackMouseEvent{Flags: tmeLeave | tmeNonClient, Track: hwnd}
 			tme.Size = uint32(unsafe.Sizeof(tme))
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			c.tracking = true
+			if c.autoHide {
+				// Concealed until now: the pointer brings them back.
+				c.hot = -1
+				c.paint()
+			}
 		}
+		c.setHot(c.indexAt(lp))
 		// DefWindowProc brings the snap layouts over HTMAXBUTTON.
 		return 0, false
 	case wmNCMouseLeave, wmMouseLeave:
@@ -293,6 +416,10 @@ func (c *captionBar) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, b
 		c.paint()
 		return 0, true
 	case wmNCLButtonDown, wmNCLButtonDblClk:
+		if isResizeHit(wp) {
+			r, _, _ := procSendMessageW.Call(w.hwnd, uintptr(m), wp, lp)
+			return r, true
+		}
 		// Not DefWindowProc: it would run the system's buttons on this
 		// child window.
 		if i := c.indexAt(lp); i >= 0 && w.buttonEnabled(c.shown[i]) {
@@ -314,9 +441,6 @@ func (c *captionBar) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, b
 	return 0, false
 }
 
-// rgba is a color with straight alpha.
-type rgba struct{ r, g, b, a uint8 }
-
 // Windows 11's close button is red on hover, and Windows 10's a brighter red.
 var (
 	closeRed11 = rgba{0xC4, 0x2B, 0x1C, 0xFF}
@@ -327,14 +451,13 @@ var (
 // Windows' own: the glyph in the appearance's text color, fainter while the
 // window is inactive or the button disabled; on hover and press a backplate
 // of the glyph's color at 10% and 20%, or red behind a white glyph for
-// close. At rest the backplate is all but transparent, which keeps the
-// buttons' window taking the mouse there.
+// close. At rest the backplate is restBack.
 func (c *captionBar) colors(i int, b captionButton, dark, fluent bool) (back, fore rgba) {
 	fore = rgba{0, 0, 0, 0xE4}
 	if dark {
 		fore = rgba{0xFF, 0xFF, 0xFF, 0xFF}
 	}
-	back = rgba{0, 0, 0, 1}
+	back = restBack
 	red := closeRed10
 	if fluent {
 		red = closeRed11
@@ -356,15 +479,6 @@ func (c *captionBar) colors(i int, b captionButton, dark, fluent bool) (back, fo
 		fore.a = 0x72
 	}
 	return back, fore
-}
-
-// over lays a glyph color of coverage cov (0 to 255) over a backplate, and
-// returns the premultiplied BGRA pixel that UpdateLayeredWindow takes.
-func over(fore rgba, cov uint32, back rgba) uint32 {
-	fa := uint32(fore.a) * cov / 255
-	ba := uint32(back.a) * (255 - fa) / 255
-	channel := func(f, b uint8) uint32 { return (uint32(f)*fa + uint32(b)*ba) / 255 }
-	return (fa+ba)<<24 | channel(fore.r, back.r)<<16 | channel(fore.g, back.g)<<8 | channel(fore.b, back.b)
 }
 
 // paint draws the buttons for the window's state and appearance into their
@@ -413,14 +527,10 @@ func (c *captionBar) paint() {
 	procGdiFlush.Call()
 
 	dark := w.buttonsDark()
+	pl, concealed := buttonPlate(bw, height, dpi), c.concealed()
 	for i, b := range c.shown {
 		back, fore := c.colors(i, b, dark, face.fluent)
-		for y := int32(0); y < height; y++ {
-			row := y * width
-			for x := int32(i) * bw; x < int32(i+1)*bw; x++ {
-				px[row+x] = over(fore, mask.px[row+x]&0xFF, back)
-			}
-		}
+		buttonPixels(px, mask.px, width, int32(i)*bw, int32(i+1)*bw, height, back, fore, pl, concealed)
 	}
 	if c.comp != nil {
 		c.comp.show(px, width, height)
@@ -537,7 +647,7 @@ type trackMouseEvent struct {
 // window, which package ui calls once a view marks such a button, so that
 // apps that mark none don't link them.
 var (
-	handleSnap func(c *captionBar, m uint32, lp uintptr) (uintptr, bool)
+	handleSnap func(c *captionBar, m uint32, wp, lp uintptr) (uintptr, bool)
 	placeSnap  func(c *captionBar, dpi int)
 )
 
@@ -598,11 +708,32 @@ func cursorOver(hwnd uintptr) bool {
 	return h == hwnd
 }
 
-func (c *captionBar) snapMessage(m uint32, lp uintptr) (uintptr, bool) {
+func (c *captionBar) snapResizeHit(lp uintptr) uintptr {
+	w := c.w
+	maximized := w.IsMaximized()
+	resizable := !w.fullScreen && !maximized && w.hasStyle(wsThickFrame)
+	if !resizable {
+		return 0
+	}
+	pt := point{getXParam(lp), getYParam(lp)}
+	procScreenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&pt)))
+	var client rect
+	procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&client)))
+	dpi := dpiOf(w.hwnd)
+	return snapResizeHitTest(pt.X, pt.Y, client.Right, resizable, maximized, resizeBorder(dpi), toPx(resizeCornerSize, dpi))
+}
+
+func (c *captionBar) snapMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 	switch m {
 	case wmNCHitTest:
+		if resize := c.snapResizeHit(lp); resize != 0 {
+			return resize, true
+		}
 		return htMaxButton, true
 	case wmNCMouseMove:
+		if isResizeHit(wp) {
+			return 0, false
+		}
 		if !c.snapTrack {
 			tme := trackMouseEvent{Flags: tmeLeave | tmeNonClient, Track: c.snap}
 			tme.Size = uint32(unsafe.Sizeof(tme))
@@ -632,6 +763,10 @@ func (c *captionBar) snapMessage(m uint32, lp uintptr) (uintptr, bool) {
 		}
 		return 0, true
 	case wmNCLButtonDown, wmNCLButtonDblClk:
+		if isResizeHit(wp) {
+			r, _, _ := procSendMessageW.Call(c.w.hwnd, uintptr(m), wp, lp)
+			return r, true
+		}
 		// Not DefWindowProc, which would maximize the window itself.
 		c.snapPressed = true
 		c.toContent(platform.PointerDown, lp)

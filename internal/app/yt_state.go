@@ -241,7 +241,7 @@ func (a *app) ytModalOpen() bool {
 	if a.mode != modeYouTube || a.yt == nil {
 		return false
 	}
-	return a.yt.loginOpen || a.yt.accountOpen
+	return a.yt.loginOpen || a.yt.accountOpen || a.yt.verify != nil
 }
 
 func (a *app) ytSelectRoot(root ytRootKind) {
@@ -635,9 +635,12 @@ func (a *app) ytLogout() {
 		return
 	}
 	y.logoutBusy = true
+	a.ytCloseVerify()
+	session := a.overseas.session
 	svc := y.svc
 	go func() {
 		_ = svc.Logout()
+		clearOverseasCookies(session, "youtube.com")
 		a.post(func() {
 			if a.yt != y {
 				return

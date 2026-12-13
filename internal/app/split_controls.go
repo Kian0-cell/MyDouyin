@@ -45,6 +45,7 @@ const (
 	sideMenuQuality
 	sideMenuEpisodes
 	sideMenuVolume
+	sideMenuMode // the mode beside, from the bar's name at its top left
 )
 
 // toggleSideMenu opens k, closing the one open, or closes k.
@@ -452,7 +453,7 @@ func (a *app) sideDanmaku(c *ui.Context, sp sidePlay, stage ui.Rect) {
 	}
 	top, height := float32(0), stage.H
 	if !a.split.sideCover {
-		top, height = biliPictureBand(sp.vp, stage)
+		top, height = a.danmakuBand(sp.vp, stage)
 	}
 	ui.Box(c.Key("split-side-dm-band")).Absolute().Top(top).Left(0).Right(0).Height(height).PassThrough().Children(func() {
 		a.danmakuLayer(c, "split-side-dm", !sp.paused, sp.dmFly)

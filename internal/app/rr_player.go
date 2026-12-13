@@ -253,16 +253,6 @@ func (rp *rrPlayer) currentEpisodeNo() int {
 	return 0
 }
 
-func (rp *rrPlayer) stageKey() string {
-	if rp == nil {
-		return ""
-	}
-	if rp.playingTrailer {
-		return rp.drama.ID + ":trailer"
-	}
-	return fmt.Sprintf("%s:%s", rp.drama.ID, rp.currentEpisodeSID())
-}
-
 func (rp *rrPlayer) releasePlayer() {
 	if rp == nil {
 		return
@@ -630,7 +620,7 @@ func (a *app) rrSeek(rp *rrPlayer, target time.Duration) {
 		target = max(0, target)
 	}
 	rp.jump(target)
-	rp.dm = dmField{}
+	rp.dm.seek(target)
 }
 
 func (a *app) rrSeekRelative(d time.Duration) {
@@ -1559,6 +1549,11 @@ func (a *app) rrPlayerView(c *ui.Context, r *rrApp, pg *rrPage) {
 	}
 	rp.drawerFull.follow(a.theater, &rp.drawerOpen)
 
+	below := a.commentsBelow && rp.drawerOpen // 互动面板位置 下方: the panel under the video (#325)
+	if a.theater && below {
+		a.theaterBelow(c, "rr-theater-below", func() { a.rrStage(c, r, rp, false) }, func() { a.rrDrawer(c, r, rp, winW-32) })
+		return
+	}
 	if a.theater {
 		ui.Row(c.Key("rr-player-row")).Grow(1).AlignItems(ui.Stretch).Children(func() {
 			a.rrStage(c, r, rp, false)
@@ -1570,7 +1565,7 @@ func (a *app) rrPlayerView(c *ui.Context, r *rrApp, pg *rrPage) {
 	}
 
 	inset := rrPageInset(winW)
-	ui.Row(c.Key("rr-player-row")).Grow(1).MinHeight(0).Padding(6, inset, 16, inset).Gap(18).AlignItems(ui.Stretch).Children(func() {
+	watchMain := func() {
 		ui.Column(c.Key("rr-watch-main")).Grow(1).MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 			a.rrWatchHeader(c, r, rp)
 			if rp.detail.AuthorityRestricted > 1 {
@@ -1580,6 +1575,15 @@ func (a *app) rrPlayerView(c *ui.Context, r *rrApp, pg *rrPage) {
 			a.rrDanmakuFooterBar(c, r, rp)
 			a.rrWatchToolbarAndDesc(c, rp, winH)
 		})
+	}
+	if below {
+		ui.Column(c.Key("rr-player-below")).Grow(1).MinHeight(0).Padding(6, inset, 16, inset).Children(func() {
+			a.belowSplit(c, "rr-below", 360, watchMain, func() { a.rrDrawer(c, r, rp, winW-2*inset) })
+		})
+		return
+	}
+	ui.Row(c.Key("rr-player-row")).Grow(1).MinHeight(0).Padding(6, inset, 16, inset).Gap(18).AlignItems(ui.Stretch).Children(func() {
+		watchMain()
 		if rp.drawerOpen {
 			a.rrDrawer(c, r, rp, sideW(winW))
 		}
@@ -1729,7 +1733,8 @@ func (a *app) rrDanmakuFooterBar(c *ui.Context, r *rrApp, rp *rrPlayer) {
 }
 
 func (a *app) rrWatchToolbarAndDesc(c *ui.Context, rp *rrPlayer, winH float32) {
-	ui.Scroll(c.Key("rr-watch-foot:"+rp.drama.ID)).MaxHeight(watchFootMaxHeight(winH, rp.descOpen)).Shrink(0).FillWidth().
+	shrink := onOff[float32](a.commentsBelow && rp.drawerOpen, 1, 0) // over the panel, it gives the video room and scrolls (#325)
+	ui.Scroll(c.Key("rr-watch-foot:"+rp.drama.ID)).MaxHeight(watchFootMaxHeight(winH, rp.descOpen)).Shrink(shrink).MinHeight(0).FillWidth().
 		AlignItems(ui.Stretch).Padding(14, 2, 0, 2).Gap(12).TrackScroll(&rp.footScroll).Children(func() {
 		intro := strings.TrimSpace(rrFirstNonEmpty(rp.detail.Intro, rp.drama.Brief))
 		var text func(int) ui.Element
@@ -1811,11 +1816,12 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		bounds := box.Bounds()
 		now := c.Now()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, rotationVODBottom))
+		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && rp.hud.overlayHovered
-		pinned := rp.paused || rp.dragging || rp.loading || rp.errMsg != "" ||
+		pinned := rp.paused || rp.dragging || rp.errMsg != "" ||
 			rp.qualityOpen || rp.speedOpen || rp.volumeOpen || rp.subtitleOpen || rp.dmSettingsOpen || overBar || overOverlay
-		wantControls, hideIn := rp.hud.want(rp.stageKey(), now, px, py, over, pinned)
+		wantControls, hideIn := rp.hud.want(now, px, py, over, pinned)
+		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
 		}
@@ -1848,7 +1854,7 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		a.rrTick(rp, at, dur)
 
 		if !a.clear && !rp.playingTrailer {
-			top, height := biliPictureBand(rp.pl.vp, bounds)
+			top, height := a.danmakuBand(rp.pl.vp, bounds)
 			ui.Box(c.Key("rr-danmaku-band")).Absolute().Top(top).Left(0).Right(0).Height(height).PassThrough().Children(func() {
 				a.danmakuLayer(c, "rr-danmaku-layer", !rp.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 					if overBar || rp.hud.overlayHovered {
@@ -1863,6 +1869,7 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		}
 
 		a.rrStageStatusOverlay(c, rp)
+		a.boostBadge(c)
 		a.stageIndicator(c)
 		subBottom := onOff(wantControls, float32(78), 28)
 		a.syncAndDrawAISubtitle(c, "rr", rp.aiSubSource(), at, rp.paused, false, subBottom, bounds.H)
@@ -1880,6 +1887,9 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		}
 
 		a.rrControls(c, r, rp, at, dur, bounds.W, alpha, wantControls)
+		if !a.clear && rp.pl.vp != nil {
+			a.miniProgress(c, "rr-mini-progress", rp.at, dur, !rp.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -1981,6 +1991,7 @@ const (
 	rrPlayerBarSubtitle
 	rrPlayerBarDanmakuSet
 	rrPlayerBarClear
+	rrPlayerBarRotate
 )
 
 const rrPlayerBarBase = 20 + 32 + 110 + 33 + 32 + 32 + 5*4 + 8
@@ -1992,7 +2003,7 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 	hasMulti := len(rp.detail.Episodes) > 1 && !rp.playingTrailer
 	hasQuality := len(rp.pb.Qualities) > 0 || rp.pb.Quality != ""
 	winW, _ := a.roomSize(c)
-	fit := a.fitFor(c, rp.pl.vp, w, rrPlayerBarBase, sidePanel(&rp.drawerOpen, sideW(winW)))
+	fit := a.fitFor(c, rp.pl.vp, w, rrPlayerBarBase, a.drawerPanel(&rp.drawerOpen, sideW(winW)))
 	show := fitBar(w-fit.width(), rrPlayerBarBase, []float32{
 		rrPlayerBarDrawer:     61,
 		rrPlayerBarNav:        onOff(hasMulti, float32(70), 0),
@@ -2004,6 +2015,7 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 		rrPlayerBarSubtitle:   49,
 		rrPlayerBarDanmakuSet: onOff(!rp.playingTrailer, float32(34), 0),
 		rrPlayerBarClear:      73,
+		rrPlayerBarRotate:     onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
 	})
 	col := ui.Column(c.Key("rr-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
@@ -2081,6 +2093,9 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 				a.toggleTheater()
 			}
 			full := a.fullScreen()
+			if show[rrPlayerBarRotate] {
+				a.rotateVideoButton(c)
+			}
 			if iconButton(c.Key("rr-full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏")).Clicked() {
 				a.toggleFullScreen()
 			}
@@ -2088,7 +2103,6 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 				rp.drawerOpen = !rp.drawerOpen
 			}
 		})
-		a.rotateVideoButton(c, rotationVODBottom)
 	})
 }
 
@@ -2160,13 +2174,7 @@ func (a *app) rrProgress(c *ui.Context, rp *rrPlayer, at, dur time.Duration) {
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			tipText := biliClock(hoverAt)
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key("rr-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).PaddingX(8).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(tipText)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // 人人 gives no preview frames
 		})
 	}
 }
@@ -2201,13 +2209,12 @@ func (a *app) rrSubtitleMenu(c *ui.Context, rp *rrPlayer) {
 			rp.qualityOpen, rp.speedOpen, rp.volumeOpen, rp.dmSettingsOpen = false, false, false, false
 		}
 	}
-	key := rp.aiSubKey()
 	barMenu(c, "rr-subtitle-menu", btn, &rp.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			rp.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 		}
-		a.aiSubMenuItems(c, "rr-sub", key, func() { rp.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, "rr-sub", func() { rp.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, "rr-sub-size")
 	})
 }
@@ -2216,14 +2223,18 @@ func (a *app) rrSubtitleMenu(c *ui.Context, rp *rrPlayer) {
 // late as danmakuLayer gives it.
 func (a *app) rrFly(rp *rrPlayer, w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 	if rp.seeking && rp.isSeeking() {
-		return nil, seekPollEvery
+		flying, _ := flyDanmakuArea(a, &rp.dm, rp.danmaku, func(d rr.Danmaku) dy.Danmaku {
+			return dy.Danmaku{At: d.At, Text: d.Text}
+		}, rp.seekTo, w, h, dmPointer{})
+		return flying, seekPollEvery
 	}
-	t := rp.at() - time.Duration(float64(late)*a.speedOf(modeRenren))
+	rate := a.rateOf(modeRenren)
+	t := rp.at() - time.Duration(float64(late)*rate)
 	flying, next := flyDanmakuArea(a, &rp.dm, rp.danmaku, func(d rr.Danmaku) dy.Danmaku {
 		return dy.Danmaku{At: d.At, Text: d.Text}
 	}, t, w, h, pt)
 	if next > 0 {
-		next = time.Duration(float64(next) / a.speedOf(modeRenren))
+		next = time.Duration(float64(next) / rate)
 	}
 	return flying, next
 }
@@ -2355,7 +2366,7 @@ func (a *app) rrVolumeButton(c *ui.Context, rp *rrPlayer) {
 
 func (a *app) rrDrawer(c *ui.Context, r *rrApp, rp *rrPlayer, width float32) {
 	rp.drawerW = width
-	ui.Column(c.Key("rr-drawer")).Width(width).MinHeight(0).Radius(12).Clip().
+	a.panelWidth(ui.Column(c.Key("rr-drawer")), width).MinHeight(0).Radius(12).Clip().
 		Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		// Drama summary header card.
 		ui.Row(c.Key("rr-drawer-head")).Padding(12, 12, 12, 16).Gap(10).AlignItems(ui.Center).Children(func() {

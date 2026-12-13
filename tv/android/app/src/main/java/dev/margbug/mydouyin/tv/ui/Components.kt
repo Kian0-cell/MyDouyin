@@ -1,11 +1,16 @@
 package dev.margbug.mydouyin.tv.ui
 
+import android.app.UiModeManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -35,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,17 +53,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Glow
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
@@ -67,13 +77,55 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.isDynamicPostCard
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import dev.margbug.mydouyin.tv.ui.theme.accentOf
 
 val LocalIsTv = staticCompositionLocalOf { true }
+
+/**
+ * Identifies TVs and AOSP OTT/IPTV set-top boxes.
+ *
+ * Domestic Android 5.1 (API 22) and AOSP boxes commonly report `UI_MODE_TYPE_NORMAL` and advertise
+ * `FEATURE_TOUCHSCREEN` so phone APKs install; the `-api22` / `.legacy` package and Leanback /
+ * television features catch those boxes at launch, while `MainActivity` promotes any remaining
+ * AOSP box on the first hardware remote press (#489).
+ */
+internal fun detectIsTvDevice(
+    uiModeType: Int?,
+    hasTouchscreen: Boolean,
+    hasLeanback: Boolean,
+    hasTelevisionFeature: Boolean,
+    packageName: String,
+    versionName: String,
+): Boolean =
+    packageName.endsWith(".legacy") ||
+        versionName.contains("-api22", ignoreCase = true) ||
+        uiModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+        hasLeanback ||
+        hasTelevisionFeature ||
+        !hasTouchscreen
+
+@Suppress("DEPRECATION")
+internal fun detectIsTvDevice(context: Context): Boolean {
+    val pm = context.packageManager
+    val mode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
+    return detectIsTvDevice(
+        uiModeType = mode,
+        hasTouchscreen = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN),
+        hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+        hasTelevisionFeature = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION),
+        packageName = context.packageName,
+        versionName = BuildConfig.VERSION_NAME,
+    )
+}
 
 /** Coil loader bound to the running core; null until the core is up. */
 val LocalImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
@@ -95,7 +147,7 @@ class PivotSpec(private val fraction: Float) : BringIntoViewSpec {
     }
 }
 
-/** The standard focusable TV surface: 1.06x scale, 2.5dp accent border and a soft accent glow. */
+/** The standard focusable TV surface: focused, it scales, lightens and wears an unclipped white focus ring. */
 @Composable
 fun TvSurface(
     onClick: () -> Unit,
@@ -103,14 +155,23 @@ fun TvSurface(
     onLongClick: (() -> Unit)? = null,
     shape: RoundedCornerShape = RoundedCornerShape(10.dp),
     container: Color = TvColors.surface,
-    focusedContainer: Color = TvColors.surfaceHigh,
+    focusedContainer: Color = TvColors.focusFill,
     onFocus: ((Boolean) -> Unit)? = null,
     onPointerClick: (() -> Unit)? = null,
+    focusScale: Float = TvDims.FOCUS_SCALE,
     content: @Composable BoxScope.() -> Unit,
 ) {
     if (!LocalIsTv.current) {
+        var focused by remember { mutableStateOf(false) }
         Box(
-            modifier.clip(shape).background(container)
+            modifier
+                .clip(shape)
+                .background(if (focused) focusedContainer else container)
+                .then(if (focused) Modifier.border(TvDims.focusBorder, TvColors.focusRing, shape) else Modifier)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    onFocus?.invoke(it.isFocused)
+                }
                 .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick),
             content = content,
         )
@@ -120,31 +181,43 @@ fun TvSurface(
     val pointer = remember { MutableInteractionSource() }
     val hovered by pointer.collectIsHoveredAsState()
     val focus = remember { FocusRequester() }
-    val focusObserver = if (onFocus != null) Modifier.onFocusChanged { onFocus(it.isFocused) } else Modifier
+    var focused by remember { mutableStateOf(false) }
+    val isDark = TvColors.isDark
+    val hoverContainer = if ((isDark && focusedContainer.luminance() > 0.5f) || (!isDark && focusedContainer.luminance() < 0.35f)) {
+        TvColors.focusFill
+    } else {
+        focusedContainer
+    }
     fun activate(action: () -> Unit) {
-        focus.requestFocus()
+        runCatching { focus.requestFocus() }
         action()
     }
     Surface(
         onClick = onClick,
         onLongClick = onLongClick,
-        modifier = modifier.focusRequester(focus).then(focusObserver).hoverable(pointer)
+        modifier = modifier
+            .focusRequester(focus)
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocus?.invoke(it.isFocused)
+            }
+            .hoverable(pointer)
             .tvPointerClick(
                 onClick = onPointerClick ?: { activate(onClick) },
                 onLongClick = onLongClick?.let { action -> { activate(action) } },
             ),
         shape = ClickableSurfaceDefaults.shape(shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (hovered) focusedContainer else container,
+            containerColor = if (hovered) hoverContainer else container,
             focusedContainerColor = focusedContainer,
-            pressedContainerColor = focusedContainer,
+            pressedContainerColor = if (focused) focusedContainer else hoverContainer,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = TvDims.FOCUS_SCALE),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = focusScale),
         border = ClickableSurfaceDefaults.border(
             border = if (hovered) Border(BorderStroke(2.dp, accent.copy(alpha = 0.75f)), shape = shape) else Border.None,
-            focusedBorder = Border(BorderStroke(TvDims.focusBorder, accent), shape = shape),
+            focusedBorder = Border(BorderStroke(TvDims.focusBorder, TvColors.focusRing), inset = 0.dp, shape = shape),
         ),
-        glow = ClickableSurfaceDefaults.glow(),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow(TvColors.focusRing.copy(alpha = 0.4f), 10.dp)),
         content = content,
     )
 }
@@ -178,19 +251,6 @@ internal fun Modifier.tvPointerClick(onClick: () -> Unit, onLongClick: (() -> Un
     }
 }
 
-/** One-line title that starts a marquee after 600 ms of focus when it does not fit. */
-@Composable
-fun MarqueeText(text: String, focused: Boolean, modifier: Modifier = Modifier, style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.titleSmall, color: Color = TvColors.text) {
-    Text(
-        text = text,
-        style = style,
-        color = color,
-        maxLines = 1,
-        overflow = if (focused) TextOverflow.Clip else TextOverflow.Ellipsis,
-        modifier = if (focused) modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = TvDims.MARQUEE_DELAY_MS) else modifier,
-    )
-}
-
 @Composable
 fun Cover(url: String, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop, alpha: Float = 1f) {
     val loader = LocalImageLoader.current
@@ -207,6 +267,63 @@ fun Cover(url: String, modifier: Modifier = Modifier, contentScale: ContentScale
         filterQuality = FilterQuality.Low,
         modifier = modifier,
     )
+}
+
+/**
+ * Renders a built-in drawable icon when `mode.icon != 0`, or a monogram badge overlaid with
+ * Coil [AsyncImage] from `info.iconUrl` for runtime-installed plugins (`mode.icon == 0`).
+ */
+@Composable
+fun ModeIcon(
+    mode: Mode,
+    info: ModeInfo,
+    apiBaseUrl: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (mode.icon != 0) {
+        Image(
+            painter = painterResource(mode.icon),
+            contentDescription = null,
+            modifier = modifier,
+        )
+        return
+    }
+    val accent = accentOf(mode, info)
+    val monogram = info.label.trim().take(1).ifEmpty { mode.id.take(1).uppercase() }
+    val resolvedUrl = remember(info.iconUrl, apiBaseUrl) {
+        val raw = info.iconUrl.trim()
+        when {
+            raw.isEmpty() -> ""
+            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            !apiBaseUrl.isNullOrBlank() -> "${apiBaseUrl.trimEnd('/')}/${raw.trimStart('/')}"
+            else -> ""
+        }
+    }
+    val loader = LocalImageLoader.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(accent.copy(alpha = 0.28f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = monogram,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = TvColors.text,
+            maxLines = 1,
+        )
+        if (resolvedUrl.isNotEmpty() && loader != null) {
+            AsyncImage(
+                model = resolvedUrl,
+                imageLoader = loader,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                filterQuality = FilterQuality.Low,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
 }
 
 /** Card widths that give 4 landscape or 6 portrait cards per row inside the safe area. */
@@ -238,7 +355,10 @@ fun MediaCardView(
     val isTv = LocalIsTv.current
     LaunchedEffect(isTv, restoreFocus) {
         if (isTv && restoreFocus) {
-            runCatching { requester.requestFocus() }
+            if (!runCatching { requester.requestFocus() }.getOrDefault(false)) {
+                withFrameNanos { }
+                runCatching { requester.requestFocus() }
+            }
             onRestored()
         }
     }
@@ -252,7 +372,11 @@ fun MediaCardView(
                 if (it) onFocused?.invoke()
             },
         ) {
-            Cover(coverUrl, Modifier.fillMaxSize())
+            if (card.isDynamicPostCard && coverUrl.isBlank()) {
+                DynamicTextCardSurface(card, Modifier.fillMaxSize())
+            } else {
+                Cover(coverUrl, Modifier.fillMaxSize())
+            }
             if (card.badge.isNotEmpty() || card.isLive) {
                 Text(
                     if (card.isLive) "● 直播" else card.badge,
@@ -277,8 +401,28 @@ fun MediaCardView(
                     Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp).background(LocalAccent.current))
                 }
             }
+            if (focused) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(TvDims.focusBorder)
+                        .border(1.5.dp, TvColors.focusInnerScrim, RoundedCornerShape(7.dp)),
+                )
+            }
         }
-        MarqueeText(card.title, focused, Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp))
+        val titleStyle = MaterialTheme.typography.titleSmall
+        val marquee = isTv && focused
+        val titleLines = if (isTv) 1 else 2
+        Text(
+            card.title,
+            modifier = Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp)
+                .then(if (marquee) Modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = TvDims.MARQUEE_DELAY_MS) else Modifier),
+            style = if (focused) titleStyle.copy(fontWeight = FontWeight.Bold) else titleStyle,
+            color = if (focused) TvColors.focusText else TvColors.text,
+            minLines = titleLines,
+            maxLines = titleLines,
+            overflow = if (marquee) TextOverflow.Clip else TextOverflow.Ellipsis,
+        )
         val meta = card.subtitle.ifEmpty { card.author }
         if (meta.isNotEmpty()) {
             Text(meta, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 2.dp))
@@ -297,18 +441,23 @@ fun PillButton(
     onFocus: ((Boolean) -> Unit)? = null,
 ) {
     val accent = LocalAccent.current
+    var focused by remember { mutableStateOf(false) }
+    val labelStyle = MaterialTheme.typography.labelLarge
     TvSurface(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(50),
         container = if (selected) accent.copy(alpha = 0.28f) else TvColors.surface,
-        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.surfaceHigh,
-        onFocus = onFocus,
+        focusedContainer = TvColors.focusPillFill,
+        onFocus = {
+            focused = it
+            onFocus?.invoke(it)
+        },
     ) {
         Text(
             listOfNotNull(leading, text).joinToString(" "),
-            style = MaterialTheme.typography.labelLarge,
-            color = TvColors.text,
+            style = if (focused) labelStyle.copy(fontWeight = FontWeight.Bold) else labelStyle,
+            color = if (focused) TvColors.focusPillText else TvColors.text,
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
         )
@@ -364,7 +513,7 @@ private fun KeyHintLabel(keys: String, label: String) {
             keys,
             style = MaterialTheme.typography.labelSmall,
             color = TvColors.text,
-            modifier = Modifier.background(Color(0x33FFFFFF), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.background(TvColors.keycapBg, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
         )
         Text(" $label", style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
     }
@@ -372,19 +521,27 @@ private fun KeyHintLabel(keys: String, label: String) {
 
 /**
  * A QR code drawn with ZXing; dark modules on white so phones scan it from across the room.
- * A `data:image/...;base64,` [content] is already a QR image (Hongguo's login) and is shown as it is.
  */
 @Composable
 fun QrCode(content: String, size: Dp, modifier: Modifier = Modifier) {
-    val bitmap = remember(content) { dataImage(content) ?: qrBitmap(content, 480) }
+    val bitmap = remember(content) {
+        if (content.startsWith("data:image/")) dataImage(content) else qrBitmap(content, 480)
+    }
     Box(modifier.size(size).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(10.dp)) {
         if (bitmap != null) Image(bitmap, null, Modifier.fillMaxSize(), filterQuality = FilterQuality.None)
     }
 }
 
-private fun dataImage(content: String): ImageBitmap? {
+internal fun decodeDataImageBase64(content: String): String? {
     if (!content.startsWith("data:image/")) return null
-    val bytes = runCatching { android.util.Base64.decode(content.substringAfter(","), android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+    val comma = content.indexOf(',')
+    if (comma < 0) return null
+    return content.substring(comma + 1).trim().replace('-', '+').replace('_', '/').takeIf { it.isNotEmpty() }
+}
+
+private fun dataImage(content: String): ImageBitmap? {
+    val b64 = decodeDataImageBase64(content) ?: return null
+    val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull() ?: return null
     return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }
 

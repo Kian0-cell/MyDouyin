@@ -22,8 +22,10 @@ import (
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/bili"
 	"douyin/internal/hg"
 	"douyin/internal/media"
+	"douyin/internal/tvbox"
 )
 
 type fakeHGVideoPlayer struct {
@@ -194,14 +196,13 @@ func newHGPlayerTestEnv(t *testing.T, svc *playerStubHGService, dur time.Duratio
 	var opened []openedStreamRecord
 
 	a := withRoots(&app{
-		pages:        []*page{stub("推荐", 1)},
-		posted:       make(chan func(), 128),
-		settingsFile: filepath.Join(dir, "settings.json"),
-		hgDirect:     true,
-		volume:       0.8,
-		newHGService: func(hg.Config) (hg.Service, error) {
-			return svc, nil
-		},
+		pages:          []*page{stub("推荐", 1)},
+		posted:         make(chan func(), 128),
+		settingsFile:   filepath.Join(dir, "settings.json"),
+		hgDirect:       true,
+		volume:         0.8,
+		newBiliService: func(bili.Config) bili.Service { return &stubBiliService{} },
+		newHGService:   func(hg.Config) (hg.Service, error) { return svc, nil },
 		openHGStream: func(_ context.Context, rawURL string, opts media.StreamOptions, _ bool) (players, error) {
 			fp := &fakeHGVideoPlayer{url: rawURL, opts: opts, dur: dur}
 			mu.Lock()
@@ -214,6 +215,7 @@ func newHGPlayerTestEnv(t *testing.T, svc *playerStubHGService, dur time.Duratio
 		if a.hg != nil && a.hg.hist != nil {
 			_ = a.hg.hist.Flush()
 		}
+		flushTestSettings(t, a)
 	})
 	return a, newTester(a), &opened, &mu
 }
@@ -2297,6 +2299,24 @@ func TestHGPlayerPip(t *testing.T) {
 	}
 	pip.Move(160, 90) // its bar shows under the pointer
 	pip.Frame()
+	pip.ClickAt(160, 90)
+	pip.Frame()
+	if !a.hg.player.paused {
+		t.Fatal("clicking the picture did not pause the episode")
+	}
+	pip.Advance(time.Second) // two separate single clicks
+	pip.ClickAt(160, 90)
+	pip.Frame()
+	if a.hg.player.paused {
+		t.Fatal("clicking the picture again did not resume")
+	}
+	pip.Press(160, 90)
+	pip.Move(195, 100)
+	pip.Release(160, 90)
+	pip.Frame()
+	if a.hg.player.paused {
+		t.Fatal("dragging the window paused the episode")
+	}
 	if err := pip.Click("暂停"); err != nil {
 		t.Fatal(err)
 	}
@@ -2385,6 +2405,21 @@ func TestHGPipControlsAndDanmaku(t *testing.T) {
 	if a.hg.player.epIdx != 1 || !a.pipOn {
 		t.Fatalf("下一集: episode %d, 小窗 %v", a.hg.player.epIdx, a.pipOn)
 	}
+	// Only the main window drains the resolved episode. Inspect the gap first.
+	pip.Frame()
+	if a.hg.player.pl.vp != nil || pip.HasText("在主窗口里") || !pip.HasText("闪婚总裁 · 第2集") {
+		t.Fatalf("waiting for episode 2: %q", pip.Texts())
+	}
+	if _, ok := pip.Find("进度"); !ok {
+		t.Fatal("progress disappeared between episodes")
+	}
+	if err := pip.Click("倍速：1.0x"); err != nil || a.speedOf(modeHongguo) != 1.25 {
+		t.Fatalf("红果 speed %g, click: %v", a.speedOf(modeHongguo), err)
+	}
+	pip.Wheel(240, 100, 0, -40)
+	if a.hg.player.epIdx != 0 {
+		t.Fatal("wheel could not return to episode 1 while loading")
+	}
 }
 
 // #177: 小窗 minimizes the main window, which builds no frame meanwhile; the
@@ -2409,7 +2444,8 @@ func TestMinimizedHGMovesOnAsEpisodeEnds(t *testing.T) {
 	fp := (*opened)[len(*opened)-1].player
 	mu.Unlock()
 	fp.mu.Lock()
-	fp.pos = 90*time.Second - 100*time.Millisecond
+	fp.pos = 90 * time.Second
+	fp.err = io.EOF
 	fp.mu.Unlock()
 	// What the minimized window does in place of its frames, then what it
 	// posted, building no frame.
@@ -2505,6 +2541,68 @@ func TestHGRemoteKeys(t *testing.T) {
 	}
 }
 
+// 刷剧 opens a drama with no 追剧 count; the stage's bar shows the one series
+// detail has beside 追剧, and nothing for a drama with none (#337).
+func TestHGPlayerBarShowsFollowCount(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{}
+	svc.episodesFn = func(_ context.Context, id string) ([]hg.Episode, error) {
+		return []hg.Episode{{ID: id + "-ep-1", Index: 1}}, nil
+	}
+	svc.getSeriesFn = func(_ context.Context, id string) (hg.Series, error) {
+		if id == "drama-a" {
+			return hg.Series{ID: id, FollowCount: 13032345}, nil
+		}
+		return hg.Series{ID: id}, nil
+	}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	h := a.hg
+	h.root, h.feed, h.feedIdx = hgRootFeed, []hg.Series{{ID: "drama-a", Title: "太奶奶"}, {ID: "drama-b", Title: "无人追"}}, 0
+	a.hgFeedOpen(h.feed[0])
+	waitUntil(t, a, tt, "追剧 count beside 追剧", func() bool { return tt.HasText("1303.2万") })
+
+	a.hgFeedOpen(h.feed[1])
+	waitUntil(t, a, tt, "drama B listed", func() bool { return a.hg.player.listLoaded })
+	tt.Frame()
+	if !tt.HasText("无人追") || tt.HasText("1303.2万") || a.hg.player.series.FollowCount != 0 {
+		t.Fatalf("drama without a count: texts %q, FollowCount %d", tt.Texts(), a.hg.player.series.FollowCount)
+	}
+}
+
+// #356: the drawer's 简介 shows what series detail says of a drama opened
+// without it: score, 追剧 count, episodes, the synopsis, tags and cast.
+func TestHGDrawerSynopsis(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{}
+	svc.episodesFn = func(_ context.Context, id string) ([]hg.Episode, error) {
+		return []hg.Episode{{ID: id + "-ep-1", Index: 1}, {ID: id + "-ep-2", Index: 2}}, nil
+	}
+	synopsis := "一场雨夜车祸，让外卖员墨默与酒店总经理陆雨馨有了交集。他原本只想挣钱给父亲治病，却因接连的误会丢了工作。"
+	svc.getSeriesFn = func(_ context.Context, id string) (hg.Series, error) {
+		return hg.Series{ID: id, Abstract: synopsis, Score: "9.1分", Category: "都市", Tags: []string{"大男主", "都市", "现代"},
+			Actors: []string{"墨默", "陆雨馨"}, FollowCount: 231000, EpisodeCount: 2}, nil
+	}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	a.hgOpenPlayer(hg.Series{ID: "drama-s", Title: "逆袭人生"}, nil, 0)
+	waitUntil(t, a, tt, "detail in", func() bool { return a.hg.player != nil && a.hg.player.series.Abstract != "" && a.hg.player.listLoaded })
+	a.hg.player.drawerOpen = true
+	tt.Frame()
+	if tt.HasText(synopsis) {
+		t.Fatal("选集 shows the synopsis")
+	}
+	if err := tt.Click("简介"); err != nil {
+		t.Fatalf("%v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	for _, want := range []string{"基本信息", synopsis, "9.1分", "23.1万", "全2集", "都市", "大男主", "现代", "主演：墨默、陆雨馨"} {
+		if !tt.HasText(want) {
+			t.Fatalf("简介 lacks %q: %q", want, tt.Texts())
+		}
+	}
+}
+
 // 换一部 in 刷剧 goes to the next drama though its wheel is set to 换一集.
 func TestHGNextDramaKeyInFeed(t *testing.T) {
 	t.Parallel()
@@ -2523,6 +2621,53 @@ func TestHGNextDramaKeyInFeed(t *testing.T) {
 	tt.Frame()
 	if h.feedIdx != 1 || a.hg.player.series.ID != "drama-b" || !a.hg.player.feed {
 		t.Fatalf("换一部 in 刷剧: feed index %d, playing %q; want drama B", h.feedIdx, a.hg.player.series.ID)
+	}
+}
+
+func TestHGWheelVolumeAndDrawer(t *testing.T) {
+	svc := &playerStubHGService{resolveFn: func(_ context.Context, id string) (hg.Playback, error) {
+		return hg.Playback{EpisodeID: id, Duration: time.Minute, ExpiresAt: time.Now().Add(time.Hour),
+			Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + id + ".mp4"}}}, nil
+	}}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, time.Minute)
+	a.switchMode(modeHongguo)
+	a.hgWheelVolume = true
+	tt.SetSize(1600, 390)
+	eps := make([]hg.Episode, 30)
+	for i := range eps {
+		eps[i] = hg.Episode{ID: fmt.Sprint(i + 1), Index: i + 1}
+	}
+	a.hgOpenPlayer(hg.Series{ID: "wheel", Title: "滚轮短剧"}, eps, 0)
+	hp := a.hg.player
+	hp.showEpisodes()
+	tt.Frame()
+	waitUntil(t, a, tt, "first episode", func() bool { return hp.pl.vp != nil && !hp.loading })
+	a.setVolume(0.5, false)
+	tt.Move(300, 200)
+	tt.Advance(250 * time.Millisecond)
+	tt.Wheel(300, 200, 0, -40)
+	if hp.epIdx != 0 || a.volume != 0.6 || !tt.HasText("60%") {
+		t.Fatalf("volume mode: episode %d, volume %v, want first episode and 60%%", hp.epIdx, a.volume)
+	}
+	for _, label := range []string{"弹幕内容", "第7集"} {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		tt.Wheel(r.X+r.W/2, r.Y+r.H/2, 0, 40)
+		tt.Advance(300 * time.Millisecond)
+		if hp.epIdx != 0 || a.volume != 0.6 {
+			t.Fatalf("wheel over %s reached picture: episode %d, volume %v", label, hp.epIdx, a.volume)
+		}
+		if after, ok := tt.Find(label); label == "第7集" && ok && after.Y >= r.Y {
+			t.Fatal("episode list did not scroll")
+		}
+	}
+	tt.HoldModifiers(ui.Alt)
+	tt.Wheel(300, 200, 0, 40)
+	tt.HoldModifiers(0)
+	if hp.epIdx != 1 || a.volume != 0.6 {
+		t.Fatalf("Alt+wheel in volume mode: episode %d, volume %v", hp.epIdx, a.volume)
 	}
 }
 
@@ -2566,6 +2711,13 @@ func TestHGPictureWheelAndDoubleClick(t *testing.T) {
 	a.setVolume(0.5, false)
 	const x, y = 300, 300
 
+	tt.HoldModifiers(ui.Alt)
+	tt.Wheel(x, y, 0, 40)
+	tt.HoldModifiers(0)
+	if hp.epIdx != 0 || a.volume != 0.4 || !tt.HasText("40%") {
+		t.Fatalf("Alt+wheel: episode %d, volume %v, want first episode and 40%%", hp.epIdx, a.volume)
+	}
+	a.setVolume(0.5, false)
 	tt.Wheel(x, y, 0, 40)
 	tt.Frame()
 	if hp.epIdx != 1 || a.volume != 0.5 {
@@ -2702,4 +2854,250 @@ func TestEdgeModeDockInSplit(t *testing.T) {
 	if a.mode != modeHongguo || a.split.side != modeNone || !a.split.on {
 		t.Fatalf("dock 红果: main %v, side %v, split %v", a.mode, a.split.side, a.split.on)
 	}
+}
+
+// Issue #486: when every Hongguo route yields only bytevc2 (VVC/H.266) and
+// Media Foundation rejects it with 0xc00d5212, the player must NOT blame
+// Windows' HEVC extension (even when hevcFixInstalled is set). Instead it
+// shows an accurate ByteVC2 banner with external-player handoff and copy-URL
+// actions backed by the local decrypted loopback proxy.
+func TestHGPlayerByteVC2OnlyShowsHonestBannerAndExternalHandoff(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		keyHex    = "0102030405060708090a0b0c0d0e0f10"
+		streamURL = "https://cdn.example/ep83-bytevc2.mp4"
+		proxyURL  = "http://127.0.0.1:43210/decrypted.mp4"
+	)
+	mfCodecErr := errors.New("video: Media Foundation could not play the video (error 4, 0xc00d5212)")
+	var resolves atomic.Int32
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			resolves.Add(1)
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  51 * time.Second,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Protected: true,
+				KeyHex:    keyHex,
+				Streams: []hg.Stream{
+					{Definition: "1080p", Codec: "bytevc2", URL: streamURL, Width: 1922, Height: 1080, Protected: true},
+				},
+			}, nil
+		},
+	}
+
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 51*time.Second)
+	a.hevc.state = hevcFixInstalled // the exact state that previously triggered the false HEVC message
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}, true
+
+	var (
+		mu             sync.Mutex
+		exposedSource  []string
+		exposedKeyLen  []int
+		releasedCount  int
+		launchedPlayer string
+		launchedURL    string
+	)
+	a.exposeStream = func(_ context.Context, source string, opts media.StreamOptions, _ bool) (string, func(), error) {
+		mu.Lock()
+		exposedSource = append(exposedSource, source)
+		exposedKeyLen = append(exposedKeyLen, len(opts.DecryptKey))
+		mu.Unlock()
+		return proxyURL, func() {
+			mu.Lock()
+			releasedCount++
+			mu.Unlock()
+		}, nil
+	}
+	a.launchExternalPlayer = func(p tvbox.ExternalPlayer, rawURL, _ string, _ map[string]string) error {
+		mu.Lock()
+		launchedPlayer = p.Name
+		launchedURL = rawURL
+		mu.Unlock()
+		return nil
+	}
+	origCopy := copyText
+	t.Cleanup(func() { copyText = origCopy })
+	var copied string
+	copyText = func(text string) error {
+		mu.Lock()
+		copied = text
+		mu.Unlock()
+		return nil
+	}
+
+	// Simulate Media Foundation failing at open time with 0xc00d5212.
+	a.openHGStream = func(_ context.Context, _ string, _ media.StreamOptions, _ bool) (players, error) {
+		return players{}, mfCodecErr
+	}
+
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(
+		hg.Series{ID: "7703172063460084798", Title: "末世星主：一切从零开始"},
+		[]hg.Episode{{ID: "7703172116828408856", Index: 83, Duration: 51 * time.Second}},
+		0,
+	)
+	waitUntil(t, a, tt, "bytevc2 banner shown", func() bool {
+		return a.hg.player != nil && !a.hg.player.loading && tt.HasText("ByteVC2")
+	})
+
+	if resolves.Load() != 1 {
+		t.Fatalf("bytevc2-only open failure should not trigger redundant resolve retry; resolves = %d", resolves.Load())
+	}
+	if tt.HasText("HEVC") || tt.HasText("一键安装") || tt.HasText("一键修复") {
+		t.Fatalf("bytevc2 banner falsely blamed HEVC: texts=%q", tt.Texts())
+	}
+	if !tt.HasText("用外部播放器打开") || !tt.HasText("复制播放地址") {
+		t.Fatalf("bytevc2 banner missing external-player/copy actions: texts=%q", tt.Texts())
+	}
+
+	// 1. Clicking "用外部播放器打开" hands the local decrypted proxy URL to mpv.
+	if err := tt.Click("用外部播放器打开"); err != nil {
+		t.Fatalf("click 用外部播放器打开: %v", err)
+	}
+	waitUntil(t, a, tt, "external player launched", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return launchedURL != "" && !a.ext.handing
+	})
+	mu.Lock()
+	if launchedPlayer != "mpv" || launchedURL != proxyURL {
+		t.Fatalf("launched = (%q, %q), want (mpv, %s)", launchedPlayer, launchedURL, proxyURL)
+	}
+	if len(exposedSource) != 1 || exposedSource[0] != streamURL || exposedKeyLen[0] != 16 {
+		t.Fatalf("exposeStream calls = (%v, keyLens=%v), want ([%s], [16])", exposedSource, exposedKeyLen, streamURL)
+	}
+	mu.Unlock()
+
+	// 2. Clicking "复制播放地址" exposes the decrypted proxy URL, replaces the
+	// prior proxy release, and writes the proxy URL to the clipboard.
+	if err := tt.Click("复制播放地址"); err != nil {
+		t.Fatalf("click 复制播放地址: %v", err)
+	}
+	waitUntil(t, a, tt, "stream URL copied", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return copied != "" && !a.ext.handing
+	})
+	mu.Lock()
+	if copied != proxyURL || releasedCount != 1 || len(exposedKeyLen) != 2 || exposedKeyLen[1] != 16 {
+		t.Fatalf("copy state: copied=%q released=%d keyLens=%v", copied, releasedCount, exposedKeyLen)
+	}
+	mu.Unlock()
+	if !tt.HasText("本地解密播放地址") {
+		t.Fatalf("texts = %q, want decrypted stream copy toast", tt.Texts())
+	}
+
+	// 3. Also verify post-open async player error (vp.Err() = 0xc00d5212) on a
+	// bytevc2-only episode never blames HEVC either.
+	vp := &fakeHGVideoPlayer{dur: 51 * time.Second}
+	a.openHGStream = func(_ context.Context, _ string, _ media.StreamOptions, _ bool) (players, error) {
+		return players{vp: vp}, nil
+	}
+	a.hgRetryPlayback()
+	waitUntil(t, a, tt, "async bytevc2 open", func() bool { return a.hg.player.pl.vp != nil && !a.hg.player.loading })
+	vp.setErr(mfCodecErr)
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("ByteVC2") || tt.HasText("HEVC") {
+		t.Fatalf("async bytevc2 error banner wrong: texts=%q", tt.Texts())
+	}
+}
+
+// #502: auto-advancing at EOF and clicking toolbar prev/next switch episodes
+// within the same series seamlessly without vertical slide animation or cover
+// flash, keeping the outgoing player held paused until the next episode opens.
+func TestHGPlayerAutoNextAndNavButtonsAreSeamlessWithoutSlide(t *testing.T) {
+	t.Parallel()
+	gateEp2 := make(chan struct{})
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			if epID == "ep-2" {
+				<-gateEp2
+			}
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  60 * time.Second,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams:   []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}},
+			}, nil
+		},
+	}
+
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 60*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hg.img.m["red"] = solidCover(red)
+	a.hg.img.m["blue"] = solidCover(blue)
+
+	series := hg.Series{ID: "ser-seamless", Title: "无缝连播剧", EpisodeCount: 2}
+	eps := []hg.Episode{
+		{ID: "ep-1", Index: 1, Duration: 60 * time.Second, CoverURL: "red"},
+		{ID: "ep-2", Index: 2, Duration: 60 * time.Second, CoverURL: "blue"},
+	}
+	a.hgOpenPlayer(series, eps, 0)
+	tt.Frame()
+	waitUntil(t, a, tt, "ep-1 ready", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	mu.Lock()
+	vp1 := (*opened)[0].player
+	mu.Unlock()
+
+	// Trigger EOF auto-next while ep-2 is still loading.
+	vp1.setErr(io.EOF)
+	tt.Frame()
+	waitUntil(t, a, tt, "ep-2 started loading", func() bool {
+		return a.hg.player.epIdx == 1 && a.hg.player.loading
+	})
+
+	if a.slide != nil {
+		t.Fatalf("EOF auto-next triggered vertical slide animation: %+v", a.slide)
+	}
+	if a.hg.player.holdPl.vp != vp1 {
+		t.Fatalf("expected outgoing vp1 held during seamless load, got holdPl.vp=%v", a.hg.player.holdPl.vp)
+	}
+	vp1.mu.Lock()
+	vp1ClosedWhileLoading, vp1PlayingWhileLoading := vp1.closed, vp1.playing
+	vp1.mu.Unlock()
+	if vp1ClosedWhileLoading || vp1PlayingWhileLoading {
+		t.Fatalf("outgoing player during load: closed=%v playing=%v; want paused and held", vp1ClosedWhileLoading, vp1PlayingWhileLoading)
+	}
+	// Render mid-transition frame: neither red nor blue cover should flash over the held video.
+	tt.Frame()
+	if px := tt.Image().RGBAAt(300, 300); isRed(px) || isBlue(px) {
+		t.Fatalf("seamless auto-next flashed cover pixel %v while ep-2 loaded", px)
+	}
+
+	// Let ep-2 finish opening -> outgoing vp1 must now be closed and cleared.
+	close(gateEp2)
+	waitUntil(t, a, tt, "ep-2 playing", func() bool {
+		return a.hg.player.epIdx == 1 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if a.slide != nil {
+		t.Fatalf("slide appeared after ep-2 opened: %+v", a.slide)
+	}
+	if a.hg.player.holdPl.vp != nil {
+		t.Fatalf("holdPl was not released after ep-2 opened")
+	}
+	vp1.mu.Lock()
+	vp1ClosedAfter := vp1.closed
+	vp1.mu.Unlock()
+	if !vp1ClosedAfter {
+		t.Fatal("outgoing vp1 was not closed after ep-2 opened")
+	}
+
+	// Clicking 上一集 button also switches seamlessly without triggering a vertical slide.
+	if err := tt.Click("上一集"); err != nil {
+		t.Fatalf("click 上一集: %v", err)
+	}
+	tt.Frame()
+	if a.slide != nil {
+		t.Fatalf("clicking 上一集 triggered vertical slide animation: %+v", a.slide)
+	}
+	waitUntil(t, a, tt, "back to ep-1", func() bool {
+		return a.hg.player.epIdx == 0 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
 }

@@ -7,8 +7,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.2.129"
-    CURRENT_PROJECT_VERSION: "129"
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "300"
     SWIFT_VERSION: "5.10"
     ENABLE_BITCODE: NO
     CODE_SIGNING_ALLOWED: NO
@@ -27,7 +27,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDevelopmentRegion: zh_CN
-        CFBundleDisplayName: MyDouyin
+        CFBundleDisplayName: XoDouyin
         LSRequiresIPhoneOS: true
         UIUserInterfaceStyle: Dark
         UILaunchScreen: {}

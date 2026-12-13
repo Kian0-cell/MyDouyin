@@ -43,6 +43,10 @@ func contractFixtures() map[string]any {
 	settings := defaultSettings
 	settings.DanmakuBlock = []string{"剧透"}
 	settings.PreferredQuality = "1080P"
+	settings.HideDouyinPicks = true
+	settings.HiddenModes = []Mode{ModeTikTok}
+	settings.NewModesDisabled = true
+	settings.KnownModes = append([]Mode(nil), AllModes...)
 	return map[string]any{
 		"startCoreConfig": Config{
 			DeviceID:        "android-tv-uuid",
@@ -79,13 +83,22 @@ func contractFixtures() map[string]any {
 			NeedsProxy:  false,
 		},
 		"modesResponse": map[string]any{
-			"modes": []ModeInfo{{
-				ID:          ModeTVBox,
-				Name:        "MyTV",
-				Label:       "影视",
-				AccentColor: "#0EA5E9",
-				Ready:       true,
-			}},
+			"modes": []ModeInfo{
+				{
+					ID:          ModeTVBox,
+					Name:        "MyTV",
+					Label:       "影视",
+					AccentColor: "#0EA5E9",
+					Ready:       true,
+				},
+				{
+					ID:          ModeLive,
+					Name:        "MyLive",
+					Label:       "聚合直播",
+					AccentColor: "#10B981",
+					Ready:       true,
+				},
+			},
 		},
 		"mediaCard": card,
 		"channelsResponse": map[string]any{
@@ -158,6 +171,8 @@ func contractFixtures() map[string]any {
 			Title:             "标题",
 			Subtitle:          "第1集",
 			Author:            "UP主",
+			AuthorID:          "12345",
+			AuthorAvatar:      "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg&source=bili",
 			Cover:             "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fc.jpg&source=bili",
 			IsLive:            false,
 			IsVertical:        false,
@@ -166,6 +181,7 @@ func contractFixtures() map[string]any {
 			StreamType:        "hls",
 			Headers:           map[string]string{},
 			AudioURL:          "",
+			VolumeGain:        0.75,
 			DurationSec:       620,
 			ResumePositionSec: 145,
 			SkipIntroSec:      0,
@@ -221,7 +237,7 @@ func contractFixtures() map[string]any {
 		},
 		"searchResponse": map[string]any{
 			"sections": []SearchSection{
-				{Source: ModeBili, Label: "B站", Items: []MediaCard{card}, Error: "", NextCursor: "2"},
+				{Source: ModeBili, Kind: "video", Label: "B站", Items: []MediaCard{card}, Error: "", NextCursor: "2"},
 			},
 		},
 		"danmakuPage": map[string]any{
@@ -271,6 +287,21 @@ func contractFixtures() map[string]any {
 			"remoteWebUrl":    "http://192.168.1.100:43212/remote",
 			"companionOnline": false,
 		},
+		"tvUpdate": TVUpdate{
+			Current: "0.2.90",
+			Latest:  "0.2.91",
+			Newer:   true,
+			Notes:   "- 修复九宫格输入",
+			Asset:   "mydouyin-tv-0.2.91-arm64-v8a.apk",
+		},
+		"tvDownload": TVDownload{
+			State: "ready",
+			Asset: "mydouyin-tv-0.2.91-arm64-v8a.apk",
+			Done:  18145861,
+			Total: 18145861,
+			Path:  "/data/user/0/dev.margbug.mydouyin.tv/cache/core/update/1/mydouyin-tv-0.2.91-arm64-v8a.apk",
+			Error: "",
+		},
 		"suggestResponse": map[string]any{
 			"suggestions": []string{"三体"},
 			"hot":         []string{"热门"},
@@ -303,11 +334,18 @@ func contractFixtures() map[string]any {
 		"authStatus": map[string]any{
 			"modes": map[Mode]AuthState{
 				ModeBili: {SignedIn: true, Account: "user1", CanQR: true, CanImport: false},
+				ModeLive: {SignedIn: false, Account: "", CanQR: false, CanImport: true},
 			},
 		},
 		"proxyUpdate": map[string]any{
 			"proxyUrl": "http://127.0.0.1:7890",
 		},
+		"readChapter": ReadChapter{
+			BookID: "7200000000000000001", BookTitle: "四季", ItemID: "7200000000000000102", Title: "第二章 落雪",
+			Index: 1, Total: 3, PrevID: "7200000000000000101", NextID: "7200000000000000103",
+			Paragraphs: []string{"落雪了。", "天黑了。"}, Paragraph: 1, Notice: "这一章用了番茄的加密字体，有些字显示不出来",
+		},
+		"readProgress": ReadProgress{BookID: "7200000000000000001", ItemID: "7200000000000000102", Paragraph: 1},
 		"companionPeers": map[string]any{
 			"peers": []map[string]any{
 				{"id": "peer-1", "name": "书房电脑", "host": "192.168.1.10", "port": 43220, "ver": "1"},
@@ -328,8 +366,49 @@ func contractFixtures() map[string]any {
 			"online":       true,
 			"peerId":       "peer-1",
 			"peerName":     "书房电脑",
+			"host":         "192.168.1.10",
+			"port":         43220,
 			"capabilities": []string{"handoff", "history"},
 			"lastSyncAt":   "2026-12-03T18:00:00Z",
+			"saved": []savedCompanionView{
+				{
+					PeerID:        "peer-1",
+					PeerName:      "书房电脑",
+					Host:          "192.168.1.10",
+					Port:          43220,
+					Version:       "1",
+					Active:        true,
+					Online:        true,
+					Capabilities:  []string{"handoff", "history"},
+					LastSyncAt:    "2026-12-03T18:00:00Z",
+					HasSnapshot:   true,
+					SnapshotFiles: 3,
+				},
+				{
+					PeerID:        "peer-2",
+					PeerName:      "MyDouyin NAS",
+					Host:          "192.168.1.20",
+					Port:          43220,
+					Version:       "1",
+					Active:        false,
+					Online:        false,
+					Capabilities:  []string{"export", "tvbox-engine"},
+					LastSyncAt:    "2026-12-02T10:00:00Z",
+					HasSnapshot:   true,
+					SnapshotFiles: 2,
+				},
+			},
+		},
+		"activateCompanionRequest": map[string]any{
+			"peerId": "peer-2",
+		},
+		"activateCompanionResult": activateCompanionResult{
+			OK:              true,
+			PeerID:          "peer-2",
+			PeerName:        "MyDouyin NAS",
+			Online:          false,
+			AppliedSnapshot: true,
+			LastSyncAt:      "2026-12-02T10:00:00Z",
 		},
 	}
 }

@@ -5,6 +5,7 @@ package video
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/netip"
 	"net/url"
@@ -20,18 +21,17 @@ import (
 	"github.com/egoist/mygo/internal/gpu/d3d11/device"
 	"github.com/egoist/mygo/internal/media"
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/ui"
 )
 
 // On Windows, Media Foundation plays the video: an IMFMediaEngine in
-// frame-server mode, which decodes on a Direct3D 11 device of the
-// engine's own (in hardware, through DXVA, where the GPU has it), plays
+// frame-server mode, which decodes on a Direct3D 11 video device the
+// engines share (in hardware, through DXVA, where the GPU has it), plays
 // the sound and keeps the clock. As each frame of the window builds, the
 // engine converts the picture due into a texture in BGRA of a ring of
 // three (TransferVideoFrame, a copy on the GPU), each shared with the
 // window's device by an NT handle and ordered by a keyed mutex (key 0),
-// which the renderer opens once and reads where it is. The engine's
-// events reach Go through one COM object, made once, that wakes the
-// window.
+// which the renderer opens once and reads where it is.
 
 const ringSize = 4
 
@@ -133,8 +133,10 @@ var (
 	iidIPropertyStore                      = guid{0x886d8eeb, 0x8cf2, 0x4446, [8]byte{0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}}
 	// Keys of the property stores of the source resolver and of proxy
 	// locators (PID 0).
-	mfNetSourceProxyLocatorFactory = propertyKey{guid{0x3cb1f283, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
-	mfNetSourceProxySettings       = propertyKey{guid{0x3cb1f287, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
+	mfNetSourceProxyLocatorFactory  = propertyKey{guid{0x3cb1f283, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
+	mfNetSourceProxyBypassForLocal  = propertyKey{guid{0x3cb1f286, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
+	mfNetSourceProxySettings        = propertyKey{guid{0x3cb1f287, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
+	mfNetSourceProxyRerunAutoDetect = propertyKey{guid{0x3cb1f289, 0x0505, 0x4c5d, [8]byte{0xae, 0x71, 0x0a, 0x55, 0x63, 0x44, 0xef, 0xa1}}, 0}
 )
 
 // propertyKey is PROPERTYKEY.
@@ -175,6 +177,8 @@ const (
 
 	engineGetError            = 3
 	engineSetSource           = 6
+	engineGetNetworkState     = 8
+	engineGetReadyState       = 14
 	engineIsSeeking           = 15
 	engineGetCurrentTime      = 16
 	engineSetCurrentTime      = 17
@@ -182,29 +186,39 @@ const (
 	engineIsPaused            = 20
 	engineSetDefaultRate      = 22
 	engineSetPlaybackRate     = 24
+	engineGetSeekable         = 26
 	engineIsEnded             = 27
 	enginePlay                = 32
 	enginePause               = 33
 	engineSetMuted            = 35
 	engineSetVolume           = 37
 	engineHasVideo            = 38
+	engineHasAudio            = 39
 	engineGetNativeVideoSize  = 40
 	engineShutdown            = 42
 	engineTransferVideoFrame  = 43
 	engineOnVideoStreamTick   = 44
 	engineExSetSourceFromByte = 45
 	engineExFrameStep         = 51
+	engineExSourceFlags       = 52
+
+	timeRangeGetLength = 3
+	timeRangeGetStart  = 4
+	timeRangeGetEnd    = 5
 
 	errorGetErrorCode    = 3
 	errorGetExtendedCode = 4
 
 	multithreadSetProtected = 5
 
-	devCreateTexture2D     = 5
-	devGetImmediateContext = 40
-	ctxMap                 = 14
-	ctxUnmap               = 15
-	ctxCopyResource        = 47
+	devCreateTexture2D        = 5
+	devGetDeviceRemovedReason = 39
+	devGetImmediateContext    = 40
+	ctxMap                    = 14
+	ctxUnmap                  = 15
+	ctxCopyResource           = 47
+	ctxClearState             = 110
+	ctxFlush                  = 111
 
 	keyedAcquireSync = 8
 	keyedReleaseSync = 9
@@ -290,14 +304,15 @@ func loadMediaFoundation() error {
 		notifyVtbl = [4]uintptr{
 			syscall.NewCallback(notifyQueryInterface),
 			syscall.NewCallback(notifyAddRef),
-			syscall.NewCallback(notifyAddRef), // Release: the engine frees it
+			syscall.NewCallback(notifyRelease),
 			syscall.NewCallback(notifyEvent),
 		}
 		if procMFCreateProxyLocator.Find() == nil && procPSCreateMemoryPropertyStore.Find() == nil {
+			staticRef := syscall.NewCallback(staticAddRef)
 			directProxyVtbl = [4]uintptr{
 				syscall.NewCallback(directProxyQueryInterface),
-				notifyVtbl[1], // AddRef and Release: it lives for good
-				notifyVtbl[1],
+				staticRef,
+				staticRef,
 				syscall.NewCallback(directProxyLocator),
 			}
 			if p, _, _ := procCoTaskMemAlloc.Call(unsafe.Sizeof(uintptr(0))); p != 0 {
@@ -323,26 +338,38 @@ func isLoopback(rawURL string) bool {
 	return err == nil && a.IsLoopback()
 }
 
+type propEntry struct {
+	key propertyKey
+	val propVariant
+}
+
 // directResolverStore returns a property store for the source resolver
-// whose proxy locators use no proxy, or 0. Media Foundation otherwise
-// takes the browser's proxy for HTTP, and a proxy that does not reach
-// a server on this computer fails the source.
+// whose proxy settings and proxy locators use no proxy, or 0. Media
+// Foundation otherwise takes the browser's proxy for HTTP, and a proxy
+// that does not reach a server on this computer fails the source (#258).
 func directResolverStore() uintptr {
 	if directProxy == 0 {
 		return 0
 	}
-	return newPropertyStore(mfNetSourceProxyLocatorFactory, propVariant{vt: vtUnknown, val: directProxy})
+	return newPropertyStore(
+		propEntry{mfNetSourceProxyLocatorFactory, propVariant{vt: vtUnknown, val: directProxy}},
+		propEntry{mfNetSourceProxySettings, propVariant{vt: vtI4, val: mfNetProxySettingNone}},
+		propEntry{mfNetSourceProxyRerunAutoDetect, propVariant{vt: vtI4, val: 1}},
+		propEntry{mfNetSourceProxyBypassForLocal, propVariant{vt: vtI4, val: 1}},
+	)
 }
 
-// newPropertyStore returns a property store in memory holding v under
-// key, or 0.
-func newPropertyStore(key propertyKey, v propVariant) uintptr {
+// newPropertyStore returns a property store in memory holding entries, or 0.
+func newPropertyStore(entries ...propEntry) uintptr {
 	var store uintptr
 	if hr, _, _ := procPSCreateMemoryPropertyStore.Call(uintptr(unsafe.Pointer(&iidIPropertyStore)), uintptr(unsafe.Pointer(&store))); failed(hr) {
 		return 0
 	}
-	if failed(call(store, storeSetValue, uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&v)))) {
-		free(&store)
+	for i := range entries {
+		if failed(call(store, storeSetValue, uintptr(unsafe.Pointer(&entries[i].key)), uintptr(unsafe.Pointer(&entries[i].val)))) {
+			free(&store)
+			return 0
+		}
 	}
 	return store
 }
@@ -351,6 +378,7 @@ func directProxyQueryInterface(this, riid, out uintptr) uintptr {
 	g := *(*guid)(cptr(riid))
 	if g == iidIUnknown || g == iidIMFNetProxyLocatorFactory {
 		*(*uintptr)(cptr(out)) = this
+		staticAddRef(this)
 		return 0
 	}
 	*(*uintptr)(cptr(out)) = 0
@@ -360,7 +388,12 @@ func directProxyQueryInterface(this, riid, out uintptr) uintptr {
 // directProxyLocator is IMFNetProxyLocatorFactory.CreateProxyLocator,
 // called by Media Foundation on threads of its own.
 func directProxyLocator(this, protocol, out uintptr) uintptr {
-	config := newPropertyStore(mfNetSourceProxySettings, propVariant{vt: vtI4, val: mfNetProxySettingNone})
+	directProxyCalls.Add(1)
+	config := newPropertyStore(
+		propEntry{mfNetSourceProxySettings, propVariant{vt: vtI4, val: mfNetProxySettingNone}},
+		propEntry{mfNetSourceProxyRerunAutoDetect, propVariant{vt: vtI4, val: 1}},
+		propEntry{mfNetSourceProxyBypassForLocal, propVariant{vt: vtI4, val: 1}},
+	)
 	if config == 0 {
 		return 0x80004005 // E_FAIL
 	}
@@ -369,35 +402,149 @@ func directProxyLocator(this, protocol, out uintptr) uintptr {
 	return hr
 }
 
+type notifyObject struct {
+	vtbl uintptr
+	id   uint64
+	refs atomic.Int32
+}
+
+func newNotify(id uint64) (uintptr, error) {
+	n, _, _ := procCoTaskMemAlloc.Call(unsafe.Sizeof(notifyObject{}))
+	if n == 0 {
+		return 0, errors.New("video: out of memory")
+	}
+	obj := (*notifyObject)(cptr(n))
+	*obj = notifyObject{vtbl: uintptr(unsafe.Pointer(&notifyVtbl)), id: id}
+	obj.refs.Store(1)
+	return n, nil
+}
+
+func staticAddRef(this uintptr) uintptr { return 1 }
+
 func notifyQueryInterface(this, riid, out uintptr) uintptr {
 	g := *(*guid)(cptr(riid))
 	if g == iidIUnknown || g == iidIMFMediaEngineNotify {
 		*(*uintptr)(cptr(out)) = this
+		notifyAddRef(this)
 		return 0
 	}
 	*(*uintptr)(cptr(out)) = 0
 	return 0x80004002 // E_NOINTERFACE
 }
 
-func notifyAddRef(this uintptr) uintptr { return 1 }
+func notifyAddRef(this uintptr) uintptr {
+	return uintptr((*notifyObject)(cptr(this)).refs.Add(1))
+}
+
+func notifyRelease(this uintptr) uintptr {
+	n := (*notifyObject)(cptr(this)).refs.Add(-1)
+	if n == 0 {
+		procCoTaskMemFree.Call(this)
+	}
+	return uintptr(n)
+}
 
 func notifyEvent(this, event, param1, param2 uintptr) uintptr {
-	id := *(*uint64)(cptr(this + unsafe.Sizeof(uintptr(0))))
+	id := (*notifyObject)(cptr(this)).id
 	if v, ok := engines.Load(id); ok {
 		v.(*mfEngine).event(uint32(event), param1, uint32(param2))
 	}
 	return 0
 }
 
+type videoDevice struct {
+	ctxMu             sync.Mutex
+	dev, ctx, manager uintptr
+	mt                uintptr
+	refs              int
+}
+
+var videoPool struct {
+	sync.Mutex
+	cur *videoDevice
+}
+
+var videoDeviceRemoved = func(dev uintptr) bool {
+	return call(dev, devGetDeviceRemovedReason) != 0
+}
+
+func acquireVideoDevice() (*videoDevice, error) {
+	videoPool.Lock()
+	defer videoPool.Unlock()
+	d := videoPool.cur
+	if d != nil && videoDeviceRemoved(d.dev) {
+		videoPool.cur = nil
+		d.refs--
+		stale := d
+		d = nil
+		if stale.refs == 0 {
+			defer stale.freeNative()
+		}
+	}
+	if d == nil {
+		dev, ctx, _, err := device.NewForVideo()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+		}
+		d = &videoDevice{dev: dev, ctx: ctx, refs: 1}
+		if !failed(call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D10Multithread)), uintptr(unsafe.Pointer(&d.mt)))) {
+			call(d.mt, multithreadSetProtected, 1)
+		}
+		var token uint32
+		if hr, _, _ := procMFCreateDXGIDeviceManager.Call(uintptr(unsafe.Pointer(&token)), uintptr(unsafe.Pointer(&d.manager))); failed(hr) {
+			d.freeNative()
+			return nil, fmt.Errorf("video: MFCreateDXGIDeviceManager: %#x", uint32(hr))
+		}
+		if hr := call(d.manager, managerResetDevice, dev, uintptr(token)); failed(hr) {
+			d.freeNative()
+			return nil, fmt.Errorf("video: IMFDXGIDeviceManager.ResetDevice: %#x", uint32(hr))
+		}
+		videoPool.cur = d
+	}
+	d.refs++
+	return d, nil
+}
+
+func (d *videoDevice) put() {
+	videoPool.Lock()
+	d.refs--
+	zero := d.refs == 0
+	videoPool.Unlock()
+	if zero {
+		d.freeNative()
+	}
+}
+
+func (d *videoDevice) flush() {
+	d.ctxMu.Lock()
+	if d.ctx != 0 {
+		call(d.ctx, ctxFlush)
+	}
+	d.ctxMu.Unlock()
+}
+
+func (d *videoDevice) freeNative() {
+	d.ctxMu.Lock()
+	if d.ctx != 0 {
+		call(d.ctx, ctxClearState)
+		call(d.ctx, ctxFlush)
+	}
+	free(&d.manager)
+	free(&d.mt)
+	free(&d.ctx)
+	free(&d.dev)
+	d.ctxMu.Unlock()
+}
+
 // mfEngine plays a video with an IMFMediaEngine.
 type mfEngine struct {
-	id                    uint64
-	engine, ex            uintptr // IMFMediaEngine, IMFMediaEngineEx
-	notify                uintptr // the IMFMediaEngineNotify, CoTaskMemAlloc'd
-	dev, ctx, manager, mt uintptr
-	vsr                   *d3d11VSR
-	staging               uintptr // for reading a picture back (RGBA)
-	stagingW, stagingH    int
+	id                 uint64
+	engine, ex         uintptr // IMFMediaEngine, IMFMediaEngineEx
+	notify             uintptr // the IMFMediaEngineNotify, CoTaskMemAlloc'd
+	vdev               *videoDevice
+	vsr                *d3d11VSR
+	staging            uintptr // for reading a picture back (RGBA)
+	stagingW, stagingH int
 
 	// ring are the shared textures the engine converts pictures into:
 	// shown the one Frame last returned, -1 for none.
@@ -429,16 +576,39 @@ type mfEngine struct {
 	closed          bool
 	// start is where the video begins (startOf), in place of 0.
 	start time.Duration
-	// life is held by loopBack as it calls the engine, and by Close as it
-	// frees it.
+	// life is held by loopBack and tickUnseen as they call the engine, and
+	// by Close as it frees it.
 	life sync.RWMutex
+
+	// pulled is when Frame last asked the engine for a picture (UnixNano),
+	// and tickMu orders its asking with tickUnseen's. playing tells Play
+	// came after any Pause, unseen that tickUnseen runs, rate the last
+	// playback rate set, and onDormant an optional callback when the engine
+	// enters unseen power-saving mode (all under mu). Lock order: life -> tickMu -> mu.
+	pulled          atomic.Int64
+	dormant         atomic.Bool
+	unseenTicks     atomic.Uint64
+	tickMu          sync.Mutex
+	dormantPaused   bool
+	playing, unseen bool
+	rate            float64
+	player          *ui.VideoPlayer
+	onDormant       func()
 }
+
+// unseenTick is how often a playing video no window asks for pictures is
+// ticked during unseenGrace (tickUnseen). Past unseenGrace, ticking stops
+// so hardware video decoding goes idle until Frame is called again (#372).
+const (
+	unseenTick  = 100 * time.Millisecond
+	unseenGrace = 2 * time.Second
+)
 
 // sharedFrame is a texture of the ring, and its surface.
 type sharedFrame struct {
-	tex, mutex, ov uintptr
-	surface        *scene.Surface
-	w, h           int
+	tex, mutex, ov, rtv uintptr
+	surface             *scene.Surface
+	w, h                int
 }
 
 func newEngine(s source) (media.Engine, error) {
@@ -451,7 +621,7 @@ func newEngine(s source) (media.Engine, error) {
 	// have it already, in its own mode, which serves.
 	procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
 
-	e := &mfEngine{id: lastEngine.Add(1), shown: -1}
+	e := &mfEngine{id: lastEngine.Add(1), shown: -1, rate: 1}
 	ok := false
 	defer func() {
 		if !ok {
@@ -459,27 +629,12 @@ func newEngine(s source) (media.Engine, error) {
 		}
 	}()
 	var err error
-	if e.dev, e.ctx, _, err = device.NewForVideo(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	if e.vdev, err = acquireVideoDevice(); err != nil {
+		return nil, err
 	}
-	// The engine decodes on the device from threads of its own.
-	if !failed(call(e.dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D10Multithread)), uintptr(unsafe.Pointer(&e.mt)))) {
-		call(e.mt, multithreadSetProtected, 1)
+	if e.notify, err = newNotify(e.id); err != nil {
+		return nil, err
 	}
-	var token uint32
-	if hr, _, _ := procMFCreateDXGIDeviceManager.Call(uintptr(unsafe.Pointer(&token)), uintptr(unsafe.Pointer(&e.manager))); failed(hr) {
-		return nil, fmt.Errorf("video: MFCreateDXGIDeviceManager: %#x", uint32(hr))
-	}
-	if hr := call(e.manager, managerResetDevice, e.dev, uintptr(token)); failed(hr) {
-		return nil, fmt.Errorf("video: IMFDXGIDeviceManager.ResetDevice: %#x", uint32(hr))
-	}
-	n, _, _ := procCoTaskMemAlloc.Call(2 * unsafe.Sizeof(uintptr(0)))
-	if n == 0 {
-		return nil, errors.New("video: out of memory")
-	}
-	e.notify = n
-	*(*uintptr)(cptr(n)) = uintptr(unsafe.Pointer(&notifyVtbl))
-	*(*uint64)(cptr(n + unsafe.Sizeof(uintptr(0)))) = e.id
 	engines.Store(e.id, e)
 
 	var attrs, factory uintptr
@@ -488,7 +643,7 @@ func newEngine(s source) (media.Engine, error) {
 	}
 	defer free(&attrs)
 	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineCallback)), e.notify)
-	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.manager)
+	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.vdev.manager)
 	const formatB8G8R8A8Unorm = 87
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineVideoOutputFormat)), formatB8G8R8A8Unorm)
 	// A server on this computer, such as an app's own that relays the
@@ -512,6 +667,10 @@ func newEngine(s source) (media.Engine, error) {
 
 	if s.data != nil {
 		if err := e.setData(s.data); err != nil {
+			return nil, err
+		}
+	} else if rs := openRangeStream(s.url); rs != nil {
+		if err := e.setStream(rs, s.url); err != nil {
 			return nil, err
 		}
 	} else {
@@ -548,11 +707,6 @@ func (e *mfEngine) setData(data []byte) error {
 		return errors.New("video: out of memory")
 	}
 	defer free(&stream)
-	var bs uintptr
-	if hr, _, _ := procMFCreateMFByteStreamOnStream.Call(stream, uintptr(unsafe.Pointer(&bs))); failed(hr) {
-		return fmt.Errorf("video: MFCreateMFByteStreamOnStream: %#x", uint32(hr))
-	}
-	defer free(&bs)
 	// The URL names only the type, for the engine to choose its source.
 	name := "data.mp4"
 	if len(data) >= 12 && string(data[4:8]) == "ftyp" && string(data[8:12]) == "qt  " {
@@ -560,6 +714,32 @@ func (e *mfEngine) setData(data []byte) error {
 	} else if len(data) >= 4 && string(data[:4]) == "\x1a\x45\xdf\xa3" {
 		name = "data.webm"
 	}
+	return e.setIStream(stream, name)
+}
+
+// setStream has the engine read the video at url through s (rangeStream).
+func (e *mfEngine) setStream(s *rangeStream, url string) error {
+	if e.ex == 0 {
+		s.close()
+		return fmt.Errorf("%w: no IMFMediaEngineEx", ErrUnsupported)
+	}
+	stream, err := newStreamObject(s)
+	if err != nil {
+		s.close()
+		return err
+	}
+	defer free(&stream)
+	return e.setIStream(stream, url)
+}
+
+// setIStream has the engine read the video from an IStream, whose type
+// the extension of name tells.
+func (e *mfEngine) setIStream(stream uintptr, name string) error {
+	var bs uintptr
+	if hr, _, _ := procMFCreateMFByteStreamOnStream.Call(stream, uintptr(unsafe.Pointer(&bs))); failed(hr) {
+		return fmt.Errorf("video: MFCreateMFByteStreamOnStream: %#x", uint32(hr))
+	}
+	defer free(&bs)
 	url := bstr(name)
 	defer procSysFreeString.Call(url)
 	if hr := call(e.ex, engineExSetSourceFromByte, bs, url); failed(hr) {
@@ -621,13 +801,72 @@ func (e *mfEngine) SetWake(wake func()) {
 	e.mu.Unlock()
 }
 
+func (e *mfEngine) bindPlayer(p *ui.VideoPlayer) {
+	e.mu.Lock()
+	e.player = p
+	e.mu.Unlock()
+}
+
+func (e *mfEngine) unseenNow() bool {
+	return e.dormant.Load()
+}
+
+func (e *mfEngine) setOnUnseen(fn func()) {
+	e.mu.Lock()
+	e.onDormant = fn
+	e.mu.Unlock()
+}
+
 func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 	changed := false
 	var pts int64
+	var startTick bool
+	e.tickMu.Lock()
+	e.pulled.Store(time.Now().UnixNano())
+	woke := e.dormant.Swap(false)
+	wasPaused := e.dormantPaused
+	if wasPaused {
+		e.dormantPaused = false
+	}
+	if woke {
+		e.mu.Lock()
+		playing := e.playing && !e.closed
+		rate := e.rate
+		if playing && !e.unseen {
+			e.unseen = true
+			startTick = true
+		}
+		e.mu.Unlock()
+		if playing {
+			if wasPaused {
+				call(e.engine, enginePlay)
+			} else {
+				if rate <= 0 {
+					rate = 1
+				}
+				// Nudging the playback rate resets Media Foundation's MFT
+				// frame-drop mode after an unseen sleep without seeking or
+				// interrupting audio (#372, #313).
+				callSetDouble(e.engine, engineSetPlaybackRate, rate*1.001)
+				callSetDouble(e.engine, engineSetPlaybackRate, rate)
+			}
+		}
+	}
 	fresh := call(e.engine, engineOnVideoStreamTick, uintptr(unsafe.Pointer(&pts))) == 0 // S_OK: a new picture
+	e.tickMu.Unlock()
+	if startTick {
+		go e.tickUnseen()
+	}
 	e.mu.Lock()
-	landed, to, stepped := e.landed, e.seekTo, e.stepped
+	landed, to, stepped, since := e.landed, e.seekTo, e.stepped, e.seekSince
 	e.mu.Unlock()
+	if fresh && !since.IsZero() && call(e.engine, engineIsSeeking) == 0 {
+		// A new picture with a seek not landed and the engine not
+		// seeking: it landed and its event is on the way, or the engine
+		// dropped it, which it does without a word where the source has
+		// no time to seek to (#310).
+		e.endSeek(since, "")
+	}
 	if landed && (fresh || call(e.engine, engineIsSeeking) == 0) {
 		e.mu.Lock()
 		e.landed = false
@@ -721,12 +960,9 @@ func (e *mfEngine) pollFirst() {
 func (e *mfEngine) transfer(i, w, h int) bool {
 	f := &e.ring[i]
 	if mode := GetSuperResMode(); mode != SuperResOff {
-		if outW, outH := vsrOutputSize(w, h); outW > w || outH > h {
-			if e.transferWithVSR(f, w, h, outW, outH, mode) {
-				return true
-			}
-		} else if w > 0 && h > 0 {
-			setActiveSuperResBackend(fmt.Sprintf("原片已达 %dx%d（原生直出防卡顿）", w, h))
+		outW, outH := vsrOutputSize(w, h)
+		if e.transferWithVSR(f, w, h, outW, outH, mode, GetSuperResStrength()) {
+			return true
 		}
 	}
 	if f.tex == 0 || f.w != w || f.h != h {
@@ -761,7 +997,7 @@ func (e *mfEngine) newShared(f *sharedFrame, w, h int) bool {
 	)
 	desc := texture2DDesc{Width: uint32(w), Height: uint32(h), MipLevels: 1, ArraySize: 1, Format: formatB8G8R8A8Unorm, SampleCount: 1,
 		Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget, MiscFlags: miscSharedKeyedMutex | miscSharedNTHandle}
-	if failed(call(e.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&f.tex)))) {
+	if failed(call(e.vdev.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&f.tex)))) {
 		f.tex = 0
 		return false
 	}
@@ -786,6 +1022,7 @@ func (e *mfEngine) newShared(f *sharedFrame, w, h int) bool {
 }
 
 func (e *mfEngine) freeFrame(f *sharedFrame) {
+	free(&f.rtv)
 	free(&f.ov)
 	free(&f.mutex)
 	free(&f.tex)
@@ -796,16 +1033,22 @@ func (e *mfEngine) freeFrame(f *sharedFrame) {
 // CPU renderer, through a staging texture.
 func (e *mfEngine) readBack(i int, dst []byte) []byte {
 	f := &e.ring[i]
-	if e.closed || f.tex == 0 {
+	if e.closed || f.tex == 0 || e.vdev == nil {
 		return nil
 	}
+	e.vdev.ctxMu.Lock()
+	defer e.vdev.ctxMu.Unlock()
 	w, h := f.w, f.h
 	if e.staging == 0 || e.stagingW != w || e.stagingH != h {
-		free(&e.staging)
+		if e.vsr != nil {
+		e.vsr.close()
+		e.vsr = nil
+	}
+	free(&e.staging)
 		const usageStaging, cpuAccessRead = 3, 0x20000
 		desc := texture2DDesc{Width: uint32(w), Height: uint32(h), MipLevels: 1, ArraySize: 1, Format: 87, SampleCount: 1,
 			Usage: usageStaging, CPUAccessFlags: cpuAccessRead}
-		if failed(call(e.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&e.staging)))) {
+		if failed(call(e.vdev.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&e.staging)))) {
 			e.staging = 0
 			return nil
 		}
@@ -814,17 +1057,17 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 	if hr := call(f.mutex, keyedAcquireSync, 0, 1000); failed(hr) || hr == 0x102 {
 		return nil
 	}
-	call(e.ctx, ctxCopyResource, e.staging, f.tex)
+	call(e.vdev.ctx, ctxCopyResource, e.staging, f.tex)
 	call(f.mutex, keyedReleaseSync, 0)
 	var mapped struct {
 		data               uintptr
 		rowPitch, depthPit uint32
 	}
 	const mapRead = 1
-	if failed(call(e.ctx, ctxMap, e.staging, 0, mapRead, 0, uintptr(unsafe.Pointer(&mapped)))) {
+	if failed(call(e.vdev.ctx, ctxMap, e.staging, 0, mapRead, 0, uintptr(unsafe.Pointer(&mapped)))) {
 		return nil
 	}
-	defer call(e.ctx, ctxUnmap, e.staging, 0)
+	defer call(e.vdev.ctx, ctxUnmap, e.staging, 0)
 	n := 4 * w * h
 	if cap(dst) < n {
 		dst = make([]byte, n)
@@ -874,15 +1117,98 @@ func (e *mfEngine) Position() time.Duration {
 }
 
 func (e *mfEngine) Play() {
+	e.tickMu.Lock()
+	e.dormantPaused = false
+	e.dormant.Store(false)
+	e.pulled.Store(time.Now().UnixNano())
 	e.mu.Lock()
 	if e.state == media.Ended {
 		e.state = media.Ready
 	}
+	start := !e.unseen
+	e.playing, e.unseen = true, true
 	e.mu.Unlock()
+	e.tickMu.Unlock()
 	call(e.engine, enginePlay)
+	if start {
+		go e.tickUnseen()
+	}
 }
 
-func (e *mfEngine) Pause() { call(e.engine, enginePause) }
+// tickUnseen ticks the engine while it plays and no window asks it for
+// pictures during unseenGrace: short switches stay warm, while minimizing
+// or hiding to the tray past unseenGrace stops OnVideoStreamTick so DXVA
+// hardware decoding drops to 0% (#372). Audio-only clocks keep playing in
+// MF, and Frame resets MF's drop mode on return (#313); video-only streams
+// pause until Frame returns.
+func (e *mfEngine) tickUnseen() {
+	t := time.NewTicker(unseenTick)
+	defer t.Stop()
+	for range t.C {
+		if !e.tickOnce() {
+			return
+		}
+	}
+}
+
+// tickOnce ticks the engine during unseenGrace, enters dormant power-save
+// past unseenGrace, and tells whether tickUnseen should keep running.
+func (e *mfEngine) tickOnce() bool {
+	e.life.RLock()
+	defer e.life.RUnlock()
+	e.tickMu.Lock()
+	e.mu.Lock()
+	if e.closed || !e.playing {
+		e.unseen = false
+		e.mu.Unlock()
+		e.tickMu.Unlock()
+		return false
+	}
+	loaded := e.loaded
+	e.mu.Unlock()
+
+	idle := time.Since(time.Unix(0, e.pulled.Load()))
+	if idle >= unseenGrace && loaded {
+		e.mu.Lock()
+		if e.closed || !e.playing {
+			e.unseen = false
+			e.mu.Unlock()
+			e.tickMu.Unlock()
+			return false
+		}
+		e.dormant.Store(true)
+		e.unseen = false
+		cb := e.onDormant
+		e.mu.Unlock()
+		if call(e.engine, engineHasAudio) == 0 {
+			call(e.engine, enginePause)
+			e.dormantPaused = true
+		}
+		e.tickMu.Unlock()
+		if cb != nil {
+			go cb()
+		}
+		return false
+	}
+	if idle >= 2*unseenTick {
+		var pts int64
+		call(e.engine, engineOnVideoStreamTick, uintptr(unsafe.Pointer(&pts)))
+		e.unseenTicks.Add(1)
+	}
+	e.tickMu.Unlock()
+	return true
+}
+
+func (e *mfEngine) Pause() {
+	e.tickMu.Lock()
+	e.dormantPaused = false
+	e.dormant.Store(false)
+	e.mu.Lock()
+	e.playing = false
+	e.mu.Unlock()
+	e.tickMu.Unlock()
+	call(e.engine, enginePause)
+}
 
 func (e *mfEngine) Seek(d time.Duration) {
 	e.reseek, e.resought = false, 0
@@ -898,7 +1224,62 @@ func (e *mfEngine) seek(d time.Duration) {
 	e.seekTo, e.seekSince, e.landed = d, time.Now(), false
 	e.mu.Unlock()
 	e.pictured = false
-	callSetDouble(e.engine, engineSetCurrentTime, d.Seconds())
+	if hr := callSetDouble(e.engine, engineSetCurrentTime, d.Seconds()); failed(hr) {
+		e.mu.Lock()
+		since := e.seekSince
+		e.mu.Unlock()
+		e.endSeek(since, fmt.Sprintf("SetCurrentTime failed: %#x", uint32(hr)))
+	}
+}
+
+// endSeek lets go of the seek Seek made at since, unless another came or it
+// landed meanwhile: Position is the engine's again, rather than the time
+// sought, which no eventSeeked would ever let go of where the engine did
+// not take the seek. A seek that left the picture far from its time is
+// logged, with what tells the engine's side of it.
+func (e *mfEngine) endSeek(since time.Time, why string) {
+	at := callGetDouble(e.engine, engineGetCurrentTime)
+	e.mu.Lock()
+	if !e.seekSince.Equal(since) {
+		e.mu.Unlock()
+		return
+	}
+	to := e.seekTo
+	e.seekSince = time.Time{}
+	e.mu.Unlock()
+	if why == "" && math.Abs(at-to.Seconds()) < 1 {
+		return // it landed
+	}
+	if why == "" {
+		why = "the engine did not seek"
+	}
+	var flags uint32
+	if e.ex != 0 {
+		call(e.ex, engineExSourceFlags, uintptr(unsafe.Pointer(&flags)))
+	}
+	log.Printf("mygo: Media Foundation did not seek to %v (%s): the video is at %.3fs; ready state %d, network state %d, seekable %s, source flags %#x",
+		to, why, at, call(e.engine, engineGetReadyState), call(e.engine, engineGetNetworkState), e.seekable(), flags)
+}
+
+// seekable tells the times the engine can seek to, for the log.
+func (e *mfEngine) seekable() string {
+	var r uintptr
+	if hr := call(e.engine, engineGetSeekable, uintptr(unsafe.Pointer(&r))); failed(hr) || r == 0 {
+		return fmt.Sprintf("unknown (%#x)", uint32(hr))
+	}
+	defer free(&r)
+	n := call(r, timeRangeGetLength)
+	if n == 0 {
+		return "none"
+	}
+	var b strings.Builder
+	for i := range n {
+		var from, to float64
+		call(r, timeRangeGetStart, i, uintptr(unsafe.Pointer(&from)))
+		call(r, timeRangeGetEnd, i, uintptr(unsafe.Pointer(&to)))
+		fmt.Fprintf(&b, " %.3f-%.3fs", from, to)
+	}
+	return b.String()[1:]
 }
 
 // SetLoop has the engine play the video again from its start as it ends,
@@ -926,6 +1307,11 @@ func (e *mfEngine) loopBack() {
 }
 
 func (e *mfEngine) SetRate(r float64) {
+	e.mu.Lock()
+	if r > 0 && !math.IsNaN(r) && !math.IsInf(r, 0) {
+		e.rate = r
+	}
+	e.mu.Unlock()
 	callSetDouble(e.engine, engineSetDefaultRate, r)
 	callSetDouble(e.engine, engineSetPlaybackRate, r)
 }
@@ -951,7 +1337,13 @@ func (e *mfEngine) Close() error {
 	}
 	e.closed = true
 	e.wake = nil
+	e.onDormant = nil
+	p := e.player
+	e.player = nil
 	e.mu.Unlock()
+	if p != nil {
+		unseenPlayers.Delete(p)
+	}
 	e.life.Lock() // a loopBack under way
 	defer e.life.Unlock()
 	if e.engine != 0 {
@@ -966,10 +1358,14 @@ func (e *mfEngine) release() {
 	free(&e.engine)
 	engines.Delete(e.id)
 	if e.notify != 0 {
-		procCoTaskMemFree.Call(e.notify)
+		notifyRelease(e.notify)
 		e.notify = 0
 	}
+	hadFrames := e.staging != 0
 	for i := range e.ring {
+		if e.ring[i].tex != 0 {
+			hadFrames = true
+		}
 		e.freeFrame(&e.ring[i])
 	}
 	if e.vsr != nil {
@@ -977,8 +1373,11 @@ func (e *mfEngine) release() {
 		e.vsr = nil
 	}
 	free(&e.staging)
-	free(&e.manager)
-	free(&e.mt)
-	free(&e.ctx)
-	free(&e.dev)
+	if e.vdev != nil {
+		if hadFrames {
+			e.vdev.flush()
+		}
+		e.vdev.put()
+		e.vdev = nil
+	}
 }

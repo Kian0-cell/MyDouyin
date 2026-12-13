@@ -3,29 +3,40 @@ package core
 import (
 	"encoding/json"
 	"time"
+
+	"douyin/internal/media"
 )
 
 // Wire JSON types shared with tv/android (Models.kt), verified by
 // internal/core/contract_test.go and ContractJsonTest.kt.
 
-// Mode is one of the seven modes, by the id the contract gives it.
 type Mode string
 
 const (
-	ModeTVBox   Mode = "tvbox"
-	ModeBili    Mode = "bili"
-	ModeHongguo Mode = "hongguo"
-	ModeRenren  Mode = "renren"
-	ModeYouTube Mode = "youtube"
-	ModeDouyin  Mode = "douyin"
-	ModeTikTok  Mode = "tiktok"
+	ModeTVBox    Mode = "tvbox"
+	ModeBili     Mode = "bili"
+	ModeHongguo  Mode = "hongguo"
+	ModeRenren   Mode = "renren"
+	ModeYouTube  Mode = "youtube"
+	ModeDouyin   Mode = "douyin"
+	ModeTikTok   Mode = "tiktok"
+	ModeLive     Mode = "live"
+	ModeFanqie   Mode = "fanqie"
+	ModeXimalaya Mode = "ximalaya"
+	ModeDongpian Mode = "dongpian"
 )
 
-// modes is every mode, in the order the TV shows them.
-var modes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok}
+// builtinModes are the 10 compiled-in Go modes before dynamic plugins.
+var builtinModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya}
 
-func parseMode(s string) (Mode, bool) {
-	for _, m := range modes {
+// AllModes is the default mode order (built-ins plus built-in dongpian plugin).
+var AllModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeDongpian}
+
+// modes is the default mode list; each Core instance maintains its own dynamic list.
+var modes = AllModes
+
+func parseModeIn(s string, list []Mode) (Mode, bool) {
+	for _, m := range list {
 		if string(m) == s {
 			return m, true
 		}
@@ -33,16 +44,24 @@ func parseMode(s string) (Mode, bool) {
 	return "", false
 }
 
+func parseMode(s string) (Mode, bool) {
+	return parseModeIn(s, AllModes)
+}
+
 type ModeInfo struct {
-	ID          Mode   `json:"id"`
-	Name        string `json:"name"`
-	Label       string `json:"label"`
-	AccentColor string `json:"accentColor"`
-	IsVertical  bool   `json:"isVertical"`
-	Ready       bool   `json:"ready"`
-	SignedIn    bool   `json:"signedIn"`
-	NeedsLogin  bool   `json:"needsLogin"`
-	NeedsProxy  bool   `json:"needsProxy"`
+	ID           Mode     `json:"id"`
+	Name         string   `json:"name"`
+	Label        string   `json:"label"`
+	Group        string   `json:"group,omitempty"`
+	AccentColor  string   `json:"accentColor"`
+	IsVertical   bool     `json:"isVertical"`
+	Ready        bool     `json:"ready"`
+	SignedIn     bool     `json:"signedIn"`
+	NeedsLogin   bool     `json:"needsLogin"`
+	NeedsProxy   bool     `json:"needsProxy"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	IconURL      string   `json:"iconUrl,omitempty"`
+	IsPlugin     bool     `json:"isPlugin,omitempty"`
 }
 
 // Aspect is a card's shape.
@@ -227,6 +246,7 @@ type PlaySession struct {
 	Title               string            `json:"title"`
 	Subtitle            string            `json:"subtitle"`
 	Author              string            `json:"author"`
+	AuthorID            string            `json:"authorId,omitempty"`
 	AuthorAvatar        string            `json:"authorAvatar,omitempty"`
 	Cover               string            `json:"cover"`
 	IsLive              bool              `json:"isLive"`
@@ -236,6 +256,7 @@ type PlaySession struct {
 	StreamType          string            `json:"streamType"` // hls dash progressive
 	Headers             map[string]string `json:"headers"`
 	AudioURL            string            `json:"audioUrl"`
+	VolumeGain          float64           `json:"volumeGain,omitempty"`
 	DurationSec         int               `json:"durationSec"`
 	ResumePositionSec   int               `json:"resumePositionSec"`
 	SkipIntroSec        int               `json:"skipIntroSec"`
@@ -250,6 +271,13 @@ type PlaySession struct {
 	NextCard            *MediaCard        `json:"nextCard"`
 }
 
+// Send the stream gain even when normalization is off so the client can toggle it mid-playback.
+func (s *PlaySession) setVolumeGain(meta media.LoudnessMeta) {
+	if !s.IsLive && meta.Valid {
+		s.VolumeGain = media.MetadataGainLinear(meta, media.LoudnessTargetLUFS, media.LoudnessPCMMaxBoostDB, media.LoudnessPCMMaxCutDB)
+	}
+}
+
 // ProgressReport is POST /api/v1/play/progress.
 type ProgressReport struct {
 	SessionID    string    `json:"sessionId"`
@@ -260,6 +288,7 @@ type ProgressReport struct {
 	PositionSec  int       `json:"positionSec"`
 	DurationSec  int       `json:"durationSec"`
 	Finished     bool      `json:"finished"`
+	Flush        bool      `json:"flush,omitempty"`
 	Card         MediaCard `json:"card"`
 }
 
@@ -268,7 +297,7 @@ type Interaction struct {
 	Source   Mode   `json:"source"`
 	ID       string `json:"id"`
 	AuthorID string `json:"authorId"`
-	Action   string `json:"action"` // like collect follow coin triple
+	Action   string `json:"action"` // like collect follow coin triple dislike
 	On       bool   `json:"on"`
 }
 
@@ -281,10 +310,12 @@ type DanmakuItem struct {
 }
 
 type SearchSection struct {
-	Source Mode        `json:"source"`
-	Label  string      `json:"label"`
-	Items  []MediaCard `json:"items"`
-	Error  string      `json:"error"`
+	Source    Mode        `json:"source"`
+	Kind      string      `json:"kind,omitempty"`
+	Label     string      `json:"label"`
+	Items     []MediaCard `json:"items"`
+	Error     string      `json:"error"`
+	ErrorCode string      `json:"errorCode,omitempty"`
 	// NextCursor pages a single-mode search; "" when there is no more.
 	NextCursor string `json:"nextCursor,omitempty"`
 }

@@ -49,7 +49,7 @@ type Handlers struct {
 type ServerConfig struct {
 	StateDir string // companion.json goes here
 	Name     string // shown on the TV
-	Port     int    // 0 picks one
+	Port     int    // 0 uses the saved port or DefaultPort, falling back to an ephemeral port
 }
 
 // CodeTTL is how long a pairing code is good for.
@@ -68,6 +68,7 @@ type Device struct {
 
 type serverState struct {
 	PeerID  string            `json:"peerId"`
+	Port    int               `json:"port,omitempty"`
 	Devices map[string]Device `json:"devices"`
 }
 
@@ -83,6 +84,7 @@ type Server struct {
 	codeMiss int
 	nonces   map[string]time.Time
 	streams  map[string]map[chan Event]context.CancelFunc // device id -> its open event streams
+	grants   map[string]map[int]time.Time                 // device id -> loopback port the engine handed it -> expiry
 
 	ln   net.Listener
 	srv  *http.Server
@@ -91,7 +93,7 @@ type Server struct {
 
 // NewServer loads the pairings in cfg.StateDir.
 func NewServer(cfg ServerConfig, h Handlers) *Server {
-	s := &Server{cfg: cfg, h: h, nonces: map[string]time.Time{}, streams: map[string]map[chan Event]context.CancelFunc{}}
+	s := &Server{cfg: cfg, h: h, nonces: map[string]time.Time{}, streams: map[string]map[chan Event]context.CancelFunc{}, grants: map[string]map[int]time.Time{}}
 	if b, err := os.ReadFile(s.statePath()); err == nil {
 		_ = json.Unmarshal(b, &s.state)
 	}
@@ -132,15 +134,44 @@ func (s *Server) saveLocked() error {
 
 // Start listens on the LAN and answers discovery.
 func (s *Server) Start() error {
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(s.cfg.Port))
+	ln, persist, err := s.listen()
 	if err != nil {
 		return err
 	}
 	s.ln = ln
+	if persist {
+		port := ln.Addr().(*net.TCPAddr).Port
+		s.mu.Lock()
+		if s.state.Port != port {
+			s.state.Port = port
+			_ = s.saveLocked()
+		}
+		s.mu.Unlock()
+	}
 	s.srv = &http.Server{Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go s.srv.Serve(ln)
 	s.resp = startResponder(s.peer)
 	return nil
+}
+
+func (s *Server) listen() (ln net.Listener, persist bool, err error) {
+	if s.cfg.Port > 0 {
+		ln, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.Port))
+		return ln, err == nil, err
+	}
+	s.mu.Lock()
+	preferred := s.state.Port
+	s.mu.Unlock()
+	if preferred <= 0 || preferred > 65535 {
+		preferred = DefaultPort
+	}
+	if ln, err = net.Listen("tcp", ":"+strconv.Itoa(preferred)); err == nil {
+		return ln, true, nil
+	}
+	// Fall back to an ephemeral port if the preferred port is occupied (e.g.
+	// another instance or OS reservation) without overwriting the saved port.
+	ln, err = net.Listen("tcp", ":0")
+	return ln, false, err
 }
 
 // Port is the port the server listens on.
@@ -524,9 +555,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// engine forwards a TV's TVBox engine call to the desktop's engine. The
-// tvbox package calls it as plain HTTP, so the device's engine key in the
-// path is its credential.
+// engine forwards a TV's TVBox engine call to the desktop's engine, and
+// under LoopbackSegment relays the desktop loopback URLs the engine handed
+// out. The tvbox package calls it as plain HTTP, so the device's engine key
+// in the path is its credential.
 func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 	if s.h.EngineURL == nil {
 		http.Error(w, "电脑端没有安卓源引擎", http.StatusNotFound)
@@ -534,16 +566,20 @@ func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 	}
 	got := r.PathValue("key")
 	s.mu.Lock()
-	ok := false
-	for _, d := range s.state.Devices {
+	device := ""
+	for id, d := range s.state.Devices {
 		key, _ := hex.DecodeString(d.Key)
 		if subtle.ConstantTimeCompare([]byte(engineKey(key)), []byte(got)) == 1 {
-			ok = true
+			device = id
 		}
 	}
 	s.mu.Unlock()
-	if !ok {
+	if device == "" {
 		http.Error(w, errUnpaired.Error(), http.StatusUnauthorized)
+		return
+	}
+	if seg, _, _ := strings.Cut(r.PathValue("rest"), "/"); seg == LoopbackSegment {
+		s.loopback(w, r, device)
 		return
 	}
 	base, err := s.h.EngineURL(r.Context())
@@ -556,13 +592,23 @@ func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	if isLoopbackHost(target.Hostname()) {
+		s.grantPort(device, target.Port())
+	}
 	rest := "/" + r.PathValue("rest")
-	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(target)
-		pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + rest
-		pr.Out.URL.RawPath = ""
-		pr.Out.Host = target.Host
-	}}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + rest
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = target.Host
+			pr.Out.Header.Set("Accept-Encoding", "identity")
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			s.grantFrom(device, resp, false)
+			return nil
+		},
+	}
 	rp.ServeHTTP(w, r)
 }
 

@@ -1,10 +1,12 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -66,33 +68,29 @@ func TestSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.settingsOpen || !tt.HasText("播完自动下一个") || !tt.HasText("清晰度") || !tt.HasText("抖音的倍速；各模式分别记住，重启后保留，直播除外") {
+	if !a.settingsOpen || a.settingsPage != settingsModes || !tt.HasText("跳过直播间") || !tt.HasText("抖音启动页") {
 		t.Fatalf("dialog: %q", tt.Texts())
 	}
 	// Each page shows alone, chosen at the side.
-	if err := tt.Click("更新"); err != nil {
+	if err := tt.Click("备份与关于"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("开发版") || !tt.HasText("这个版本不是正式打包的，不能自动更新") || tt.HasText("播完自动下一个") {
-		t.Fatalf("更新 page: %q", tt.Texts())
+	if !tt.HasText("开发版") || !tt.HasText("这个版本不是正式打包的，不能自动更新") || tt.HasText("播完自动连播") {
+		t.Fatalf("备份与关于 page: %q", tt.Texts())
 	}
-	if err := tt.Click("播放"); err != nil {
+	if err := tt.Click("播放与弹幕"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	if !tt.HasText("播完自动连播") || !tt.HasText("音量均衡") {
+		t.Fatalf("播放与弹幕 page: %q", tt.Texts())
+	}
 	if err := tt.Click("连播开关"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("倍速选择"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if err := tt.Click("2x"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
+	a.setSpeed(a.mode, 2)
 	if a.playSpeed() != 2 || math.Float64frombits(a.speedBits.Load()) != 2 {
 		t.Fatalf("抖音 playback speed: %v", a.playSpeed())
 	}
@@ -124,8 +122,8 @@ func TestSeeThroughKeys(t *testing.T) {
 	tt := newTester(a)
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyBracketRight)
 	tt.Frame()
-	if !a.alwaysOnTop || !tt.HasText("透明度 10%") {
-		t.Fatalf("after ⌘⇧]: pinned %v, texts %q", a.alwaysOnTop, tt.Texts())
+	if a.alwaysOnTop || a.seeThrough != 0.1 || math.Abs(a.mainWindowOpacity()-0.9) > 1e-6 || !tt.HasText("透明度 10%") {
+		t.Fatalf("after ⌘⇧]: pinned %v, seeThrough %v, opacity %v, texts %q", a.alwaysOnTop, a.seeThrough, a.mainWindowOpacity(), tt.Texts())
 	}
 	for range 9 {
 		tt.Key(ui.Cmd|ui.Shift, ui.KeyBracketRight)
@@ -180,29 +178,16 @@ func TestSeeThroughMenuAndSlider(t *testing.T) {
 	}
 
 	a.alwaysOnTop = false
-	a.openSettings(settingsPlay)
+	a.openSettings(settingsLook)
 	tt.Frame()
 	if !tt.HasText("透明度") || !tt.HasText("0%") {
-		t.Fatalf("settings 窗口 group: %q", tt.Texts())
+		t.Fatalf("settings 外观与窗口: %q", tt.Texts())
 	}
-	// Under the fold of a short window: scrolled to, as by hand.
-	page, _ := tt.Find("调速步进") // a row of the page, not of the player behind it
-	for i := 0; ; i++ {
-		err := tt.Click("窗口透明度")
-		if err == nil {
-			break
-		}
-		if i == 10 {
-			t.Fatal(err)
-		}
-		tt.Wheel(page.X, page.Y, 0, 120)
-		tt.Advance(300 * time.Millisecond)
-		tt.Frame()
-	}
+	tvClickScrolled(t, a, tt, "窗口透明度")
 	tt.Key(0, ui.KeyEnd)
 	tt.Frame()
-	if a.seeThrough != maxSeeThrough || a.alwaysOnTop || !tt.HasText("70%") {
-		t.Fatalf("slider at its end: see-through %v, pinned %v", a.seeThrough, a.alwaysOnTop)
+	if a.seeThrough != maxSeeThrough || a.alwaysOnTop || math.Abs(a.mainWindowOpacity()-(1-maxSeeThrough)) > 1e-6 || !tt.HasText("70%") {
+		t.Fatalf("slider at its end: see-through %v, opacity %v, pinned %v", a.seeThrough, a.mainWindowOpacity(), a.alwaysOnTop)
 	}
 	flushTestSettings(t, a)
 	next := &app{}
@@ -248,19 +233,10 @@ func TestSpeedStepSetting(t *testing.T) {
 		t.Fatalf("default step %g", a.playSpeedStep())
 	}
 	a.setSpeed(a.mode, 1.1)
-	a.openSettings(settingsPlay)
+	a.openSettings(settingsWatch)
 	tt := newTester(a)
 	tt.Frame()
-	if !tt.HasText("1.1x") {
-		t.Fatalf("倍速 at 1.1x: %q", tt.Texts())
-	}
-	if err := tt.Click("调速步进选择"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if err := tt.Click("0.5x"); err != nil {
-		t.Fatal(err)
-	}
+	tvClickScrolled(t, a, tt, "0.5x")
 	tt.Frame()
 	flushTestSettings(t, a)
 	next := &app{}
@@ -469,7 +445,7 @@ func TestLoginEntries(t *testing.T) {
 	openAccount := func() {
 		a.settingsOpen = true
 		tt.Frame()
-		if err := tt.Click("账号"); err != nil {
+		if err := tt.Click("频道与账号"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
@@ -519,22 +495,14 @@ func TestSettingsSelectPopupBackgroundOpaque(t *testing.T) {
 			a.orbit.theme = theme
 			tt := newTester(a)
 			tt.Frame()
-			if err := tt.Click("弹幕"); err != nil {
-				t.Fatal(err)
-			}
+			tvClickScrolled(t, a, tt, "TikTok 区域选择")
 			tt.Frame()
-			if err := tt.Click("弹幕描边"); err != nil {
-				t.Fatal(err)
-			}
-			tt.Frame()
-			if !tt.HasText("45°投影") || !tt.HasText("无") {
+			if !tt.HasText("JP") || !tt.HasText("TW") {
 				t.Fatalf("select popup did not open: %q", tt.Texts())
 			}
-			// Sample the right side of the unselected "无" row inside the popup
-			// panel, where the underlying "不透明度" select box sits behind it.
-			r, ok := tt.Find("无")
+			r, ok := tt.Find("TW")
 			if !ok {
-				t.Fatal("missing 无 option")
+				t.Fatal("missing TW option")
 			}
 			want := paletteFor(theme == "dark", modeDouyin).popover
 			img := tt.Image()
@@ -553,20 +521,15 @@ func TestSettingsSelectPopupBackgroundOpaque(t *testing.T) {
 	}
 }
 
-// In 红果 the account page is 红果's, not the Douyin login behind it.
+// In 红果, 频道与账号 shows 红果账号.
 func TestHongguoSettingsAccount(t *testing.T) {
 	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, c: &dy.Client{}, mode: modeHongguo})
 	tt := newTester(a)
-	a.openSettings(settingsAccount)
+	a.openSettings(settingsChannels)
 	tt.Frame()
 	if !tt.HasText("红果账号") {
-		t.Fatalf("红果 account page: %q", tt.Texts())
-	}
-	for _, s := range []string{"抖音账号", "TikTok 账号"} {
-		if tt.HasText(s) {
-			t.Fatalf("红果 account page shows %s: %q", s, tt.Texts())
-		}
+		t.Fatalf("红果 channels page: %q", tt.Texts())
 	}
 }
 
@@ -589,13 +552,12 @@ func TestDockLabelsSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	body, _ := tt.Find("播完自动下一个")
-	for i := 0; tt.Click("侧栏显示文字开关") != nil; i++ { // in 窗口, below the fold
-		if i == 10 {
-			t.Fatalf("settings missing 侧栏显示文字: %q", tt.Texts())
-		}
-		tt.Scroll(body.X, body.Y, 0, 200)
-		tt.Frame()
+	if err := tt.Click("外观与窗口"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("侧栏显示文字开关"); err != nil {
+		t.Fatalf("settings missing 侧栏显示文字: %v; %q", err, tt.Texts())
 	}
 	a.settingsOpen = false
 	tt.Move(600, 400)
@@ -630,28 +592,554 @@ func TestLaunchPageSetting(t *testing.T) {
 	}
 
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, settingsFile: file})
-	a.openSettings(settingsModes)
+	a.openModeSettings(modeDouyin)
 	tt := newTester(a)
 	tt.Frame()
-	body, _ := tt.Find("顺序和显示")
-	for _, s := range []string{"抖音启动页选择", "精选"} {
-		for i := 0; ; i++ { // under the modes, scrolled to
-			err := tt.Click(s)
-			if err == nil {
-				break
-			}
-			if i == 10 {
-				t.Fatalf("%s: %v; %q", s, err, tt.Texts())
-			}
-			tt.Scroll(body.X, body.Y, 0, 150)
-			tt.Frame()
-		}
-		tt.Frame()
+	tvClickScrolled(t, a, tt, "抖音启动页")
+	tt.Scroll(550, 200, 0, 120)
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	r, ok := tt.Find("抖音启动页选择")
+	if !ok {
+		t.Fatalf("missing 抖音启动页选择: %q", tt.Texts())
+	}
+	tt.ClickAt(r.X+r.W*0.56, r.Y+r.H/2)
+	tt.Frame()
+	if a.launchPage != "picks" {
+		t.Fatalf("launchPage = %q after clicking 精选 (rect=%+v)", a.launchPage, r)
 	}
 	flushTestSettings(t, a)
 	next := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	next.loadSettings(file)
 	if next.launchRoot() != next.picks {
 		t.Fatalf("精选 chosen: the next launch opens on %q", next.launchRoot().title)
+	}
+}
+
+// Clicking 设置 from any mode lands on 各模式专属 pre-selected to that mode's
+// group, places the active mode's card first with 当前正在使用, and offers a
+// quick-jump button back from global pages.
+func TestSettingsSmartContextEntryAndQuickJump(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		mode      appMode
+		wantGroup modeGroupID
+		firstCard string
+		sibCard   string
+	}{
+		{"douyin", modeDouyin, modeGroupShort, "抖音（MyDouyin）", "TikTok（MyTikTok）"},
+		{"bili", modeBili, modeGroupVideo, "哔哩哔哩（MyBili）", "YouTube（MyYouTube）"},
+		{"tvbox", modeTVBox, modeGroupVOD, "MyTV 影视（TVBox 订阅与网盘）", "人人视频（MyRenren）"},
+		{"fanqie", modeFanqie, modeGroupRead, "番茄小说（MyFanqie）", "喜马拉雅（MyXimalaya）"},
+		{"hongguo", modeHongguo, modeGroupHongguo, "红果短剧 · 播放与浏览", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := withRoots(&app{
+				pages:  []*page{stub("推荐", 1)},
+				mode:   tc.mode,
+				posted: make(chan func(), 16),
+			})
+			tt := newTester(a)
+			tt.SetSize(1024, 720)
+			a.settingsOpen = true
+			tt.Frame()
+			if a.settingsPage != settingsModes || a.settingsModeGroup != tc.wantGroup {
+				t.Fatalf("mode %v opened page=%v group=%v, want settingsModes/%v", tc.mode, a.settingsPage, a.settingsModeGroup, tc.wantGroup)
+			}
+			if !tt.HasText("当前正在使用") {
+				t.Fatalf("mode %v missing 当前正在使用 badge: %q", tc.mode, tt.Texts())
+			}
+			firstRect, ok := tt.Find(tc.firstCard)
+			if !ok {
+				t.Fatalf("mode %v missing active card %q: %q", tc.mode, tc.firstCard, tt.Texts())
+			}
+			if tc.sibCard != "" {
+				sibRect, ok := tt.Find(tc.sibCard)
+				if !ok {
+					t.Fatalf("mode %v missing sibling card %q: %q", tc.mode, tc.sibCard, tt.Texts())
+				}
+				if firstRect.Y >= sibRect.Y {
+					t.Fatalf("mode %v active card %q (Y=%.1f) should appear above sibling %q (Y=%.1f)", tc.mode, tc.firstCard, firstRect.Y, tc.sibCard, sibRect.Y)
+				}
+			}
+			// Navigate to a global page, then use the header quick-jump button to return.
+			if err := tt.Click("网络与互联"); err != nil {
+				t.Fatalf("click 网络与互联: %v", err)
+			}
+			tt.Frame()
+			if a.settingsPage != settingsNetwork {
+				t.Fatalf("expected settingsNetwork, got %v", a.settingsPage)
+			}
+			if err := tt.Click("当前模式设置"); err != nil {
+				t.Fatalf("click quick-jump 当前模式设置: %v; texts=%q", err, tt.Texts())
+			}
+			tt.Frame()
+			if a.settingsPage != settingsModes || a.settingsModeGroup != tc.wantGroup {
+				t.Fatalf("quick-jump landed on page=%v group=%v, want settingsModes/%v", a.settingsPage, a.settingsModeGroup, tc.wantGroup)
+			}
+		})
+	}
+}
+
+func TestSettingsHGWheelAction(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(file, []byte(`{"volume":0.5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	if a.hgWheelVolume || a.current().HGWheelAction != "episode" {
+		t.Fatal("legacy settings should keep episode navigation")
+	}
+	tt := newTester(a)
+	a.openModeSettings(modeHongguo)
+	tt.Frame()
+	for _, step := range []struct{ label, action string }{{"音量调节", "volume"}, {"上下集切换", "episode"}} {
+		if err := tt.Click(step.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		flushTestSettings(t, a)
+		raw, err := os.ReadFile(file)
+		var saved settings
+		if err != nil || json.Unmarshal(raw, &saved) != nil || saved.HGWheelAction != step.action {
+			t.Fatalf("%s saved as %q, read error %v", step.label, saved.HGWheelAction, err)
+		}
+		next := &app{}
+		next.loadSettings(file)
+		if next.hgWheelVolume != (step.action == "volume") {
+			t.Fatalf("lost %s on restart", step.label)
+		}
+	}
+}
+
+// The 6 mode-group capsules inside 各模式专属 stay on a strict single row
+// (identical Y coordinates, zero line wrap) and switch cleanly across all 6 groups.
+func TestSettingsSingleRowModeGroupCapsules(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, c: &dy.Client{}})
+	tt := newTester(a)
+	tt.SetSize(1024, 720)
+	a.openModeSettings(modeDouyin)
+	tt.Frame()
+
+	pills := []struct {
+		label string
+		group modeGroupID
+		want  string
+	}{
+		{"短视频", modeGroupShort, "抖音启动页"},
+		{"红果", modeGroupHongguo, "红果网络与签名"},
+		{"视频社区", modeGroupVideo, "B 站空降助手"},
+		{"影视剧集", modeGroupVOD, "MyTV 片源"},
+		{"聚合直播", modeGroupLive, "四平台直播状态"},
+		{"阅读听书", modeGroupRead, "番茄小说（MyFanqie）"},
+	}
+
+	var baseY float32
+	for i, p := range pills {
+		r, ok := tt.Find(p.label)
+		if !ok {
+			t.Fatalf("missing mode-group capsule %q: %q", p.label, tt.Texts())
+		}
+		if i == 0 {
+			baseY = r.Y
+		} else if math.Abs(float64(r.Y-baseY)) > 1.0 {
+			t.Fatalf("capsule %q wrapped to Y=%.1f, want single-row Y=%.1f", p.label, r.Y, baseY)
+		}
+	}
+
+	for _, p := range pills {
+		if err := tt.Click(p.label); err != nil {
+			t.Fatalf("click capsule %q: %v", p.label, err)
+		}
+		tt.Frame()
+		if a.settingsModeGroup != p.group {
+			t.Fatalf("after clicking %q: settingsModeGroup=%v, want %v", p.label, a.settingsModeGroup, p.group)
+		}
+		if !tt.HasText(p.want) {
+			t.Fatalf("group %q missing expected content %q: %q", p.label, p.want, tt.Texts())
+		}
+	}
+}
+
+// Hongguo network/signing is cleanly decoupled from MyTV TMDB/engine, and
+// Douyin + TikTok accounts coexist under 短视频 without state corruption.
+func TestSettingsDecoupledHongguoMyTVAndCoexistingShortAccounts(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{
+		pages:    []*page{stub("推荐", 1)},
+		c:        &dy.Client{},
+		signedIn: true,
+		me:       dy.User{Name: "抖音主号"},
+		ttSnap:   &platformSnapshot{signedIn: true, me: dy.User{Name: "TikTok号"}},
+	})
+	tt := newTester(a)
+	tt.SetSize(1024, 720)
+	a.openModeSettings(modeDouyin)
+	tt.Frame()
+
+	// Both Douyin and TikTok account rows coexist simultaneously.
+	for _, want := range []string{"抖音账号", "抖音主号", "TikTok 账号", "TikTok号"} {
+		if !tt.HasText(want) {
+			t.Fatalf("短视频 missing %q: %q", want, tt.Texts())
+		}
+	}
+
+	// Collapsing sibling TikTok card hides its rows and keeps Douyin intact; clicking again expands it.
+	tvClickScrolled(t, a, tt, "TikTok（MyTikTok）")
+	tt.Frame()
+	if !a.settingsCollapsedMode[modeTikTok] || tt.HasText("TikTok 区域") || !tt.HasText("抖音启动页") {
+		t.Fatalf("collapsing TikTok sibling failed: collapsed=%v texts=%q", a.settingsCollapsedMode[modeTikTok], tt.Texts())
+	}
+	tvClickScrolled(t, a, tt, "TikTok（MyTikTok）")
+	tt.Frame()
+	if a.settingsCollapsedMode[modeTikTok] || !tt.HasText("TikTok 区域") {
+		t.Fatalf("expanding TikTok sibling failed: collapsed=%v texts=%q", a.settingsCollapsedMode[modeTikTok], tt.Texts())
+	}
+
+	// While in TikTok mode, Douyin's inactive state is read from dySnap without corrupting TikTok's active state.
+	a.mode = modeTikTok
+	a.dySnap = &platformSnapshot{signedIn: true, me: dy.User{Name: "后台抖音"}}
+	a.signedIn, a.me = true, dy.User{Name: "当前TikTok"}
+	a.openModeSettings(modeTikTok)
+	tt.Frame()
+	for _, want := range []string{"TikTok 账号", "当前TikTok", "抖音账号", "后台抖音"} {
+		if !tt.HasText(want) {
+			t.Fatalf("TikTok mode missing coexisting account %q: %q", want, tt.Texts())
+		}
+	}
+
+	// Hongguo has its own network/signer card with zero MyTV coupling.
+	a.openModeSettings(modeHongguo)
+	tt.Frame()
+	if !tt.HasText("红果网络与签名") || !tt.HasText("红果签名服务地址") || tt.HasText("TMDB 密钥") {
+		t.Fatalf("Hongguo page coupling check failed: %q", tt.Texts())
+	}
+
+	// MyTV has its own TMDB/Android engine disclosure with zero Hongguo coupling.
+	a.openModeSettings(modeTVBox)
+	tt.Frame()
+	if !tt.HasText("MyTV 高级 · TMDB 与安卓源引擎") || tt.HasText("红果签名服务地址") || tt.HasText("红果匿名设备") {
+		t.Fatalf("MyTV page coupling check failed: %q", tt.Texts())
+	}
+}
+
+// Typing into the sidebar global search box finds matching rows across all
+// modes and global pages with source breadcrumbs, and clicking a nav tab clears search.
+func TestSettingsGlobalSearch(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, c: &dy.Client{}})
+	tt := newTester(a)
+	tt.SetSize(1024, 720)
+	a.openModeSettings(modeDouyin)
+	tt.Frame()
+
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"TMDB", []string{"搜索结果", "MyTV 高级 · TMDB 与安卓源引擎"}},
+		{"空降", []string{"搜索结果", "B 站空降助手"}},
+		{"代理", []string{"搜索结果", "海外网络代理", "红果绕过系统代理"}},
+		{"proxy", []string{"搜索结果", "海外网络代理"}},
+	} {
+		a.settingsQuery = tc.query
+		tt.Frame()
+		for _, w := range tc.want {
+			if !tt.HasText(w) {
+				t.Fatalf("search %q missing %q: %q", tc.query, w, tt.Texts())
+			}
+		}
+	}
+
+	// Empty-state message when nothing matches.
+	a.settingsQuery = "xyzzy_no_match"
+	tt.Frame()
+	if !tt.HasText("没有匹配的设置项") {
+		t.Fatalf("unmatched query missing empty state: %q", tt.Texts())
+	}
+
+	// Clicking any sidebar nav item clears the query and displays that page.
+	if err := tt.Click("外观与窗口"); err != nil {
+		t.Fatalf("click 外观与窗口: %v", err)
+	}
+	tt.Frame()
+	if a.settingsQuery != "" || a.settingsPage != settingsLook || !tt.HasText("主题模式") {
+		t.Fatalf("nav click did not clear search: query=%q page=%v texts=%q", a.settingsQuery, a.settingsPage, tt.Texts())
+	}
+}
+
+// Shortcuts page scope filter pills narrow visible shortcut groups in one click.
+func TestSettingsKeysScopeFilterPills(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	tt := newTester(a)
+	tt.SetSize(1024, 720)
+	a.openSettings(settingsKeys)
+	tt.Frame()
+
+	for _, pill := range []string{"全部", "全局与切模式", "通用播放", "抖音 · TikTok", "红果短剧", "哔哩哔哩", "番茄阅读"} {
+		if !tt.HasText(pill) {
+			t.Fatalf("shortcuts page missing scope pill %q: %q", pill, tt.Texts())
+		}
+	}
+
+	if err := tt.Click("哔哩哔哩"); err != nil {
+		t.Fatalf("click 哔哩哔哩 pill: %v", err)
+	}
+	tt.Frame()
+	if a.settingsKeyScope != "bili" || !tt.HasText("三连") || tt.HasText("老板键") {
+		t.Fatalf("bili scope filter failed: scope=%q texts=%q", a.settingsKeyScope, tt.Texts())
+	}
+
+	if err := tt.Click("番茄阅读"); err != nil {
+		t.Fatalf("click 番茄阅读 pill: %v", err)
+	}
+	tt.Frame()
+	if a.settingsKeyScope != "fanqie" || !tt.HasText("下一章") || tt.HasText("三连") {
+		t.Fatalf("fanqie scope filter failed: scope=%q texts=%q", a.settingsKeyScope, tt.Texts())
+	}
+
+	if err := tt.Click("全部"); err != nil {
+		t.Fatalf("click 全部 pill: %v", err)
+	}
+	tt.Frame()
+	if a.settingsKeyScope != "all" || !tt.HasText("老板键") || !tt.HasText("三连") {
+		t.Fatalf("all scope filter did not restore groups: scope=%q texts=%q", a.settingsKeyScope, tt.Texts())
+	}
+}
+
+func TestSettingsPreserveUnknownFieldsOnSave(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	initial := `{
+  "autoNext": true,
+  "danmaku": true,
+  "volume": 0.8,
+  "playbackSpeed": 1,
+  "autoUpdate": true,
+  "theme": "dark",
+  "closeToTray": true,
+  "futureFeatureFlag": true,
+  "futureNumeric": 42,
+  "futureNested": {
+    "endpoint": "https://example.test/v2",
+    "tags": ["alpha", "beta"]
+  }
+}`
+	if err := os.WriteFile(file, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	if !a.autoNext || a.orbit.theme != "dark" || !a.closeToTray {
+		t.Fatalf("loaded known fields mismatch: autoNext=%v theme=%q closeToTray=%v", a.autoNext, a.orbit.theme, a.closeToTray)
+	}
+
+	// Mutate known fields, including clearing omitempty fields so we verify they are not resurrected.
+	a.setVolume(0.55, false)
+	a.orbit.theme = ""
+	a.closeToTray = false
+	flushTestSettings(t, a)
+
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal saved settings: %v\n%s", err, raw)
+	}
+	if got["volume"] != 0.55 {
+		t.Fatalf("volume = %v, want 0.55", got["volume"])
+	}
+	if _, exists := got["theme"]; exists {
+		t.Fatalf("cleared omitempty field theme was resurrected: %v", got["theme"])
+	}
+	if _, exists := got["closeToTray"]; exists {
+		t.Fatalf("cleared omitempty field closeToTray was resurrected: %v", got["closeToTray"])
+	}
+	if got["futureFeatureFlag"] != true {
+		t.Fatalf("futureFeatureFlag = %v, want true", got["futureFeatureFlag"])
+	}
+	if got["futureNumeric"] != float64(42) {
+		t.Fatalf("futureNumeric = %v, want 42", got["futureNumeric"])
+	}
+	nested, ok := got["futureNested"].(map[string]any)
+	if !ok || nested["endpoint"] != "https://example.test/v2" {
+		t.Fatalf("futureNested = %#v, want preserved object", got["futureNested"])
+	}
+}
+
+func TestAlwaysShowTraySettingToggleAndPersistence(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	factory, created := fakeTrayFactory()
+	a := withRoots(&app{
+		pages:   []*page{stub("推荐", 1)},
+		newTray: factory,
+	})
+	a.loadSettings(file)
+	tt := newTester(a)
+	tt.SetSize(1024, 720)
+	a.openSettings(settingsLook)
+	tt.Frame()
+
+	if !tt.HasText("托盘图标常驻") {
+		t.Fatalf("settings look page missing 托盘图标常驻: %q", tt.Texts())
+	}
+	tvClickScrolled(t, a, tt, "托盘图标常驻开关")
+	tt.Frame()
+	if !a.alwaysShowTray || len(*created) != 1 || a.tray == nil {
+		t.Fatalf("enabling 托盘图标常驻 in settings failed: alwaysShowTray=%v created=%d tray=%v", a.alwaysShowTray, len(*created), a.tray)
+	}
+	flushTestSettings(t, a)
+	raw, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(raw), `"alwaysShowTray": true`) {
+		t.Fatalf("expected alwaysShowTray persisted, got %s (%v)", raw, err)
+	}
+
+	next := &app{}
+	next.loadSettings(file)
+	if !next.alwaysShowTray {
+		t.Fatal("reloaded settings lost alwaysShowTray")
+	}
+
+	tvClickScrolled(t, a, tt, "托盘图标常驻开关")
+	tt.Frame()
+	if a.alwaysShowTray || a.tray != nil || !(*created)[0].destroyed {
+		t.Fatalf("disabling 托盘图标常驻 in settings did not tear down tray: alwaysShowTray=%v tray=%v destroyed=%v", a.alwaysShowTray, a.tray, (*created)[0].destroyed)
+	}
+}
+
+func TestSettingsBackupCreationAndRecovery(t *testing.T) {
+	origDelay := settingsIODelay
+	settingsIODelay = 0
+	t.Cleanup(func() { settingsIODelay = origDelay })
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "settings.json")
+	bak := settingsBackupPath(file)
+
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	a.autoNext = true
+	a.orbit.theme = "dark"
+	a.setVolume(0.72, false)
+	flushTestSettings(t, a)
+
+	// First write creates both settings.json and settings.json.bak.
+	if _, err := os.Stat(bak); err != nil {
+		t.Fatalf("expected backup created on initial save: %v", err)
+	}
+
+	// Second write rotates the previous valid JSON into settings.json.bak.
+	a.setVolume(0.64, false)
+	flushTestSettings(t, a)
+	bakBytes, err := os.ReadFile(bak)
+	if err != nil || !strings.Contains(string(bakBytes), "0.72") {
+		t.Fatalf("expected rotated backup to hold previous valid volume 0.72, got %s (%v)", bakBytes, err)
+	}
+
+	// Case 1: Truncated / corrupt settings.json recovers from settings.json.bak,
+	// restores settings.json, and quarantines non-empty corrupt bytes.
+	if err := os.WriteFile(file, []byte(`{"volume": 0.64, "broken`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recovered := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	recovered.loadSettings(file)
+	if !recovered.autoNext || recovered.orbit.theme != "dark" || recovered.volume != 0.72 {
+		t.Fatalf("corrupt recovery mismatch: autoNext=%v theme=%q volume=%v", recovered.autoNext, recovered.orbit.theme, recovered.volume)
+	}
+	restoredBytes, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(restoredBytes), "0.72") {
+		t.Fatalf("expected settings.json restored from backup, got %s (%v)", restoredBytes, err)
+	}
+	matches, err := filepath.Glob(file + ".corrupt-*")
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("expected corrupt file quarantined next to settings.json, matches=%v err=%v", matches, err)
+	}
+
+	// Case 2: Empty or JSON "null" settings.json also recovers from settings.json.bak.
+	for _, bad := range []string{"", "   \n", "null"} {
+		if err := os.WriteFile(file, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+		r.loadSettings(file)
+		if !r.autoNext || r.volume != 0.72 {
+			t.Fatalf("bad content %q did not recover from backup: autoNext=%v volume=%v", bad, r.autoNext, r.volume)
+		}
+	}
+
+	// Case 3: Missing settings.json with surviving settings.json.bak recovers automatically.
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	missingRec := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	missingRec.loadSettings(file)
+	if !missingRec.autoNext || missingRec.orbit.theme != "dark" || missingRec.volume != 0.72 {
+		t.Fatalf("missing-primary recovery mismatch: autoNext=%v theme=%q volume=%v", missingRec.autoNext, missingRec.orbit.theme, missingRec.volume)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("expected missing settings.json restored from backup: %v", err)
+	}
+}
+
+func TestSettingsLoadFailureDoesNotClobberExistingFile(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX chmod 000 unreadability test requires non-root Unix")
+	}
+	origDelay := settingsIODelay
+	settingsIODelay = 0
+	t.Cleanup(func() { settingsIODelay = origDelay })
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "settings.json")
+	origContent := `{"autoNext":true,"danmaku":true,"volume":0.66,"playbackSpeed":1,"autoUpdate":true,"theme":"dark"}`
+	if err := os.WriteFile(file, []byte(origContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(file, 0o644) })
+
+	// Without .bak: loadSettings warns and blocks saving defaults over the unreadable file.
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	if !strings.Contains(a.toast, "设置没读出来") {
+		t.Fatalf("expected read-failure toast, got %q", a.toast)
+	}
+	a.setVolume(0.25, false)
+	a.autoNext = false
+	if err := a.flushSettings(); err != nil {
+		t.Fatalf("flushSettings on blocked file returned err: %v", err)
+	}
+
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != origContent {
+		t.Fatalf("unreadable settings.json was clobbered:\ngot:  %s\nwant: %s", got, origContent)
+	}
+
+	// With readable .bak: loadSettings recovers from .bak even when primary is unreadable.
+	if err := os.WriteFile(settingsBackupPath(file), []byte(origContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	b := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	b.loadSettings(file)
+	if !b.autoNext || b.orbit.theme != "dark" || b.volume != 0.66 {
+		t.Fatalf("unreadable primary did not recover from backup: autoNext=%v theme=%q volume=%v", b.autoNext, b.orbit.theme, b.volume)
 	}
 }

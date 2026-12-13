@@ -45,12 +45,13 @@ func (l *Live) SetLoudnessMeta(meta LoudnessMeta) {
 // split sound its volume and starts or stops the meter to match.
 func (l *Live) volumeLocked() float64 {
 	l.appliedVol = l.leveler.EffectiveVolume(l.userVol, l.normEnabled)
-	l.lastEffVol.Store(math.Float64bits(l.appliedVol))
+	engVol := min(1, l.appliedVol)
+	l.lastEffVol.Store(math.Float64bits(engVol))
 	if l.split != nil && l.split.p != nil {
 		l.split.p.SetVolume(l.splitVolumeLocked())
 	}
 	l.syncMeterLocked()
-	return l.appliedVol
+	return engVol
 }
 
 // splitVolumeLocked is the volume of the split sound, which mygo/audio plays
@@ -142,12 +143,14 @@ func (l *Live) runMeter(stop <-chan struct{}) {
 
 // recoverSourcePeak is the stream's peak before the volume, from the peak
 // the session meters after it. It returns 0, which the leveler takes for
-// silence, when the volume is too low to tell.
+// silence, when the volume is too low to tell, and clamps to 0 dBFS (1.0)
+// so volume-transition lag or concurrent process audio cannot synthesize
+// phantom > 0 dBFS spikes (#464).
 func recoverSourcePeak(observedPeak, appliedVol float64) float64 {
 	if math.IsNaN(observedPeak) || observedPeak <= 0 || math.IsNaN(appliedVol) || appliedVol < 0.01 {
 		return 0
 	}
-	return min(observedPeak/appliedVol, 2)
+	return min(observedPeak/appliedVol, 1)
 }
 
 // Verified against the Windows SDK's mmdeviceapi.h, audiopolicy.h and

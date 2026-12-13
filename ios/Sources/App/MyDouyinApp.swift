@@ -69,7 +69,7 @@ struct RootShellView: View {
             } else {
                 VStack(spacing: 14) {
                     ProgressView().tint(.white)
-                    Text("正在启动 MyDouyin 4K 内核…")
+                    Text("正在启动 XoDouyin 4K 内核…")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.8))
                 }

@@ -64,6 +64,21 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// flexBool unmarshals a Bilibili flag sent as true/false, 1/0 or "1"/"0";
+// any other shape reads false instead of failing the response.
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	switch s := strings.Trim(string(bytes.TrimSpace(data)), `"`); s {
+	case "true":
+		*f = true
+	default:
+		n, err := strconv.ParseFloat(s, 64)
+		*f = flexBool(err == nil && n != 0)
+	}
+	return nil
+}
+
 // flexString unmarshals Bilibili JSON fields that may arrive as either a JSON
 // string or a JSON number (e.g. PGC ratings like 9.7 vs "9.7").
 type flexString string
@@ -92,12 +107,14 @@ type Config struct {
 	ProfileDir  string       // directory for persistent bilibili-device.json & bilibili-session.json; "" keeps in memory
 	Direct      bool         // bypass system proxy (recommended for CN Bilibili access)
 	PreferH264  bool         // prefer H.264 AVC over HEVC/AV1 in DASH selection (Windows default)
+	SDROnly     bool         // the player shows SDR only: hide and skip 125 HDR / 126 Dolby Vision, whose PQ picture tone-maps dark
 	HTTPClient  *http.Client // optional override for tests
 	BaseURL     string       // optional override for https://api.bilibili.com
 	SuggestURL  string       // optional override for https://s.search.bilibili.com
 	PassportURL string       // optional override for https://passport.bilibili.com
 	WebURL      string       // optional override for https://www.bilibili.com
 	LiveBaseURL string       // optional override for https://api.live.bilibili.com
+	AppBaseURL  string       // optional override for https://app.bilibili.com
 }
 
 // Partition describes a Bilibili homepage feed tab.
@@ -157,13 +174,14 @@ var RankCategories = []Partition{
 
 // Account holds the signed-in Bilibili user profile.
 type Account struct {
-	MID      int64   `json:"mid"`
-	Name     string  `json:"name"`
-	Avatar   string  `json:"avatar"`
-	Level    int     `json:"level"`
-	VIPType  int     `json:"vip_type"`
-	VIPLabel string  `json:"vip_label"`
-	Coins    float64 `json:"coins"`
+	MID       int64   `json:"mid"`
+	Name      string  `json:"name"`
+	Avatar    string  `json:"avatar"`
+	Level     int     `json:"level"`
+	VIPType   int     `json:"vip_type"`
+	VIPStatus int     `json:"vip_status,omitempty"`
+	VIPLabel  string  `json:"vip_label"`
+	Coins     float64 `json:"coins"`
 }
 
 // IsVIP reports whether the account holds an active Bilibili Big VIP tier.
@@ -171,14 +189,40 @@ func (a Account) IsVIP() bool {
 	return a.VIPType > 0
 }
 
-// Session persists authenticated Bilibili Web cookies and refresh token.
+// Session persists authenticated Bilibili Web cookies, refresh token, and
+// optional TV/App OAuth credentials used for personalized app.bilibili.com feeds.
 type Session struct {
-	SESSDATA      string  `json:"sessdata"`
-	BiliJCT       string  `json:"bili_jct"`
-	DedeUserID    string  `json:"dede_user_id"`
-	DedeUserIDMd5 string  `json:"dede_user_id_ckmd5"`
-	RefreshToken  string  `json:"refresh_token"`
-	Account       Account `json:"account"`
+	SESSDATA          string    `json:"sessdata"`
+	BiliJCT           string    `json:"bili_jct"`
+	DedeUserID        string    `json:"dede_user_id"`
+	DedeUserIDMd5     string    `json:"dede_user_id_ckmd5"`
+	SID               string    `json:"sid,omitempty"`
+	BNut              string    `json:"b_nut,omitempty"`
+	RefreshToken      string    `json:"refresh_token"`
+	AccessKey         string    `json:"access_key,omitempty"`
+	AppRefreshToken   string    `json:"app_refresh_token,omitempty"`
+	AppTokenExpiresAt time.Time `json:"app_token_expires_at,omitempty"`
+	Account           Account   `json:"account"`
+}
+
+// HasAppAuth reports whether s holds a non-empty App OAuth access_key that has
+// not expired as of now.
+func (s Session) HasAppAuth(now time.Time) bool {
+	if strings.TrimSpace(s.AccessKey) == "" {
+		return false
+	}
+	if !s.AppTokenExpiresAt.IsZero() && !s.AppTokenExpiresAt.After(now) {
+		return false
+	}
+	return true
+}
+
+// AppAuthManager exposes Bilibili TV/App OAuth QR authorization for obtaining
+// an access_key while keeping the Service interface backwards compatible.
+type AppAuthManager interface {
+	HasAppAuth() bool
+	AppQRGenerate(ctx context.Context) (QRCode, error)
+	AppQRPoll(ctx context.Context, authCode string) (QRPollResult, error)
 }
 
 // QRCode holds a freshly generated Web login QR code.
@@ -222,21 +266,44 @@ type Stat struct {
 	Share    int64
 }
 
+// DislikeReason is one actionable feedback option from App feed's three_point_v2.
+type DislikeReason struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Toast string `json:"toast,omitempty"`
+}
+
 // Video represents one Bilibili video card or archive metadata.
 type Video struct {
-	AID        int64
-	BVID       string
-	CID        int64
-	Title      string
-	Cover      string
-	Duration   time.Duration
-	PubDate    time.Time
-	PubText    string // optional human time fallback (e.g. "2小时前") when PubDate is zero
-	Owner      Author
-	Stat       Stat
-	Desc       string
-	TName      string
-	RcmdReason string
+	AID            int64
+	EPID           int64 // followed episode in the dynamic feed
+	BVID           string
+	CID            int64
+	Title          string
+	Cover          string
+	Duration       time.Duration
+	PubDate        time.Time
+	PubText        string // optional human time fallback (e.g. "2小时前") when PubDate is zero
+	Owner          Author
+	Stat           Stat
+	Desc           string
+	TID            int
+	TName          string
+	RcmdReason     string
+	DislikeReasons []DislikeReason
+	// Link is the page of a 关注动态 post that is no video (图文), opened in
+	// the browser; "" for a video, which plays.
+	Link string
+	// Dynamic holds the full text, images, and optional forwarded post when
+	// this item came from a Bilibili dynamic feed.
+	Dynamic *DynamicPost
+	// PayBadge marks a video that plays in full only to some viewers, as
+	// bilibili.com labels it: "充电专属" (UP 主充电), "付费" (UGC 付费) or
+	// "付费合集"; "" for a free video or a list that does not say.
+	PayBadge string
+	// Invalid marks an expired or deleted video (e.g. a favorite folder entry
+	// whose attr != 0 or title is "已失效视频").
+	Invalid bool
 }
 
 // Page is one part (分P) of a multi-part Bilibili video.
@@ -269,9 +336,14 @@ type Season struct {
 // VideoDetail is the full metadata returned by /x/web-interface/wbi/view.
 type VideoDetail struct {
 	Video
-	Pages  []Page
-	Season *Season
-	Tags   []string // names of the video's tags, each a search away
+	// UpowerPreview: a 充电专属 video lets everyone watch its first part
+	// (is_upower_preview); UpowerPlay: this account may watch all of it
+	// (is_upower_play, it has charged the UP).
+	UpowerPreview bool
+	UpowerPlay    bool
+	Pages         []Page
+	Season        *Season
+	Tags          []string // names of the video's tags, each a search away
 }
 
 // QualityOption is one selectable stream definition advertised by playurl.
@@ -318,6 +390,8 @@ type Playback struct {
 	Duration        time.Duration
 	MediaHeaders    map[string]string
 	Loudness        media.LoudnessMeta // from playurl's volume (measured_i, measured_tp)
+	VIPProviderName string             // non-empty when stream was fetched via another saved Big VIP account
+	VIPProviderMID  int64              // MID of the borrowed Big VIP account when VIPProviderName != ""
 }
 
 // Danmaku is one bullet comment decoded from /x/v2/dm/web/seg.so.
@@ -441,6 +515,43 @@ type HotWord struct {
 
 // --- Phase 3 Types: Dynamic, Library, Space, Live, and PGC ---
 
+// DynamicPost holds the full body, pictures, and forwarded content of one
+// Bilibili dynamic feed post.
+type DynamicPost struct {
+	ID           string
+	Kind         string // "draw", "word", "forward"
+	Title        string
+	Text         string
+	Topic        string
+	Pictures     []string
+	ForwardText  string
+	OrigAuthor   Author
+	OrigTitle    string
+	OrigText     string
+	OrigPictures []string
+	OrigBVID     string
+	OrigCover    string
+	OrigLink     string
+}
+
+// DynamicQuery picks a page of 关注动态: from Offset on, every post that
+// makes a card (All, 综合) or videos only (视频), of one followed uploader
+// when MID is set. IncludeText also retains text-only posts (DYNAMIC_TYPE_WORD)
+// and forwarded text posts when All is true.
+type DynamicQuery struct {
+	Offset      string
+	All         bool
+	IncludeText bool
+	MID         int64
+}
+
+// DynamicUp is a followed uploader of 动态's side panel; Updated when they
+// posted since the user last looked.
+type DynamicUp struct {
+	Author
+	Updated bool
+}
+
 // DynamicPage is a cursor-paginated page of followed uploaders' video updates.
 type DynamicPage struct {
 	Items      []Video
@@ -514,10 +625,31 @@ type LiveRoom struct {
 	LiveStatus     int // 0=offline, 1=live, 2=round/replay
 }
 
+// LiveRoomBaseInfo holds batch room status and metadata returned by
+// /xlive/web-room/v1/index/getRoomBaseInfo.
+type LiveRoomBaseInfo struct {
+	RoomID         int64
+	ShortID        int64
+	UID            int64
+	Title          string
+	UName          string
+	Cover          string
+	AreaName       string
+	ParentAreaName string
+	Online         int64
+	LiveStatus     int    // 1=live, 2=round/replay, 0=offline
+	Status         string // "live", "replay", or "offline"
+}
+
 // LiveQuality describes one selectable live stream quality tier.
 type LiveQuality struct {
 	QN    int
 	Label string
+}
+
+type LiveFormat struct {
+	Format string // flv, fmp4 or ts
+	Codec  string
 }
 
 // LivePlayback holds resolved HLS/stream URLs for a live room.
@@ -533,6 +665,7 @@ type LivePlayback struct {
 	QualityLabel    string
 	AcceptQualities []LiveQuality
 	URLs            []string
+	Formats         map[string]LiveFormat // keyed by stream URL
 	MediaHeaders    map[string]string
 }
 
@@ -607,13 +740,56 @@ type PGCSeason struct {
 	Evaluate   string
 	Areas      string
 	SeasonType string
-	Episodes   []PGCEpisode
+	// Kind is Bilibili's season_type, as PGCCategories numbers it (1 番剧,
+	// 2 电影, 3 纪录片, 4 国创, 5 电视剧, 7 综艺); 0 when the source left it out.
+	Kind     int
+	Episodes []PGCEpisode
+	// Progress is where the viewer got to, as B站's follow list says it
+	// (看到第3话 10:00); empty elsewhere.
+	Progress string
+}
+
+// PGCUserStatus is what Bilibili keeps of the signed-in viewer and one
+// season: whether they follow it, and where they last stopped.
+type PGCUserStatus struct {
+	Follow   bool
+	LastEPID int64
+	// LastTime is how far into LastEPID playback got; negative when that
+	// episode was watched through.
+	LastTime time.Duration
+}
+
+// WatchProgress is one report of how far a video played. SeasonID and EPID
+// name a Bangumi episode, whose progress Bilibili keeps on its season.
+type WatchProgress struct {
+	AID, CID       int64
+	SeasonID, EPID int64
+	Kind           int // the season's season_type, for a Bangumi episode
+	Progress       time.Duration
+	Duration       time.Duration
+}
+
+// Collection is a subscribed UGC season or another user's favorite folder.
+type Collection struct {
+	ID           int64
+	Season       bool
+	Title, Cover string
+	Owner        Author
+	Count        int
+}
+
+// CollectionService extends Service for clients that browse subscriptions.
+type CollectionService interface {
+	Service
+	CollectedFolders(ctx context.Context) ([]Collection, error)
+	CollectionVideos(ctx context.Context, collection Collection) (Collection, []Video, error)
 }
 
 // Service defines the Bilibili operations consumed by the UI layer.
 type Service interface {
 	// Read feeds & metadata
 	Recommend(ctx context.Context, freshIdx int) ([]Video, error)
+	AppRecommend(ctx context.Context, idx int, pull bool) ([]Video, error)
 	RegionFeed(ctx context.Context, tid int, page int) ([]Video, bool, error)
 	Popular(ctx context.Context, page int) ([]Video, bool, error)
 	Ranking(ctx context.Context, rid int) ([]Video, error)
@@ -624,6 +800,7 @@ type Service interface {
 	Related(ctx context.Context, bvid string) ([]Video, error)
 	PlayURL(ctx context.Context, bvid string, cid int64, qn int) (Playback, error)
 	Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, error)
+	VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error)
 	Comments(ctx context.Context, aid int64, offset string, sortMode int) (CommentPage, error)
 	Replies(ctx context.Context, aid, rootRPID int64, page int) (CommentPage, error)
 	FetchImage(ctx context.Context, rawURL string) ([]byte, error)
@@ -636,6 +813,7 @@ type Service interface {
 	NavAccount(ctx context.Context) (Account, bool, error)
 	QRGenerate(ctx context.Context) (QRCode, error)
 	QRPoll(ctx context.Context, key string) (QRPollResult, error)
+	ImportCookie(ctx context.Context, raw string) (Account, error)
 	CheckAndRefreshCookie(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 
@@ -651,14 +829,19 @@ type Service interface {
 	TripleVideo(ctx context.Context, bvid string) (VideoRelation, error)
 	FavFolders(ctx context.Context, aid int64) ([]FavFolder, error)
 	FavoriteVideo(ctx context.Context, aid int64, addIDs, delIDs []int64) error
+	BatchDeleteFavResources(ctx context.Context, folderID int64, aids []int64) error
+	MoveFavResources(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error
+	CleanInvalidFavResources(ctx context.Context, folderID int64) error
 	FollowAuthor(ctx context.Context, mid int64, follow bool) error
+	SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error
 	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (Comment, error)
 	LikeComment(ctx context.Context, aid, rpid int64, like bool) error
 	SendDanmaku(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error)
-	ReportProgress(ctx context.Context, aid, cid int64, progress time.Duration) error
+	ReportProgress(ctx context.Context, w WatchProgress) error
 
 	// Phase 3: Dynamic, Library, UP Space, Multi-Search, Live, and PGC
-	DynamicVideos(ctx context.Context, offset string) (DynamicPage, error)
+	DynamicVideos(ctx context.Context, q DynamicQuery) (DynamicPage, error)
+	DynamicUps(ctx context.Context) ([]DynamicUp, error)
 	History(ctx context.Context, cursor HistoryCursor) (HistoryPage, error)
 	FavResources(ctx context.Context, folderID int64, page int) ([]Video, bool, error)
 	WatchLater(ctx context.Context) ([]Video, error)
@@ -677,6 +860,9 @@ type Service interface {
 	SendLiveDanmaku(ctx context.Context, roomID int64, msg string) error
 	PGCIndex(ctx context.Context, seasonType int, page int) ([]PGCSeason, bool, error)
 	PGCSeasonDetail(ctx context.Context, seasonID, epID int64) (PGCSeason, error)
+	PGCUserStatus(ctx context.Context, seasonID int64) (PGCUserStatus, error)
+	PGCFollows(ctx context.Context, list, page int) ([]PGCSeason, bool, error)
+	FollowPGC(ctx context.Context, seasonID int64, follow bool) error
 	PGCPlayURL(ctx context.Context, epID, cid int64, qn int) (Playback, error)
 }
 

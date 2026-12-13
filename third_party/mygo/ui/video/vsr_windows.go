@@ -4,10 +4,12 @@ package video
 
 import (
 	"fmt"
+	"sync"
+	"syscall"
 	"unsafe"
 )
 
-// Direct3D 11 Video Processor COM IIDs & vtable slots (Windows SDK d3d11.h).
+// Direct3D 11 Video Processor & Shader COM IIDs & vtable slots (Windows SDK d3d11.h).
 var (
 	iidID3D11VideoDevice  = guid{0x10EC4D5B, 0x975A, 0x4689, [8]byte{0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33}}
 	iidID3D11VideoContext = guid{0x61F21C45, 0x3C0E, 0x4A74, [8]byte{0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4}}
@@ -19,11 +21,38 @@ var (
 )
 
 const (
+	// ID3D11Device vtable indices
+	devCreateBuffer             = 3
+	devCreateShaderResourceView = 7
+	devCreateRenderTargetView   = 9
+	devCreateVertexShader       = 12
+	devCreatePixelShader        = 15
+	devCreateRasterizerState    = 22
+	devCreateSamplerState       = 23
+
+	// ID3D11DeviceContext vtable indices
+	ctxPSSetShaderResources = 8
+	ctxPSSetShader          = 9
+	ctxPSSetSamplers        = 10
+	ctxVSSetShader          = 11
+	ctxDraw                 = 13
+	ctxPSSetConstantBuffers = 16
+	ctxIASetInputLayout     = 17
+	ctxIASetPrimTopology    = 24
+	ctxOMSetRenderTargets   = 33
+	ctxOMSetBlendState      = 35
+	ctxRSSetState           = 43
+	ctxRSSetViewports       = 44
+	ctxUpdateSubresource    = 48
+
 	// ID3D11VideoDevice vtable indices
-	vdevCreateVideoProcessor          = 4
-	vdevCreateVideoProcessorInputView = 8
+	vdevCreateVideoProcessor           = 4
+	vdevCreateVideoProcessorInputView  = 8
 	vdevCreateVideoProcessorOutputView = 9
 	vdevCreateVideoProcessorEnumerator = 10
+
+	// ID3D11VideoProcessorEnumerator vtable indices
+	venumGetFilterRange = 12
 
 	// ID3D11VideoContext vtable indices
 	vctxSetOutputTargetRect         = 13
@@ -35,12 +64,19 @@ const (
 	vctxSetStreamExtension          = 39
 	vctxVideoProcessorBlt           = 53
 
+	// ID3DBlob vtable indices
+	blobGetBufferPointer = 3
+	blobGetBufferSize    = 4
+
 	// D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT = 5
 	vpFilterEdgeEnhancement = 5
 	// D3D11_VIDEO_USAGE_OPTIMAL_QUALITY = 2
 	vpUsageOptimalQuality = 2
 	// D3D11_VPIV_DIMENSION_TEXTURE2D / D3D11_VPOV_DIMENSION_TEXTURE2D = 1
 	vpViewDimTexture2D = 1
+
+	// D3D11 primitive topology: D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4
+	d3dTopologyTriangleList = 4
 )
 
 type vpContentDesc struct {
@@ -52,6 +88,13 @@ type vpContentDesc struct {
 	OutputWidth      uint32
 	OutputHeight     uint32
 	Usage            uint32
+}
+
+type vpFilterRange struct {
+	Minimum    int32
+	Maximum    int32
+	Default    int32
+	Multiplier float32
 }
 
 type vpInputViewDesc struct {
@@ -87,47 +130,322 @@ type nvidiaVSRParam struct {
 	Enable  uint32
 }
 
-// d3d11VSR holds the per-engine Direct3D 11 VideoProcessor pipeline used to
-// hardware-upscale Media Foundation decoded frames directly on the GPU.
+type d3dBufferDesc struct {
+	ByteWidth           uint32
+	Usage               uint32
+	BindFlags           uint32
+	CPUAccessFlags      uint32
+	MiscFlags           uint32
+	StructureByteStride uint32
+}
+
+type d3dSamplerDesc struct {
+	Filter         uint32
+	AddressU       uint32
+	AddressV       uint32
+	AddressW       uint32
+	MipLODBias     float32
+	MaxAnisotropy  uint32
+	ComparisonFunc uint32
+	BorderColor    [4]float32
+	MinLOD         float32
+	MaxLOD         float32
+}
+
+type d3dRasterizerDesc struct {
+	FillMode              uint32
+	CullMode              uint32
+	FrontCounterClockwise int32
+	DepthBias             int32
+	DepthBiasClamp        float32
+	SlopeScaledDepthBias  float32
+	DepthClipEnable       int32
+	ScissorEnable         int32
+	MultisampleEnable     int32
+	AntialiasedLineEnable int32
+}
+
+type d3dViewport struct {
+	TopLeftX float32
+	TopLeftY float32
+	Width    float32
+	Height   float32
+	MinDepth float32
+	MaxDepth float32
+}
+
+// casParams matches cbuffer CASParams in HLSL (16-byte aligned).
+type casParams struct {
+	TexelW    float32
+	TexelH    float32
+	Sharpness float32
+	Contrast  float32
+}
+
+// Fullscreen triangle vertex shader (no vertex buffer needed).
+const casVertexShaderHLSL = `
+struct VSOut {
+	float4 pos : SV_Position;
+	float2 uv  : TEXCOORD0;
+};
+VSOut main(uint vid : SV_VertexID) {
+	VSOut o;
+	float2 p = float2((vid << 1) & 2, vid & 2);
+	o.uv = p;
+	o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+	return o;
+}
+`
+
+// AMD FidelityFX CAS (Contrast Adaptive Sharpening) + Luma Detail Recovery
+// pixel shader. Sharpens soft edges cleanly without ringing/halos while
+// preserving skin tones and dark shadow noise floors.
+const casPixelShaderHLSL = `
+Texture2D srcTex : register(t0);
+SamplerState linSamp : register(s0);
+
+cbuffer CASParams : register(b0) {
+	float2 texelSize;
+	float sharpness;
+	float contrast;
+};
+
+struct PSIn {
+	float4 pos : SV_Position;
+	float2 uv  : TEXCOORD0;
+};
+
+float luma(float3 c) {
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float4 main(PSIn i) : SV_Target {
+	float2 uv = i.uv;
+	float2 dx = float2(texelSize.x, 0.0);
+	float2 dy = float2(0.0, texelSize.y);
+
+	float3 e = srcTex.SampleLevel(linSamp, uv, 0).rgb;
+	float3 b = srcTex.SampleLevel(linSamp, uv - dy, 0).rgb;
+	float3 d = srcTex.SampleLevel(linSamp, uv - dx, 0).rgb;
+	float3 f = srcTex.SampleLevel(linSamp, uv + dx, 0).rgb;
+	float3 h = srcTex.SampleLevel(linSamp, uv + dy, 0).rgb;
+
+	// Corner taps for diagonal edge continuity (prevents stair-stepping on 2x upscale).
+	float3 a = srcTex.SampleLevel(linSamp, uv - dx - dy, 0).rgb;
+	float3 c = srcTex.SampleLevel(linSamp, uv + dx - dy, 0).rgb;
+	float3 g = srcTex.SampleLevel(linSamp, uv - dx + dy, 0).rgb;
+	float3 k = srcTex.SampleLevel(linSamp, uv + dx + dy, 0).rgb;
+
+	float3 mnRGB = min(min(min(d, e), min(f, b)), h);
+	float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
+	mnRGB += mnRGB2;
+
+	float3 mxRGB = max(max(max(d, e), max(f, b)), h);
+	float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, k)));
+	mxRGB += mxRGB2;
+
+	// FidelityFX CAS adaptive sharpening weight (auto-clamps on already sharp edges).
+	float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
+	float3 ampRGB = saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB);
+	ampRGB = rsqrt(max(ampRGB, 1e-5));
+
+	float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
+	float3 wRGB = rcp(ampRGB) * peak;
+	float3 rcpWeight = rcp(1.0 + 4.0 * wRGB);
+
+	float3 outRGB = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
+
+	// Subtle local micro-contrast detail recovery on mid-tones (keeps deep shadows clean).
+	float3 avg = (b + d + f + h) * 0.25;
+	float lumE = luma(e);
+	float midMask = smoothstep(0.04, 0.18, lumE) * (1.0 - smoothstep(0.82, 0.98, lumE));
+	float3 detail = outRGB - avg;
+	outRGB = saturate(outRGB + detail * (contrast * midMask));
+
+	return float4(outRGB, 1.0);
+}
+`
+
+var (
+	d3dCompilerOnce sync.Once
+	procD3DCompile  *syscall.LazyProc
+)
+
+func loadD3DCompiler() *syscall.LazyProc {
+	d3dCompilerOnce.Do(func() {
+		dll := syscall.NewLazyDLL("d3dcompiler_47.dll")
+		if dll.Load() == nil {
+			p := dll.NewProc("D3DCompile")
+			if p.Find() == nil {
+				procD3DCompile = p
+			}
+		}
+	})
+	return procD3DCompile
+}
+
+func compileHLSL(src, entry, target string) ([]byte, error) {
+	proc := loadD3DCompiler()
+	if proc == nil {
+		return nil, fmt.Errorf("d3dcompiler_47.dll unavailable")
+	}
+	srcBytes := []byte(src)
+	entryBytes := append([]byte(entry), 0)
+	targetBytes := append([]byte(target), 0)
+	var codeBlob, errBlob uintptr
+	const d3dCompileOptimizationLevel3 = 1 << 15
+	hr, _, _ := proc.Call(
+		uintptr(unsafe.Pointer(&srcBytes[0])),
+		uintptr(len(srcBytes)),
+		0, 0, 0,
+		uintptr(unsafe.Pointer(&entryBytes[0])),
+		uintptr(unsafe.Pointer(&targetBytes[0])),
+		d3dCompileOptimizationLevel3,
+		0,
+		uintptr(unsafe.Pointer(&codeBlob)),
+		uintptr(unsafe.Pointer(&errBlob)),
+	)
+	if errBlob != 0 {
+		free(&errBlob)
+	}
+	if failed(hr) || codeBlob == 0 {
+		return nil, fmt.Errorf("D3DCompile %s failed: %#x", target, uint32(hr))
+	}
+	defer free(&codeBlob)
+	ptr := call(codeBlob, blobGetBufferPointer)
+	size := call(codeBlob, blobGetBufferSize)
+	if ptr == 0 || size == 0 {
+		return nil, fmt.Errorf("D3DCompile %s empty bytecode", target)
+	}
+	out := make([]byte, size)
+	copy(out, unsafe.Slice((*byte)(cptr(ptr)), size))
+	return out, nil
+}
+
+// casShaderPipeline holds compiled D3D11 shaders & immutable states for the
+// GPU FidelityFX CAS pass.
+type casShaderPipeline struct {
+	vs, ps  uintptr
+	sampler uintptr
+	raster  uintptr
+	cbuf    uintptr
+	failed  bool
+}
+
+func (p *casShaderPipeline) close() {
+	if p == nil {
+		return
+	}
+	free(&p.cbuf)
+	free(&p.raster)
+	free(&p.sampler)
+	free(&p.ps)
+	free(&p.vs)
+}
+
+func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
+	p := &casShaderPipeline{}
+	vsCode, err := compileHLSL(casVertexShaderHLSL, "main", "vs_5_0")
+	if err != nil {
+		p.failed = true
+		return p
+	}
+	psCode, err := compileHLSL(casPixelShaderHLSL, "main", "ps_5_0")
+	if err != nil {
+		p.failed = true
+		return p
+	}
+	if failed(call(dev, devCreateVertexShader, uintptr(unsafe.Pointer(&vsCode[0])), uintptr(len(vsCode)), 0, uintptr(unsafe.Pointer(&p.vs)))) ||
+		failed(call(dev, devCreatePixelShader, uintptr(unsafe.Pointer(&psCode[0])), uintptr(len(psCode)), 0, uintptr(unsafe.Pointer(&p.ps)))) {
+		p.close()
+		p.failed = true
+		return p
+	}
+	// Linear clamp sampler (D3D11_FILTER_MIN_MAG_MIP_LINEAR = 0x15, CLAMP = 3).
+	sdesc := d3dSamplerDesc{
+		Filter:   0x15,
+		AddressU: 3, AddressV: 3, AddressW: 3,
+		MaxAnisotropy: 1,
+		MaxLOD:        3.402823466e+38,
+	}
+	if failed(call(dev, devCreateSamplerState, uintptr(unsafe.Pointer(&sdesc)), uintptr(unsafe.Pointer(&p.sampler)))) {
+		p.close()
+		p.failed = true
+		return p
+	}
+	// Solid, CullNone rasterizer (FILL_SOLID = 3, CULL_NONE = 1).
+	rdesc := d3dRasterizerDesc{FillMode: 3, CullMode: 1, DepthClipEnable: 1}
+	if failed(call(dev, devCreateRasterizerState, uintptr(unsafe.Pointer(&rdesc)), uintptr(unsafe.Pointer(&p.raster)))) {
+		p.close()
+		p.failed = true
+		return p
+	}
+	// Constant buffer for casParams (16 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
+	bdesc := d3dBufferDesc{ByteWidth: 16, Usage: 0, BindFlags: 4}
+	if failed(call(dev, devCreateBuffer, uintptr(unsafe.Pointer(&bdesc)), 0, uintptr(unsafe.Pointer(&p.cbuf)))) {
+		p.close()
+		p.failed = true
+		return p
+	}
+	return p
+}
+
+// d3d11VSR holds the per-engine Direct3D 11 VideoProcessor + FidelityFX CAS
+// GPU shader pipeline used to upscale and sharpen decoded frames directly on GPU.
 type d3d11VSR struct {
-	vdev, vctx     uintptr
-	enum, proc     uintptr
-	srcTex, srcIV  uintptr
-	inW, inH       int
-	outW, outH     int
-	mode           SuperResMode
-	backendLabel   string
-	failed         bool
+	vdev, vctx        uintptr
+	enum, proc        uintptr
+	srcTex, srcIV     uintptr
+	srcSRV            uintptr
+	upTex, upOV, upSRV uintptr
+	cas               *casShaderPipeline
+	inW, inH          int
+	outW, outH        int
+	mode              SuperResMode
+	strength          SuperResStrength
+	upscaled          bool
+	vendorName        string
+	failed            bool
 }
 
 func (v *d3d11VSR) close() {
 	if v == nil {
 		return
 	}
-	free(&v.srcIV)
-	free(&v.srcTex)
-	free(&v.proc)
-	free(&v.enum)
+	v.resetPipeline()
+	if v.cas != nil {
+		v.cas.close()
+		v.cas = nil
+	}
 	free(&v.vctx)
 	free(&v.vdev)
 }
 
 func (v *d3d11VSR) resetPipeline() {
+	free(&v.upSRV)
+	free(&v.upOV)
+	free(&v.upTex)
+	free(&v.srcSRV)
 	free(&v.srcIV)
 	free(&v.srcTex)
 	free(&v.proc)
 	free(&v.enum)
 	v.inW, v.inH, v.outW, v.outH = 0, 0, 0, 0
+	v.upscaled = false
 }
 
-func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode) *d3d11VSR {
-	if e.vsr != nil && e.vsr.failed {
+func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength) *d3d11VSR {
+	if e.vdev == nil || (e.vsr != nil && e.vsr.failed) {
 		return nil
 	}
+	dev := e.vdev.dev
+	ctx := e.vdev.ctx
 	if e.vsr == nil {
 		v := &d3d11VSR{}
-		if failed(call(e.dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))) ||
-			failed(call(e.ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))) {
+		_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))
+		_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))
+		v.cas = newCASShaderPipeline(dev)
+		if (v.vdev == 0 || v.vctx == 0) && (v.cas == nil || v.cas.failed) {
 			v.close()
 			v.failed = true
 			e.vsr = v
@@ -136,16 +454,17 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode) *d3d11
 		e.vsr = v
 	}
 	v := e.vsr
-	if v.proc != 0 && v.inW == inW && v.inH == inH && v.outW == outW && v.outH == outH && v.mode == mode {
+	wantUpscale := outW > inW || outH > inH
+	if v.srcTex != 0 && v.inW == inW && v.inH == inH && v.outW == outW && v.outH == outH && v.mode == mode && v.strength == strength {
 		return v
 	}
 	// Release cached output views on all ring frames before recreating the enumerator.
 	for i := range e.ring {
 		free(&e.ring[i].ov)
+		free(&e.ring[i].rtv)
 	}
 	v.resetPipeline()
 
-	// Create private BGRA input texture for Media Foundation TransferVideoFrame.
 	const (
 		formatB8G8R8A8Unorm = 87
 		usageDefault        = 0
@@ -157,105 +476,197 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode) *d3d11
 		Format: formatB8G8R8A8Unorm, SampleCount: 1,
 		Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
 	}
-	if failed(call(e.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&tdesc)), 0, uintptr(unsafe.Pointer(&v.srcTex)))) {
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&tdesc)), 0, uintptr(unsafe.Pointer(&v.srcTex)))) {
 		v.failed = true
 		return nil
 	}
+	_ = call(dev, devCreateShaderResourceView, v.srcTex, 0, uintptr(unsafe.Pointer(&v.srcSRV)))
 
-	cdesc := vpContentDesc{
-		InputFrameFormat: 0,
-		InputWidth:       uint32(inW),
-		InputHeight:      uint32(inH),
-		OutputWidth:      uint32(outW),
-		OutputHeight:     uint32(outH),
-		Usage:            vpUsageOptimalQuality,
+	vendor := ""
+	if wantUpscale && v.vdev != 0 && v.vctx != 0 {
+		cdesc := vpContentDesc{
+			InputFrameFormat: 0,
+			InputWidth:       uint32(inW),
+			InputHeight:      uint32(inH),
+			OutputWidth:      uint32(outW),
+			OutputHeight:     uint32(outH),
+			Usage:            vpUsageOptimalQuality,
+		}
+		if !failed(call(v.vdev, vdevCreateVideoProcessorEnumerator, uintptr(unsafe.Pointer(&cdesc)), uintptr(unsafe.Pointer(&v.enum)))) &&
+			!failed(call(v.vdev, vdevCreateVideoProcessor, v.enum, 0, uintptr(unsafe.Pointer(&v.proc)))) {
+			ivDesc := vpInputViewDesc{ViewDimension: vpViewDimTexture2D}
+			if !failed(call(v.vdev, vdevCreateVideoProcessorInputView, v.srcTex, v.enum, uintptr(unsafe.Pointer(&ivDesc)), uintptr(unsafe.Pointer(&v.srcIV)))) {
+				call(v.vctx, vctxSetStreamFrameFormat, v.proc, 0, 0)
+				srcRect := [4]int32{0, 0, int32(inW), int32(inH)}
+				dstRect := [4]int32{0, 0, int32(outW), int32(outH)}
+				call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&srcRect)))
+				call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
+				call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
+
+				tryNVIDIA := func() bool {
+					param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
+					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
+					if !failed(hr) {
+						vendor = "RTX超分"
+						return true
+					}
+					return false
+				}
+				tryIntel := func() bool {
+					param := uint32(1)
+					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
+					if !failed(hr) {
+						vendor = "Intel VSR"
+						return true
+					}
+					return false
+				}
+				switch mode {
+				case SuperResRTX:
+					if !tryNVIDIA() {
+						vendor = "D3D11超分"
+					}
+				case SuperResIntel:
+					if !tryIntel() {
+						vendor = "D3D11超分"
+					}
+				case SuperResAuto:
+					if !tryNVIDIA() && !tryIntel() {
+						vendor = "D3D11超分"
+					}
+				default:
+					vendor = "D3D11超分"
+				}
+
+				// Enable hardware auto-processing + driver-calibrated edge enhancement.
+				call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
+				var fr vpFilterRange
+				if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
+					frac := float64(0.55)
+					switch strength {
+					case SuperResLight:
+						frac = 0.30
+					case SuperResStrong:
+						frac = 0.80
+					}
+					level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
+					call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
+				}
+
+				// If GPU CAS pixel shader is ready, allocate intermediate upscaled texture.
+				if v.cas != nil && !v.cas.failed {
+					udesc := texture2DDesc{
+						Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1,
+						Format: formatB8G8R8A8Unorm, SampleCount: 1,
+						Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
+					}
+					if !failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&udesc)), 0, uintptr(unsafe.Pointer(&v.upTex)))) {
+						ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
+						if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, v.upTex, v.enum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&v.upOV)))) ||
+							failed(call(dev, devCreateShaderResourceView, v.upTex, 0, uintptr(unsafe.Pointer(&v.upSRV)))) {
+							free(&v.upSRV)
+							free(&v.upOV)
+							free(&v.upTex)
+						}
+					}
+				}
+				v.upscaled = true
+			} else {
+				free(&v.proc)
+				free(&v.enum)
+			}
+		} else {
+			free(&v.proc)
+			free(&v.enum)
+		}
 	}
-	if failed(call(v.vdev, vdevCreateVideoProcessorEnumerator, uintptr(unsafe.Pointer(&cdesc)), uintptr(unsafe.Pointer(&v.enum)))) ||
-		failed(call(v.vdev, vdevCreateVideoProcessor, v.enum, 0, uintptr(unsafe.Pointer(&v.proc)))) {
+
+	casOK := v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
+	if !v.upscaled && !casOK {
 		v.resetPipeline()
-		v.failed = true
 		return nil
 	}
 
-	ivDesc := vpInputViewDesc{ViewDimension: vpViewDimTexture2D}
-	if failed(call(v.vdev, vdevCreateVideoProcessorInputView, v.srcTex, v.enum, uintptr(unsafe.Pointer(&ivDesc)), uintptr(unsafe.Pointer(&v.srcIV)))) {
-		v.resetPipeline()
-		v.failed = true
-		return nil
-	}
+	v.inW, v.inH, v.outW, v.outH = inW, inH, outW, outH
+	v.mode, v.strength = mode, strength
+	v.vendorName = vendor
 
-	// Configure progressive frame, rects, and vendor super-resolution extensions.
-	call(v.vctx, vctxSetStreamFrameFormat, v.proc, 0, 0)
-	srcRect := [4]int32{0, 0, int32(inW), int32(inH)}
-	dstRect := [4]int32{0, 0, int32(outW), int32(outH)}
-	call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&srcRect)))
-	call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
-	call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
-
-	backend := ""
-	tryNVIDIA := func() bool {
-		param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
-		hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
-		if !failed(hr) {
-			backend = fmt.Sprintf("NVIDIA RTX VSR 硬件超分 (%dx%d → %dx%d)", inW, inH, outW, outH)
-			return true
+	var badge, backend string
+	resTag := formatResTag(outW, outH)
+	if v.upscaled {
+		badge = fmt.Sprintf("%s %s", vendor, resTag)
+		if casOK {
+			backend = fmt.Sprintf("%s + FidelityFX CAS [%s] (%dx%d → %dx%d)", vendor, strengthLabel(strength), inW, inH, outW, outH)
+		} else {
+			backend = fmt.Sprintf("%s 硬件 2× (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
 		}
-		return false
+	} else {
+		badge = fmt.Sprintf("CAS锐化 %s", resTag)
+		backend = fmt.Sprintf("FidelityFX CAS 细节锐化 [%s] (原片 %dx%d 直出)", strengthLabel(strength), inW, inH)
 	}
-	tryIntel := func() bool {
-		param := uint32(1)
-		hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
-		if !failed(hr) {
-			backend = fmt.Sprintf("Intel VSR 硬件超分 (%dx%d → %dx%d)", inW, inH, outW, outH)
-			return true
-		}
-		return false
-	}
-
-	switch mode {
-	case SuperResRTX:
-		if !tryNVIDIA() {
-			backend = fmt.Sprintf("D3D11 硬件高质量超分+锐化 (%dx%d → %dx%d)", inW, inH, outW, outH)
-		}
-	case SuperResIntel:
-		if !tryIntel() {
-			backend = fmt.Sprintf("D3D11 硬件高质量超分+锐化 (%dx%d → %dx%d)", inW, inH, outW, outH)
-		}
-	case SuperResAuto:
-		if !tryNVIDIA() && !tryIntel() {
-			backend = fmt.Sprintf("D3D11 通用显卡硬件超分+锐化 (%dx%d → %dx%d)", inW, inH, outW, outH)
-		}
-	default: // SuperResHQ
-		backend = fmt.Sprintf("D3D11 通用显卡硬件超分+锐化 (%dx%d → %dx%d)", inW, inH, outW, outH)
-	}
-
-	// Enable D3D11 hardware auto-processing & edge enhancement (gracefully ignored if unsupported).
-	call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
-	if mode == SuperResHQ || (backend != "" && backend[0] == 'D') {
-		call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, 50)
-	}
-
-	v.inW, v.inH, v.outW, v.outH, v.mode = inW, inH, outW, outH, mode
-	v.backendLabel = backend
-	setActiveSuperResBackend(backend)
+	setActiveSuperResStats(SuperResStats{
+		Active:    true,
+		Mode:      mode,
+		Strength:  strength,
+		InW:       inW,
+		InH:       inH,
+		OutW:      outW,
+		OutH:      outH,
+		CASActive: casOK,
+		Badge:     badge,
+		Backend:   backend,
+	})
 	return v
 }
 
-func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mode SuperResMode) bool {
-	v := e.ensureVSR(inW, inH, outW, outH, mode)
+func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, outW, outH int, strength SuperResStrength) {
+	sharp, contrast := strengthCASParams(strength)
+	params := casParams{
+		TexelW:    1.0 / float32(outW),
+		TexelH:    1.0 / float32(outH),
+		Sharpness: sharp,
+		Contrast:  contrast,
+	}
+	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
+
+	vp := d3dViewport{Width: float32(outW), Height: float32(outH), MaxDepth: 1.0}
+	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&rtv)), 0)
+	call(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
+	call(ctx, ctxRSSetState, v.cas.raster)
+	call(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
+	call(ctx, ctxIASetInputLayout, 0)
+	call(ctx, ctxIASetPrimTopology, d3dTopologyTriangleList)
+	call(ctx, ctxVSSetShader, v.cas.vs, 0, 0)
+	call(ctx, ctxPSSetShader, v.cas.ps, 0, 0)
+	call(ctx, ctxPSSetConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&v.cas.cbuf)))
+	call(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&v.cas.sampler)))
+	call(ctx, ctxPSSetShaderResources, 0, 1, uintptr(unsafe.Pointer(&srv)))
+	call(ctx, ctxDraw, 3, 0)
+
+	// Unbind SRV & RTV immediately so Media Foundation & VideoProcessor never hit resource hazards.
+	var nilPtr uintptr
+	call(ctx, ctxPSSetShaderResources, 0, 1, uintptr(unsafe.Pointer(&nilPtr)))
+	call(ctx, ctxOMSetRenderTargets, 0, 0, 0)
+}
+
+func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength) bool {
+	if e.vdev == nil {
+		return false
+	}
+	e.vdev.ctxMu.Lock()
+	defer e.vdev.ctxMu.Unlock()
+
+	v := e.ensureVSR(inW, inH, outW, outH, mode, strength)
 	if v == nil {
 		return false
 	}
-	if f.tex == 0 || f.w != outW || f.h != outH {
-		e.freeFrame(f)
-		if !e.newShared(f, outW, outH) {
-			return false
-		}
+	targetW, targetH := inW, inH
+	if v.upscaled {
+		targetW, targetH = outW, outH
 	}
-	if f.ov == 0 {
-		ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
-		if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, f.tex, v.enum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&f.ov)))) {
-			v.failed = true
+	if f.tex == 0 || f.w != targetW || f.h != targetH {
+		e.freeFrame(f)
+		if !e.newShared(f, targetW, targetH) {
 			return false
 		}
 	}
@@ -267,15 +678,61 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		return false
 	}
 
-	// 2. Lock shared output texture and run GPU D3D11 VideoProcessorBlt (RTX VSR / Intel VSR / HQ 2x).
+	useCAS := v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
+
+	if v.upscaled && useCAS {
+		// 2a. Hardware 2x upscale (RTX VSR / Intel VSR / D3D11 Optimal Quality) into intermediate GPU texture.
+		stream := vpStream{Enable: 1, pInputSurface: v.srcIV}
+		if failed(call(v.vctx, vctxVideoProcessorBlt, v.proc, v.upOV, 0, 1, uintptr(unsafe.Pointer(&stream)))) {
+			v.failed = true
+			return false
+		}
+		// 2b. Ensure RTV on shared ring output texture and run FidelityFX CAS GPU pixel shader.
+		if f.rtv == 0 {
+			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
+				v.failed = true
+				return false
+			}
+		}
+		const acquireTimeout = 100
+		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
+			return false
+		}
+		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, targetW, targetH, strength)
+		call(f.mutex, keyedReleaseSync, 0)
+		return true
+	}
+
+	if !v.upscaled && useCAS {
+		// Native 2K/4K path: lightweight 1x FidelityFX CAS detail sharpening directly on GPU.
+		if f.rtv == 0 {
+			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
+				v.failed = true
+				return false
+			}
+		}
+		const acquireTimeout = 100
+		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
+			return false
+		}
+		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, targetW, targetH, strength)
+		call(f.mutex, keyedReleaseSync, 0)
+		return true
+	}
+
+	// Fallback path (no CAS shader): Hardware D3D11 VideoProcessorBlt directly into shared output texture.
+	if f.ov == 0 {
+		ovDesc := vpOutputViewDesc{ViewDimension: vpViewDimTexture2D}
+		if failed(call(v.vdev, vdevCreateVideoProcessorOutputView, f.tex, v.enum, uintptr(unsafe.Pointer(&ovDesc)), uintptr(unsafe.Pointer(&f.ov)))) {
+			v.failed = true
+			return false
+		}
+	}
 	const acquireTimeout = 100
 	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 		return false
 	}
-	stream := vpStream{
-		Enable:        1,
-		pInputSurface: v.srcIV,
-	}
+	stream := vpStream{Enable: 1, pInputSurface: v.srcIV}
 	hr := call(v.vctx, vctxVideoProcessorBlt, v.proc, f.ov, 0, 1, uintptr(unsafe.Pointer(&stream)))
 	call(f.mutex, keyedReleaseSync, 0)
 	if failed(hr) {

@@ -56,6 +56,9 @@ type Client struct {
 	// fallbackBase is the playback fallback's API origin; tests point it
 	// at a local server.
 	fallbackBase string
+	// routeHealth remembers recently working/failing local playback routes
+	// so healthy fast routes are tried first on subsequent episodes.
+	routeHealth playbackRouteHealth
 }
 
 // clientRuntime is what Reconfigure rebuilds from a Config.
@@ -112,6 +115,7 @@ func (c *Client) Reconfigure(cfg Config) error {
 		c.commentOrigin = defaultCommentOrigin
 	}
 	c.mu.Unlock()
+	c.routeHealth.reset()
 	return nil
 }
 
@@ -418,6 +422,7 @@ func (t *rawHTTPTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Respo
 		return nil, err
 	}
 	headers := make(map[string]string, len(resp.Header))
+	captureNewReleaseContentTypes(ctx, req.URL, body)
 	for k, values := range resp.Header {
 		if strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "Cookie") {
 			continue
@@ -552,6 +557,7 @@ func (c *Client) ShortFilter(ctx context.Context, genre string, selected map[str
 }
 
 func (c *Client) NewReleases(ctx context.Context, date, cursor string) (NewReleasePage, error) {
+	ctx, captured := withNewReleaseCTCapture(ctx)
 	page, err := c.sdkClient().NewReleases(ctx, sdk.NewReleaseQuery{
 		Date:   date,
 		Cursor: cursor,
@@ -559,7 +565,18 @@ func (c *Client) NewReleases(ctx context.Context, date, cursor string) (NewRelea
 	if err != nil {
 		return NewReleasePage{}, err
 	}
-	return mapNewReleasePage(page, date), nil
+	res := mapNewReleasePage(page, date)
+	for i := range res.Items {
+		if res.Items[i].ContentType == 0 {
+			if ct := captured.byID[res.Items[i].ID]; ct != 0 {
+				res.Items[i].ContentType = ct
+			}
+		}
+		if res.Items[i].ContentType != 0 {
+			c.noteContentType(res.Items[i].ID, res.Items[i].ContentType)
+		}
+	}
+	return res, nil
 }
 
 func (c *Client) GetSeries(ctx context.Context, seriesID string) (Series, error) {
@@ -573,9 +590,26 @@ func (c *Client) GetSeries(ctx context.Context, seriesID string) (Series, error)
 }
 
 // GetSeriesBatch loads several series at once, those found in the order of
-// seriesIDs.
+// seriesIDs. Invalid non-numeric IDs are skipped so one unexpected entry never
+// fails the whole batch.
 func (c *Client) GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]Series, error) {
-	details, err := c.sdkClient().GetSeriesBatch(ctx, seriesIDs)
+	valid := make([]string, 0, len(seriesIDs))
+	seen := make(map[string]struct{}, len(seriesIDs))
+	for _, id := range seriesIDs {
+		id = strings.TrimSpace(id)
+		if !isValidSeriesID(id) {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		valid = append(valid, id)
+	}
+	if len(valid) == 0 {
+		return nil, nil
+	}
+	details, err := c.sdkClient().GetSeriesBatch(ctx, valid)
 	if err != nil {
 		return nil, err
 	}
@@ -588,6 +622,18 @@ func (c *Client) GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]Seri
 		}
 	}
 	return out, nil
+}
+
+func isValidSeriesID(id string) bool {
+	if len(id) < 4 || len(id) > 25 {
+		return false
+	}
+	for i := range len(id) {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, error) {
@@ -818,6 +864,7 @@ func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playbac
 		var gwErr *PlaybackGatewayError
 		if errors.As(err, &gwErr) && (fallbackBase == "" || cfgURL != "") && cfgStore != nil {
 			if newCfg, changed := cfgStore.RefreshOnFailure(localCtx); changed {
+				c.routeHealth.reset()
 				pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, newCfg)
 			}
 		}
@@ -894,6 +941,7 @@ func (c *Client) ListDanmaku(ctx context.Context, seriesID, episodeID string, st
 }
 
 func (c *Client) ResetDevice(ctx context.Context) error {
+	c.routeHealth.reset()
 	localSC, remoteSC := c.playbackClients()
 	err := localSC.ResetDevice(ctx)
 	if remoteSC != nil {
@@ -983,10 +1031,13 @@ func mapSeriesDetail(m *model.Series) Series {
 		Category:      m.Category,
 		StatusText:    statusText,
 		AlbumID:       m.RelatedAlbumID,
+		MultiSeason:   m.IsMultiSeason,
 		EpisodeCount:  m.EpisodeCount,
 		Finished:      finished,
 		ReleaseStatus: releaseStatus,
 		ContentType:   int(m.ContentType),
+		FollowCount:   m.FollowCount,
+		RelatedNovel:  mapRelatedNovel(m.Novel, m.RelatedNovelBookID),
 	}
 
 	var actors []string
@@ -1032,6 +1083,42 @@ func mapSeriesDetail(m *model.Series) Series {
 	s.Actors = compactStrings(actors)
 	s.Tags = compactStrings(tags)
 	return s
+}
+
+func mapRelatedNovel(novel *model.Novel, fallbackBookID string) *RelatedNovel {
+	var bookID string
+	if novel != nil {
+		bookID = cleanNovelBookID(novel.BookID)
+	}
+	if bookID == "" {
+		bookID = cleanNovelBookID(fallbackBookID)
+	}
+	if bookID == "" {
+		return nil
+	}
+	if novel == nil {
+		return &RelatedNovel{
+			BookID: bookID,
+			Status: -1,
+		}
+	}
+	return &RelatedNovel{
+		BookID:     bookID,
+		Title:      strings.TrimSpace(novel.Title),
+		ShortTitle: strings.TrimSpace(novel.ShortTitle),
+		Status:     int(novel.Status),
+		Tags:       compactStrings(novel.Tags),
+		Reads:      novel.Reads,
+		CoverURL:   strings.TrimSpace(novel.CoverURL),
+	}
+}
+
+func cleanNovelBookID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if id == "" || id == "0" {
+		return ""
+	}
+	return id
 }
 
 func mapHotSearch(hot *model.HotSearch) HotSearch {
