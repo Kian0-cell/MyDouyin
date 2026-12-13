@@ -1,6 +1,10 @@
-## v0.3.3
+## v0.3.4
 
-- 修复 Windows 内置 D3D11 超分在个别非标准分辨率/超宽屏 2K 视频（如手机录屏 2340×1080、2412×1080、2532×1170 等）上偶发斜向花屏/撕裂错位的问题：
-  - 将 Media Foundation TransferVideoFrame 输入纹理与超分输出共享纹理全部强制按 16 像素宏块边界对齐（搭配精确源矩形裁剪与安全 UV 钳位），避免 DXVA 硬件解码与跨设备共享纹理行跨距（RowPitch）错位；
-  - 对非 8 像素对齐的超宽屏/异形录屏自动绕过 NVIDIA 专有 VSR 驱动张量跨距异常路径，改走 D3D11 高质量硬件升频 + 四阶段多尺度 GPU 细节重建着色器，标准 720P/1080P/2K 仍保持 RTX VSR；
-  - 每次 GPU 着色器绘制结束后调用 D3D11 ClearState 重置共享 ImmediateContext 管线状态，防止脏视口/着色器状态干扰 Media Foundation 解码。
+- 彻底根治 iOS 26 端点击评论按钮即刻闪退问题：
+  - 将评论区重构为原生透明毛玻璃 .sheet 抽屉（.presentationBackground(.ultraThinMaterial) + .presentationBackgroundInteraction），移除嵌套在 LazyVStack 与 UnevenRoundedRectangle 内的 GlassEffectContainer / .glassEffect 渲染冲突，同时天然遮盖底栏且透出背后播放视频；
+  - 精简播放器卡片上的多重弹窗挂载并将评论图预览与作者页移入评论抽屉内部，删除重复挂载的 fullScreenCover；
+  - 修复 Go 内核 shortComments 误把所有抖音静态 .webp 评论图全部标为动图（animated: true）的问题，仅对真表情包与 GIF 启用动图解码器。
+- 彻底消除 iOS 冷启动连续 3 次 4~5 秒加载转圈：
+  - 冷启动 0ms 立即挂载默认抖音首页，不再阻塞等待模式列表接口，且首屏推荐只拉取 1 页立刻出片（不再串行空转 3 页）；
+  - iOS 抖音点播 MP4 直连 CDN 播放（绕过 127.0.0.1 回环代理的同步预检 GET 与二次拷贝），/api/v1/play 响应降至毫秒级，异常时自动无缝回退代理与备用线路；
+  - 播放器首帧缓冲调整为 1.0 秒立即起播（playImmediately），开播 2 秒后后台平滑扩容至 5 秒防卡顿缓冲。

@@ -428,8 +428,9 @@ struct FeedView: View {
                 var batchSeen = existingKeys
                 var nextCur = curCursor
 
-                // Auto-advance up to 3 pages if upstream returns already-watched duplicates
-                let maxPages = dedupRecommend ? 3 : 1
+                // On cold start (reset == true), fetch strictly 1 page so the first video
+                // starts immediately instead of waiting on up to 3 sequential upstream requests.
+                let maxPages = reset ? 1 : (dedupRecommend ? 3 : 1)
                 for _ in 0..<maxPages {
                     let page = try await client.feed(mode: mode.id, channel: channelID, cursor: nextCur)
                     guard !Task.isCancelled, reqID == activeRequestID, channelID == selectedChannel else { return }

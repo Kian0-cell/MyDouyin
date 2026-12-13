@@ -1271,7 +1271,8 @@ func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		return s, nil
 	}
 	s := shortSession(m.e, ModeDouyin, v, m.signedIn())
-	if err := playVOD(ctx, scope, &s, v, req.Quality, m.e.settings.Get().PreferredQuality, media.StreamOptions{Headers: dyVideoHeaders}); err != nil {
+	forceProxy, _ := req.Extra["forceProxy"].(bool)
+	if err := playVODWithOptions(ctx, scope, &s, v, req.Quality, m.e.settings.Get().PreferredQuality, media.StreamOptions{Headers: dyVideoHeaders}, forceProxy); err != nil {
 		return PlaySession{}, dyErr(err)
 	}
 	if mix {
@@ -2236,7 +2237,9 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 					full = thumb
 				}
 				lowFull := strings.ToLower(p.Full())
-				isAnim := p.Sticker || strings.Contains(lowFull, ".gif") || strings.Contains(lowFull, ".webp")
+				// Only true stickers or GIFs are animated; Douyin serves ordinary static
+				// comment photos as .webp, so never mark generic .webp as animated.
+				isAnim := p.Sticker || strings.Contains(lowFull, ".gif")
 				pics = append(pics, CommentPic{
 					Thumb:     thumb,
 					Full:      full,
@@ -2310,6 +2313,10 @@ func vodQuality(v dy.Video, want string) (q dy.Quality, ok bool) {
 // (Settings.PreferredQuality) when the request names none; Douyin's 智能
 // pick otherwise. A live room never comes here: it keeps its own qualities.
 func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, quality, preferred string, opts media.StreamOptions) error {
+	return playVODWithOptions(ctx, scope, s, v, quality, preferred, opts, false)
+}
+
+func playVODWithOptions(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, quality, preferred string, opts media.StreamOptions, forceProxy bool) error {
 	if quality == "" {
 		quality = preferred
 	}
@@ -2331,6 +2338,35 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 	s.setVolumeGain(v.Loudness)
 	if len(backups) > 0 {
 		opts.FallbackSources = backups
+	}
+	// On iOS, direct unencrypted progressive MP4s (without an overseas proxy client)
+	// can be streamed natively by AVURLAsset with AVURLAssetHTTPHeaderFieldsKey,
+	// eliminating the 2-4s blocking loopback preflight GET and 127.0.0.1 copy hop.
+	// If playback fails, iOS retries automatically with forceProxy=true.
+	if runtime.GOOS == "ios" && !forceProxy && opts.Client == nil &&
+		len(opts.DecryptKey) == 0 && opts.DASH == nil && opts.SABR == nil &&
+		(strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) &&
+		streamType(u) == "progressive" {
+		directURL := u
+		if strings.Contains(u, "douyin.com/aweme/v1/play") {
+			for _, b := range backups {
+				if (strings.HasPrefix(b, "http://") || strings.HasPrefix(b, "https://")) &&
+					!strings.Contains(b, "douyin.com/aweme/v1/play") {
+					directURL = b
+					break
+				}
+			}
+		}
+		s.StreamURL = directURL
+		s.StreamType = "progressive"
+		if len(opts.Headers) > 0 {
+			h := make(map[string]string, len(opts.Headers))
+			for k, val := range opts.Headers {
+				h[k] = val
+			}
+			s.Headers = h
+		}
+		return nil
 	}
 	lu, err := scope.Stream(ctx, u, opts, true)
 	if err != nil {

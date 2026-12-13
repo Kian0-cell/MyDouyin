@@ -319,12 +319,12 @@ actor CoreClient {
         )
     }
 
-    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", routeId: String = "", forceRefresh: Bool = false) async throws -> PlaySession {
-        let key = "\(source):\(id):\(routeId):\(episodeIndex):\(quality)"
-        if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
+    func play(source: String, id: String, episodeIndex: Int = 0, quality: String = "", routeId: String = "", forceRefresh: Bool = false, forceProxy: Bool = false) async throws -> PlaySession {
+        let key = "\(source):\(id):\(routeId):\(episodeIndex):\(quality):\(forceProxy ? 1 : 0)"
+        if !forceRefresh && !forceProxy, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
             return hit.session
         }
-        if !forceRefresh, let pending = inFlightPlay[key] {
+        if !forceRefresh && !forceProxy, let pending = inFlightPlay[key] {
             return try await pending.value
         }
         let task = Task<PlaySession, Error> {
@@ -338,6 +338,9 @@ actor CoreClient {
             }
             if !routeId.isEmpty {
                 payload["routeId"] = routeId
+            }
+            if forceProxy {
+                payload["extra"] = ["forceProxy": true]
             }
             return try await self.request(method: "POST", path: "/api/v1/play", body: payload)
         }
@@ -356,7 +359,7 @@ actor CoreClient {
     }
 
     func prefetchPlay(source: String, id: String, quality: String = "") async {
-        let key = "\(source):\(id)::0:\(quality)"
+        let key = "\(source):\(id)::0:\(quality):0"
         if let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
             return
         }

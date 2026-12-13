@@ -525,6 +525,11 @@ private struct CommentAuthorTarget: Identifiable {
     let name: String
 }
 
+private enum PlayerSheet: String, Identifiable {
+    case comments, episodes, share, verify, detail
+    var id: String { rawValue }
+}
+
 private struct ReplyThreadState {
     var items: [Comment] = []
     var cursor: String = ""
@@ -580,10 +585,7 @@ struct VideoPlayerView: View {
     @State private var duration: Double = 0
     @State private var showHeartBurst = false
     @StateObject private var pipBox = PiPBox()
-    @State private var showComments = false
-    @State private var commentsExpanded = false
-    @State private var commentsDragOffset: CGFloat = 0
-    @State private var showEpisodes = false
+    @State private var activeSheet: PlayerSheet?
     @State private var showDanmakuComposer = false
     @State private var danmakuDraft = ""
     @State private var sendingDanmaku = false
@@ -592,13 +594,10 @@ struct VideoPlayerView: View {
     @State private var isDownloading = false
     @State private var downloadNotice: String?
     @State private var shareItems: [Any] = []
-    @State private var showShareSheet = false
-    @State private var showLoginForVerify = false
     @State private var verifyPath = ""
     @State private var pendingVerifyReplyCommentID: String?
     @State private var verifyRetryInFlight = false
     @State private var showAuthorProfile = false
-    @State private var showDetailSheet = false
     @State private var relatedJumpCard: MediaCard?
     @State private var activeRouteID = ""
     @State private var subtitleCues: [SubtitleCue] = []
@@ -644,6 +643,8 @@ struct VideoPlayerView: View {
     @State private var hasReportedWatched = false
     @State private var stallRetryTask: Task<Void, Never>?
     @State private var didAutoRetryStall = false
+    @State private var didFallbackProxy = false
+    @State private var upgradedBuffer = false
     @State private var isPlayRequestInFlight = false
     @State private var activePlayKey = ""
     @State private var danmakuDelayTask: Task<Void, Never>?
@@ -660,6 +661,7 @@ struct VideoPlayerView: View {
                 AVPlayerSurface(player: player, videoGravity: resolvedGravity(size: geo.size), pipBox: pipBox) { ready in
                     if ready {
                         stallRetryTask?.cancel()
+                        isLoading = false
                         if !hasFirstFrame {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 hasFirstFrame = true
@@ -959,8 +961,6 @@ struct VideoPlayerView: View {
 
                 if !isClear {
                     overlayHUD
-                        .opacity(showComments ? 0 : 1)
-                        .allowsHitTesting(!showComments)
                 } else {
                     VStack {
                         Spacer()
@@ -980,97 +980,65 @@ struct VideoPlayerView: View {
                         }
                     }
                 }
-
-                // True translucent glass comment drawer rendered directly over the live
-                // AVPlayerSurface (no UIKit sheet dimming scrim, and no nested iOS 26
-                // `.glassEffect` inside `.glassEffect` which crashes CAGlassLayer!).
-                if showComments {
-                    let drawerShape = UnevenRoundedRectangle(
-                        topLeadingRadius: 28,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 28,
-                        style: .continuous
-                    )
-                    ZStack(alignment: .bottom) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                    showComments = false
-                                    commentsExpanded = false
-                                    commentsDragOffset = 0
-                                }
-                            }
-
-                        commentsSheet
-                            .frame(maxWidth: .infinity)
-                            .frame(height: commentsExpanded ? geo.size.height * 0.88 : geo.size.height * 0.66)
-                            .background {
-                                ZStack {
-                                    drawerShape.fill(.ultraThinMaterial)
-                                    drawerShape.fill(Color.black.opacity(0.16))
-                                }
-                            }
-                            .clipShape(drawerShape)
-                            .overlay {
-                                drawerShape.strokeBorder(
-                                    LinearGradient(
-                                        colors: [
-                                            Color.white.opacity(0.42),
-                                            Color.white.opacity(0.12),
-                                            Color.clear
-                                        ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    ),
-                                    lineWidth: 0.8
-                                )
-                            }
-                            .shadow(color: .black.opacity(0.32), radius: 18, x: 0, y: -4)
-                            .offset(y: max(0, commentsDragOffset))
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    .ignoresSafeArea(edges: .bottom)
-                    .zIndex(50)
-                }
             }
         }
-        .sheet(isPresented: $showEpisodes) {
-            episodesSheet
-        }
-        .fullScreenCover(item: $previewCommentGallery) { gallery in
-            CommentImageLightboxView(gallery: gallery)
-        }
-        .fullScreenCover(item: $commentAuthorTarget) { target in
-            AuthorProfileView(
-                client: client,
-                source: card.source,
-                authorId: target.id,
-                authorName: target.name
-            )
-        }
-        .sheet(isPresented: $showShareSheet) {
-            ShareSheet(items: shareItems)
-        }
-        .sheet(isPresented: $showLoginForVerify) {
-            LoginSheetView(
-                client: client,
-                initialMode: card.source,
-                openMainSiteForVerify: true,
-                verifyPath: verifyPath
-            ) {
-                Task {
-                    postNotice = nil
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    showComments = true
-                    if let cid = pendingVerifyReplyCommentID {
-                        pendingVerifyReplyCommentID = nil
-                        await loadMoreReplies(for: cid)
-                    } else {
-                        await loadComments(forceRefresh: true)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .comments:
+                commentsSheet
+                    .presentationDetents([.fraction(0.66), .fraction(0.92)])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+                    .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.66)))
+                    .preferredColorScheme(.dark)
+                    .fullScreenCover(item: $previewCommentGallery) { gallery in
+                        CommentImageLightboxView(gallery: gallery)
+                    }
+                    .fullScreenCover(item: $commentAuthorTarget) { target in
+                        AuthorProfileView(
+                            client: client,
+                            source: card.source,
+                            authorId: target.id,
+                            authorName: target.name
+                        )
+                    }
+            case .episodes:
+                episodesSheet
+            case .share:
+                ShareSheet(items: shareItems)
+            case .verify:
+                LoginSheetView(
+                    client: client,
+                    initialMode: card.source,
+                    openMainSiteForVerify: true,
+                    verifyPath: verifyPath
+                ) {
+                    Task {
+                        postNotice = nil
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        activeSheet = .comments
+                        if let cid = pendingVerifyReplyCommentID {
+                            pendingVerifyReplyCommentID = nil
+                            await loadMoreReplies(for: cid)
+                        } else {
+                            await loadComments(forceRefresh: true)
+                        }
                     }
                 }
+            case .detail:
+                MediaDetailSheet(
+                    client: client,
+                    card: card,
+                    onSelectEpisode: { routeID, epIdx in
+                        activeRouteID = routeID
+                        currentEpisodeIndex = epIdx
+                        Task { await loadPlaySession(episodeIndex: epIdx, qualityOverride: activeQuality, forceRefresh: true) }
+                    },
+                    onSelectRelated: { rel in
+                        relatedJumpCard = rel
+                    }
+                )
             }
         }
         .fullScreenCover(isPresented: $showAuthorProfile) {
@@ -1079,20 +1047,6 @@ struct VideoPlayerView: View {
                 source: card.source,
                 authorId: card.authorId ?? "",
                 authorName: session?.author ?? card.author ?? ""
-            )
-        }
-        .sheet(isPresented: $showDetailSheet) {
-            MediaDetailSheet(
-                client: client,
-                card: card,
-                onSelectEpisode: { routeID, epIdx in
-                    activeRouteID = routeID
-                    currentEpisodeIndex = epIdx
-                    Task { await loadPlaySession(episodeIndex: epIdx, qualityOverride: activeQuality, forceRefresh: true) }
-                },
-                onSelectRelated: { rel in
-                    relatedJumpCard = rel
-                }
             )
         }
         .fullScreenCover(item: $relatedJumpCard) { rel in
@@ -1257,7 +1211,7 @@ struct VideoPlayerView: View {
                         HStack(spacing: 8) {
                             if let eps = session?.episodes, eps.count > 1 {
                                 Button {
-                                    showEpisodes = true
+                                    activeSheet = .episodes
                                 } label: {
                                     Label("选集 \(currentEpisodeIndex + 1)/\(eps.count)", systemImage: "list.number")
                                         .font(.caption2.weight(.semibold))
@@ -1384,7 +1338,7 @@ struct VideoPlayerView: View {
                                     tint: .white,
                                     label: formatCount(session?.actions.commentCount ?? 0)
                                 ) {
-                                    showComments = true
+                                    activeSheet = .comments
                                     Task { await loadComments(forceRefresh: false) }
                                 }
                             }
@@ -1440,7 +1394,7 @@ struct VideoPlayerView: View {
     private var moreToolsMenu: some View {
         Menu {
             Button {
-                showDetailSheet = true
+                activeSheet = .detail
             } label: {
                 Label("作品详情与相关推荐", systemImage: "info.circle")
             }
@@ -1645,75 +1599,44 @@ struct VideoPlayerView: View {
 
     private var commentsSheet: some View {
         VStack(spacing: 0) {
-            // Draggable Liquid Glass handle bar (swipe up to expand, down to close)
-            VStack(spacing: 8) {
-                Capsule()
-                    .fill(Color.white.opacity(0.45))
-                    .frame(width: 40, height: 4.5)
-                    .padding(.top, 10)
-
-                LiquidGlassGroup(spacing: 12) {
-                    HStack(spacing: 12) {
-                        Button {
-                            Task { await loadComments(forceRefresh: true) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .liquidGlassCircle(interactive: true)
-                        }
-
-                        Spacer()
-
-                        Text(commentTitle)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.55), radius: 3)
-
-                        Spacer()
-
-                        Button {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                showComments = false
-                                commentsExpanded = false
-                                commentsDragOffset = 0
-                            }
-                        } label: {
-                            Text("关闭")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .liquidGlassCapsule(interactive: true)
-                        }
-                    }
+            HStack(spacing: 12) {
+                Button {
+                    Task { await loadComments(forceRefresh: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text(commentTitle)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 2)
+
+                Spacer()
+
+                Button {
+                    activeSheet = nil
+                } label: {
+                    Text("关闭")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 10)
-                    .onChanged { value in
-                        if value.translation.height > 0 {
-                            commentsDragOffset = value.translation.height
-                        }
-                    }
-                    .onEnded { value in
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                            if value.translation.height > 90 {
-                                showComments = false
-                                commentsExpanded = false
-                            } else if value.translation.height < -60 {
-                                commentsExpanded = true
-                            } else if value.translation.height > 30 && commentsExpanded {
-                                commentsExpanded = false
-                            }
-                            commentsDragOffset = 0
-                        }
-                    }
-            )
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
 
             Rectangle()
                 .fill(Color.white.opacity(0.12))
@@ -1738,14 +1661,13 @@ struct VideoPlayerView: View {
                             .multilineTextAlignment(.center)
                         HStack(spacing: 10) {
                             Button("去登录 / 完成验证") {
-                                showComments = false
-                                showLoginForVerify = true
+                                activeSheet = .verify
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .liquidGlassCapsule(tint: .douyinAccent)
+                            .background(Color.douyinAccent, in: Capsule())
 
                             Button("重试") {
                                 Task { await loadComments(forceRefresh: true) }
@@ -1754,11 +1676,12 @@ struct VideoPlayerView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .liquidGlassCapsule()
+                            .background(Color.white.opacity(0.16), in: Capsule())
                         }
                     }
                     .padding(24)
-                    .liquidGlassCard(cornerRadius: 20)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
                     .padding(.horizontal, 20)
                     Spacer()
                 } else if comments.isEmpty {
@@ -2072,14 +1995,13 @@ struct VideoPlayerView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if notice.contains("验证") || notice.contains("登录") {
                         Button("去完成验证") {
-                            showComments = false
-                            showLoginForVerify = true
+                            activeSheet = .verify
                         }
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .liquidGlassCapsule(tint: .douyinAccent)
+                        .background(Color.douyinAccent, in: Capsule())
                     }
                 }
                 .padding(.horizontal, 14)
@@ -2099,42 +2021,40 @@ struct VideoPlayerView: View {
                 }
                 .padding(.horizontal, 14)
             }
-            LiquidGlassGroup(spacing: 10) {
-                HStack(spacing: 10) {
-                    let placeholder = replyTarget.map { "回复 @\($0.author)…" } ?? "发一条友善的评论…"
-                    TextField(placeholder, text: $commentDraft)
-                        .textFieldStyle(.plain)
-                        .font(.subheadline)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Color.white.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
+            HStack(spacing: 10) {
+                let placeholder = replyTarget.map { "回复 @\($0.author)…" } ?? "发一条友善的评论…"
+                TextField(placeholder, text: $commentDraft)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
 
-                    Button {
-                        Task { await submitComment() }
-                    } label: {
-                        if postingComment {
-                            ProgressView().tint(.white).controlSize(.small)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        } else {
-                            Text("发送")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
-                        }
+                Button {
+                    Task { await submitComment() }
+                } label: {
+                    if postingComment {
+                        ProgressView().tint(.white).controlSize(.small)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                    } else {
+                        Text("发送")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
                     }
-                    .liquidGlassCapsule(tint: .douyinAccent)
-                    .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
                 }
+                .background(Color.douyinAccent, in: Capsule())
+                .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
-            .padding(.bottom, isEmbedded ? 92 : 22)
+            .padding(.bottom, 16)
         }
-        .background(Color.black.opacity(0.18))
+        .background(Color.black.opacity(0.16))
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
@@ -2187,7 +2107,7 @@ struct VideoPlayerView: View {
                 ForEach(session?.episodes ?? []) { ep in
                     let active = ep.index == currentEpisodeIndex
                     Button {
-                        showEpisodes = false
+                        activeSheet = nil
                         currentEpisodeIndex = ep.index
                         Task { await loadPlaySession(episodeIndex: ep.index, qualityOverride: activeQuality, forceRefresh: true) }
                     } label: {
@@ -2209,15 +2129,12 @@ struct VideoPlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { showEpisodes = false }
+                    Button("关闭") { activeSheet = nil }
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationBackground(.ultraThinMaterial)
-        .fullScreenCover(item: $previewCommentGallery) { gallery in
-            CommentImageLightboxView(gallery: gallery)
-        }
     }
 
     private func toggleFollow() {
@@ -2304,7 +2221,7 @@ struct VideoPlayerView: View {
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.moveItem(at: tmpURL, to: dest)
             shareItems = [dest]
-            showShareSheet = true
+            activeSheet = .share
             showTempNotice("下载完成，点击「存储视频」即可入相册")
         } catch {
             showTempNotice("下载失败：\(error.localizedDescription)")
@@ -2337,11 +2254,11 @@ struct VideoPlayerView: View {
         }
     }
 
-    private func loadPlaySession(episodeIndex: Int? = nil, qualityOverride: String? = nil, forceRefresh: Bool = false) async {
+    private func loadPlaySession(episodeIndex: Int? = nil, qualityOverride: String? = nil, forceRefresh: Bool = false, forceProxy: Bool = false) async {
         let epIdx = episodeIndex ?? currentEpisodeIndex
         let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)
-        let reqKey = "\(card.uniqueKey):\(activeRouteID):\(epIdx):\(q)"
-        if !forceRefresh && isPlayRequestInFlight && activePlayKey == reqKey {
+        let reqKey = "\(card.uniqueKey):\(activeRouteID):\(epIdx):\(q):\(forceProxy ? 1 : 0)"
+        if !forceRefresh && !forceProxy && isPlayRequestInFlight && activePlayKey == reqKey {
             return
         }
         isPlayRequestInFlight = true
@@ -2354,16 +2271,18 @@ struct VideoPlayerView: View {
 
         isLoading = true
         hasFirstFrame = false
+        upgradedBuffer = false
         loadError = nil
-        if !forceRefresh {
+        if !forceRefresh && !forceProxy {
             didAutoRetryStall = false
+            didFallbackProxy = false
         }
         stopLiveDanmakuWS()
         do {
             // Always use .playback category so iPhone hardware silent switch never mutes video or live audio
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
-            let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, routeId: activeRouteID, forceRefresh: forceRefresh)
+            let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, routeId: activeRouteID, forceRefresh: forceRefresh, forceProxy: forceProxy)
             guard !Task.isCancelled else { return }
             session = s
             currentEpisodeIndex = s.currentEpisodeIndex ?? epIdx
@@ -2384,8 +2303,9 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            // Keep generous forward buffer for high-bitrate 2K/4K VOD so frames never stutter.
-            item.preferredForwardBufferDuration = s.isLive ? 2.5 : max(5.0, bufferSeconds)
+            // Start playback fast with a 1.0s initial buffer (no 5-second frozen spinner!);
+            // once actively playing past 2s, smoothly expand forward buffer to 5s+ in background.
+            item.preferredForwardBufferDuration = s.isLive ? 1.5 : 1.0
             // Tear down previous item's audio render graph before replacing so
             // switching live/VOD quality (e.g. 蓝光/高清) never loses audio on iOS.
             player.pause()
@@ -2393,7 +2313,7 @@ struct VideoPlayerView: View {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
             try? AVAudioSession.sharedInstance().setActive(true)
             player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = true
+            player.automaticallyWaitsToMinimizeStalling = false
 
             // Restore local position across tab switches (or server resumePositionSec / skipIntroSec)
             let localSaved = ActiveAudioPlayerRegistry.shared.savedPosition(for: card.uniqueKey)
@@ -2412,12 +2332,7 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 player.volume = 1.0
-                if s.isLive {
-                    player.playImmediately(atRate: 1.0)
-                } else {
-                    player.play()
-                    player.rate = playbackRate
-                }
+                player.playImmediately(atRate: s.isLive ? 1.0 : playbackRate)
                 isPaused = false
             } else {
                 ActiveAudioPlayerRegistry.shared.release(player)
@@ -2526,6 +2441,14 @@ struct VideoPlayerView: View {
         itemStatusObs = item.observe(\.status, options: [.new]) { item, _ in
             DispatchQueue.main.async {
                 if item.status == .failed {
+                    // If direct CDN URL failed on iOS, transparently fall back once to Go loopback proxy + backup CDNs.
+                    if !didFallbackProxy && !isLiveSession && session?.streamUrl.contains("127.0.0.1") == false {
+                        didFallbackProxy = true
+                        Task {
+                            await loadPlaySession(episodeIndex: currentEpisodeIndex, qualityOverride: activeQuality, forceRefresh: true, forceProxy: true)
+                        }
+                        return
+                    }
                     loadError = item.error?.localizedDescription ?? "视频流加载失败，请点击重试"
                     isLoading = false
                 } else if item.status == .readyToPlay && isActive && !isPaused {
@@ -2537,12 +2460,7 @@ struct VideoPlayerView: View {
                     ActiveAudioPlayerRegistry.shared.claim(player)
                     player.isMuted = false
                     player.volume = 1.0
-                    if isLiveSession {
-                        player.playImmediately(atRate: 1.0)
-                    } else {
-                        player.play()
-                        player.rate = playbackRate
-                    }
+                    player.playImmediately(atRate: isLiveSession ? 1.0 : playbackRate)
                 }
             }
         }
@@ -2566,6 +2484,11 @@ struct VideoPlayerView: View {
                     withAnimation(.easeOut(duration: 0.15)) {
                         hasFirstFrame = true
                     }
+                }
+                if !upgradedBuffer && !isLiveSession && time.seconds >= 2.0 {
+                    upgradedBuffer = true
+                    player.automaticallyWaitsToMinimizeStalling = true
+                    player.currentItem?.preferredForwardBufferDuration = max(5.0, bufferSeconds)
                 }
                 // Notify Douyin Watched + persistent local deduper once watched >= 1.5s
                 if !hasReportedWatched && isActive && time.seconds >= 1.5 {
@@ -2729,10 +2652,10 @@ struct VideoPlayerView: View {
                 verifyPath = "/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=\(card.id)&cursor=0&count=20&item_type=0&insert_ids=&whale_cut_token=&cut_version=1&rcFT="
                 if !verifyRetryInFlight {
                     verifyRetryInFlight = true
-                    showComments = false
+                    activeSheet = nil
                     Task {
                         try? await Task.sleep(nanoseconds: 280_000_000)
-                        showLoginForVerify = true
+                        activeSheet = .verify
                     }
                 } else {
                     verifyRetryInFlight = false
@@ -2805,10 +2728,10 @@ struct VideoPlayerView: View {
                 if !verifyRetryInFlight {
                     verifyRetryInFlight = true
                     postNotice = "正在自动唤起抖音官方验证（验证过一次后将自动通过并返回）…"
-                    showComments = false
+                    activeSheet = nil
                     Task {
                         try? await Task.sleep(nanoseconds: 280_000_000)
-                        showLoginForVerify = true
+                        activeSheet = .verify
                     }
                 } else {
                     verifyRetryInFlight = false
@@ -3102,7 +3025,7 @@ struct VideoPlayerView: View {
             topVC.present(av, animated: true)
         } else {
             shareItems = items
-            showShareSheet = true
+            activeSheet = .share
         }
     }
 

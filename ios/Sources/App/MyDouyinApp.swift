@@ -161,14 +161,30 @@ struct RootShellView: View {
         let c = CoreClient(info: info)
         client = c
 
-        // Mount cached modes immediately (0ms) on cold start so FeedView begins fetching ASAP
-        if modes.isEmpty,
-           !cachedModesJSON.isEmpty,
-           let data = cachedModesJSON.data(using: .utf8),
-           let cached = try? JSONDecoder().decode([ModeInfo].self, from: data),
-           !cached.isEmpty {
-            modes = cached
-            selectedModeID = cached.contains(where: { $0.id == defaultStartMode }) ? defaultStartMode : cached[0].id
+        // Mount cached (or default Douyin) modes immediately at 0ms on cold start so
+        // FeedView starts fetching the first video right away without waiting for listModes().
+        if modes.isEmpty {
+            if !cachedModesJSON.isEmpty,
+               let data = cachedModesJSON.data(using: .utf8),
+               let cached = try? JSONDecoder().decode([ModeInfo].self, from: data),
+               !cached.isEmpty {
+                modes = cached
+                selectedModeID = cached.contains(where: { $0.id == defaultStartMode }) ? defaultStartMode : cached[0].id
+            } else {
+                let fallbackDouyin = ModeInfo(
+                    id: "douyin",
+                    name: "douyin",
+                    label: "抖音",
+                    accentColor: "#FE2C55",
+                    isVertical: true,
+                    ready: true,
+                    signedIn: false,
+                    needsLogin: false,
+                    needsProxy: false
+                )
+                modes = [fallbackDouyin]
+                selectedModeID = "douyin"
+            }
         }
 
         var lastErr: Error?
