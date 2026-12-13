@@ -1,9 +1,9 @@
 services:
   mydouyin-companion:
     # Pre-built multi-arch image (linux/amd64 & linux/arm64), kept in sync on releases:
-    image: ghcr.io/margbug01/mydouyin-companion:latest
+    image: ghcr.io/kian0-cell/xodouyin-companion:latest
     # Mainland China GHCR mirror (comment out the image above and uncomment this line):
-    # image: ghcr.nju.edu.cn/margbug01/mydouyin-companion:latest
+    # image: ghcr.nju.edu.cn/kian0-cell/xodouyin-companion:latest
     # Optional local source build (with Mainland China Go & APT mirrors):
     # build:
     #   context: .
@@ -27,7 +27,7 @@ services:
       - "43221:43221/tcp"
     environment:
       TZ: Asia/Shanghai
-      MYDOUYIN_SERVER_NAME: "MyDouyin NAS"
+      MYDOUYIN_SERVER_NAME: "XoDouyin NAS"
       # Set a strong fixed admin token, or leave empty to auto-generate into /data/admin-token
       MYDOUYIN_ADMIN_TOKEN: ""
     volumes:
