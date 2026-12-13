@@ -740,7 +740,6 @@ type app struct {
 	superResBadgeOpacity    float64
 	superResBadgeOpacitySet bool
 	smartBorderlessOff   bool
-	stageEdgeInset       float32
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

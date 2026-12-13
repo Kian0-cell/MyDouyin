@@ -293,7 +293,6 @@ func (a *app) applySuperResMode() {
 		uivideo.SetSuperResStrength(uivideo.SuperResMedium)
 	}
 	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
-	uivideo.SetAutoBlackBarTrim(!a.smartBorderlessOff)
 }
 
 const defaultSuperResBadgeOpacity = 0.85
@@ -453,9 +452,6 @@ func (a *app) superResBadge(c *ui.Context) {
 		}
 	}
 	tip := st.Backend + " · 点击切换超分模式、调节透明度或对比原画"
-	if st.BlackBarTrimmed && st.BlackBarDesc != "" {
-		tip = st.Backend + " · 智能无黑边：" + st.BlackBarDesc
-	}
 	if !enabled {
 		tip = "内置 D3D11 超分 + FidelityFX CAS 已关闭 · 点击开启或调节透明度"
 	}
@@ -521,9 +517,6 @@ func (a *app) superResBadge(c *ui.Context) {
 					}
 				})
 				ui.Text(c, tl(st.Backend)).FontSize(11).TextColor(ui.RGB(103, 232, 249))
-				if st.BlackBarTrimmed && st.BlackBarDesc != "" {
-					ui.Text(c, tl("智能无黑边："+st.BlackBarDesc)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.65))
-				}
 
 				ui.Text(c, tl("超分引擎")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
 				modes := []struct{ id, name string }{

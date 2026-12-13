@@ -36,16 +36,14 @@ const (
 // SuperResStats describes the live hardware super-resolution pipeline currently
 // processing frames on the host GPU, surfaced as a real-time badge in the player UI.
 type SuperResStats struct {
-	Active          bool
-	Mode            SuperResMode
-	Strength        SuperResStrength
-	InW, InH        int
-	OutW, OutH      int
-	CASActive       bool
-	Badge           string
-	Backend         string
-	BlackBarTrimmed bool
-	BlackBarDesc    string
+	Active    bool
+	Mode      SuperResMode
+	Strength  SuperResStrength
+	InW, InH  int
+	OutW, OutH int
+	CASActive bool
+	Badge     string
+	Backend   string
 }
 
 var (

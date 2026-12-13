@@ -140,24 +140,6 @@ func TestStageOverlaysAlignToVideoBounds(t *testing.T) {
 	}
 }
 
-func TestSmartEdgeToEdgeStage(t *testing.T) {
-	t.Parallel()
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
-	p := a.cur()
-	if !a.smartEdgeToEdge(p) {
-		t.Fatal("expected smartEdgeToEdge true during normal video playback")
-	}
-	a.smartBorderlessOff = true
-	if a.smartEdgeToEdge(p) {
-		t.Fatal("expected smartEdgeToEdge false when smartBorderlessOff is true")
-	}
-	a.smartBorderlessOff = false
-	a.sheet = &sheet{}
-	if a.smartEdgeToEdge(p) {
-		t.Fatal("expected smartEdgeToEdge false when comments sheet is open")
-	}
-}
-
 func TestSuperResBadgeOpacityRoundTrip(t *testing.T) {
 	t.Parallel()
 	sf := t.TempDir() + "/settings.json"

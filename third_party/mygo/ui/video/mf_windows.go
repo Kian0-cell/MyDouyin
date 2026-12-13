@@ -971,10 +971,6 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 		if e.transferWithVSR(f, w, h, outW, outH, mode, GetSuperResStrength()) {
 			return true
 		}
-	} else if GetAutoBlackBarTrim() && w > h && w >= 480 && h >= 270 {
-		if e.transferWithVSR(f, w, h, w, h, SuperResOff, SuperResLight) {
-			return true
-		}
 	}
 	if f.tex == 0 || f.w != w || f.h != h {
 		e.freeFrame(f)

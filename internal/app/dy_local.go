@@ -691,8 +691,7 @@ func (a *app) localCaption(c *ui.Context, s *slot, stageH, alpha float32, active
 		return false
 	}
 	path := localVideoPath(s.v)
-	leftPad := float32(18) + a.stageEdgeInset
-	col := ui.Column(c.Key("caption")).Absolute().Left(0).Right(0).Bottom(0).Padding(64, 96, 44+18+6, leftPad).Gap(6).
+	col := ui.Column(c.Key("caption")).Absolute().Left(0).Right(0).Bottom(0).Padding(64, 96, 44+18+6, 18).Gap(6).
 		Opacity(alpha).Translate(0, (1-alpha)*8).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180)
 	if !active {
 		col.PassThrough()
