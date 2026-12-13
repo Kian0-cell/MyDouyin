@@ -308,8 +308,10 @@ const hubSearchPerSource = 6
 type hubUIState struct {
 	open       bool
 	mode       hubPanelMode
-	filter     hub.Source // "" lists every source
-	unfinished bool       // true shows only items with resumable progress
+	filter           hub.Source // "" lists every source
+	unfinished       bool       // true shows only items with resumable progress
+	historyQuery     string     // instant in-history filter query
+	historySearchBox ui.Handle
 
 	items     []hub.Item // the merged timeline
 	itemsRev  uint64
@@ -382,6 +384,7 @@ func (a *app) hubCheckpointActive() {
 func (a *app) openHubHistory() {
 	a.hubCheckpointActive()
 	a.hubUI.open, a.hubUI.mode, a.hubUI.clearAsk = true, hubPanelHistory, false
+	a.hubUI.historyQuery = ""
 	if a.hubUI.loading || (time.Since(a.hubUI.loaded) < time.Minute && a.hubUI.loadedRev == a.hubRev) {
 		return
 	}
@@ -788,7 +791,7 @@ func (a *app) hubOverlay(c *ui.Context) {
 	if w < 640 {
 		marginX = 24
 	}
-	panelW, panelH, topPad := dialogSafeSize(c, hubPanelMaxW, 720, marginX, 56)
+	panelW, panelH, topPad := dialogSafeSize(c, hubPanelMaxW, 760, marginX, 48)
 	cols := 1
 	if panelW >= hubTwoColMinW {
 		cols = 2
@@ -798,25 +801,62 @@ func (a *app) hubOverlay(c *ui.Context) {
 		title = "在全部来源中搜索「" + a.hubUI.query + "」"
 	}
 	ui.DialogBase(c.Key("hub"), &a.hubUI.open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, 0.5))
+		back.Background(ui.RGBA(0, 0, 0, 0.56))
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		panel.Width(panelW).Height(panelH).Radius(16).Clip().Background(pal.popover).
-			Border(1, pal.popoverBd).Shadow(0, 24, 64, -12, pal.cardShadow).Label(tl(title))
+		panel.Width(panelW).Height(panelH).Radius(20).Clip().Background(pal.popover).
+			Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.searchInset).
+			Shadow(0, 28, 72, -12, pal.cardShadow).Label(tl(title))
 		dlgTheme := *c.Theme()
 		dlgTheme.Background = pal.popover
 		ui.Themed(c, &dlgTheme).Fill().Background(ui.Transparent).Children(func() {
-			ui.Row(c.Key("hub-head")).Height(58).Padding(0, 16, 0, 22).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("hub-head")).Height(64).Padding(0, 18, 0, 22).Gap(10).AlignItems(ui.Center).Children(func() {
 				head := iconHistory
 				if a.hubUI.mode == hubPanelSearch {
 					head = iconGlobe
 				}
-				ui.Icon(c, head).Size(18, 18).TextColor(pal.muted)
-				ui.Text(c, tl(title)).FontSize(16).FontWeight(700).TextColor(pal.strong).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+				ui.Box(c).Size(34, 34).Radius(10).Background(pal.accent.Alpha(0.14)).
+					Border(1, pal.accent.Alpha(0.24)).Center().Shrink(0).Children(func() {
+					ui.Icon(c, head).Size(16, 16).TextColor(pal.accent)
+				})
+				ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tl(title)).FontSize(16).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+						if a.hubUI.mode == hubPanelHistory && len(a.hubUI.items) > 0 {
+							totalN := len(a.hubUI.items)
+							unfinN := a.hubUI.counts.unfinished[""]
+							badgeText := fmt.Sprintf("共 %d 条", totalN)
+							if unfinN > 0 {
+								badgeText = fmt.Sprintf("共 %d 条 · %d 未看完", totalN, unfinN)
+							}
+							ui.Row(c).Height(20).PaddingX(8).Radius(10).AlignItems(ui.Center).
+								Background(pal.pillBg).Border(1, pal.hairline).Shrink(0).Children(func() {
+								ui.Text(c, tl(badgeText)).FontSize(11).FontWeight(600).TextColor(pal.muted).SingleLine()
+							})
+						}
+					})
+					if a.hubUI.mode == hubPanelHistory && a.hubUI.loading {
+						ui.Text(c, tl("正在同步各站观看记录…")).FontSize(11.5).TextColor(pal.faint).SingleLine()
+					}
+				})
 				if a.hubUI.mode == hubPanelHistory {
-					if a.hubUI.loading {
-						ui.Text(c, tl("正在同步各站历史…")).FontSize(12).TextColor(pal.faint).SingleLine()
+					if panelW >= 720 && !a.hubUI.clearAsk {
+						qFocused := c.Focused(a.hubUI.historySearchBox)
+						ui.Row(c.Key("hub-history-search-wrap")).Width(min(float32(220), max(float32(150), panelW*0.22))).
+							Height(32).PaddingX(10).Gap(6).Radius(16).AlignItems(ui.Center).
+							Background(onOff(qFocused, pal.searchFocus, pal.searchTint)).
+							Border(1, onOff(qFocused, pal.accent.Alpha(0.55), pal.searchBorder)).
+							InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+							ui.Icon(c, iconSearch).Size(12.5, 12.5).TextColor(onOff(qFocused, pal.accent, pal.muted))
+							ui.TextInputBase(c.Key("hub-history-search"), &a.hubUI.historyQuery).Bind(&a.hubUI.historySearchBox).
+								Grow(1).MinWidth(0).Placeholder(tl("筛选标题或作者…")).FontSize(12).Label(tl("筛选观看历史"))
+							if a.hubUI.historyQuery != "" {
+								if iconButton(c.Key("hub-history-search-clear"), iconClose, 10, pal.muted, "清空筛选").Clicked() {
+									a.hubUI.historyQuery = ""
+								}
+							}
+						})
 					}
 					a.hubClearControl(c)
 					if refreshIconButton(c.Key("hub-reload"), 15, pal.muted, "刷新历史").Clicked() {
@@ -827,6 +867,7 @@ func (a *app) hubOverlay(c *ui.Context) {
 					a.hubUI.open = false
 				}
 			})
+			ui.Box(c).Height(1).Background(pal.hairline)
 			if a.hubUI.mode == hubPanelHistory {
 				a.hubFilters(c)
 				a.hubHistoryBody(c, panelW, cols)
@@ -894,71 +935,113 @@ func (a *app) hubFilters(c *ui.Context) {
 	}
 	counts := onOff(u.unfinished, u.counts.unfinished, u.counts.all)
 	allN, unfinishedN := counts[""], u.counts.unfinished[u.filter]
-	ui.Row(c.Key("hub-filters")).Height(40).Padding(0, 16, 4, 20).Gap(6).AlignItems(ui.Center).Children(func() {
-		chip := func(key, label string, on bool, n int, act func()) {
-			b := ui.ButtonBase(c.Key("hub-filter:" + key)).Height(28).PaddingX(12).Radius(14).Center().
+	ui.Row(c.Key("hub-filters")).Padding(10, 18, 10, 20).Gap(6).Wrap().AlignItems(ui.Center).
+		Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.16), ui.RGBA(15, 23, 42, 0.025))).Children(func() {
+		chip := func(key, label string, dotColor ui.Color, hasDot bool, on bool, n int, act func()) {
+			b := ui.ButtonBase(c.Key("hub-filter:" + key)).Height(28).PaddingX(11).Radius(14).Row().Gap(5).Center().
 				FocusRing(false).Label(tl(label))
 			bg, tc := ui.Transparent, pal.muted
 			switch {
 			case on:
-				bg, tc = pal.tabActiveBg, pal.text
-				b.Border(1, pal.tabActiveBd)
+				if hasDot {
+					bg = dotColor.Alpha(onOff(pal.dark, float32(0.18), 0.12))
+					b.Border(1, dotColor.Alpha(0.48))
+				} else {
+					bg = pal.tabActiveBg
+					b.Border(1, pal.tabActiveBd)
+				}
+				tc = pal.strong
 			case b.Hovered():
 				bg, tc = pal.tabHoverBg, pal.text
+				b.Border(1, pal.hairline)
+			default:
+				bg = pal.pillBg
+				b.Border(1, pal.hairline)
 			}
 			b.Background(bg)
 			b.Children(func() {
+				if hasDot {
+					ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(dotColor).Shrink(0)
+				}
 				text := label
 				if n > 0 {
 					text = fmt.Sprintf("%s %d", label, n)
 				}
-				ui.Text(c, tl(text)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
+				ui.Text(c, tl(text)).FontSize(12).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
 			})
 			if b.Clicked() {
 				act()
 			}
 		}
-		chip("all", "全部", a.hubUI.filter == "", allN, func() { a.hubUI.filter = "" })
+		chip("all", "全部", pal.accent, false, a.hubUI.filter == "", allN, func() { a.hubUI.filter = "" })
 		for _, src := range a.allHubSources() {
 			s := src
 			if counts[s] > 0 || a.hubUI.filter == s {
-				chip(string(s), a.hubSourceLabel(s), a.hubUI.filter == s, counts[s], func() { a.hubUI.filter = s })
+				chip(string(s), a.hubSourceLabel(s), a.hubSourceColor(s), true, a.hubUI.filter == s, counts[s], func() { a.hubUI.filter = s })
 			}
 		}
 		ui.Box(c).Grow(1)
-		chip("unfinished", "继续观看", a.hubUI.unfinished, unfinishedN, func() {
-			a.hubUI.unfinished = !a.hubUI.unfinished
+		// Highlighted "继续观看" quick toggle chip with play icon.
+		unfinBtn := ui.ButtonBase(c.Key("hub-filter:unfinished")).Height(28).PaddingX(11).Radius(14).Row().Gap(5).Center().
+			FocusRing(false).Label(tl("继续观看"))
+		if a.hubUI.unfinished {
+			unfinBtn.Background(pal.accent.Alpha(onOff(pal.dark, float32(0.20), 0.13))).
+				Border(1, pal.accent.Alpha(0.55))
+		} else if unfinBtn.Hovered() {
+			unfinBtn.Background(pal.tabHoverBg).Border(1, pal.hairline)
+		} else {
+			unfinBtn.Background(pal.pillBg).Border(1, pal.hairline)
+		}
+		unfinBtn.Children(func() {
+			ui.Icon(c, iconPlay).Size(10, 10).TextColor(onOff(a.hubUI.unfinished, pal.accent, pal.muted))
+			txt := "继续观看"
+			if unfinishedN > 0 {
+				txt = fmt.Sprintf("继续观看 %d", unfinishedN)
+			}
+			ui.Text(c, tl(txt)).FontSize(12).FontWeight(onOff(a.hubUI.unfinished, 600, 500)).
+				TextColor(onOff(a.hubUI.unfinished, pal.strong, pal.muted)).SingleLine()
 		})
+		if unfinBtn.Clicked() {
+			a.hubUI.unfinished = !a.hubUI.unfinished
+		}
 	})
+	ui.Box(c).Height(1).Background(pal.hairline)
 }
 
 // The panel shows its entries two to a line once it is wide enough for two
 // entries' titles to read; narrower, one.
 const (
-	hubPanelMaxW  = float32(1080)
+	hubPanelMaxW  = float32(1120)
 	hubTwoColMinW = float32(860)
-	hubColGap     = float32(8)
+	hubColGap     = float32(10)
 )
 
 // hubColW is one column's width in a panel panelW wide, inside the lines'
-// 12 inset each side and the panel's border.
+// 16 inset each side and the panel's border.
 func hubColW(panelW float32, cols int) float32 {
-	return (panelW - 2 - 24 - hubColGap*float32(cols-1)) / float32(cols)
+	return (panelW - 2 - 32 - hubColGap*float32(cols-1)) / float32(cols)
 }
 
-// hubLine is one row of the history list: a day's heading, or up to cols
-// entries of that day side by side.
+// hubLine is one row of the history list: a day's heading (with count), or up
+// to cols entries of that day side by side.
 type hubLine struct {
-	day   string
-	items []hub.Item
+	day      string
+	dayCount int
+	items    []hub.Item
 }
 
 // hubTimeline lays the merged items out under their day headings, cols to a
 // line, keeping only filter's source when one is chosen and only unfinished
 // items when unfinished is true.
 func hubTimeline(items []hub.Item, filter hub.Source, unfinished bool, now time.Time, cols int) []hubLine {
+	return hubTimelineFiltered(items, filter, unfinished, "", now, cols)
+}
+
+func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, query string, now time.Time, cols int) []hubLine {
+	q := strings.ToLower(strings.TrimSpace(query))
 	var out []hubLine
 	last := ""
+	lastDayIdx := -1
 	for _, it := range items {
 		if filter != "" && it.Source != filter {
 			continue
@@ -966,9 +1049,20 @@ func hubTimeline(items []hub.Item, filter hub.Source, unfinished bool, now time.
 		if unfinished && !it.Unfinished() {
 			continue
 		}
+		if q != "" {
+			if !strings.Contains(strings.ToLower(it.Title), q) &&
+				!strings.Contains(strings.ToLower(it.Author), q) &&
+				!strings.Contains(strings.ToLower(it.Source.Label()), q) {
+				continue
+			}
+		}
 		if day := hubDay(it.WatchedAt, now); day != last {
+			lastDayIdx = len(out)
 			out = append(out, hubLine{day: day})
 			last = day
+		}
+		if lastDayIdx >= 0 {
+			out[lastDayIdx].dayCount++
 		}
 		if n := len(out); out[n-1].day == "" && len(out[n-1].items) < cols {
 			out[n-1].items = append(out[n-1].items, it)
@@ -982,7 +1076,7 @@ func hubTimeline(items []hub.Item, filter hub.Source, unfinished bool, now time.
 // hubEntries draws one line of entries, each a column colW wide, so a line
 // short of entries keeps them under the columns above.
 func (a *app) hubEntries(c *ui.Context, key string, items []hub.Item, colW float32, when func(hub.Item) string, onForget func(hub.Item)) {
-	ui.Row(c.Key(key)).PaddingX(12).Gap(hubColGap).AlignItems(ui.Start).Children(func() {
+	ui.Row(c.Key(key)).Padding(4, 16, 4, 16).Gap(hubColGap).AlignItems(ui.Start).Children(func() {
 		for _, it := range items {
 			ui.Column(c.Key("cell:" + it.Key())).Width(colW).Children(func() {
 				a.hubRow(c, "hub-item:"+it.Key(), it, when(it), onForget)
@@ -1035,6 +1129,7 @@ type hubTimelineKey struct {
 	rev        uint64
 	filter     hub.Source
 	unfinished bool
+	query      string
 	cols       int
 	day        time.Time
 }
@@ -1046,26 +1141,37 @@ type hubTimelineCache struct {
 
 func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	if a.hubUI.loading && len(a.hubUI.items) == 0 {
-		ui.Text(c, tl("正在读取各模式的观看历史…")).FontSize(13).TextColor(pal.faint).Padding(12, 22)
+		ui.Text(c, tl("正在读取各模式的观看历史…")).FontSize(13).TextColor(pal.faint).Padding(20, 22)
 		return
 	}
 	now := time.Now()
 	u := &a.hubUI
 	y, m, d := now.Date()
-	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
+	qNorm := strings.ToLower(strings.TrimSpace(u.historyQuery))
+	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
 	if u.timeline.key != key {
-		u.timeline = hubTimelineCache{key: key, lines: hubTimeline(u.items, u.filter, u.unfinished, now, cols)}
+		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, qNorm, now, cols)}
 	}
 	lines := u.timeline.lines
 	colW := hubColW(panelW, cols)
 	when := func(it hub.Item) string { return hubWhen(it.WatchedAt, now) }
 	if len(lines) == 0 {
-		ui.Column(c).Gap(4).Padding(20, 22).Children(func() {
-			if a.hubUI.unfinished {
-				ui.Text(c, tl("没有未看完的记录")).FontSize(14).FontWeight(600).TextColor(pal.muted)
+		ui.Column(c).Gap(8).Padding(36, 24).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(44, 44).Radius(14).Background(pal.pillBg).Border(1, pal.hairline).Center().Children(func() {
+				ui.Icon(c, onOff(qNorm != "", iconSearch, iconHistory)).Size(20, 20).TextColor(pal.faint)
+			})
+			switch {
+			case qNorm != "":
+				ui.Text(c, tl("没有匹配的观看记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
+				ui.Text(c, tl("试试更换关键词，或清空当前筛选条件。")).FontSize(12.5).TextColor(pal.faint)
+				if ui.Button(c.Key("hub-clear-q"), tl("清空筛选")).Clicked() {
+					u.historyQuery = ""
+				}
+			case a.hubUI.unfinished:
+				ui.Text(c, tl("没有未看完的记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
 				ui.Text(c, tl("播到一半的视频和剧集会出现在这里，方便接着上次的位置继续看。")).FontSize(12.5).TextColor(pal.faint)
-			} else {
-				ui.Text(c, tl("还没有观看记录")).FontSize(14).FontWeight(600).TextColor(pal.muted)
+			default:
+				ui.Text(c, tl("还没有观看记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
 				ui.Text(c, tl("在任一模式里播放过的视频和剧集会出现在这里，登录后还会并进各站自己的历史。")).FontSize(12.5).TextColor(pal.faint)
 			}
 		})
@@ -1082,12 +1188,22 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	}
 	ui.List(c.Key("hub-history"), &a.hubUI.list, len(lines)+1, func(row int) {
 		if row == len(lines) {
-			ui.Box(c.Key("hub-foot")).Height(14)
+			ui.Box(c.Key("hub-foot")).Height(16)
 			return
 		}
 		l := lines[row]
 		if l.day != "" {
-			ui.Text(c, tl(l.day)).FontSize(13).FontWeight(700).TextColor(pal.strong).Padding(14, 22, 6, 22)
+			ui.Row(c).Padding(14, 18, 6, 18).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
+				ui.Text(c, tl(l.day)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
+				if l.dayCount > 0 {
+					ui.Row(c).Height(19).PaddingX(7).Radius(9.5).AlignItems(ui.Center).
+						Background(pal.pillBg).Border(1, pal.hairline).Children(func() {
+						ui.Text(c, tl(fmt.Sprintf("%d 条", l.dayCount))).FontSize(10.5).FontWeight(600).TextColor(pal.muted).SingleLine()
+					})
+				}
+				ui.Box(c).Height(1).Grow(1).Background(pal.hairline)
+			})
 			return
 		}
 		a.hubEntries(c, "hub-line:"+l.items[0].Key(), l.items, colW, when, a.forgetHubItem)
@@ -1163,7 +1279,7 @@ func hubTextButton(c *ui.Context, key, text, label string) bool {
 // Every entry's thumbnail is one 16:9 box, so rows line up whichever site they
 // come from; a portrait cover shows whole in it, over a blur of itself.
 const (
-	hubThumbW = float32(144)
+	hubThumbW = float32(156)
 	hubThumbH = hubThumbW * 9 / 16
 )
 
@@ -1230,37 +1346,62 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		return
 	}
 	title := hubItemTitle(it)
+	srcColor := a.hubSourceColor(it.Source)
 	wrap := ui.Box(c.Key("wrap:" + key))
 	hovered := wrap.Hovered()
 	wrap.Children(func() {
-		b := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(14).Radius(12).
+		b := ui.ButtonBase(c.Key(key)).Row().Padding(9, 11).Gap(13).Radius(14).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title))
-		if hovered || b.Hovered() {
-			b.Background(pal.hover)
-		}
+		activeHover := hovered || b.Hovered()
+		cardBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.032), ui.RGBA(255, 255, 255, 0.85))
+		cardHoverBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.068), ui.Hex("#ffffff"))
+		cardBd := onOff(activeHover, srcColor.Alpha(onOff(pal.dark, float32(0.52), 0.45)), pal.hairline)
+		b.Background(onOff(activeHover, cardHoverBg, cardBg)).Border(1, cardBd).
+			InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(255, 255, 255, 0.06), ui.RGBA(255, 255, 255, 0.92)))
 		b.Children(func() {
-			a.hubThumb(c, it)
+			a.hubThumb(c, it, activeHover)
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Stretch).Children(func() {
-				t := ui.Text(c, tl(title)).FontSize(14).FontWeight(600).TextColor(pal.text).MaxLines(2)
+				t := ui.Text(c, tl(title)).FontSize(13.5).FontWeight(600).TextColor(pal.text).MaxLines(2)
 				if onForget != nil {
-					t.Padding(0, 22, 0, 0)
+					t.Padding(0, 26, 0, 0)
 				}
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					a.hubSourceDot(c, it.Source)
 					meta := a.hubSourceLabel(it.Source)
 					if sub := hubItemSub(it); sub != "" {
 						meta += " · " + sub
 					}
-					ui.Text(c, tl(meta)).FontSize(12).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
+					ui.Row(c).Height(20).PaddingX(7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(1).MinWidth(0).
+						Background(srcColor.Alpha(onOff(pal.dark, float32(0.14), 0.09))).Children(func() {
+						ui.Box(c).Size(5.5, 5.5).Radius(3).Background(srcColor).Shrink(0)
+						ui.Text(c, tl(meta)).FontSize(11).FontWeight(500).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0)
+					})
 				})
 				p := hubProgressText(it)
 				if p == "" && when == "" {
 					return
 				}
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, tl(p)).FontSize(12).TextColor(a.hubSourceColor(it.Source)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					if p != "" {
+						pBg := srcColor.Alpha(onOff(pal.dark, float32(0.14), 0.10))
+						pFg := srcColor
+						if it.Finished() {
+							pBg = pal.pillBg
+							pFg = pal.muted
+						}
+						ui.Row(c).Height(20).PaddingX(7).Radius(6).AlignItems(ui.Center).Background(pBg).Shrink(1).MinWidth(0).Children(func() {
+							ui.Text(c, tl(p)).FontSize(11).FontWeight(600).TextColor(pFg).SingleLine()
+						})
+						if it.Unfinished() && it.Duration > 0 && it.Progress > 0 {
+							pct := int(min(99, max(1, (float64(it.Progress)/float64(it.Duration))*100)))
+							ui.Row(c).Height(20).PaddingX(6).Radius(6).AlignItems(ui.Center).
+								Background(pal.pillBg).Border(1, pal.hairline).Shrink(0).Children(func() {
+								ui.Text(c, tl(fmt.Sprintf("%d%%", pct))).FontSize(10.5).FontWeight(600).TextColor(pal.muted).SingleLine()
+							})
+						}
+					}
+					ui.Box(c).Grow(1)
 					if when != "" {
-						ui.Text(c, tl(when)).FontSize(12).TextColor(pal.faint).SingleLine().Shrink(0)
+						ui.Text(c, tl(when)).FontSize(11.5).TextColor(pal.faint).SingleLine().Shrink(0)
 					}
 				})
 			})
@@ -1269,11 +1410,13 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 			a.hubOpenItem(it)
 		}
 		if onForget != nil {
-			x := ui.Box(c.Key("hub-forget-item:" + it.Key())).Absolute().Top(6).Right(6).
-				Width(20).Height(20).Radius(10).Center().Cursor(ui.CursorPointer).
+			x := ui.Box(c.Key("hub-forget-item:" + it.Key())).Absolute().Top(8).Right(8).
+				Width(24).Height(24).Radius(12).Center().Cursor(ui.CursorPointer).
 				Label(tl("删除 " + title)).Opacity(onOff(hovered, float32(1), 0))
 			if x.Hovered() {
-				x.Background(pal.tabHoverBg)
+				x.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.40))
+			} else {
+				x.Background(pal.pillBg).Border(1, pal.hairline)
 			}
 			x.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
@@ -1282,13 +1425,15 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 				}
 				return false
 			})
-			x.Children(func() { ui.Icon(c, iconClose).Size(10, 10).TextColor(pal.muted) })
+			x.Children(func() { ui.Icon(c, iconClose).Size(10, 10).TextColor(onOff(x.Hovered(), pal.accent, pal.muted)) })
 		}
 	})
 }
 
-func (a *app) hubThumb(c *ui.Context, it hub.Item) {
-	ui.Box(c.Key("thumb")).Width(hubThumbW).Height(hubThumbH).Shrink(0).Radius(8).Clip().Background(pal.well).Children(func() {
+func (a *app) hubThumb(c *ui.Context, it hub.Item, hovered bool) {
+	srcColor := a.hubSourceColor(it.Source)
+	ui.Box(c.Key("thumb")).Width(hubThumbW).Height(hubThumbH).Shrink(0).Radius(10).Clip().
+		Background(pal.well).Border(1, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.10), 0.08))).Children(func() {
 		if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
 			if a.hubPortrait(it.Source) {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Blur(12).Opacity(0.6)
@@ -1297,19 +1442,25 @@ func (a *app) hubThumb(c *ui.Context, it hub.Item) {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 			}
 		}
+		// Tactile center play badge fades in smoothly on card hover.
+		ui.Box(c.Key("thumb-play")).Absolute().Left((hubThumbW-32)/2).Top((hubThumbH-32)/2).Size(32, 32).Radius(16).
+			Background(srcColor.Alpha(0.92)).Border(1, ui.RGBA(255, 255, 255, 0.30)).Center().
+			AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.72), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
+			Children(func() { ui.Icon(c, iconPlay).Size(12, 12).TextColor(white) })
 		if it.Source != hub.Fanqie {
 			if it.Live {
 				liveBadge(c)
 			} else if it.Duration > 0 {
-				ui.Row(c).Absolute().Bottom(6).Right(6).Height(17).PaddingX(5).Radius(5).
-					AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.6)).Children(func() {
-					ui.Text(c, tl(clock(it.Duration))).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.92))
+				ui.Row(c).Absolute().Bottom(7).Right(6).Height(18).PaddingX(6).Radius(6).
+					AlignItems(ui.Center).Background(ui.RGBA(8, 10, 16, 0.74)).
+					Border(1, ui.RGBA(255, 255, 255, 0.14)).Children(func() {
+					ui.Text(c, tl(clock(it.Duration))).FontSize(10).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.94))
 				})
 			}
 			if it.Progress > 0 && it.Duration > 0 && !it.Live {
 				frac := min(1, float32(it.Progress)/float32(it.Duration))
-				ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(255, 255, 255, 0.3)).Children(func() {
-					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).Background(a.hubSourceColor(it.Source))
+				ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3.5).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).Background(srcColor)
 				})
 			}
 		}
