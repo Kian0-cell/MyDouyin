@@ -292,29 +292,96 @@ func coreRadio[T comparable](c *context, selected *T, value T, label string) *no
 	return row
 }
 
-// Switch creates a switch toggling *on.
+// Switch creates a macOS/iOS 26 Liquid Glass toggle switch for *on.
 func coreSwitch(c *context, on *bool) *node {
 	t := c.theme
-	sw := coreSwitchBase(c, on).Size(t.Space(9), t.Space(5)).Radius(t.Space(2.5))
-	pos := sw.Animate("knob", b2f(*on), 140*time.Millisecond)
-	off := t.Border.Mix(t.Text, 0.15)
-	if pos > 0 {
-		sw.Background(off.Mix(c.accent(t), pos))
-	} else {
-		sw.Background(off)
-	}
+	sw := coreSwitchBase(c, on).Size(t.Space(10), t.Space(5.5)).Radius(t.Space(2.75)).FocusRing(false)
+	pos := sw.Animate("knob", b2f(*on), 170*time.Millisecond)
+	held := sw.Animate("held", b2f(sw.st.pressedPrimary()), 140*time.Millisecond)
+	hov := sw.Animate("hov", b2f(sw.Hovered()), 120*time.Millisecond)
+	accent := c.accent(t)
 	rtl := sw.rtl()
 	sw.Draw(func(p *Painter, r Rect) {
+		rad := r.H / 2
+		// 1. Frosted glass track transitioning smoothly to luminous Oklab accent fill.
+		offTop := RGBA(255, 255, 255, 0.16+0.04*hov)
+		offBot := RGBA(255, 255, 255, 0.10+0.03*hov)
+		offRim := RGBA(255, 255, 255, 0.22+0.08*hov)
+		if !t.Dark {
+			offTop = RGBA(15, 23, 42, 0.15+0.04*hov)
+			offBot = RGBA(15, 23, 42, 0.10+0.03*hov)
+			offRim = RGBA(15, 23, 42, 0.14+0.06*hov)
+		}
+		onTop := accent.Mix(RGB(255, 255, 255), 0.18)
+		onBot := accent.Mix(RGB(0, 0, 0), 0.08)
+		onRim := accent.Mix(RGB(255, 255, 255), 0.42).Alpha(0.65)
+
+		trTop := offTop.Mix(onTop, pos)
+		trBot := offBot.Mix(onBot, pos)
+		trRim := offRim.Mix(onRim, pos)
+		if pos > 0.05 {
+			p.Shadow(r, rad, 0, 2, 8, -1, accent.Alpha(0.32*pos))
+		}
+		p.FillGradient(r, LinearGradient{From: trTop, To: trBot, Angle: 180, Oklab: true}, rad)
+		p.Stroke(r, trRim, rad, 1)
+		// Subtle top inner glass specular highlight along the pill track.
+		if r.W > 4 && r.H > 4 {
+			p.Stroke(Rect{r.X + 1, r.Y + 1, r.W - 2, r.H - 2}, RGBA(255, 255, 255, 0.14+0.12*pos), max(rad-1, 0), 0.75)
+		}
+
+		// 2. Liquid Glass pill capsule thumb that morphs into a magnified
+		// crystal-clear refraction lens when pressed/held.
 		in := t.Space(0.5)
 		d := r.H - 2*in
-		// On at the end: the left right to left, as UISwitch mirrors.
+		baseW := d * 1.34
+		if baseW > r.W*0.64 {
+			baseW = r.W * 0.64
+		}
+		travel := max(r.W-2*in-baseW, 0)
 		at := pos
 		if rtl {
 			at = 1 - pos
 		}
-		knob := Rect{r.X + in + at*(r.W-r.H), r.Y + in, d, d}
-		p.Shadow(knob, d/2, 0, 1, 3, 0, RGBA(0, 0, 0, 0.25))
-		p.Fill(knob, RGB(255, 255, 255), d/2)
+		cx := r.X + in + baseW/2 + at*travel
+		cy := r.Y + r.H/2
+		gw := 1 + 0.24*held + 0.04*hov*(1-held)
+		gh := 1 + 0.22*held + 0.04*hov*(1-held)
+		kw, kh := baseW*gw, d*gh
+		knob := Rect{cx - kw/2, cy - kh/2, kw, kh}
+		krad := kh / 2
+
+		if held > 0 {
+			// Magnified translucent Liquid Glass lens: track glow shines through.
+			p.Shadow(knob, krad, 0, 5, 12, -2, RGBA(0, 0, 0, 0.30*held))
+			p.Fill(knob, RGBA(255, 255, 255, 0.20*held), krad)
+		}
+		if held < 1 {
+			alpha := 1 - 0.78*held
+			p.Shadow(knob, krad, 0, 1.5, 4, 0, RGBA(0, 0, 0, 0.24*(1-held)))
+			p.Shadow(knob, krad, 0, 0.5, 1, 0, RGBA(0, 0, 0, 0.14*(1-held)))
+			p.FillGradient(knob, LinearGradient{
+				From:  RGB(255, 255, 255).Alpha(alpha),
+				To:    RGB(234, 240, 248).Alpha(alpha),
+				Angle: 180,
+			}, krad)
+		}
+		// Crisp specular glass rim (stronger optical ring when pressed into lens).
+		outerRim := RGBA(255, 255, 255, 0.65+0.25*hov)
+		if !t.Dark && held < 0.5 {
+			outerRim = RGBA(0, 0, 0, 0.14)
+		}
+		if held > 0 {
+			p.Stroke(knob, RGBA(0, 0, 0, 0.28*held), krad, 1)
+			p.Stroke(Rect{knob.X + 1, knob.Y + 1, knob.W - 2, knob.H - 2}, RGBA(255, 255, 255, 0.62*held), max(krad-1, 0), 1)
+			// Upper liquid-glass refraction glint inside lens.
+			glint := Rect{knob.X + 3, knob.Y + 2, max(knob.W-6, 2), max(knob.H*0.32, 2)}
+			p.Fill(glint, RGBA(255, 255, 255, 0.34*held), glint.H/2)
+		} else {
+			p.Stroke(knob, outerRim, krad, 0.75)
+		}
+		if sw.FocusVisible() {
+			p.FocusRing(r, [4]float32{rad, rad, rad, rad})
+		}
 	})
 	return sw
 }
@@ -352,24 +419,38 @@ func slider(c *context, value *float64, lo, hi, step float64) *node {
 		frac = 1 - frac
 	}
 	held := s.Animate("held", b2f(s.st.pressedPrimary()), 150*time.Millisecond)
+	hov := s.Animate("hov", b2f(s.Hovered()), 120*time.Millisecond)
 	fill := c.accent(t)
 	s.Draw(func(p *Painter, r Rect) {
-		// As thick as Progress; above the ticks.
+		// Frosted Liquid Glass track with subtle rim and luminous accent gradient fill.
 		h := t.Space(1.5)
 		cy := r.Y + t.Space(2.5)
 		track := Rect{r.X, cy - h/2, r.W, h}
 		paintTicks(p, t, r, kw, ticks, cy+kh/2+t.Space(1))
 		x := r.X + kw/2 + (r.W-kw)*frac
-		k := knobRect(t, x, cy, held)
+		k := knobRect(t, x, cy, max(held, hov*0.18))
 		if held > 0 {
-			// The lens lightens what is behind it, under the track.
-			p.Fill(k, RGBA(255, 255, 255, 0.1*held), k.H/2)
+			// The glass lens illuminates what passes behind it, under the track.
+			p.Fill(k, RGBA(255, 255, 255, 0.16*held), k.H/2)
 		}
-		p.Fill(track, t.Border, h/2)
+		trackBg := RGBA(255, 255, 255, 0.16)
+		trackRim := RGBA(255, 255, 255, 0.14)
+		if !t.Dark {
+			trackBg = RGBA(15, 23, 42, 0.13)
+			trackRim = RGBA(15, 23, 42, 0.10)
+		}
+		p.Fill(track, trackBg, h/2)
+		p.Stroke(track, trackRim, h/2, 0.75)
+		fillGrad := LinearGradient{
+			From:  fill.Mix(RGB(255, 255, 255), 0.18),
+			To:    fill,
+			Angle: 90,
+			Oklab: true,
+		}
 		if rtl {
-			p.Fill(Rect{x, track.Y, track.X + track.W - x, h}, fill, h/2)
+			p.FillGradient(Rect{x, track.Y, track.X + track.W - x, h}, fillGrad, h/2)
 		} else {
-			p.Fill(Rect{track.X, track.Y, x - track.X, h}, fill, h/2)
+			p.FillGradient(Rect{track.X, track.Y, x - track.X, h}, fillGrad, h/2)
 		}
 		paintKnob(p, t, k, held, s.FocusVisible())
 	})
@@ -450,28 +531,33 @@ func knobRect(t *Theme, x, y, held float32) Rect {
 	return Rect{x - kw*g/2, y - kh*g/2, kw * g, kh * g}
 }
 
-// paintKnob paints a slider's knob k, held from 0 to 1, over its track:
-// a capsule of white, which grows into a lens of glass as it is held, as
-// AppKit's does.
+// paintKnob paints a Liquid Glass slider capsule knob k, held from 0 to 1,
+// over its track: a glossy pearl capsule at rest that morphs into a luminous
+// crystal-clear glass refraction lens as it is dragged.
 func paintKnob(p *Painter, t *Theme, k Rect, held float32, focus bool) {
-	face, rim, drop := RGB(255, 255, 255), RGBA(0, 0, 0, 0.22), RGBA(0, 0, 0, 0.14)
+	faceTop, faceBot, rim, drop := RGB(255, 255, 255), RGB(236, 241, 249), RGBA(0, 0, 0, 0.22), RGBA(0, 0, 0, 0.18)
 	if t.Dark {
-		face, rim, drop = RGB(224, 225, 225), RGBA(0, 0, 0, 0.7), RGBA(0, 0, 0, 0.3)
+		faceTop, faceBot, rim, drop = RGB(248, 250, 255), RGB(214, 222, 234), RGBA(0, 0, 0, 0.58), RGBA(0, 0, 0, 0.36)
 	}
 	rad := k.H / 2
 	if held > 0 {
-		p.Shadow(k, rad, 0, 8, 14, -3, drop.Alpha(held))
+		p.Shadow(k, rad, 0, 7, 14, -3, drop.Alpha(held))
+		p.Fill(k, RGBA(255, 255, 255, 0.18*held), rad)
 	}
 	if held < 1 {
-		// A tight shadow edges the knob, a soft one lifts it.
-		p.Shadow(k, rad, 0, 0.5, 1, 0, RGBA(0, 0, 0, 0.08*(1-held)))
-		p.Shadow(k, rad, 0, 1.5, 7, 0, RGBA(0, 0, 0, 0.1*(1-held)))
-		p.Fill(k, face.Alpha(1-held), rad)
+		// Dual-layer soft shadow lifts the glossy glass capsule off the track.
+		p.Shadow(k, rad, 0, 0.5, 1.5, 0, RGBA(0, 0, 0, 0.14*(1-held)))
+		p.Shadow(k, rad, 0, 2, 7, 0, RGBA(0, 0, 0, 0.18*(1-held)))
+		alpha := 1 - 0.85*held
+		p.FillGradient(k, LinearGradient{From: faceTop.Alpha(alpha), To: faceBot.Alpha(alpha), Angle: 180}, rad)
+		p.Stroke(k, RGBA(255, 255, 255, 0.72*(1-held)), rad, 0.75)
 	}
 	if held > 0 {
-		// The lens's rim, lit on the inside.
+		// Crystal lens rim + luminous inner glass ring + upper refraction highlight.
 		p.Stroke(k, rim.Alpha(held), rad, 1)
-		p.Stroke(Rect{k.X + 1, k.Y + 1, k.W - 2, k.H - 2}, RGBA(255, 255, 255, 0.25*held), rad-1, 1)
+		p.Stroke(Rect{k.X + 1, k.Y + 1, k.W - 2, k.H - 2}, RGBA(255, 255, 255, 0.58*held), max(rad-1, 0), 1)
+		glint := Rect{k.X + 3, k.Y + 2, max(k.W-6, 2), max(k.H*0.30, 2)}
+		p.Fill(glint, RGBA(255, 255, 255, 0.34*held), glint.H/2)
 	}
 	if focus {
 		p.FocusRing(k, [4]float32{rad, rad, rad, rad})

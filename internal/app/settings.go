@@ -1876,22 +1876,34 @@ func (s *settingsUI) disclosure(key, title, note, pill string, pillOK bool, open
 }
 
 func (s *settingsUI) seg(key, label, cur string, opts []string, onPick func(string)) {
-	ui.Row(s.c.Key(key)).Padding(3).Gap(2).Radius(10).AlignItems(ui.Center).
-		Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.30), ui.RGBA(15, 23, 42, 0.055))).
-		Border(1, pal.hairline).Label(tl(label)).Children(func() {
+	railBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.055), ui.RGBA(15, 23, 42, 0.06))
+	railBd := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.12), ui.RGBA(15, 23, 42, 0.10))
+	ui.Row(s.c.Key(key)).Padding(3).Gap(3).Radius(12).AlignItems(ui.Center).
+		Background(railBg).Border(1, railBd).
+		InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(0, 0, 0, 0.24), ui.RGBA(15, 23, 42, 0.06))).
+		Label(tl(label)).Children(func() {
 		for _, opt := range opts {
 			on := opt == cur
-			b := ui.ButtonBase(s.c.Key(key + ":" + opt)).Height(27).PaddingX(11).Radius(7).Center().FocusRing(false).
+			b := ui.ButtonBase(s.c.Key(key + ":" + opt)).Height(27).PaddingX(12).Radius(9).Center().FocusRing(false).
 				AccessSelected(on).Label(tl(opt))
 			switch {
 			case on:
-				b.Background(onOff(pal.dark, ui.Hex("#2a2e3c"), ui.Hex("#ffffff"))).
-					Border(1, pal.tabActiveBd).InsetShadow(0, 1, 0, 0, pal.dockInset)
+				if pal.dark {
+					b.Gradient(ui.RGBA(255, 255, 255, 0.22).Mix(pal.accent, 0.22), ui.RGBA(255, 255, 255, 0.10).Mix(pal.accent, 0.14), 180).
+						Border(1, ui.RGBA(255, 255, 255, 0.28).Mix(pal.accent, 0.25)).
+						InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.34)).
+						Shadow(0, 3, 10, -2, ui.RGBA(0, 0, 0, 0.42))
+				} else {
+					b.Gradient(ui.RGBA(255, 255, 255, 0.98), ui.RGBA(241, 245, 251, 0.96), 180).
+						Border(1, ui.RGBA(15, 23, 42, 0.11)).
+						InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 1)).
+						Shadow(0, 2, 8, -2, ui.RGBA(15, 23, 42, 0.14))
+				}
 			case b.Hovered() || b.FocusVisible():
-				b.Background(pal.hover)
+				b.Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(255, 255, 255, 0.55)))
 			}
 			b.Children(func() {
-				ui.Text(s.c, tl(opt)).FontSize(12).FontWeight(onOff(on, 600, 500)).
+				ui.Text(s.c, tl(opt)).FontSize(12).FontWeight(onOff(on, 700, 500)).
 					TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
 			})
 			if b.Clicked() && !on {

@@ -4265,8 +4265,10 @@ func barMenu(c *ui.Context, key string, anchor ui.Element, open *bool, width flo
 // one target.
 func barMenuRect(c *ui.Context, key string, anchor ui.Element, open *bool, width float32, items func(), rect *ui.Rect) ui.Element {
 	return ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
-		panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(5).Gap(1).Width(width).
-			Radius(10).Background(ui.Hex("#2b2b2e")).Border(0.5, ui.RGBA(255, 255, 255, 0.14)).Shadow(0, 8, 24, -4, ui.RGBA(0, 0, 0, 0.4)).
+		panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).
+			Radius(14).Background(ui.RGBA(24, 26, 34, 0.90)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.16)).
+			Shadow(0, 12, 32, -4, ui.RGBA(0, 0, 0, 0.52)).
 			Role(ui.RoleMenu).FocusGroup(ui.Vertical).
 			Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
 		if rect != nil && panel.Bounds().W > 0 {
@@ -4421,19 +4423,10 @@ func volumeHovered(b ui.Element, panel ui.Rect, held bool) bool {
 }
 
 func volumeSlider(c *ui.Context, value *float64, maxVolume, step float64, label string, held *bool) bool {
-	const knob, track = 14, 4
-	sl := ui.SliderBase(c, value, 0, maxVolume).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(step).
+	sl := ui.SliderBase(c, value, 0, maxVolume).Vertical().Size(28, 112).PaddingY(7).Step(step).
 		AlignSelf(ui.Center).FocusRing(false).Label(tl(label))
 	_, *held = sl.PressedButton()
-	v := *value
-	sl.Draw(func(p *ui.Painter, r ui.Rect) {
-		top, foot := r.Y+knob/2, r.Y+r.H-knob/2
-		x := r.X + (r.W-track)/2
-		y := foot - (foot-top)*float32(v/maxVolume)
-		p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-		p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, vid.accent, track/2)
-		p.Fill(ui.Rect{X: r.X + (r.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-	})
+	attachLiquidSliderV(sl, float32(*value/maxVolume), vid.accent)
 	return sl.Changed()
 }
 

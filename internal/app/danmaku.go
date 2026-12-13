@@ -2154,16 +2154,20 @@ func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpe
 	})
 }
 
-// dmToggle is a small pill of the danmaku popover, lit while on.
+// dmToggle is a Liquid Glass pill toggle in the danmaku popover.
 func dmToggle(c *ui.Context, key, text, label string, on bool) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Height(20).PaddingX(8).Radius(5).Center().FocusRing(false).Label(tl(label))
+	b := ui.ButtonBase(c.Key(key)).Height(22).PaddingX(9).Radius(11).Center().FocusRing(false).Label(tl(label))
 	switch {
 	case on:
-		b.Background(vid.accent.Alpha(0.22)).Border(1, vid.accent.Alpha(0.55))
+		b.Gradient(vid.accent.Mix(white, 0.16).Alpha(0.36), vid.accent.Alpha(0.24), 180).
+			Border(1, vid.accent.Mix(white, 0.35).Alpha(0.68)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.28))
 	case b.Hovered():
-		b.Background(vid.press)
+		b.Background(ui.RGBA(255, 255, 255, 0.14)).Border(1, ui.RGBA(255, 255, 255, 0.22)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.14))
 	default:
-		b.Background(ui.RGBA(255, 255, 255, 0.08))
+		b.Background(ui.RGBA(255, 255, 255, 0.08)).Border(1, ui.RGBA(255, 255, 255, 0.12)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08))
 	}
 	return b.Children(func() {
 		ui.Text(c, tl(text)).FontSize(11).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.muted)).SingleLine()
@@ -2183,22 +2187,14 @@ func dmSliderTitle(c *ui.Context, title, value string, extra func()) {
 	})
 }
 
-// dmSlider is a slider of the danmaku popover (#349), drawn for its dark
-// look; it reports a change to *v.
+// dmSlider is a Liquid Glass slider in the danmaku popover (#349);
+// its capsule knob morphs into a crystal refraction lens while dragged.
 func dmSlider(c *ui.Context, key, label string, v *float64, lo, hi, step float64) bool {
-	const knob, track = 12, 4
-	sl := ui.SliderBase(c.Key(key+"-slider"), v, lo, hi).FillWidth().Height(knob + 8).PaddingX(knob / 2).Step(step).
+	const padX = 10
+	sl := ui.SliderBase(c.Key(key+"-slider"), v, lo, hi).FillWidth().Height(22).PaddingX(padX).Step(step).
 		FocusRing(false).Label(tl(label))
 	f := float32((*v - lo) / (hi - lo))
-	accent := vid.accent
-	sl.Draw(func(p *ui.Painter, r ui.Rect) {
-		left, right := r.X+knob/2, r.X+r.W-knob/2
-		y := r.Y + (r.H-track)/2
-		x := left + (right-left)*f
-		p.Fill(ui.Rect{X: left - track/2, Y: y, W: right - left + track, H: track}, ui.RGBA(255, 255, 255, 0.22), track/2)
-		p.Fill(ui.Rect{X: left - track/2, Y: y, W: x - left + track/2, H: track}, accent, track/2)
-		p.Fill(ui.Rect{X: x - knob/2, Y: r.Y + (r.H-knob)/2, W: knob, H: knob}, white, knob/2)
-	})
+	attachLiquidSliderH(sl, f, vid.accent)
 	if !sl.Changed() {
 		return false
 	}
@@ -2214,17 +2210,21 @@ func dmOptionRow[T comparable](c *ui.Context, key, title string, choices []dmCho
 }
 
 func dmOptionButtons[T comparable](c *ui.Context, key, title string, choices []dmChoice[T], cur T, onPick func(T)) {
-	ui.Row(c).Gap(4).Children(func() {
+	ui.Row(c).Padding(3).Gap(3).Radius(11).AlignItems(ui.Center).
+		Background(ui.RGBA(255, 255, 255, 0.07)).
+		Border(1, ui.RGBA(255, 255, 255, 0.13)).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08)).Children(func() {
 		for i, ch := range choices {
 			on := ch.val == cur
-			b := ui.ButtonBase(c.Key(key + ":" + strconv.Itoa(i))).Grow(1).Height(26).Radius(6).Center().FocusRing(false).Label(tl(title + "：" + ch.label))
+			b := ui.ButtonBase(c.Key(key + ":" + strconv.Itoa(i))).Grow(1).Height(25).Radius(8).Center().FocusRing(false).Label(tl(title + "：" + ch.label))
 			switch {
 			case on:
-				b.Background(vid.accent)
+				b.Gradient(vid.accent.Mix(white, 0.16), vid.accent.Mix(ui.RGB(0, 0, 0), 0.06), 180).
+					Border(1, vid.accent.Mix(white, 0.42).Alpha(0.75)).
+					InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.38)).
+					Shadow(0, 2, 8, -1, vid.accent.Alpha(0.35))
 			case b.Hovered():
-				b.Background(vid.press)
-			default:
-				b.Background(ui.RGBA(255, 255, 255, 0.08))
+				b.Background(ui.RGBA(255, 255, 255, 0.12))
 			}
 			b.Children(func() {
 				ui.Text(c, tl(ch.label)).FontSize(11.5).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.text)).SingleLine()
