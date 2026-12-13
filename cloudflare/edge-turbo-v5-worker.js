@@ -1,19 +1,22 @@
 /**
- * XoDouyin Edge Turbo v5 — Cloudflare Worker
+ * XoDouyin Edge Turbo v5.1 — Cloudflare Worker (全球动态就近路由 + 用户真实 IP ECS 智能解析)
  *
  * 部署说明：
- * 1. 直接将本文件全部内容粘贴到 Cloudflare Worker (edge.661299.xyz) 替换旧代码并点击「部署」。
- * 2. 免密直连：已删除 EDGE_TOKEN 密钥绑定时直接开放免密加速；若未来你在后台重新绑定
- *    环境变量/密钥 EDGE_TOKEN，本 Worker 会自动启用 X-Edge-Token 鉴权。
- * 3. 核心升级（v5）：
- *    - /media：零拷贝 ReadableStream 透传 + 智能防盗链头自动补全（抖音/B站/红果/YouTube/TikTok）
- *      + Cloudflare 边缘 Range 分片缓存，杜绝 403 与起播缓冲卡顿；
- *    - /dns & /dns/batch：国内域名自动走阿里/DNSPod DoH，海外域名走 Cloudflare DoH，
- *      彻底杜绝海外机房 IP 污染国内 CDN；
- *    - /ping、/speed、/platforms/health、/expand 全套诊断与测速接口。
+ * 1. 全选粘贴到 Cloudflare Worker (edge.661299.xyz) 替换旧代码，点击「部署」即可。
+ * 2. 免密直连：未绑定 EDGE_TOKEN 时直接免密开放；若未来在后台绑定 EDGE_TOKEN 密钥，自动启用 X-Edge-Token 鉴权。
+ * 3. 为什么之前大陆用户看到机房是 Seattle (SEA)？
+ *    - Cloudflare 免费版 Anycast 默认把中国大陆运营商流量跨洋路由到美西 (SEA/SJC/LAX)，
+ *      国内机房仅企业版 China Network 开放；Worker JS 代码本身不固定任何地区！
+ *    - 德国用户自动进 FRA，日本进 NRT，香港进 HKG，全部由 BGP Anycast 动态就近决定。
+ * 4. v5.1 两大核心升级：
+ *    - /dns & /dns/batch 读取请求方真实 IP (CF-Connecting-IP 脱敏 /24) 透传 EDNS Client Subnet (ECS)：
+ *      国内域名走阿里 DoH + ECS，海外域名走 Google/CF DoH + ECS。
+ *      无论请求落到哪个机房（哪怕是 SEA 或 FRA），返回的都是离「用户真实所在地运营商」最近的 CDN IP！
+ *    - /ping & /media 返回真实机房 colo、用户国家 country、大洲 continent、是否跨洋绕路 crossOcean，
+ *      配合客户端「全球动态 Anycast 自动择优」自动绕开美西绕路、锁定最近的香港/日本/新加坡/欧洲节点！
  */
 
-const VERSION = "5.0.0";
+const VERSION = "5.1.0";
 
 const ALLOWED_MEDIA_SUFFIXES = [
   "douyinvod.com", "douyincdn.com", "zjcdn.com", "bytecdn.cn", "snssdk.com", "ixigua.com",
@@ -30,6 +33,16 @@ const DOMESTIC_DNS_SUFFIXES = [
   "bilibili.com", "bilivideo.com", "bilivideo.cn", "hdslb.com", "biliapi.net", "biliapi.com",
   "fqnovelpic.com", "fqnovelvod.com", "fqnovel.com", "pstatp.com", "toutiao.com",
 ];
+
+// 亚太 / 中国周边近距 Cloudflare 机房 IATA 集合（用于识别大陆用户是否被免费版 Anycast 跨洋拉到美西/欧洲）
+const NEAR_CN_COLOS = new Set([
+  "HKG", "MFM", "TPE", "KHH", "SIN", "NRT", "HND", "KIX", "OKA", "FUK", "ICN",
+  "BKK", "KUL", "MNL", "SGN", "HAN", "CGK",
+  // 若升级为企业版 China Network，以下中国大陆节点也会自动识别为近距机房
+  "PEK", "PKX", "PVG", "SHA", "CAN", "SZX", "CTU", "CKG", "TSN", "TAO", "FOC",
+  "XMN", "WUH", "XIY", "CSX", "NKG", "HGH", "NGB", "CGO", "SHE", "DLC", "TYN",
+  "TNA", "HRB", "URC", "KMG", "HFE", "KHN", "HAK", "SYX", "ZUH", "SJW", "LHW",
+]);
 
 const BATCH_HOSTS = [
   "www.douyin.com", "v26-web.douyinvod.com", "p3-pc.douyinpic.com",
@@ -67,6 +80,31 @@ function defaultRefererFor(host) {
   return "";
 }
 
+// 从请求方真实 IP 提取脱敏子网前缀（IPv4 /24 或 IPv6 /48），用于 EDNS Client Subnet 动态就近解析
+function clientSubnetPrefix(request) {
+  const raw = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (!raw) return "";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(raw)) {
+    const parts = raw.split(".");
+    return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+  }
+  if (raw.includes(":")) {
+    const parts = raw.split(":").slice(0, 3).map((p) => p || "0");
+    return `${parts.join(":")}::/48`;
+  }
+  return "";
+}
+
+function isCrossOceanForClient(country, colo) {
+  const cc = (country || "").toUpperCase();
+  const c = (colo || "").toUpperCase();
+  if (!c || c === "UNKNOWN") return false;
+  if (cc === "CN" || cc === "HK" || cc === "MO" || cc === "TW") {
+    return !NEAR_CN_COLOS.has(c);
+  }
+  return false;
+}
+
 function checkAuth(request, env) {
   const expected = env && typeof env.EDGE_TOKEN === "string" ? env.EDGE_TOKEN.trim() : "";
   if (!expected) return true; // 免密模式：未绑定 EDGE_TOKEN 时直接放行
@@ -86,14 +124,26 @@ function jsonResp(data, status = 200, extraHeaders = {}) {
   });
 }
 
-async function resolveDoH(name, type = "A") {
+async function resolveDoH(name, type = "A", ecs = "", clientCountry = "") {
   const isDomestic = hostMatches(name, DOMESTIC_DNS_SUFFIXES);
+  const ecsParam = ecs ? `&edns_client_subnet=${encodeURIComponent(ecs)}` : "";
+  const isCNClient = (clientCountry || "").toUpperCase() === "CN";
+
   const endpoints = isDomestic
     ? [
-        `https://dns.alidns.com/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
+        // 国内域名：阿里 DoH + 客户端真实子网 ECS，返回离用户最近的国内运营商 CDN IP（绝不返回美西 IP）
+        `https://dns.alidns.com/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}${ecsParam}`,
+        `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}${ecsParam}`,
+        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
+      ]
+    : isCNClient
+    ? [
+        `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}${ecsParam}`,
         `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
       ]
     : [
+        // 海外用户（如德国/日本/美国）：Google DoH + ECS 动态返回离该国用户最近的节点，兜底 CF DoH
+        `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}${ecsParam}`,
         `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
       ];
 
@@ -101,7 +151,7 @@ async function resolveDoH(name, type = "A") {
     try {
       const resp = await fetch(ep, {
         headers: { Accept: "application/dns-json" },
-        cf: { cacheTtl: 180, cacheEverything: true },
+        cf: { cacheTtl: ecs ? 90 : 180, cacheEverything: true },
       });
       if (!resp.ok) continue;
       const data = await resp.json();
@@ -124,7 +174,7 @@ async function resolveDoH(name, type = "A") {
   return { ips: [], ttl: 60 };
 }
 
-async function handleMedia(request, colo) {
+async function handleMedia(request, colo, country, crossOcean) {
   const reqURL = new URL(request.url);
   const rawTarget = reqURL.searchParams.get("url") || "";
   let target;
@@ -176,6 +226,8 @@ async function handleMedia(request, colo) {
   outHeaders.set("Cache-Control", "public, max-age=300");
   outHeaders.set("Access-Control-Allow-Origin", "*");
   outHeaders.set("X-Edge-Colo", colo);
+  outHeaders.set("X-Edge-Country", country || "");
+  outHeaders.set("X-Edge-Cross-Ocean", crossOcean ? "1" : "0");
   outHeaders.set("X-Edge-Version", VERSION);
   const cfCache = upstream.headers.get("cf-cache-status");
   if (cfCache) outHeaders.set("X-Edge-Cache", cfCache);
@@ -188,7 +240,7 @@ async function handleMedia(request, colo) {
   });
 }
 
-async function handleSpeed(request, colo) {
+async function handleSpeed(request, colo, crossOcean) {
   const kb = Math.max(64, Math.min(4096, parseInt(new URL(request.url).searchParams.get("kb") || "1024", 10) || 1024));
   const totalBytes = kb * 1024;
   const chunk = new Uint8Array(65536);
@@ -219,12 +271,13 @@ async function handleSpeed(request, colo) {
       "Content-Length": String(totalBytes),
       "Cache-Control": "no-store",
       "X-Edge-Colo": colo,
+      "X-Edge-Cross-Ocean": crossOcean ? "1" : "0",
       "X-Edge-Version": VERSION,
     },
   });
 }
 
-async function handlePlatformsHealth(colo) {
+async function handlePlatformsHealth(colo, country, crossOcean) {
   const targets = [
     { id: "douyin", name: "抖音", url: "https://www.douyin.com/favicon.ico" },
     { id: "bilibili", name: "B站", url: "https://api.bilibili.com/x/web-interface/nav" },
@@ -250,7 +303,7 @@ async function handlePlatformsHealth(colo) {
       }
     })
   );
-  return jsonResp({ ok: true, colo, version: VERSION, platforms: probes });
+  return jsonResp({ ok: true, colo, country, crossOcean, version: VERSION, platforms: probes });
 }
 
 async function handleExpand(request) {
@@ -288,19 +341,30 @@ export default {
     const url = new URL(request.url);
     const cf = request.cf || {};
     const colo = cf.colo || "UNKNOWN";
+    const country = cf.country || "";
+    const continent = cf.continent || "";
+    const crossOcean = isCrossOceanForClient(country, colo);
+    const ecs = clientSubnetPrefix(request);
 
-    // /ping 永远免密、零外部请求、<1ms 返回
+    // /ping 永远免密、零外部请求、<1ms 返回当前动态分配的就近机房与地区信息
     if (url.pathname === "/ping" || url.pathname === "/") {
       return jsonResp({
         ok: true,
         version: VERSION,
         colo,
-        country: cf.country || "",
+        country,
+        continent,
         city: cf.city || "",
         isp: cf.asOrganization || "",
         httpProtocol: cf.httpProtocol || "",
+        crossOcean,
+        ecs,
         ts: Date.now(),
-      }, 200, { "X-Edge-Colo": colo });
+      }, 200, {
+        "X-Edge-Colo": colo,
+        "X-Edge-Country": country,
+        "X-Edge-Cross-Ocean": crossOcean ? "1" : "0",
+      });
     }
 
     if (!checkAuth(request, env)) {
@@ -308,15 +372,15 @@ export default {
     }
 
     if (url.pathname === "/media") {
-      return handleMedia(request, colo);
+      return handleMedia(request, colo, country, crossOcean);
     }
 
     if (url.pathname === "/dns") {
       const name = (url.searchParams.get("name") || "").trim();
       const type = (url.searchParams.get("type") || "A").toUpperCase();
       if (!name) return jsonResp({ ok: false, error: "missing name" }, 400);
-      const res = await resolveDoH(name, type);
-      return jsonResp({ ok: true, name, type, colo, ttl: res.ttl, ips: res.ips });
+      const res = await resolveDoH(name, type, ecs, country);
+      return jsonResp({ ok: true, name, type, colo, country, ecs, ttl: res.ttl, ips: res.ips });
     }
 
     if (url.pathname === "/dns/batch") {
@@ -324,22 +388,22 @@ export default {
       let minTTL = 300;
       await Promise.all(
         BATCH_HOSTS.map(async (h) => {
-          const r = await resolveDoH(h, "A");
+          const r = await resolveDoH(h, "A", ecs, country);
           if (r.ips.length > 0) {
             records[h] = r.ips;
             if (r.ttl < minTTL) minTTL = r.ttl;
           }
         })
       );
-      return jsonResp({ ok: true, colo, version: VERSION, ttl: minTTL, records });
+      return jsonResp({ ok: true, colo, country, crossOcean, ecs, version: VERSION, ttl: minTTL, records });
     }
 
     if (url.pathname === "/speed") {
-      return handleSpeed(request, colo);
+      return handleSpeed(request, colo, crossOcean);
     }
 
     if (url.pathname === "/platforms/health") {
-      return handlePlatformsHealth(colo);
+      return handlePlatformsHealth(colo, country, crossOcean);
     }
 
     if (url.pathname === "/expand") {

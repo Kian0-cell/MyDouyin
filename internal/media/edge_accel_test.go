@@ -131,6 +131,41 @@ func TestEdgeTurboV5DirectFirstHedgedRaceAndHeaderForward(t *testing.T) {
 	}
 }
 
+func TestEdgeTurboV5CrossOceanHairpinGuard(t *testing.T) {
+	orig := GetEdgeConfig()
+	defer func() {
+		SetEdgeConfig(orig.Enabled, orig.BaseURL, orig.Token, orig.VideoMode)
+		recordEdgePoPInfo("", "", false)
+	}()
+
+	SetEdgeConfig(true, DefaultEdgeBaseURL, "", "all")
+	domReq, _ := http.NewRequest(http.MethodGet, "https://v26-web.douyinvod.com/test.mp4", nil)
+	ovReq, _ := http.NewRequest(http.MethodGet, "https://rr1---sn.googlevideo.com/videoplayback", nil)
+
+	// Case 1: Mainland China user detoured to Seattle (SEA) cross-ocean PoP.
+	// Domestic China CDN must NEVER race SEA even in "all" mode (prevent Pacific hairpinning).
+	recordEdgePoPInfo("SEA", "CN", true)
+	if delay, failover := edgeMediaPlan(domReq); delay >= 0 || !failover {
+		t.Fatalf("CN+SEA domestic plan = (%v, %v), want (-1, true)", delay, failover)
+	}
+	// Overseas CDN still races Edge normally.
+	if delay, failover := edgeMediaPlan(ovReq); delay <= 0 || !failover {
+		t.Fatalf("CN+SEA overseas plan = (%v, %v), want (>0, true)", delay, failover)
+	}
+
+	// Case 2: Mainland China user reaches nearby HKG PoP (not cross-ocean).
+	recordEdgePoPInfo("HKG", "CN", false)
+	if delay, failover := edgeMediaPlan(domReq); delay != 280*time.Millisecond || !failover {
+		t.Fatalf("CN+HKG domestic plan = (%v, %v), want (280ms, true)", delay, failover)
+	}
+
+	// Case 3: German user reaches nearby FRA PoP (dynamic global Anycast).
+	recordEdgePoPInfo("FRA", "DE", false)
+	if delay, failover := edgeMediaPlan(domReq); delay != 280*time.Millisecond || !failover {
+		t.Fatalf("DE+FRA domestic plan = (%v, %v), want (280ms, true)", delay, failover)
+	}
+}
+
 type edgeTestRT func(*http.Request) (*http.Response, error)
 
 func (f edgeTestRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

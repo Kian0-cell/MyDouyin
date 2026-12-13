@@ -73,7 +73,7 @@ func (a *app) edgeTurboSettings(
 			}
 		})
 
-		row("边缘节点与优选 IP", "默认 https://edge.661299.xyz（免密直连）；大陆直连 CF 慢时可填优选 IP（如 104.16.x.x）或自建 Token", func() {
+		row("边缘节点与优选 IP", "默认 https://edge.661299.xyz（免密直连，全球动态 Anycast 自动就近）；高级用户可手动填优选 IP 或自建 Token", func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.TextInput(c.Key("edgeUrl"), &a.edgeURL).Width(148).Height(28).
 					Placeholder(media.DefaultEdgeBaseURL).Label(tl("边缘节点地址"))
@@ -91,14 +91,51 @@ func (a *app) edgeTurboSettings(
 		statusDesc := a.edgeStatusLine
 		if statusDesc == "" {
 			cfg := media.GetEdgeConfig()
+			pop := ""
+			if cfg.ActiveColo != "" {
+				if cfg.CrossOcean && cfg.ClientCountry == "CN" {
+					pop = fmt.Sprintf("机房 %s(跨洋·国内流已自动直连) · ", cfg.ActiveColo)
+				} else {
+					pop = fmt.Sprintf("机房 %s · ", cfg.ActiveColo)
+				}
+			}
 			cb := ""
 			if cfg.CircuitOpenSec > 0 {
 				cb = fmt.Sprintf(" · 熔断保护(%ds)", cfg.CircuitOpenSec)
 			}
-			statusDesc = fmt.Sprintf("已缓存 %d 域名 · 竞速命中 %d 次 · 故障切边缘 %d 次%s", cfg.CachedHosts, cfg.VideoHits, cfg.FailoverHits, cb)
+			statusDesc = fmt.Sprintf("%s已缓存 %d 域名 · 竞速命中 %d 次 · 故障切边缘 %d 次%s", pop, cfg.CachedHosts, cfg.VideoHits, cfg.FailoverHits, cb)
 		}
 		row("节点诊断与测速", statusDesc, func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c.Key("edgeAutoPop"), tl("自动择优")).Disabled(a.edgeBusy).Clicked() {
+					a.edgeBusy = true
+					a.edgeStatusLine = "正在全球 Anycast 并发探测最近机房…"
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+						defer cancel()
+						res := media.AutoSelectNearestEdge(ctx)
+						a.post(func() {
+							a.edgeBusy = false
+							if res.OK {
+								if res.UsedDefaultDNS {
+									if res.CrossOcean && res.ClientCountry == "CN" {
+										a.edgeStatusLine = fmt.Sprintf("当前免费版 Anycast 落点 %s（%dms 跨洋）· 国内视频已自动锁本地直连不绕路", res.SelectedColo, res.SelectedMs)
+										a.toast = fmt.Sprintf("机房 %s 跨洋，国内视频将纯直连防卡顿", res.SelectedColo)
+									} else {
+										a.edgeStatusLine = fmt.Sprintf("默认 Anycast 已最优 · 机房 %s · %dms", res.SelectedColo, res.SelectedMs)
+										a.toast = fmt.Sprintf("已自动就近连接 %s（%dms）", res.SelectedColo, res.SelectedMs)
+									}
+								} else {
+									a.edgeStatusLine = fmt.Sprintf("自动择优：%s · %dms（%s，原默认 %s %dms）", res.SelectedColo, res.SelectedMs, res.SelectedIP, res.DefaultColo, res.DefaultMs)
+									a.toast = fmt.Sprintf("已切换至更近机房 %s（%dms）", res.SelectedColo, res.SelectedMs)
+								}
+							} else {
+								a.edgeStatusLine = "自动择优失败：" + res.Error
+								a.toast = "自动择优失败，已保留本地直连"
+							}
+						})
+					}()
+				}
 				if ui.Button(c.Key("edgePing"), tl("测延迟")).Disabled(a.edgeBusy).Clicked() {
 					a.edgeBusy = true
 					a.edgeStatusLine = "正在探测边缘节点延迟…"
@@ -109,7 +146,11 @@ func (a *app) edgeTurboSettings(
 						a.post(func() {
 							a.edgeBusy = false
 							if st.OK {
-								a.edgeStatusLine = fmt.Sprintf("在线 · %s · %dms · 缓存 %d 域名 · 视频加速 %d / 故障切 %d", st.Colo, st.LatencyMs, st.CachedHosts, st.VideoHits, st.FailoverHits)
+								extra := ""
+								if st.CrossOcean && st.Country == "CN" {
+									extra = " · 跨洋(国内流已自动直连防卡)"
+								}
+								a.edgeStatusLine = fmt.Sprintf("在线 · %s (%s) · %dms%s", st.Colo, st.Country, st.LatencyMs, extra)
 								a.toast = fmt.Sprintf("边缘节点 %s 在线（%dms）", st.Colo, st.LatencyMs)
 							} else {
 								a.edgeStatusLine = "探测失败：" + st.Error
