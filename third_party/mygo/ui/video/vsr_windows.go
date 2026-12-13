@@ -205,11 +205,12 @@ VSOut main(uint vid : SV_VertexID) {
 }
 `
 
-// Multi-Scale Super-Resolution Reconstruction Pixel Shader:
-// 1. Source-pitch AMD FidelityFX CAS (reverses upscale kernel blur on true source grid)
-// 2. 8-tap multi-scale texture & line reconstruction with anti-ringing soft limiter
-// 3. Wide-radius local micro-contrast clarity (remains crisply visible on 1080p/1440p monitors)
-// 4. Adaptive perceptual vibrance (boosts compressed dull colors without clipping skin tones)
+// Edge-Aware Super-Resolution & Noise-Cored Reconstruction Pixel Shader:
+// 0. Directional Sobel structure mask + gentle bilateral de-noise on flat/grainy regions
+// 1. Edge-gated source-pitch AMD FidelityFX CAS (de-blurs true edges without amplifying background grain)
+// 2. Noise-cored 8-tap multi-scale detail reconstruction with tight anti-ringing clamp
+// 3. Edge-guided local micro-contrast clarity (clean object separation, zero flat-surface grit)
+// 4. Subtle adaptive perceptual vibrance (gentle color restoration without clipping skin tones)
 // 5. Optional live left/right split-screen comparison (left = original, right = enhanced)
 const casPixelShaderHLSL = `
 Texture2D srcTex : register(t0);
@@ -259,7 +260,7 @@ float4 main(PSIn i) : SV_Target {
 	float2 dx1 = float2(texelSize.x * s1, 0.0);
 	float2 dy1 = float2(0.0, texelSize.y * s1);
 
-	// Stage 1: Source-pitch FidelityFX CAS (reverses 1.5x/2x upscale softness).
+	// Sample 3x3 source-pitch neighborhood.
 	float3 b = sampleClamped(uv - dy1, uvMax);
 	float3 d = sampleClamped(uv - dx1, uvMax);
 	float3 f = sampleClamped(uv + dx1, uvMax);
@@ -270,6 +271,41 @@ float4 main(PSIn i) : SV_Target {
 	float3 g = sampleClamped(uv - dx1 + dy1, uvMax);
 	float3 k = sampleClamped(uv + dx1 + dy1, uvMax);
 
+	// Stage 0: Coherent Sobel structure mask & edge-preserving bilateral clean-up.
+	// Uncorrelated film grain / H.264 mosquito noise cancels out in Sobel while
+	// coherent edges (text, outlines, hair, objects) sum strongly.
+	float lA = luma(a), lB = luma(b), lC = luma(c);
+	float lD = luma(d), lE = luma(e), lF = luma(f);
+	float lG = luma(g), lH = luma(h), lK = luma(k);
+
+	float gx = (lC + 2.0 * lF + lK) - (lA + 2.0 * lD + lG);
+	float gy = (lG + 2.0 * lH + lK) - (lA + 2.0 * lB + lC);
+	float gradMag = sqrt(gx * gx + gy * gy) * 0.25;
+
+	float lMin = min(min(min(lD, lE), min(lF, lB)), min(min(lA, lC), min(lG, min(lH, lK))));
+	float lMax = max(max(max(lD, lE), max(lF, lB)), max(max(lA, lC), max(lG, max(lH, lK))));
+	float lumaRange = lMax - lMin;
+
+	// Zero sharpening on flat/grainy surfaces; full sharpening on coherent edges & details.
+	float edgeMask = smoothstep(0.032, 0.095, gradMag);
+	float detailMask = smoothstep(0.040, 0.115, max(gradMag * 1.15, lumaRange * 0.55));
+
+	// Gentle 9-tap bilateral smoothing strictly inside low-contrast flat/noisy regions
+	// so compressed parchment/sky/skin backgrounds look cleaner than the source.
+	const float invSigma2 = 1.0 / (2.0 * 0.042 * 0.042);
+	float wA = exp(-(lA - lE) * (lA - lE) * invSigma2) * 0.5;
+	float wB = exp(-(lB - lE) * (lB - lE) * invSigma2);
+	float wC = exp(-(lC - lE) * (lC - lE) * invSigma2) * 0.5;
+	float wD = exp(-(lD - lE) * (lD - lE) * invSigma2);
+	float wF = exp(-(lF - lE) * (lF - lE) * invSigma2);
+	float wG = exp(-(lG - lE) * (lG - lE) * invSigma2) * 0.5;
+	float wH = exp(-(lH - lE) * (lH - lE) * invSigma2);
+	float wK = exp(-(lK - lE) * (lK - lE) * invSigma2) * 0.5;
+	float wSum = 1.5 + wA + wB + wC + wD + wF + wG + wH + wK;
+	float3 bilatRGB = (e * 1.5 + a * wA + b * wB + c * wC + d * wD + f * wF + g * wG + h * wH + k * wK) / wSum;
+	float3 cleanBase = lerp(e, bilatRGB, (1.0 - edgeMask) * 0.55);
+
+	// Stage 1: Edge-gated Source-pitch FidelityFX CAS (reverses upscale softness on true edges only).
 	float3 mnRGB = min(min(min(d, e), min(f, b)), h);
 	float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
 	float3 localMin = mnRGB2;
@@ -284,13 +320,14 @@ float4 main(PSIn i) : SV_Target {
 	float3 ampRGB = saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB);
 	ampRGB = rsqrt(max(ampRGB, 1e-5));
 
-	float peak = -rcp(lerp(8.0, 4.6, saturate(sharpness)));
+	float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
 	float3 wRGB = rcp(ampRGB) * peak;
 	float3 rcpWeight = rcp(1.0 + 4.0 * wRGB);
-	float3 casRGB = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
+	float3 casRaw = saturate((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight);
+	float3 casRGB = lerp(cleanBase, casRaw, edgeMask);
 
-	// Stage 2: Multi-scale 8-tap texture & line detail reconstruction (anti-ringing).
-	float s2 = s1 * 2.15;
+	// Stage 2: Noise-cored multi-scale 8-tap texture & line detail reconstruction.
+	float s2 = s1 * 2.0;
 	float2 dx2 = float2(texelSize.x * s2, 0.0);
 	float2 dy2 = float2(0.0, texelSize.y * s2);
 
@@ -304,22 +341,21 @@ float4 main(PSIn i) : SV_Target {
 	float3 mSE = sampleClamped(uv + dx2 + dy2, uvMax);
 
 	float3 blurRing = (e * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
-	float lumOrig = luma(e);
 	float hiLuma = luma(casRGB) - luma(blurRing);
 
-	// Soft-knee anti-ringing: full boost on subtle hair/grass/fabric detail, gentle clamp on huge subtitle edges.
-	float detailDelta = hiLuma / (1.0 + abs(hiLuma) * 4.5);
-	// Dark shadow noise gate keeps black bars & deep shadows clean.
-	float noiseGate = smoothstep(0.025, 0.11, lumOrig);
-	float3 outRGB = casRGB + detailDelta * (detailGain * noiseGate);
+	// Soft coring dead-zone removes residual micro-grain; soft knee prevents harsh halos.
+	float coredHi = sign(hiLuma) * max(0.0, abs(hiLuma) - 0.015);
+	float detailDelta = coredHi / (1.0 + abs(coredHi) * 5.0);
+	float shadowGate = smoothstep(0.03, 0.12, lE);
+	float3 outRGB = casRGB + detailDelta * (detailGain * detailMask * shadowGate);
 
-	// Softly bound overshoot around local neighborhood so edges stay crisp without haloing.
-	float3 softLo = localMin - 0.085;
-	float3 softHi = localMax + 0.085;
+	// Tight anti-ringing clamp around local neighborhood keeps lines clean & halo-free.
+	float3 softLo = localMin - 0.045;
+	float3 softHi = localMax + 0.045;
 	outRGB = saturate(clamp(outRGB, softLo, softHi));
 
-	// Stage 3: Wide-radius local micro-contrast clarity (survives 1080p/1440p window downscaling).
-	float s3 = s1 * 4.5;
+	// Stage 3: Edge-guided local micro-contrast clarity (lifts object separation without boosting grain).
+	float s3 = s1 * 4.2;
 	float2 d3 = float2(texelSize.x * s3, texelSize.y * s3);
 	float3 w1 = sampleClamped(uv + float2( d3.x,  d3.y), uvMax);
 	float3 w2 = sampleClamped(uv + float2(-d3.x,  d3.y), uvMax);
@@ -327,11 +363,12 @@ float4 main(PSIn i) : SV_Target {
 	float3 w4 = sampleClamped(uv + float2(-d3.x, -d3.y), uvMax);
 	float wideLuma = luma((w1 + w2 + w3 + w4) * 0.25);
 
-	float midMask = smoothstep(0.05, 0.20, lumOrig) * (1.0 - smoothstep(0.80, 0.96, lumOrig));
-	float localDiff = clamp(luma(outRGB) - wideLuma, -0.18, 0.18);
-	outRGB = saturate(outRGB + localDiff * (clarity * midMask));
+	float midMask = smoothstep(0.06, 0.20, lE) * (1.0 - smoothstep(0.80, 0.96, lE));
+	float localDiff = clamp(luma(outRGB) - wideLuma, -0.14, 0.14);
+	float clarityGate = smoothstep(0.022, 0.075, abs(localDiff)) * detailMask * midMask;
+	outRGB = saturate(outRGB + localDiff * (clarity * clarityGate));
 
-	// Stage 4: Adaptive perceptual vibrance (recovers washed-out compression without oversaturating skin).
+	// Stage 4: Subtle adaptive perceptual vibrance (gentle restoration without clipping).
 	float chMax = max(outRGB.r, max(outRGB.g, outRGB.b));
 	float chMin = min(outRGB.r, min(outRGB.g, outRGB.b));
 	float sat = chMax - chMin;
@@ -640,12 +677,12 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 					call(v.vctx, vctxSetStreamAutoProcessingMode, v.proc, 0, 1)
 					var fr vpFilterRange
 					if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
-						frac := float64(0.55)
+						frac := float64(0.28)
 						switch strength {
 						case SuperResLight:
-							frac = 0.30
+							frac = 0.14
 						case SuperResStrong:
-							frac = 0.80
+							frac = 0.42
 						}
 						level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
 						call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))

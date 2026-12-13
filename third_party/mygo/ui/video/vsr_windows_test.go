@@ -182,6 +182,128 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 	}
 }
 
+func TestD3D11CASShaderSuppressesFlatNoise(t *testing.T) {
+	dev, ctx, _, err := device.NewForVideo()
+	if err != nil {
+		t.Skipf("no D3D11 video device: %v", err)
+	}
+	defer func() {
+		free(&ctx)
+		free(&dev)
+	}()
+
+	pipe := newCASShaderPipeline(dev)
+	if pipe == nil || pipe.failed {
+		t.Fatalf("newCASShaderPipeline failed")
+	}
+	defer pipe.close()
+
+	// Synthesize a compressed parchment/brown flat background (RGB ~ 92,68,46)
+	// with realistic +/-5 pixel grain noise (the exact failure mode from cartoon/
+	// history videos with paper-texture backgrounds). Verify Strong super-res
+	// suppresses grain instead of amplifying it into sandpaper.
+	const w, h = 64, 64
+	const baseB, baseG, baseR = 46, 68, 92
+	srcPixels := make([]byte, w*h*4)
+	inAbsSum := 0
+	for y := range h {
+		for x := range w {
+			// Deterministic pseudo-random uncorrelated grain in [-5, +5]
+			hash := ((x*73856093) ^ (y*19349663)) & 0xFF
+			delta := (hash % 11) - 5
+			inAbsSum += max(delta, -delta)
+			off := (y*w + x) * 4
+			srcPixels[off] = byte(baseB + delta)
+			srcPixels[off+1] = byte(baseG + delta)
+			srcPixels[off+2] = byte(baseR + delta)
+			srcPixels[off+3] = 255
+		}
+	}
+	inMAD := float64(inAbsSum) / float64(w*h)
+
+	type subresourceData struct {
+		pSysMem          uintptr
+		sysMemPitch      uint32
+		sysMemSlicePitch uint32
+	}
+	initData := subresourceData{pSysMem: uintptr(unsafe.Pointer(&srcPixels[0])), sysMemPitch: w * 4}
+
+	const (
+		formatBGRA         = 87
+		bindShaderResource = 0x8
+		bindRenderTarget   = 0x20
+		usageStaging       = 3
+		cpuAccessRead      = 0x20000
+	)
+	var srcTex, srcSRV, dstTex, dstRTV, stgTex uintptr
+	td := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: bindShaderResource}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&td)), uintptr(unsafe.Pointer(&initData)), uintptr(unsafe.Pointer(&srcTex)))) {
+		t.Fatal("CreateTexture2D src failed")
+	}
+	defer free(&srcTex)
+	if failed(call(dev, devCreateShaderResourceView, srcTex, 0, uintptr(unsafe.Pointer(&srcSRV)))) {
+		t.Fatal("CreateShaderResourceView failed")
+	}
+	defer free(&srcSRV)
+
+	dd := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: bindRenderTarget}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&dd)), 0, uintptr(unsafe.Pointer(&dstTex)))) {
+		t.Fatal("CreateTexture2D dst failed")
+	}
+	defer free(&dstTex)
+	if failed(call(dev, devCreateRenderTargetView, dstTex, 0, uintptr(unsafe.Pointer(&dstRTV)))) {
+		t.Fatal("CreateRenderTargetView failed")
+	}
+	defer free(&dstRTV)
+
+	sd := texture2DDesc{Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuAccessRead}
+	if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&stgTex)))) {
+		t.Fatal("CreateTexture2D staging failed")
+	}
+	defer free(&stgTex)
+
+	v := &d3d11VSR{cas: pipe}
+	v.runCASPass(ctx, srcSRV, dstRTV, 32, 32, w, h, w, h, SuperResStrong, false)
+	call(ctx, ctxCopyResource, stgTex, dstTex)
+	var mapped struct {
+		data               uintptr
+		rowPitch, depthPit uint32
+	}
+	if failed(call(ctx, ctxMap, stgTex, 0, 1, 0, uintptr(unsafe.Pointer(&mapped)))) {
+		t.Fatal("Map staging failed")
+	}
+	defer call(ctx, ctxUnmap, stgTex, 0)
+	row := unsafe.Slice((*byte)(cptr(mapped.data)), int(mapped.rowPitch)*h)
+
+	// Measure interior (skip 4px border) green-channel deviation from its mean.
+	sumG, cnt := 0, 0
+	for y := 4; y < h-4; y++ {
+		for x := 4; x < w-4; x++ {
+			sumG += int(row[y*int(mapped.rowPitch)+x*4+1])
+			cnt++
+		}
+	}
+	meanG := float64(sumG) / float64(cnt)
+	outAbsSum, maxDev := 0.0, 0.0
+	for y := 4; y < h-4; y++ {
+		for x := 4; x < w-4; x++ {
+			diff := float64(row[y*int(mapped.rowPitch)+x*4+1]) - meanG
+			if diff < 0 {
+				diff = -diff
+			}
+			outAbsSum += diff
+			if diff > maxDev {
+				maxDev = diff
+			}
+		}
+	}
+	outMAD := outAbsSum / float64(cnt)
+	t.Logf("Flat noisy parchment (SuperResStrong): inMAD=%.2f -> outMAD=%.2f (maxDev=%.2f)", inMAD, outMAD, maxDev)
+	if outMAD > inMAD {
+		t.Fatalf("shader amplified flat-surface grain noise: inMAD=%.2f -> outMAD=%.2f", inMAD, outMAD)
+	}
+}
+
 func TestVSROutputSizeCovers1KAnd2KTo4K(t *testing.T) {
 	SetSuperResUpscale2K(true)
 	cases := []struct {

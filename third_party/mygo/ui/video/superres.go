@@ -167,11 +167,11 @@ func strengthLabel(s SuperResStrength) string {
 func strengthCASParams(s SuperResStrength) (sharpness, detailGain, clarity, vibrance float32) {
 	switch s {
 	case SuperResLight:
-		return 0.58, 0.60, 0.11, 0.04
+		return 0.45, 0.42, 0.06, 0.03
 	case SuperResStrong:
-		return 1.00, 1.95, 0.36, 0.16
+		return 0.92, 1.25, 0.18, 0.09
 	default:
-		return 0.88, 1.25, 0.22, 0.09
+		return 0.72, 0.80, 0.12, 0.06
 	}
 }
 
