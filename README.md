@@ -22,17 +22,17 @@
   <img src="docs/ximalaya-icon.png" width="56" height="56" alt="MyXimalaya 喜马拉雅图标">
 </p>
 
-# MyDouyin
+# XoDouyin
 
-**开源原生十合一视频、直播、小说与有声书多端客户端（macOS / Windows / Linux / Android / Android TV / Docker 伴侣）**
+**开源原生十合一视频、直播、小说与有声书多端客户端（macOS / Windows / Linux / iOS / Android / Android TV / Docker 伴侣）**
 
 **简体中文** · [English](README.en.md)
 
-[![最新版本](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![最新版本](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[下载最新版](https://github.com/margbug01/MyDouyin/releases/latest)** · [端侧兼容矩阵](#端侧与平台兼容矩阵) · [模式目录与详细文档](#内置模式与插件导航目录) · [安装与部署](#快速下载与安装) · [全局特性](#全局能力与快捷键概览) · [性能实测](#性能与资源占用亮点) · [更新日志](CHANGELOG.md) · [路线图](ROADMAP.md)
+**[下载最新版](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [端侧兼容矩阵](#端侧与平台兼容矩阵) · [模式目录与详细文档](#内置模式与插件导航目录) · [安装与部署](#快速下载与安装) · [全局特性](#全局能力与快捷键概览) · [性能实测](#性能与资源占用亮点) · [更新日志](CHANGELOG.md) · [路线图](ROADMAP.md)
 
 <br>
 
@@ -53,12 +53,13 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 
 | 端侧 / 平台 | 架构与系统要求 | 界面与解码管线 | 详细说明 |
 | --- | --- | --- | --- |
-| **Windows 桌面端** | Windows 10 / 11（`x64` / `ARM64`） | Media Foundation + D3D11 硬解（无 FFmpeg），支持 D3D11 软件兼容渲染模式与后台 0% GPU 省电 | [全局与诊断](guides/global-and-shortcuts.md) |
-| **macOS 桌面端** | macOS 13 Ventura 及以上（`Apple Silicon` / `Intel`） | AVFoundation 原生零写盘硬解（1080p 约 65 MB），支持应用内签名增量更新 | [全局与 FAQ](guides/global-and-shortcuts.md) |
+| **Windows 桌面端** | Windows 10 / 11（`x64` / `ARM64`） | Media Foundation + D3D11 硬解（无 FFmpeg），内置免外置播放器 **D3D11 硬件超分（RTX VSR / Intel VSR / 通用高质量）+ GPU FidelityFX CAS 1K/2K→4K 实时升频与状态徽章**、自定义左上角品牌名与后台 0% GPU 省电 | [全局与诊断](guides/global-and-shortcuts.md) |
+| **macOS 桌面端** | macOS 13 Ventura 及以上（`Apple Silicon` / `Intel`） | AVFoundation 原生零写盘硬解（1080p 约 65 MB），支持自定义左上角品牌名与应用内增量更新 | [全局与 FAQ](guides/global-and-shortcuts.md) |
 | **Linux 桌面端** | `x86_64` 发行版包或源码编译（实验性） | MyGo（OpenGL）+ GStreamer（VA-API / NVDEC）+ WebKitGTK 4.1 | [Linux 源码构建](guides/global-and-shortcuts.md#五linux-从源码编译与运行实验性) |
+| **iOS 原生端（iPhone / iPad）** | iOS 17.0+ / 深度适配 **iOS 26 Liquid Glass**（`arm64` 未签名 IPA，支持自签 / TrollStore） | SwiftUI 原生液态玻璃界面 + 内嵌 Go 核心（`libmydouyincore.a`）+ AVPlayer 原生硬解，支持抖音 / B 站 / 红果 / TVBox、原画直播、全平台引力场、动态表情/实况评论图、系统分享、离线刷屏与国内 DoH/DNS 加速 | [iOS 源码与构建](ios/) · [Releases 下载](https://github.com/Kian0-cell/MyDouyin/releases/latest) |
 | **Android 手机与平板** | Android 6.0+（`arm64-v8a` / `armeabi-v7a` / `universal`） | 触屏沉浸式透明状态栏全屏播放、手势切台、独立触屏排版与定时关闭 | [Android 端指南](guides/android-tv-and-companion.md) |
 | **Android TV** | 标准版 Android 6.0+ 与独立老电视版 **Android 5.1（API 22+）** | 遥控器 D-pad 界面、四栏设置与平台显隐管理、飞鼠进度条、定时关闭与自更新 | [Android TV 指南](guides/android-tv-and-companion.md) |
-| **无头 Linux / Docker 伴侣** | `linux/amd64` / `linux/arm64`（`mydouyin-companion`） | 零 GUI 静态 Go 服务 + 内置 JRE 21（TVBox T3 引擎）+ 独立鉴权暗色 WebUI（`43221`） | [伴侣与 Docker 指南](guides/android-tv-and-companion.md#四桌面客厅伴侣与无头-linux--docker-伴侣服务端) · [NAS 部署](deploy/README.md) |
+| **无头 Linux / Docker 伴侣** | `linux/amd64` / `linux/arm64`（`xodouyin-companion`） | 零 GUI 静态 Go 服务 + 内置 JRE 21（TVBox T3 引擎）+ 独立鉴权暗色 WebUI（`43221`） | [伴侣与 Docker 指南](guides/android-tv-and-companion.md#四桌面客厅伴侣与无头-linux--docker-伴侣服务端) · [NAS 部署](deploy/README.md) |
 
 ---
 
@@ -84,7 +85,7 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 
 ## 快速下载与安装
 
-所有安装包与校验文件（`SHA256SUMS`）同步发布在 Cloudflare R2 镜像 `https://dl.imclawd.tech/mydouyin/` 与 [GitHub Releases](https://github.com/margbug01/MyDouyin/releases/latest)。
+所有安装包与校验文件（`SHA256SUMS`）发布在 [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest)。
 
 ### 1. 桌面端（macOS / Windows / Linux）
 
@@ -110,13 +111,18 @@ curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
 
   Linux 端使用番茄小说离线听书（系统 TTS）需自行安装 [Piper](https://github.com/rhasspy/piper) 及中文语音模型（`.onnx`）。
 
-### 2. Android 手机 / 平板与 Android TV
+### 2. iOS 原生端（iPhone / iPad，iOS 17–26+）
+
+- 从 [GitHub Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest) 下载 `XoDouyin-<版本>-ios-arm64-unsigned.ipa`。
+- 支持 **TrollStore 巨魔永久安装** 或 **AltStore / SideStore / 爱思 / 个人证书自签安装**，内嵌纯 Go 核心直连（无需后台挂电脑），开箱支持抖音、红果短剧（含手机号验证码登录）、B 站、TVBox、原画直播与液态玻璃沉浸交互。
+
+### 3. Android 手机 / 平板与 Android TV
 
 - 标准版（Android 6.0+）：不确定架构装 `mydouyin-tv-<版本>-universal.apk`（也可按系统位数选 `arm64-v8a` 或 `armeabi-v7a`）。
 - Android 5.1（API 22）老电视：装独立包 `mydouyin-tv-api22-<版本>-<架构>.apk`（`dev.margbug.mydouyin.tv.legacy`）。
 - 完整选包、TCL / 雷鸟国行电视安装方法与伴侣配对步骤见 [Android 端与客厅伴侣指南](guides/android-tv-and-companion.md)。
 
-### 3. 无头 Docker 客厅伴侣服务端（NAS / Linux）
+### 4. 无头 Docker 客厅伴侣服务端（NAS / Linux）
 
 无需电脑常开，即可为 Android TV 提供 24 小时加密同步、十平台 WebUI 扫码 / Cookie 管理与内置 JRE 21 的 TVBox T3 引擎（详见 [deploy/README.md](deploy/README.md)）：
 

@@ -22,17 +22,17 @@
   <img src="docs/ximalaya-icon.png" width="56" height="56" alt="MyXimalaya icon">
 </p>
 
-# MyDouyin
+# XoDouyin
 
-**Open-source native 10-in-1 video, multi-live, novel, and audiobook client (macOS / Windows / Linux / Android / Android TV / Docker Companion)**
+**Open-source native 10-in-1 video, multi-live, novel, and audiobook client (macOS / Windows / Linux / iOS / Android / Android TV / Docker Companion)**
 
 [简体中文](README.md) · **English**
 
-[![Latest Release](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=latest&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=latest&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[Download Latest](https://github.com/margbug01/MyDouyin/releases/latest)** · [Platforms](#platform-and-endpoint-compatibility) · [Modes & Guides](#supported-modes-and-guide-directory) · [Install](#quick-download-and-installation) · [Global Features](#global-features-and-shortcuts) · [Performance](#measured-performance-highlights) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md)
+**[Download Latest](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [Platforms](#platform-and-endpoint-compatibility) · [Modes & Guides](#supported-modes-and-guide-directory) · [Install](#quick-download-and-installation) · [Global Features](#global-features-and-shortcuts) · [Performance](#measured-performance-highlights) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md)
 
 <br>
 
@@ -53,12 +53,13 @@ MyDouyin is built with Go and [MyGo](https://github.com/egoist/mygo), unifying *
 
 | Platform / Endpoint | Requirements | UI and media pipeline | Guide |
 | --- | --- | --- | --- |
-| **Windows Desktop** | Windows 10 / 11 (`x64` / `ARM64`) | Media Foundation + D3D11 hardware decode (no FFmpeg), software compatibility rendering mode, 0% background GPU decode | [Global & Diagnostics](guides/en/global-and-shortcuts.md) |
-| **macOS Desktop** | macOS 13 Ventura or later (`Apple Silicon` / `Intel`) | Native AVFoundation zero-disk-cache decode (~65 MB at 1080p) with signed in-app delta updates | [Global & FAQ](guides/en/global-and-shortcuts.md) |
+| **Windows Desktop** | Windows 10 / 11 (`x64` / `ARM64`) | Media Foundation + D3D11 hardware decode (no FFmpeg), built-in **D3D11 Hardware Super-Resolution (RTX VSR / Intel VSR / Universal HQ) + GPU FidelityFX CAS 1K/2K→4K upscaling with live status badge**, custom top-left brand title, 0% background GPU decode | [Global & Diagnostics](guides/en/global-and-shortcuts.md) |
+| **macOS Desktop** | macOS 13 Ventura or later (`Apple Silicon` / `Intel`) | Native AVFoundation zero-disk-cache decode (~65 MB at 1080p) with custom brand title and in-app updates | [Global & FAQ](guides/en/global-and-shortcuts.md) |
 | **Linux Desktop** | `x86_64` packages or build from source (experimental) | MyGo (OpenGL) + GStreamer (VA-API / NVDEC) + WebKitGTK 4.1 | [Linux Source Build](guides/en/global-and-shortcuts.md#5-linux-source-build-experimental) |
+| **iOS Native App (iPhone / iPad)** | iOS 17.0+ / optimized for **iOS 26 Liquid Glass** (`arm64` unsigned IPA for TrollStore / sideloading) | Native SwiftUI Liquid Glass UI + embedded Go core (`libmydouyincore.a`) + AVPlayer hardware decode; supports Douyin, bilibili, Hongguo (SMS login), TVBox, original-quality live rooms, multi-platform Gravity Field, animated stickers/Live Photos, native share & domestic DoH/DNS acceleration | [iOS Source](ios/) · [Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest) |
 | **Android Phone & Tablet** | Android 6.0+ (`arm64-v8a` / `armeabi-v7a` / `universal`) | Immersive transparent status-bar fullscreen, swipe channel switching, touch typography, and sleep timer | [Android Guide](guides/en/android-tv-and-companion.md) |
 | **Android TV** | Standard Android 6.0+ and legacy **Android 5.1 (API 22+)** | D-pad remote UI, 4-tab settings with mode visibility manager, air-mouse seek bar, sleep timer, and self-updater | [Android TV Guide](guides/en/android-tv-and-companion.md) |
-| **Headless Linux / Docker Companion** | `linux/amd64` / `linux/arm64` (`mydouyin-companion`) | Zero-GUI static Go daemon + JRE 21 (TVBox T3 spiders) + authenticated dark WebUI (`43221`) | [Companion Guide](guides/en/android-tv-and-companion.md#4-desktop-companion-and-headless-linux--docker-companion-server) · [NAS Deploy](deploy/README.md) |
+| **Headless Linux / Docker Companion** | `linux/amd64` / `linux/arm64` (`xodouyin-companion`) | Zero-GUI static Go daemon + JRE 21 (TVBox T3 spiders) + authenticated dark WebUI (`43221`) | [Companion Guide](guides/en/android-tv-and-companion.md#4-desktop-companion-and-headless-linux--docker-companion-server) · [NAS Deploy](deploy/README.md) |
 
 ---
 
