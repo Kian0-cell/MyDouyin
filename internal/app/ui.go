@@ -1227,6 +1227,17 @@ func (a *app) mineHeader(c *ui.Context) {
 			ui.Row(c.Key("history-tools")).Gap(8).AlignItems(ui.Center).Children(func() {
 				a.historyFilterSelect(c)
 				a.historyFindField(c)
+				if a.hub != nil {
+					hb := ui.ButtonBase(c.Key("mine-open-hub-history")).Height(32).PaddingX(11).Radius(16).Row().Gap(5).Center().
+						FocusRing(false).Border(1, pal.pillBorder).Label(tl("打开跨平台历史中心"))
+					hb.Background(onOff(hb.Hovered(), pal.pillHoverBg, pal.pillBg)).Children(func() {
+						ui.Icon(c, iconHistory).Size(13, 13).TextColor(onOff(hb.Hovered(), pal.accent, pal.muted))
+						ui.Text(c, tl("跨平台历史")).FontSize(12).FontWeight(600).TextColor(onOff(hb.Hovered(), pal.strong, pal.text)).SingleLine()
+					})
+					if hb.Clicked() {
+						a.openHubHistory()
+					}
+				}
 			})
 		}
 		if p := a.mine[a.mineTab]; (a.mineTab == "喜欢" || a.mineTab == "收藏") && p != nil && len(p.list) > 0 {
@@ -1240,11 +1251,12 @@ func (a *app) mineHeader(c *ui.Context) {
 
 // historyFindField finds in 观看历史 what is typed, on Enter (#61).
 func (a *app) historyFindField(c *ui.Context) {
-	ui.Row(c.Key("history-find")).Width(260).Height(32).Radius(8).Padding(0, 4, 0, 10).Gap(6).
-		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).Children(func() {
-		ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.faint)
+	ui.Row(c.Key("history-find")).Width(260).Height(32).Radius(16).Padding(0, 6, 0, 12).Gap(6).
+		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).
+		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.muted)
 		in := ui.TextInputBase(c.Key("history-find-in"), &a.historyFind).Grow(1).MinWidth(0).
-			Placeholder(tl("搜看过的视频或直播：标题、主播")).FontSize(13).Label(tl("搜索观看历史"))
+			Placeholder(tl("搜看过的视频或直播：标题、主播")).FontSize(12.5).Label(tl("搜索观看历史"))
 		if in.Submitted() && !in.Composing() {
 			a.findInHistory(a.historyFind)
 		}

@@ -310,8 +310,12 @@ type hubUIState struct {
 	mode       hubPanelMode
 	filter           hub.Source // "" lists every source
 	unfinished       bool       // true shows only items with resumable progress
+	timeRange        string     // "", "today", "week", "older"
+	sortUnfinished   bool       // true floats unfinished items to the top
 	historyQuery     string     // instant in-history filter query
 	historySearchBox ui.Handle
+	lastForgot       *hub.Item
+	lastForgotAt     time.Time
 
 	items     []hub.Item // the merged timeline
 	itemsRev  uint64
@@ -385,6 +389,7 @@ func (a *app) openHubHistory() {
 	a.hubCheckpointActive()
 	a.hubUI.open, a.hubUI.mode, a.hubUI.clearAsk = true, hubPanelHistory, false
 	a.hubUI.historyQuery = ""
+	a.hubUI.lastForgot = nil
 	if a.hubUI.loading || (time.Since(a.hubUI.loaded) < time.Minute && a.hubUI.loadedRev == a.hubRev) {
 		return
 	}
@@ -392,17 +397,60 @@ func (a *app) openHubHistory() {
 }
 
 // forgetHubItem removes one watch history item locally and records a tombstone
-// so older copies from site histories stay hidden.
+// so older copies from site histories stay hidden, keeping a brief undo handle.
 func (a *app) forgetHubItem(it hub.Item) {
 	if a.hub == nil || !a.hub.Forget(it.Source, it.ID) {
 		return
 	}
+	copyItem := it
+	a.hubUI.lastForgot = &copyItem
+	a.hubUI.lastForgotAt = time.Now()
 	a.hubRev++
 	a.hubUI.items = a.hub.Visible(a.hubUI.items)
 	a.hubUI.itemsRev++
 	if a.hubUI.loading { // a load under way read the history before the delete
 		a.refreshHubHistory()
 	}
+}
+
+// undoForgetHubItem restores the most recently deleted history entry cleanly.
+func (a *app) undoForgetHubItem() {
+	if a.hub == nil || a.hubUI.lastForgot == nil {
+		return
+	}
+	it := *a.hubUI.lastForgot
+	a.hubUI.lastForgot = nil
+	if !a.hub.Restore(it) {
+		return
+	}
+	a.hubRev++
+	a.hubUI.items = hub.Merge(a.hub.Recent(0), a.hubUI.items)
+	a.hubUI.items = a.hub.Visible(a.hubUI.items)
+	a.hubUI.itemsRev++
+}
+
+// forgetFinishedHubItems clears completed watch entries in the current filter scope.
+func (a *app) forgetFinishedHubItems() {
+	if a.hub == nil {
+		return
+	}
+	removed := 0
+	for _, it := range a.hubUI.items {
+		if a.hubUI.filter != "" && it.Source != a.hubUI.filter {
+			continue
+		}
+		if it.Source != hub.Fanqie && it.Finished() && a.hub.Forget(it.Source, it.ID) {
+			removed++
+		}
+	}
+	if removed == 0 {
+		return
+	}
+	a.hubUI.lastForgot = nil
+	a.hubRev++
+	a.hubUI.items = a.hub.Visible(a.hubUI.items)
+	a.hubUI.itemsRev++
+	a.toast = fmt.Sprintf("已清理 %d 条已看完的记录", removed)
 }
 
 // refreshHubHistory merges the local log with every server history ready.
@@ -870,6 +918,8 @@ func (a *app) hubOverlay(c *ui.Context) {
 			ui.Box(c).Height(1).Background(pal.hairline)
 			if a.hubUI.mode == hubPanelHistory {
 				a.hubFilters(c)
+				a.hubSubToolbar(c, panelW)
+				a.hubUndoBanner(c)
 				a.hubHistoryBody(c, panelW, cols)
 				return
 			}
@@ -884,7 +934,15 @@ func (a *app) hubClearControl(c *ui.Context) {
 	u := &a.hubUI
 	if !u.clearAsk || u.clearFor != u.filter {
 		if len(u.items) > 0 {
-			hubPressText(c, "hub-clear", "清空", "清空观看历史", func() { u.clearAsk, u.clearFor = true, u.filter })
+			btn := ui.ButtonBase(c.Key("hub-clear")).Height(28).PaddingX(10).Radius(14).Center().
+				FocusRing(false).Border(1, pal.hairline).Label(tl("清空观看历史"))
+			btn.Background(onOff(btn.Hovered(), pal.accent.Alpha(0.14), pal.pillBg)).Children(func() {
+				ui.Text(c, tl("清空")).FontSize(12).FontWeight(500).
+					TextColor(onOff(btn.Hovered(), pal.accent, pal.muted)).SingleLine()
+			})
+			if btn.Clicked() {
+				u.clearAsk, u.clearFor = true, u.filter
+			}
 		}
 		return
 	}
@@ -894,12 +952,13 @@ func (a *app) hubClearControl(c *ui.Context) {
 	}
 	ui.Text(c, tl("清空"+scope+"观看记录？各网站账号里的历史不受影响")).FontSize(12).TextColor(pal.faint).SingleLine()
 	hubPressText(c, "hub-clear-no", "取消", "取消", func() { u.clearAsk = false })
-	b := ui.ButtonBase(c.Key("hub-clear-yes")).Height(26).PaddingX(10).Radius(7).Center().FocusRing(false).Label(tl("确认清空"))
-	b.Background(onOff(b.Hovered(), pal.hover, ui.Transparent)).Border(1, pal.accent).Children(func() {
+	b := ui.ButtonBase(c.Key("hub-clear-yes")).Height(28).PaddingX(11).Radius(14).Center().FocusRing(false).Label(tl("确认清空"))
+	b.Background(onOff(b.Hovered(), pal.accent.Alpha(0.24), pal.accent.Alpha(0.14))).Border(1, pal.accent).Children(func() {
 		ui.Text(c, tl("确认清空")).FontSize(12).FontWeight(600).TextColor(pal.accent).SingleLine()
 	})
 	if b.Clicked() {
 		u.clearAsk = false
+		u.lastForgot = nil
 		a.hub.Clear(u.filter)
 		u.items = a.hub.Visible(u.items)
 		u.itemsRev++
@@ -907,6 +966,123 @@ func (a *app) hubClearControl(c *ui.Context) {
 			a.refreshHubHistory()
 		}
 	}
+}
+
+// hubSubToolbar renders compact time-range pills, sort toggle, optional narrow
+// search field, and one-click "清理已看完" action under the source chips.
+func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
+	u := &a.hubUI
+	if len(u.items) == 0 && u.historyQuery == "" {
+		return
+	}
+	finishedCount := 0
+	for _, it := range u.items {
+		if u.filter != "" && it.Source != u.filter {
+			continue
+		}
+		if it.Source != hub.Fanqie && it.Finished() {
+			finishedCount++
+		}
+	}
+	ui.Row(c.Key("hub-subbar")).Padding(7, 18, 7, 20).Gap(8).Wrap().AlignItems(ui.Center).
+		Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.08), ui.RGBA(15, 23, 42, 0.015))).Children(func() {
+		ranges := []struct{ id, label string }{
+			{"", "全部时间"},
+			{"today", "今天"},
+			{"week", "近7天"},
+			{"older", "更早"},
+		}
+		ui.Row(c.Key("hub-time-seg")).Padding(2).Gap(2).Radius(9).AlignItems(ui.Center).
+			Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.24), ui.RGBA(15, 23, 42, 0.05))).
+			Border(1, pal.hairline).Children(func() {
+			for _, rg := range ranges {
+				on := u.timeRange == rg.id
+				b := ui.ButtonBase(c.Key("hub-time:"+rg.id)).Height(24).PaddingX(9).Radius(7).Center().
+					FocusRing(false).Label(tl("时间范围：" + rg.label))
+				if on {
+					b.Background(pal.tabActiveBg).Border(1, pal.tabActiveBd)
+				} else if b.Hovered() {
+					b.Background(pal.hover)
+				}
+				b.Children(func() {
+					ui.Text(c, tl(rg.label)).FontSize(11.5).FontWeight(onOff(on, 600, 500)).
+						TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
+				})
+				if b.Clicked() {
+					u.timeRange = rg.id
+				}
+			}
+		})
+
+		sortBtn := ui.ButtonBase(c.Key("hub-sort-toggle")).Height(26).PaddingX(10).Radius(13).Row().Gap(4).Center().
+			FocusRing(false).Label(tl("切换排序方式"))
+		if u.sortUnfinished {
+			sortBtn.Background(pal.accent.Alpha(onOff(pal.dark, float32(0.16), 0.10))).Border(1, pal.accent.Alpha(0.42))
+		} else {
+			sortBtn.Background(onOff(sortBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+		}
+		sortBtn.Children(func() {
+			ui.Text(c, tl(onOff(u.sortUnfinished, "排序：未看完优先", "排序：最近观看"))).
+				FontSize(11.5).FontWeight(onOff(u.sortUnfinished, 600, 500)).
+				TextColor(onOff(u.sortUnfinished, pal.accent, pal.muted)).SingleLine()
+		})
+		if sortBtn.Clicked() {
+			u.sortUnfinished = !u.sortUnfinished
+		}
+
+		if panelW < 720 {
+			qFocused := c.Focused(u.historySearchBox)
+			ui.Row(c.Key("hub-history-search-narrow")).Width(170).Height(26).PaddingX(8).Gap(5).Radius(13).AlignItems(ui.Center).
+				Background(onOff(qFocused, pal.searchFocus, pal.searchTint)).
+				Border(1, onOff(qFocused, pal.accent.Alpha(0.55), pal.searchBorder)).Children(func() {
+				ui.Icon(c, iconSearch).Size(11.5, 11.5).TextColor(onOff(qFocused, pal.accent, pal.muted))
+				ui.TextInputBase(c.Key("hub-history-search-sm"), &u.historyQuery).Bind(&u.historySearchBox).
+					Grow(1).MinWidth(0).Placeholder(tl("筛选标题或作者…")).FontSize(11.5).Label(tl("筛选观看历史"))
+			})
+		}
+
+		ui.Box(c).Grow(1)
+		if finishedCount > 0 && !u.unfinished {
+			cf := ui.ButtonBase(c.Key("hub-clear-finished")).Height(26).PaddingX(10).Radius(13).Center().
+				FocusRing(false).Label(tl("清理已看完"))
+			cf.Background(onOff(cf.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline).Children(func() {
+				ui.Text(c, tl(fmt.Sprintf("清理已看完 (%d)", finishedCount))).FontSize(11.5).FontWeight(500).
+					TextColor(onOff(cf.Hovered(), pal.text, pal.muted)).SingleLine()
+			})
+			if cf.Clicked() {
+				a.forgetFinishedHubItems()
+			}
+		}
+	})
+	ui.Box(c).Height(1).Background(pal.hairline)
+}
+
+func (a *app) hubUndoBanner(c *ui.Context) {
+	u := &a.hubUI
+	if u.lastForgot == nil {
+		return
+	}
+	if time.Since(u.lastForgotAt) > 12*time.Second {
+		u.lastForgot = nil
+		return
+	}
+	ui.Row(c.Key("hub-undo-bar")).Padding(8, 18, 8, 20).Gap(10).AlignItems(ui.Center).
+		Background(pal.accent.Alpha(onOff(pal.dark, float32(0.11), 0.07))).Children(func() {
+		ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
+		ui.Text(c, tl("已移除 1 条观看记录")).FontSize(12).FontWeight(500).TextColor(pal.text).Grow(1).SingleLine()
+		undoBtn := ui.ButtonBase(c.Key("hub-undo-btn")).Height(24).PaddingX(10).Radius(12).Center().
+			FocusRing(false).Background(pal.accent).Label(tl("撤销删除"))
+		undoBtn.Children(func() {
+			ui.Text(c, tl("撤销")).FontSize(11.5).FontWeight(700).TextColor(white).SingleLine()
+		})
+		if undoBtn.Clicked() {
+			a.undoForgetHubItem()
+		}
+		if iconButton(c.Key("hub-undo-dismiss"), iconClose, 11, pal.muted, "关闭提示").Clicked() {
+			u.lastForgot = nil
+		}
+	})
+	ui.Box(c).Height(1).Background(pal.hairline)
 }
 
 type hubFilterCounts struct {
@@ -1034,19 +1210,40 @@ type hubLine struct {
 // line, keeping only filter's source when one is chosen and only unfinished
 // items when unfinished is true.
 func hubTimeline(items []hub.Item, filter hub.Source, unfinished bool, now time.Time, cols int) []hubLine {
-	return hubTimelineFiltered(items, filter, unfinished, "", now, cols)
+	return hubTimelineFiltered(items, filter, unfinished, "", false, "", now, cols)
 }
 
-func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, query string, now time.Time, cols int) []hubLine {
+func hubMatchesTimeRange(watchedAt, now time.Time, timeRange string) bool {
+	if timeRange == "" {
+		return true
+	}
+	day := hubDay(watchedAt, now)
+	switch timeRange {
+	case "today":
+		return day == "今天"
+	case "week":
+		if watchedAt.IsZero() {
+			return false
+		}
+		return now.Sub(watchedAt) <= 7*24*time.Hour
+	case "older":
+		return day == "更早"
+	default:
+		return true
+	}
+}
+
+func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
 	q := strings.ToLower(strings.TrimSpace(query))
-	var out []hubLine
-	last := ""
-	lastDayIdx := -1
+	filtered := make([]hub.Item, 0, len(items))
 	for _, it := range items {
 		if filter != "" && it.Source != filter {
 			continue
 		}
 		if unfinished && !it.Unfinished() {
+			continue
+		}
+		if !hubMatchesTimeRange(it.WatchedAt, now, timeRange) {
 			continue
 		}
 		if q != "" {
@@ -1056,6 +1253,37 @@ func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, q
 				continue
 			}
 		}
+		filtered = append(filtered, it)
+	}
+	if sortUnfinished && len(filtered) > 1 {
+		unfin := make([]hub.Item, 0, len(filtered))
+		rest := make([]hub.Item, 0, len(filtered))
+		for _, it := range filtered {
+			if it.Unfinished() {
+				unfin = append(unfin, it)
+			} else {
+				rest = append(rest, it)
+			}
+		}
+		var out []hubLine
+		appendGroup := func(heading string, group []hub.Item) {
+			if len(group) == 0 {
+				return
+			}
+			out = append(out, hubLine{day: heading, dayCount: len(group)})
+			for i := 0; i < len(group); i += cols {
+				out = append(out, hubLine{items: group[i:min(i+cols, len(group))]})
+			}
+		}
+		appendGroup("未看完 · 接着看", unfin)
+		appendGroup("其他记录", rest)
+		return out
+	}
+
+	var out []hubLine
+	last := ""
+	lastDayIdx := -1
+	for _, it := range filtered {
 		if day := hubDay(it.WatchedAt, now); day != last {
 			lastDayIdx = len(out)
 			out = append(out, hubLine{day: day})
@@ -1126,17 +1354,64 @@ func hubWhen(t, now time.Time) string {
 }
 
 type hubTimelineKey struct {
-	rev        uint64
-	filter     hub.Source
-	unfinished bool
-	query      string
-	cols       int
-	day        time.Time
+	rev            uint64
+	filter         hub.Source
+	unfinished     bool
+	timeRange      string
+	sortUnfinished bool
+	query          string
+	cols           int
+	day            time.Time
 }
 
 type hubTimelineCache struct {
 	key   hubTimelineKey
 	lines []hubLine
+}
+
+func (a *app) hubResumeHero(c *ui.Context, it hub.Item) {
+	srcColor := a.hubSourceColor(it.Source)
+	title := hubItemTitle(it)
+	prog := hubProgressText(it)
+	ui.Box(c.Key("hub-resume-hero-wrap")).Padding(12, 16, 2, 16).Children(func() {
+		bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.048), ui.Hex("#ffffff")).Mix(srcColor, onOff(pal.dark, float32(0.09), 0.05))
+		ui.Row(c.Key("hub-resume-hero")).Padding(10, 14).Gap(14).Radius(14).AlignItems(ui.Center).
+			Background(bg).Border(1, srcColor.Alpha(onOff(pal.dark, float32(0.36), 0.30))).
+			InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+			ui.Box(c).Size(96, 54).Radius(8).Clip().Background(pal.well).Shrink(0).Children(func() {
+				if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
+					ui.Image(c, bmp).Fill().Fit(ui.Cover)
+				}
+				if it.Duration > 0 && it.Progress > 0 {
+					frac := min(1, float32(it.Progress)/float32(it.Duration))
+					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
+						ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(96 * frac).Background(srcColor)
+					})
+				}
+			})
+			ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Height(19).PaddingX(7).Radius(9.5).AlignItems(ui.Center).Background(srcColor.Alpha(0.18)).Children(func() {
+						ui.Text(c, tl("最近正在看")).FontSize(10.5).FontWeight(700).TextColor(srcColor).SingleLine()
+					})
+					ui.Text(c, tl(a.hubSourceLabel(it.Source))).FontSize(11).FontWeight(600).TextColor(pal.muted).SingleLine()
+					if prog != "" {
+						ui.Text(c, tl("· "+prog)).FontSize(11).TextColor(pal.faint).SingleLine()
+					}
+				})
+				ui.Text(c, tl(title)).FontSize(13.5).FontWeight(700).TextColor(pal.strong).SingleLine()
+			})
+			playBtn := ui.ButtonBase(c.Key("hub-resume-hero-play")).Height(32).PaddingX(14).Radius(16).Row().Gap(6).Center().
+				FocusRing(false).Background(srcColor).Label(tl("继续播放最近记录"))
+			playBtn.Children(func() {
+				ui.Icon(c, iconPlay).Size(11, 11).TextColor(white)
+				ui.Text(c, tl("继续播放")).FontSize(12).FontWeight(700).TextColor(white).SingleLine()
+			})
+			if playBtn.Clicked() {
+				a.hubOpenItem(it)
+			}
+		})
+	})
 }
 
 func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
@@ -1148,9 +1423,9 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	u := &a.hubUI
 	y, m, d := now.Date()
 	qNorm := strings.ToLower(strings.TrimSpace(u.historyQuery))
-	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
+	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
 	if u.timeline.key != key {
-		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, qNorm, now, cols)}
+		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
 	}
 	lines := u.timeline.lines
 	colW := hubColW(panelW, cols)
@@ -1158,14 +1433,15 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	if len(lines) == 0 {
 		ui.Column(c).Gap(8).Padding(36, 24).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(44, 44).Radius(14).Background(pal.pillBg).Border(1, pal.hairline).Center().Children(func() {
-				ui.Icon(c, onOff(qNorm != "", iconSearch, iconHistory)).Size(20, 20).TextColor(pal.faint)
+				ui.Icon(c, onOff(qNorm != "" || u.timeRange != "", iconSearch, iconHistory)).Size(20, 20).TextColor(pal.faint)
 			})
 			switch {
-			case qNorm != "":
+			case qNorm != "" || u.timeRange != "":
 				ui.Text(c, tl("没有匹配的观看记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
-				ui.Text(c, tl("试试更换关键词，或清空当前筛选条件。")).FontSize(12.5).TextColor(pal.faint)
-				if ui.Button(c.Key("hub-clear-q"), tl("清空筛选")).Clicked() {
+				ui.Text(c, tl("试试更换关键词或切换时间范围。")).FontSize(12.5).TextColor(pal.faint)
+				if ui.Button(c.Key("hub-clear-q"), tl("重置筛选")).Clicked() {
 					u.historyQuery = ""
+					u.timeRange = ""
 				}
 			case a.hubUI.unfinished:
 				ui.Text(c, tl("没有未看完的记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
@@ -1176,6 +1452,15 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			}
 		})
 		return
+	}
+	// Show a quick one-click "最近正在看" Resume Hero bar when browsing full history with >= 3 records.
+	if len(u.items) >= 3 && !u.unfinished && u.filter == "" && qNorm == "" && u.timeRange == "" {
+		for _, it := range u.items {
+			if it.Unfinished() {
+				a.hubResumeHero(c, it)
+				break
+			}
+		}
 	}
 	a.hubUI.list.Key = func(row int) any {
 		if row >= len(lines) {

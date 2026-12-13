@@ -156,6 +156,26 @@ func (l *Log) recordLocked(it Item) bool {
 	return true
 }
 
+// Restore explicitly brings back a previously forgotten item (e.g. Undo Delete),
+// clearing its tombstone so it reappears at its original position & progress.
+func (l *Log) Restore(it Item) bool {
+	if l == nil || it.ID == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if it.WatchedAt.IsZero() {
+		it.WatchedAt = l.now()
+	}
+	key := it.Key()
+	delete(l.hidden, key)
+	delete(l.forgottenAt, key)
+	l.watched[key] = it
+	l.pruneLocked()
+	l.scheduleLocked()
+	return true
+}
+
 // Get returns the current record for a source and ID.
 func (l *Log) Get(source Source, id string) (Item, bool) {
 	if l == nil {

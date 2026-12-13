@@ -627,3 +627,79 @@ func TestHubFanqieFormattingAndNoClock(t *testing.T) {
 		t.Fatalf("hubImages(hub.Fanqie) did not return a.fq.img after hubEnsureWatched")
 	}
 }
+
+func TestHubHistoryTimeRangeSortSearchAndUndo(t *testing.T) {
+	a := newHubApp(t)
+	now := time.Now()
+	a.recordItem(hub.Item{
+		Source: hub.Bili, ID: "BV_today_done", Title: "今天看完的纪录片", Author: "UP主A",
+		Duration: 10 * time.Minute, Progress: 10 * time.Minute, WatchedAt: now.Add(-10 * time.Minute),
+	})
+	a.recordItem(hub.Item{
+		Source: hub.Hongguo, ID: "hg_old_unfin", Title: "十天前未看完短剧", Author: "剧场B",
+		Episode: 3, Duration: 2 * time.Minute, Progress: 45 * time.Second, WatchedAt: now.AddDate(0, 0, -10),
+	})
+	a.recordItem(hub.Item{
+		Source: hub.Douyin, ID: "dy_today_unfin", Title: "今天未看完教程", Author: "博主C",
+		Duration: 5 * time.Minute, Progress: 2 * time.Minute, WatchedAt: now.Add(-2 * time.Hour),
+	})
+
+	tt := newTester(a)
+	if err := tt.Click("历史"); err != nil {
+		t.Fatal(err)
+	}
+	drainPost(t, a)
+	tt.Frame()
+
+	// Resume Hero card shows most recent unfinished item.
+	if !tt.HasText("最近正在看") || !tt.HasText("继续播放") {
+		t.Fatalf("expected resume hero card: %q", tt.Texts())
+	}
+
+	// Filter time range to "今天" -> hides 10-day-old item.
+	if err := tt.Click("时间范围：今天"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("今天看完的纪录片") || tt.HasText("十天前未看完短剧") {
+		t.Fatalf("today time filter mismatch: %q", tt.Texts())
+	}
+
+	// Reset time range to "全部时间" and toggle sort to unfinished-first.
+	if err := tt.Click("时间范围：全部时间"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("切换排序方式"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("未看完 · 接着看") || !tt.HasText("其他记录") {
+		t.Fatalf("unfinished-first sort headings missing: %q", tt.Texts())
+	}
+
+	// Instant search filtering narrows to matching title.
+	a.hubUI.historyQuery = "纪录片"
+	tt.Frame()
+	if !tt.HasText("今天看完的纪录片") || tt.HasText("今天未看完教程") {
+		t.Fatalf("instant search mismatch: %q", tt.Texts())
+	}
+	a.hubUI.historyQuery = ""
+	tt.Frame()
+
+	// Delete one item -> appears removed + Undo restores it cleanly.
+	if err := tt.Click("删除 今天看完的纪录片"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("今天看完的纪录片") || !tt.HasText("已移除 1 条观看记录") {
+		t.Fatalf("after delete expected undo bar and item hidden: %q", tt.Texts())
+	}
+	if err := tt.Click("撤销删除"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("今天看完的纪录片") {
+		t.Fatalf("undo did not restore deleted history item: %q", tt.Texts())
+	}
+}
