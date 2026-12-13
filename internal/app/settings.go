@@ -162,6 +162,7 @@ type settings struct {
 	// KeyBindings are the shortcuts bound to other keys than their defaults,
 	// by keyAction id, as "speedUp": "Shift+Period"; "" for none.
 	KeyBindings map[string]string `json:"keyBindings,omitempty"`
+	HiddenDMs   hiddenDMs         `json:"hiddenDMs,omitempty"`
 
 	// DoubleSpaceLike lets two rapid Space presses within 280ms restore
 	// play/pause and like the current video; nil defaults to true.
@@ -334,7 +335,8 @@ func (s settings) equal(other settings) bool {
 		s.FQSidecarAllowRemote == other.FQSidecarAllowRemote &&
 		strings.TrimSpace(s.FQSidecarChapterPath) == strings.TrimSpace(other.FQSidecarChapterPath) &&
 		eqFQTTSSettings(s.FQTTS, other.FQTTS) &&
-		maps.Equal(s.KeyBindings, other.KeyBindings)
+		maps.Equal(s.KeyBindings, other.KeyBindings) &&
+		maps.EqualFunc(s.HiddenDMs, other.HiddenDMs, maps.Equal[map[string]int64, map[string]int64])
 }
 
 // defaultSettings are a first launch's. HGDirect stays nil so unmarshaling
@@ -686,6 +688,7 @@ func (a *app) loadSettings(file string) {
 	a.speedStep = s.SpeedStep
 	a.doubleSpaceLikeOff = s.DoubleSpaceLike != nil && !*s.DoubleSpaceLike
 	a.setKeyBindings(resolveKeys(s.KeyBindings))
+	a.hiddenDMs = s.HiddenDMs
 	a.subtitlesOff = s.Subtitles != nil && !*s.Subtitles
 	a.subTranslateOff = s.SubTranslate != nil && !*s.SubTranslate
 	a.subSize = s.SubtitleSize
@@ -972,6 +975,7 @@ func (a *app) current() settings {
 		Lang:                  uiLang(),
 		DoubleSpaceLike:       dblLike,
 		KeyBindings:           a.keyOverrides,
+		HiddenDMs:             a.hiddenDMs,
 
 		BiliGridDensity: normalizeBiliGridDensity(a.biliGridDensity),
 		BiliWatchLayout: normalizeBiliWatchLayout(a.biliWatchLayout),
@@ -2907,16 +2911,6 @@ func (a *app) settingsNetworkBody(s *settingsUI) {
 						a.toast = "海外代理已生效：" + a.proxyURL
 					}
 				}
-			})
-		})
-		s.row("代理生效范围", "TikTok · YouTube · MyTV（海外请求与媒体流）", func() {
-			ui.Row(c).Height(22).PaddingX(8).Radius(6).AlignItems(ui.Center).Background(pal.accent.Alpha(0.14)).Children(func() {
-				ui.Text(c, tl("走代理")).FontSize(11.5).FontWeight(500).TextColor(pal.accent).SingleLine()
-			})
-		})
-		s.row("国内直连模式", "抖音 · 红果短剧 · 哔哩哔哩 · 人人视频 · 聚合直播 · 番茄小说 · 喜马拉雅", func() {
-			ui.Row(c).Height(22).PaddingX(8).Radius(6).AlignItems(ui.Center).Background(tvOKColor.Alpha(0.14)).Children(func() {
-				ui.Text(c, tl("直连")).FontSize(11.5).FontWeight(500).TextColor(tvOKColor).SingleLine()
 			})
 		})
 	})
