@@ -101,7 +101,7 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 
 	v := &d3d11VSR{cas: pipe}
 	measure := func(s SuperResStrength) (left, right int) {
-		v.runCASPass(ctx, srcSRV, dstRTV, 20, 20, w, h, s, false)
+		v.runCASPass(ctx, srcSRV, dstRTV, 20, 20, w, h, w, h, s, false)
 		call(ctx, ctxCopyResource, stgTex, dstTex)
 		var mapped struct {
 			data               uintptr
@@ -153,7 +153,7 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 	}
 	defer free(&splitSrcSRV)
 
-	v.runCASPass(ctx, splitSrcSRV, dstRTV, 20, 20, w, h, SuperResStrong, true)
+	v.runCASPass(ctx, splitSrcSRV, dstRTV, 20, 20, w, h, w, h, SuperResStrong, true)
 	call(ctx, ctxCopyResource, stgTex, dstTex)
 	var mapped struct {
 		data               uintptr
@@ -241,4 +241,142 @@ func TestD3D11VideoProcessorBltWithNVIDIAVSR(t *testing.T) {
 	stream2 := vpStream{Enable: 1, pInputSurface: v2.srcIV}
 	hr2 := call(v2.vctx, vctxVideoProcessorBlt, v2.proc, v2.upOV, 0, 1, uintptr(unsafe.Pointer(&stream2)))
 	t.Logf("VideoProcessorBlt 2560x1440->3840x2160 hr=0x%x (failed=%v)", uint32(hr2), failed(hr2))
+}
+
+func TestVSRUltrawideStrideIntegrity(t *testing.T) {
+	dev, ctx, _, err := device.NewForVideo()
+	if err != nil {
+		t.Skipf("no D3D11 video device: %v", err)
+	}
+	defer func() {
+		free(&ctx)
+		free(&dev)
+	}()
+	eng := &mfEngine{vdev: &videoDevice{dev: dev, ctx: ctx}}
+	defer func() {
+		if eng.vsr != nil {
+			eng.vsr.close()
+		}
+	}()
+
+	resolutions := [][2]int{
+		{2560, 1440},
+		{2400, 1080},
+		{2340, 1080},
+		{2412, 1080},
+		{2532, 1170},
+		{2376, 1080},
+		{2280, 1080},
+		{2560, 1180},
+		{2772, 1240},
+		{1920, 886},
+		{2408, 1080},
+		{2388, 1080},
+		{1080, 2340},
+		{1080, 2400},
+	}
+
+	const (
+		formatBGRA    = 87
+		usageStaging  = 3
+		cpuAccessRead = 0x20000
+	)
+	for _, res := range resolutions {
+		inW, inH := res[0], res[1]
+		outW, outH := vsrOutputSize(inW, inH)
+		if outW%16 != 0 || outH%16 != 0 {
+			t.Fatalf("vsrOutputSize(%d,%d) = (%d,%d) not 16-aligned", inW, inH, outW, outH)
+		}
+		for _, mode := range []SuperResMode{SuperResAuto, SuperResHQ} {
+			v := eng.ensureVSR(inW, inH, outW, outH, mode, SuperResMedium)
+			if v == nil || !v.upscaled || v.upTex == 0 {
+				t.Logf("skip %dx%d mode=%d", inW, inH, mode)
+				continue
+			}
+			if v.srcTexW%16 != 0 || v.srcTexH%16 != 0 {
+				t.Fatalf("srcTex %dx%d not 16-aligned for %dx%d", v.srcTexW, v.srcTexH, inW, inH)
+			}
+			// Fill v.srcTex (padded to srcTexW x srcTexH) with vertical color stripes in active [0..inW, 0..inH].
+			srcBuf := make([]byte, v.srcTexW*v.srcTexH*4)
+			for y := range inH {
+				rowOff := y * v.srcTexW * 4
+				for x := range inW {
+					r := byte((x * 255) / inW)
+					g := byte(((x / 32) % 2) * 200)
+					b := byte(255 - r)
+					off := rowOff + x*4
+					srcBuf[off], srcBuf[off+1], srcBuf[off+2], srcBuf[off+3] = b, g, r, 255
+				}
+			}
+			call(ctx, ctxUpdateSubresource, v.srcTex, 0, 0, uintptr(unsafe.Pointer(&srcBuf[0])), uintptr(v.srcTexW*4), 0)
+
+			// Run 2 consecutive frames through VideoProcessorBlt + runCASPass + ctxClearState
+			// to ensure immediate-context state reset never corrupts subsequent frames.
+			var casOut, casRTV uintptr
+			cd := texture2DDesc{Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, BindFlags: 0x20}
+			if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&cd)), 0, uintptr(unsafe.Pointer(&casOut)))) ||
+				failed(call(dev, devCreateRenderTargetView, casOut, 0, uintptr(unsafe.Pointer(&casRTV)))) {
+				free(&casRTV)
+				free(&casOut)
+				t.Fatal("create casOut failed")
+			}
+			for frame := 0; frame < 2; frame++ {
+				stream := vpStream{Enable: 1, pInputSurface: v.srcIV}
+				hr := call(v.vctx, vctxVideoProcessorBlt, v.proc, v.upOV, 0, 1, uintptr(unsafe.Pointer(&stream)))
+				if failed(hr) {
+					free(&casRTV)
+					free(&casOut)
+					t.Fatalf("FAIL BLT %dx%d->%dx%d mode=%d frame=%d hr=0x%x", inW, inH, outW, outH, mode, frame, uint32(hr))
+				}
+				v.runCASPass(ctx, v.upSRV, casRTV, inW, inH, outW, outH, outW, outH, SuperResMedium, false)
+			}
+			var stg uintptr
+			sd := texture2DDesc{Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1, Format: formatBGRA, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuAccessRead}
+			if failed(call(dev, devCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&stg)))) {
+				free(&casRTV)
+				free(&casOut)
+				t.Fatal("create staging failed")
+			}
+			call(ctx, ctxCopyResource, stg, casOut)
+			var mapped struct {
+				data               uintptr
+				rowPitch, depthPit uint32
+			}
+			if failed(call(ctx, ctxMap, stg, 0, 1, 0, uintptr(unsafe.Pointer(&mapped)))) {
+				free(&stg)
+				free(&casRTV)
+				free(&casOut)
+				t.Fatal("map staging failed")
+			}
+			raw := unsafe.Slice((*byte)(cptr(mapped.data)), int(mapped.rowPitch)*outH)
+			y1, y2 := outH/4, (3*outH)/4
+			maxDiff := 0
+			badCols := 0
+			for x := 8; x < outW-8; x += 4 {
+				p1 := y1*int(mapped.rowPitch) + x*4
+				p2 := y2*int(mapped.rowPitch) + x*4
+				for c := range 3 {
+					d := int(raw[p1+c]) - int(raw[p2+c])
+					if d < 0 {
+						d = -d
+					}
+					if d > maxDiff {
+						maxDiff = d
+					}
+					if d > 15 {
+						badCols++
+						break
+					}
+				}
+			}
+			call(ctx, ctxUnmap, stg, 0)
+			free(&stg)
+			free(&casRTV)
+			free(&casOut)
+			t.Logf("res=%dx%d (src=%dx%d) -> %dx%d mode=%d (%s): maxRowDiff=%d badCols=%d", inW, inH, v.srcTexW, v.srcTexH, outW, outH, mode, v.vendorName, maxDiff, badCols)
+			if badCols > 0 {
+				t.Fatalf("stride corruption on %dx%d->%dx%d: badCols=%d maxRowDiff=%d", inW, inH, outW, outH, badCols, maxDiff)
+			}
+		}
+	}
 }

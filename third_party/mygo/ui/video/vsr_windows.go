@@ -174,7 +174,7 @@ type d3dViewport struct {
 	MaxDepth float32
 }
 
-// casParams matches cbuffer CASParams in HLSL (32-byte / 16-byte aligned).
+// casParams matches cbuffer CASParams in HLSL (48-byte / 16-byte aligned).
 type casParams struct {
 	TexelW       float32
 	TexelH       float32
@@ -184,6 +184,10 @@ type casParams struct {
 	Clarity      float32
 	Vibrance     float32
 	SplitCompare float32
+	UVScaleX     float32
+	UVScaleY     float32
+	Pad0         float32
+	Pad1         float32
 }
 
 // Fullscreen triangle vertex shader (no vertex buffer needed).
@@ -219,6 +223,8 @@ cbuffer CASParams : register(b0) {
 	float clarity;
 	float vibrance;
 	float splitCompare;
+	float2 uvScale;
+	float2 pad0;
 };
 
 struct PSIn {
@@ -230,16 +236,21 @@ float luma(float3 c) {
 	return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+float3 sampleClamped(float2 p, float2 uvMax) {
+	return srcTex.SampleLevel(linSamp, clamp(p, float2(0.0, 0.0), uvMax), 0).rgb;
+}
+
 float4 main(PSIn i) : SV_Target {
-	float2 uv = i.uv;
-	float3 e = srcTex.SampleLevel(linSamp, uv, 0).rgb;
+	float2 uvMax = max(uvScale - texelSize * 0.5, float2(0.0, 0.0));
+	float2 uv = clamp(i.uv * uvScale, float2(0.0, 0.0), uvMax);
+	float3 e = sampleClamped(uv, uvMax);
 
 	// Live split-screen before/after preview (left = untouched original, right = enhanced).
 	if (splitCompare > 0.5) {
-		if (abs(uv.x - 0.5) < texelSize.x * 1.2) {
+		if (abs(i.uv.x - 0.5) < texelSize.x * 1.2) {
 			return float4(0.32, 0.90, 1.0, 1.0);
 		}
-		if (uv.x < 0.5) {
+		if (i.uv.x < 0.5) {
 			return float4(e, 1.0);
 		}
 	}
@@ -249,15 +260,15 @@ float4 main(PSIn i) : SV_Target {
 	float2 dy1 = float2(0.0, texelSize.y * s1);
 
 	// Stage 1: Source-pitch FidelityFX CAS (reverses 1.5x/2x upscale softness).
-	float3 b = srcTex.SampleLevel(linSamp, uv - dy1, 0).rgb;
-	float3 d = srcTex.SampleLevel(linSamp, uv - dx1, 0).rgb;
-	float3 f = srcTex.SampleLevel(linSamp, uv + dx1, 0).rgb;
-	float3 h = srcTex.SampleLevel(linSamp, uv + dy1, 0).rgb;
+	float3 b = sampleClamped(uv - dy1, uvMax);
+	float3 d = sampleClamped(uv - dx1, uvMax);
+	float3 f = sampleClamped(uv + dx1, uvMax);
+	float3 h = sampleClamped(uv + dy1, uvMax);
 
-	float3 a = srcTex.SampleLevel(linSamp, uv - dx1 - dy1, 0).rgb;
-	float3 c = srcTex.SampleLevel(linSamp, uv + dx1 - dy1, 0).rgb;
-	float3 g = srcTex.SampleLevel(linSamp, uv - dx1 + dy1, 0).rgb;
-	float3 k = srcTex.SampleLevel(linSamp, uv + dx1 + dy1, 0).rgb;
+	float3 a = sampleClamped(uv - dx1 - dy1, uvMax);
+	float3 c = sampleClamped(uv + dx1 - dy1, uvMax);
+	float3 g = sampleClamped(uv - dx1 + dy1, uvMax);
+	float3 k = sampleClamped(uv + dx1 + dy1, uvMax);
 
 	float3 mnRGB = min(min(min(d, e), min(f, b)), h);
 	float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
@@ -283,14 +294,14 @@ float4 main(PSIn i) : SV_Target {
 	float2 dx2 = float2(texelSize.x * s2, 0.0);
 	float2 dy2 = float2(0.0, texelSize.y * s2);
 
-	float3 mN  = srcTex.SampleLevel(linSamp, uv - dy2, 0).rgb;
-	float3 mS  = srcTex.SampleLevel(linSamp, uv + dy2, 0).rgb;
-	float3 mW  = srcTex.SampleLevel(linSamp, uv - dx2, 0).rgb;
-	float3 mE  = srcTex.SampleLevel(linSamp, uv + dx2, 0).rgb;
-	float3 mNW = srcTex.SampleLevel(linSamp, uv - dx2 - dy2, 0).rgb;
-	float3 mNE = srcTex.SampleLevel(linSamp, uv + dx2 - dy2, 0).rgb;
-	float3 mSW = srcTex.SampleLevel(linSamp, uv - dx2 + dy2, 0).rgb;
-	float3 mSE = srcTex.SampleLevel(linSamp, uv + dx2 + dy2, 0).rgb;
+	float3 mN  = sampleClamped(uv - dy2, uvMax);
+	float3 mS  = sampleClamped(uv + dy2, uvMax);
+	float3 mW  = sampleClamped(uv - dx2, uvMax);
+	float3 mE  = sampleClamped(uv + dx2, uvMax);
+	float3 mNW = sampleClamped(uv - dx2 - dy2, uvMax);
+	float3 mNE = sampleClamped(uv + dx2 - dy2, uvMax);
+	float3 mSW = sampleClamped(uv - dx2 + dy2, uvMax);
+	float3 mSE = sampleClamped(uv + dx2 + dy2, uvMax);
 
 	float3 blurRing = (e * 4.0 + (mN + mS + mW + mE) * 2.0 + (mNW + mNE + mSW + mSE)) * (1.0 / 16.0);
 	float lumOrig = luma(e);
@@ -310,10 +321,10 @@ float4 main(PSIn i) : SV_Target {
 	// Stage 3: Wide-radius local micro-contrast clarity (survives 1080p/1440p window downscaling).
 	float s3 = s1 * 4.5;
 	float2 d3 = float2(texelSize.x * s3, texelSize.y * s3);
-	float3 w1 = srcTex.SampleLevel(linSamp, uv + float2( d3.x,  d3.y), 0).rgb;
-	float3 w2 = srcTex.SampleLevel(linSamp, uv + float2(-d3.x,  d3.y), 0).rgb;
-	float3 w3 = srcTex.SampleLevel(linSamp, uv + float2( d3.x, -d3.y), 0).rgb;
-	float3 w4 = srcTex.SampleLevel(linSamp, uv + float2(-d3.x, -d3.y), 0).rgb;
+	float3 w1 = sampleClamped(uv + float2( d3.x,  d3.y), uvMax);
+	float3 w2 = sampleClamped(uv + float2(-d3.x,  d3.y), uvMax);
+	float3 w3 = sampleClamped(uv + float2( d3.x, -d3.y), uvMax);
+	float3 w4 = sampleClamped(uv + float2(-d3.x, -d3.y), uvMax);
 	float wideLuma = luma((w1 + w2 + w3 + w4) * 0.25);
 
 	float midMask = smoothstep(0.05, 0.20, lumOrig) * (1.0 - smoothstep(0.80, 0.96, lumOrig));
@@ -446,8 +457,8 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 		p.failed = true
 		return p
 	}
-	// Constant buffer for casParams (32 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
-	bdesc := d3dBufferDesc{ByteWidth: 32, Usage: 0, BindFlags: 4}
+	// Constant buffer for casParams (48 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
+	bdesc := d3dBufferDesc{ByteWidth: 48, Usage: 0, BindFlags: 4}
 	if failed(call(dev, devCreateBuffer, uintptr(unsafe.Pointer(&bdesc)), 0, uintptr(unsafe.Pointer(&p.cbuf)))) {
 		p.close()
 		p.failed = true
@@ -466,6 +477,7 @@ type d3d11VSR struct {
 	upTex, upOV, upSRV uintptr
 	cas               *casShaderPipeline
 	inW, inH          int
+	srcTexW, srcTexH  int
 	outW, outH        int
 	mode              SuperResMode
 	strength          SuperResStrength
@@ -496,7 +508,7 @@ func (v *d3d11VSR) resetPipeline() {
 	free(&v.srcTex)
 	free(&v.proc)
 	free(&v.enum)
-	v.inW, v.inH, v.outW, v.outH = 0, 0, 0, 0
+	v.inW, v.inH, v.srcTexW, v.srcTexH, v.outW, v.outH = 0, 0, 0, 0, 0, 0
 	v.upscaled = false
 }
 
@@ -537,8 +549,13 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		bindShaderResource  = 0x8
 		bindRenderTarget    = 0x20
 	)
+	// Pad Media Foundation TransferVideoFrame target to 16-pixel macroblock
+	// boundaries so DXVA HEVC / H.264 hardware decoders never hit row-pitch
+	// shearing on non-16-aligned mobile screen recordings (e.g. 2340x1080, 2412x1080).
+	srcTexW := (inW + 15) &^ 15
+	srcTexH := (inH + 15) &^ 15
 	tdesc := texture2DDesc{
-		Width: uint32(inW), Height: uint32(inH), MipLevels: 1, ArraySize: 1,
+		Width: uint32(srcTexW), Height: uint32(srcTexH), MipLevels: 1, ArraySize: 1,
 		Format: formatB8G8R8A8Unorm, SampleCount: 1,
 		Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
 	}
@@ -552,8 +569,8 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	if wantUpscale && v.vdev != 0 && v.vctx != 0 {
 		cdesc := vpContentDesc{
 			InputFrameFormat: 0,
-			InputWidth:       uint32(inW),
-			InputHeight:      uint32(inH),
+			InputWidth:       uint32(srcTexW),
+			InputHeight:      uint32(srcTexH),
 			OutputWidth:      uint32(outW),
 			OutputHeight:     uint32(outH),
 			Usage:            vpUsageOptimalQuality,
@@ -569,7 +586,15 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 				call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
 				call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
 
+				// Vendor VSR tensor kernels can produce diagonal row-stride
+				// corruption on non-8-aligned cropped ultrawide inputs (e.g. 2340x1080,
+				// 2412x1080, 2532x1170). On those inputs, use standard D3D11 Optimal
+				// Quality + our 4-stage GPU shader cleanly instead.
+				vendorVSRSafe := inW%8 == 0 && inH%8 == 0
 				tryNVIDIA := func() bool {
+					if !vendorVSRSafe {
+						return false
+					}
 					param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
 					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
 					if !failed(hr) {
@@ -579,6 +604,9 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 					return false
 				}
 				tryIntel := func() bool {
+					if !vendorVSRSafe {
+						return false
+					}
 					param := uint32(1)
 					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
 					if !failed(hr) {
@@ -658,7 +686,7 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		return nil
 	}
 
-	v.inW, v.inH, v.outW, v.outH = inW, inH, outW, outH
+	v.inW, v.inH, v.srcTexW, v.srcTexH, v.outW, v.outH = inW, inH, srcTexW, srcTexH, outW, outH
 	v.mode, v.strength = mode, strength
 	v.vendorName = vendor
 
@@ -695,7 +723,7 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	return v
 }
 
-func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, outW, outH int, strength SuperResStrength, splitCompare bool) {
+func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, srvW, srvH, outW, outH int, strength SuperResStrength, splitCompare bool) {
 	sharp, detailGain, clarity, vibrance := strengthCASParams(strength)
 	scaleStep := float32(1.0)
 	if inW > 0 && outW > inW {
@@ -708,15 +736,31 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, outW, outH int, s
 	if splitCompare {
 		splitVal = 1.0
 	}
+	uvScaleX, uvScaleY := float32(1.0), float32(1.0)
+	if srvW > 0 && outW < srvW {
+		uvScaleX = float32(outW) / float32(srvW)
+	}
+	if srvH > 0 && outH < srvH {
+		uvScaleY = float32(outH) / float32(srvH)
+	}
+	texW, texH := srvW, srvH
+	if texW <= 0 {
+		texW = outW
+	}
+	if texH <= 0 {
+		texH = outH
+	}
 	params := casParams{
-		TexelW:       1.0 / float32(outW),
-		TexelH:       1.0 / float32(outH),
+		TexelW:       1.0 / float32(texW),
+		TexelH:       1.0 / float32(texH),
 		Sharpness:    sharp,
 		DetailGain:   detailGain,
 		ScaleStep:    scaleStep,
 		Clarity:      clarity,
 		Vibrance:     vibrance,
 		SplitCompare: splitVal,
+		UVScaleX:     uvScaleX,
+		UVScaleY:     uvScaleY,
 	}
 	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
 
@@ -734,10 +778,9 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rtv uintptr, inW, inH, outW, outH int, s
 	call(ctx, ctxPSSetShaderResources, 0, 1, uintptr(unsafe.Pointer(&srv)))
 	call(ctx, ctxDraw, 3, 0)
 
-	// Unbind SRV & RTV immediately so Media Foundation & VideoProcessor never hit resource hazards.
-	var nilPtr uintptr
-	call(ctx, ctxPSSetShaderResources, 0, 1, uintptr(unsafe.Pointer(&nilPtr)))
-	call(ctx, ctxOMSetRenderTargets, 0, 0, 0)
+	// Reset all immediate-context pipeline stages so Media Foundation's shared
+	// DXVA decoder & TransferVideoFrame never inherit dirty shaders/viewports.
+	call(ctx, ctxClearState)
 }
 
 func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength) bool {
@@ -789,7 +832,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, inW, inH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPass(e.vdev.ctx, v.upSRV, f.rtv, inW, inH, targetW, targetH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
@@ -806,7 +849,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, inW, inH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPass(e.vdev.ctx, v.srcSRV, f.rtv, inW, inH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}

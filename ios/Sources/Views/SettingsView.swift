@@ -137,7 +137,7 @@ struct SettingsView: View {
                     Text("XoDouyin iOS")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("v0.3.2")
+                    Text("v0.3.3")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)

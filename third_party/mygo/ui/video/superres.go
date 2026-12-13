@@ -224,7 +224,31 @@ func vsrOutputSize(w, h int) (int, int) {
 	if scale <= 1.05 {
 		return w, h
 	}
-	outW := (int(float64(w)*scale+0.5) + 1) &^ 1
-	outH := (int(float64(h)*scale+0.5) + 1) &^ 1
+	// Align output dimensions to 16-pixel macroblock boundaries so D3D11
+	// VideoProcessor, NVIDIA RTX VSR, and cross-device DXGI shared textures
+	// never hit row-pitch / stride shearing on ultrawide mobile recordings.
+	outW := ((int(float64(w)*scale+0.5) + 8) &^ 15)
+	outH := ((int(float64(h)*scale+0.5) + 8) &^ 15)
+	if outW < 16 {
+		outW = 16
+	}
+	if outH < 16 {
+		outH = 16
+	}
+	if long == w {
+		if outW > maxLong {
+			outW = maxLong
+		}
+		if outH > maxShort {
+			outH = maxShort
+		}
+	} else {
+		if outH > maxLong {
+			outH = maxLong
+		}
+		if outW > maxShort {
+			outW = maxShort
+		}
+	}
 	return outW, outH
 }
