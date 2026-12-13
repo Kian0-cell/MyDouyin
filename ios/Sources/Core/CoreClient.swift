@@ -58,6 +58,7 @@ actor CoreClient {
     private var replyCache: [String: CachedComments] = [:]
     private var searchCache: [String: CachedSearch] = [:]
     private var playCache: [String: CachedPlay] = [:]
+    private var inFlightPlay: [String: Task<PlaySession, Error>] = [:]
     private let commentTTL: TimeInterval = 180
     private let searchTTL: TimeInterval = 120
     private let playTTL: TimeInterval = 90
@@ -323,18 +324,30 @@ actor CoreClient {
         if !forceRefresh, let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
             return hit.session
         }
-        var payload: [String: Any] = [
-            "source": source,
-            "id": id,
-            "episodeIndex": episodeIndex
-        ]
-        if !quality.isEmpty {
-            payload["quality"] = quality
+        if !forceRefresh, let pending = inFlightPlay[key] {
+            return try await pending.value
         }
-        if !routeId.isEmpty {
-            payload["routeId"] = routeId
+        let task = Task<PlaySession, Error> {
+            var payload: [String: Any] = [
+                "source": source,
+                "id": id,
+                "episodeIndex": episodeIndex
+            ]
+            if !quality.isEmpty {
+                payload["quality"] = quality
+            }
+            if !routeId.isEmpty {
+                payload["routeId"] = routeId
+            }
+            return try await self.request(method: "POST", path: "/api/v1/play", body: payload)
         }
-        let session: PlaySession = try await request(method: "POST", path: "/api/v1/play", body: payload)
+        inFlightPlay[key] = task
+        defer {
+            if inFlightPlay[key] == task {
+                inFlightPlay.removeValue(forKey: key)
+            }
+        }
+        let session = try await task.value
         if playCache.count >= 12, let oldest = playCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
             playCache.removeValue(forKey: oldest)
         }
@@ -343,27 +356,13 @@ actor CoreClient {
     }
 
     func prefetchPlay(source: String, id: String, quality: String = "") async {
-        let key = "\(source):\(id):0:\(quality)"
-        let resolved: PlaySession
+        let key = "\(source):\(id)::0:\(quality)"
         if let hit = playCache[key], Date().timeIntervalSince(hit.fetchedAt) < playTTL {
-            resolved = hit.session
-        } else if let s = try? await play(source: source, id: id, episodeIndex: 0, quality: quality, forceRefresh: false) {
-            resolved = s
-        } else {
             return
         }
-        // Pre-warm first 512 KiB into the loopback proxy RAM cache for instant swipe start
-        if !resolved.isLive, resolved.streamType.lowercased() != "hls", let url = URL(string: resolved.streamUrl) {
-            var req = URLRequest(url: url)
-            req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
-            if let hdrs = resolved.headers {
-                for (k, v) in hdrs {
-                    req.setValue(v, forHTTPHeaderField: k)
-                }
-            }
-            req.timeoutInterval = 4
-            _ = try? await session.data(for: req)
-        }
+        // Calling play() runs the Go proxy's 256 KiB preflight head cache and keeps
+        // headRest warm for the next swipe without draining or breaking the stream.
+        _ = try? await play(source: source, id: id, episodeIndex: 0, quality: quality, forceRefresh: false)
     }
 
     func interact(source: String, id: String, authorId: String, action: String, on: Bool) async throws {

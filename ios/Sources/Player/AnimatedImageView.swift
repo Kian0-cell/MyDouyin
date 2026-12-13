@@ -7,39 +7,60 @@ final class AnimatedImageCache {
     static let shared = AnimatedImageCache()
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 60
-        c.totalCostLimit = 48 * 1024 * 1024
+        c.countLimit = 40
+        c.totalCostLimit = 32 * 1024 * 1024
         return c
     }()
 
-    func image(for url: String) -> UIImage? {
-        cache.object(forKey: url as NSString)
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
     }
 
-    func set(_ img: UIImage, for url: String) {
-        cache.setObject(img, forKey: url as NSString)
+    func set(_ img: UIImage, for key: String, cost: Int = 0) {
+        if cost > 0 {
+            cache.setObject(img, forKey: key as NSString, cost: cost)
+        } else {
+            cache.setObject(img, forKey: key as NSString)
+        }
     }
 }
 
-/// Decodes all frames & frame delays of GIF and Animated WebP using native iOS ImageIO.
+/// Decodes frames & frame delays of GIF / Animated WebP safely with downsampling
+/// so high-res animated stickers never trigger OOM jetsam crashes on iOS.
 enum AnimatedImageDecoder {
-    static func decode(data: Data, maxFrames: Int = 72) -> UIImage? {
+    static func decode(data: Data, maxPixelSize: Int = 320, maxFrames: Int = 36) -> UIImage? {
+        guard !data.isEmpty, data.count <= 12 * 1024 * 1024 else {
+            return nil
+        }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return UIImage(data: data)
         }
         let count = CGImageSourceGetCount(source)
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+        ]
         if count <= 1 {
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
             return UIImage(data: data)
         }
-        let step = max(1, count / maxFrames)
+        let step = max(1, (count + maxFrames - 1) / maxFrames)
         var frames: [UIImage] = []
         frames.reserveCapacity(min(count, maxFrames))
         var totalDuration: Double = 0
 
         for idx in stride(from: 0, to: count, by: step) {
-            guard let cg = CGImageSourceCreateImageAtIndex(source, idx, nil) else { continue }
-            frames.append(UIImage(cgImage: cg))
-            totalDuration += frameDelay(source: source, index: idx) * Double(step)
+            autoreleasepool {
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, idx, thumbOpts as CFDictionary)
+                    ?? CGImageSourceCreateImageAtIndex(source, idx, nil) {
+                    frames.append(UIImage(cgImage: cg))
+                    totalDuration += frameDelay(source: source, index: idx) * Double(step)
+                }
+            }
         }
         guard !frames.isEmpty else { return UIImage(data: data) }
         if frames.count == 1 { return frames[0] }
@@ -74,9 +95,12 @@ enum AnimatedImageDecoder {
 struct AnimatedImageView: View {
     let urlString: String
     var contentMode: UIView.ContentMode = .scaleAspectFill
+    var maxPixelSize: Int = 280
 
     @State private var loadedImage: UIImage?
     @State private var failed = false
+
+    private var cacheKey: String { "\(maxPixelSize):\(urlString)" }
 
     var body: some View {
         Group {
@@ -92,9 +116,9 @@ struct AnimatedImageView: View {
                     .tint(.white.opacity(0.6))
             }
         }
-        .task(id: urlString) {
+        .task(id: cacheKey) {
             failed = false
-            if let cached = AnimatedImageCache.shared.image(for: urlString) {
+            if let cached = AnimatedImageCache.shared.image(for: cacheKey) {
                 loadedImage = cached
                 return
             }
@@ -104,17 +128,24 @@ struct AnimatedImageView: View {
             }
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
-                let decoded = await Task.detached(priority: .userInitiated) {
-                    AnimatedImageDecoder.decode(data: data)
+                guard !Task.isCancelled else { return }
+                let px = maxPixelSize
+                let decoded = await Task.detached(priority: .utility) {
+                    AnimatedImageDecoder.decode(data: data, maxPixelSize: px)
                 }.value
+                guard !Task.isCancelled else { return }
                 if let decoded {
-                    AnimatedImageCache.shared.set(decoded, for: urlString)
+                    let frameCount = max(1, decoded.images?.count ?? 1)
+                    let estCost = Int(decoded.size.width * decoded.size.height * 4) * frameCount
+                    AnimatedImageCache.shared.set(decoded, for: cacheKey, cost: estCost)
                     loadedImage = decoded
                 } else {
                     failed = true
                 }
             } catch {
-                failed = true
+                if !Task.isCancelled {
+                    failed = true
+                }
             }
         }
     }
@@ -130,6 +161,8 @@ private struct AnimatedUIImageRepresentable: UIViewRepresentable {
         iv.contentMode = contentMode
         iv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         iv.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        iv.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        iv.setContentHuggingPriority(.defaultLow, for: .vertical)
         iv.image = image
         return iv
     }
@@ -139,5 +172,12 @@ private struct AnimatedUIImageRepresentable: UIViewRepresentable {
         if uiView.image !== image {
             uiView.image = image
         }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIImageView, context: Context) -> CGSize? {
+        CGSize(
+            width: proposal.width ?? 84,
+            height: proposal.height ?? 84
+        )
     }
 }

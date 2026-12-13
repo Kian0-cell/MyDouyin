@@ -224,8 +224,8 @@ var localProxy = &streamProxy{
 			MaxIdleConns:          96,
 			MaxIdleConnsPerHost:   32,
 			IdleConnTimeout:       90 * time.Second,
-			ReadBufferSize:        64 << 10,
-			WriteBufferSize:       64 << 10,
+			ReadBufferSize:        512 << 10,
+			WriteBufferSize:       512 << 10,
 		},
 	},
 }
@@ -1584,7 +1584,7 @@ func (p *streamProxy) serveCachedHead(w http.ResponseWriter, r *http.Request, ro
 	pos := headLen
 	if rest := route.takeHeadRest(); rest != nil {
 		restState, tailFirst = "used", time.Since(t0)
-		n, _ := io.CopyN(out, rest, end-pos+1)
+		n, _ := copyNBuffered(out, rest, end-pos+1)
 		rest.Close()
 		pos += n
 		fromRest = n
@@ -1615,13 +1615,29 @@ func (p *streamProxy) serveCachedHead(w http.ResponseWriter, r *http.Request, ro
 	defer resp.Body.Close()
 	tailFirst = time.Since(t0)
 	if resp.StatusCode == http.StatusPartialContent {
-		fromFallback, _ = io.CopyN(out, resp.Body, end-pos+1)
+		fromFallback, _ = copyNBuffered(out, resp.Body, end-pos+1)
 	} else if resp.StatusCode == http.StatusOK {
-		if _, err := io.CopyN(io.Discard, resp.Body, pos); err == nil {
-			fromFallback, _ = io.CopyN(out, resp.Body, end-pos+1)
+		if _, err := copyNBuffered(io.Discard, resp.Body, pos); err == nil {
+			fromFallback, _ = copyNBuffered(out, resp.Body, end-pos+1)
 		}
 	}
 	return true
+}
+
+var streamCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256<<10)
+		return &b
+	},
+}
+
+func copyNBuffered(dst io.Writer, src io.Reader, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	bp := streamCopyPool.Get().(*[]byte)
+	defer streamCopyPool.Put(bp)
+	return io.CopyBuffer(dst, io.LimitReader(src, n), *bp)
 }
 
 func (r *proxyRoute) signTarget(rawURL string) string {

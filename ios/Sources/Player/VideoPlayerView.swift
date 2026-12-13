@@ -269,14 +269,14 @@ private struct CommentImageLightboxView: View {
             TabView(selection: $currentIndex) {
                 ForEach(Array(gallery.pics.enumerated()), id: \.offset) { idx, pic in
                     let raw = pic.full.isEmpty ? pic.thumb : pic.full
-                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif") || raw.lowercased().contains(".webp")
+                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif")
                     let hasLive = !(pic.liveVideo ?? "").isEmpty
                     ZStack {
                         if hasLive && isPlayingLive && idx == currentIndex, let livePlayer {
                             VideoPlayer(player: livePlayer)
                                 .ignoresSafeArea()
                         } else if isAnim {
-                            AnimatedImageView(urlString: raw, contentMode: .scaleAspectFit)
+                            AnimatedImageView(urlString: raw, contentMode: .scaleAspectFit, maxPixelSize: 960)
                                 .scaleEffect(idx == currentIndex ? zoomScale : 1.0)
                                 .onTapGesture(count: 1) {
                                     if zoomScale <= 1.05 { dismiss() }
@@ -644,6 +644,9 @@ struct VideoPlayerView: View {
     @State private var hasReportedWatched = false
     @State private var stallRetryTask: Task<Void, Never>?
     @State private var didAutoRetryStall = false
+    @State private var isPlayRequestInFlight = false
+    @State private var activePlayKey = ""
+    @State private var danmakuDelayTask: Task<Void, Never>?
 
     private var isLiveSession: Bool {
         session?.isLive == true || card.isLive == true
@@ -954,9 +957,11 @@ struct VideoPlayerView: View {
                     Spacer()
                 }
 
-                if !isClear && !showComments {
+                if !isClear {
                     overlayHUD
-                } else if isClear {
+                        .opacity(showComments ? 0 : 1)
+                        .allowsHitTesting(!showComments)
+                } else {
                     VStack {
                         Spacer()
                         HStack {
@@ -976,10 +981,17 @@ struct VideoPlayerView: View {
                     }
                 }
 
-                // True translucent iOS 26 Liquid Glass comment drawer rendered directly
-                // over the live AVPlayerSurface (no UIKit sheet dimming scrim!) so the
-                // playing video visibly shines & refracts behind every comment.
+                // True translucent glass comment drawer rendered directly over the live
+                // AVPlayerSurface (no UIKit sheet dimming scrim, and no nested iOS 26
+                // `.glassEffect` inside `.glassEffect` which crashes CAGlassLayer!).
                 if showComments {
+                    let drawerShape = UnevenRoundedRectangle(
+                        topLeadingRadius: 28,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 28,
+                        style: .continuous
+                    )
                     ZStack(alignment: .bottom) {
                         Color.clear
                             .contentShape(Rectangle())
@@ -994,17 +1006,28 @@ struct VideoPlayerView: View {
                         commentsSheet
                             .frame(maxWidth: .infinity)
                             .frame(height: commentsExpanded ? geo.size.height * 0.88 : geo.size.height * 0.66)
-                            .liquidGlass(
-                                in: UnevenRoundedRectangle(
-                                    topLeadingRadius: 28,
-                                    bottomLeadingRadius: 0,
-                                    bottomTrailingRadius: 0,
-                                    topTrailingRadius: 28,
-                                    style: .continuous
-                                ),
-                                interactive: false,
-                                tint: Color.black.opacity(0.16)
-                            )
+                            .background {
+                                ZStack {
+                                    drawerShape.fill(.ultraThinMaterial)
+                                    drawerShape.fill(Color.black.opacity(0.16))
+                                }
+                            }
+                            .clipShape(drawerShape)
+                            .overlay {
+                                drawerShape.strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(0.42),
+                                            Color.white.opacity(0.12),
+                                            Color.clear
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 0.8
+                                )
+                            }
+                            .shadow(color: .black.opacity(0.32), radius: 18, x: 0, y: -4)
                             .offset(y: max(0, commentsDragOffset))
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -1094,9 +1117,7 @@ struct VideoPlayerView: View {
             showLiveChatPanel = liveChatEnabled
             if isActive {
                 await loadPlaySession()
-                if !isLiveSession && danmakuEnabled {
-                    await loadDanmakuFromCacheOrAPI()
-                }
+                scheduleDanmakuLoadIfNeeded()
             } else {
                 player.isMuted = true
                 player.pause()
@@ -1106,14 +1127,12 @@ struct VideoPlayerView: View {
             if active {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
-                if player.currentItem == nil {
+                if player.currentItem == nil && !isPlayRequestInFlight {
                     Task {
                         await loadPlaySession()
-                        if !isLiveSession && danmakuEnabled {
-                            await loadDanmakuFromCacheOrAPI()
-                        }
+                        scheduleDanmakuLoadIfNeeded()
                     }
-                } else if !isPaused {
+                } else if player.currentItem != nil && !isPaused {
                     if isLiveSession {
                         player.playImmediately(atRate: 1.0)
                     } else {
@@ -1123,12 +1142,14 @@ struct VideoPlayerView: View {
                 }
             } else {
                 stallRetryTask?.cancel()
+                danmakuDelayTask?.cancel()
                 saveAndReportProgress()
                 ActiveAudioPlayerRegistry.shared.release(player)
             }
         }
         .onDisappear {
             stallRetryTask?.cancel()
+            danmakuDelayTask?.cancel()
             saveAndReportProgress()
             if isEmbedded {
                 // Keep AVPlayerItem buffered in memory when switching TabView (首页 -> 设置 -> 首页 = 0ms resume!)
@@ -1631,39 +1652,41 @@ struct VideoPlayerView: View {
                     .frame(width: 40, height: 4.5)
                     .padding(.top, 10)
 
-                HStack(spacing: 12) {
-                    Button {
-                        Task { await loadComments(forceRefresh: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .liquidGlassCircle(interactive: true)
-                    }
-
-                    Spacer()
-
-                    Text(commentTitle)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 3)
-
-                    Spacer()
-
-                    Button {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                            showComments = false
-                            commentsExpanded = false
-                            commentsDragOffset = 0
+                LiquidGlassGroup(spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await loadComments(forceRefresh: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .liquidGlassCircle(interactive: true)
                         }
-                    } label: {
-                        Text("关闭")
-                            .font(.subheadline.weight(.semibold))
+
+                        Spacer()
+
+                        Text(commentTitle)
+                            .font(.headline.weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .liquidGlassCapsule(interactive: true)
+                            .shadow(color: .black.opacity(0.55), radius: 3)
+
+                        Spacer()
+
+                        Button {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                showComments = false
+                                commentsExpanded = false
+                                commentsDragOffset = 0
+                            }
+                        } label: {
+                            Text("关闭")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .liquidGlassCapsule(interactive: true)
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -2076,38 +2099,42 @@ struct VideoPlayerView: View {
                 }
                 .padding(.horizontal, 14)
             }
-            HStack(spacing: 10) {
-                TextField(replyTarget == nil ? "发一条友善的评论…" : "回复 @\(replyTarget!.author)…", text: $commentDraft)
-                    .textFieldStyle(.plain)
-                    .font(.subheadline)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .liquidGlassCapsule(interactive: true)
+            LiquidGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    let placeholder = replyTarget.map { "回复 @\($0.author)…" } ?? "发一条友善的评论…"
+                    TextField(placeholder, text: $commentDraft)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
 
-                Button {
-                    Task { await submitComment() }
-                } label: {
-                    if postingComment {
-                        ProgressView().tint(.white).controlSize(.small)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                    } else {
-                        Text("发送")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
+                    Button {
+                        Task { await submitComment() }
+                    } label: {
+                        if postingComment {
+                            ProgressView().tint(.white).controlSize(.small)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        } else {
+                            Text("发送")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                        }
                     }
+                    .liquidGlassCapsule(tint: .douyinAccent)
+                    .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
                 }
-                .liquidGlassCapsule(tint: .douyinAccent)
-                .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || postingComment)
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
             .padding(.bottom, isEmbedded ? 92 : 22)
         }
-        .background(Color.black.opacity(0.16))
+        .background(Color.black.opacity(0.18))
     }
 
     private func resolvedGravity(size: CGSize) -> AVLayerVideoGravity {
@@ -2134,7 +2161,7 @@ struct VideoPlayerView: View {
         }
         if ratio > 1.0 {
             let viewRatio = Double(size.width / size.height)
-            if viewRatio > ratio && ratio / viewRatio >= 0.86 {
+            if viewRatio > ratio && ratio / viewRatio >= 0.95 {
                 return .resizeAspectFill
             }
         }
@@ -2296,7 +2323,35 @@ struct VideoPlayerView: View {
         }
     }
 
+    private func scheduleDanmakuLoadIfNeeded() {
+        danmakuDelayTask?.cancel()
+        guard !isLiveSession && danmakuEnabled else { return }
+        danmakuDelayTask = Task(priority: .utility) {
+            // Defer comment/danmaku fetch briefly so cold-start video buffering gets 100% bandwidth.
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard isActive && !isLiveSession && danmakuEnabled else { return }
+                Task { await loadDanmakuFromCacheOrAPI() }
+            }
+        }
+    }
+
     private func loadPlaySession(episodeIndex: Int? = nil, qualityOverride: String? = nil, forceRefresh: Bool = false) async {
+        let epIdx = episodeIndex ?? currentEpisodeIndex
+        let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)
+        let reqKey = "\(card.uniqueKey):\(activeRouteID):\(epIdx):\(q)"
+        if !forceRefresh && isPlayRequestInFlight && activePlayKey == reqKey {
+            return
+        }
+        isPlayRequestInFlight = true
+        activePlayKey = reqKey
+        defer {
+            if activePlayKey == reqKey {
+                isPlayRequestInFlight = false
+            }
+        }
+
         isLoading = true
         hasFirstFrame = false
         loadError = nil
@@ -2304,13 +2359,12 @@ struct VideoPlayerView: View {
             didAutoRetryStall = false
         }
         stopLiveDanmakuWS()
-        let epIdx = episodeIndex ?? currentEpisodeIndex
-        let q = qualityOverride ?? (activeQuality.isEmpty ? preferredQuality : activeQuality)
         do {
             // Always use .playback category so iPhone hardware silent switch never mutes video or live audio
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let s = try await client.play(source: card.source, id: card.id, episodeIndex: epIdx, quality: q, routeId: activeRouteID, forceRefresh: forceRefresh)
+            guard !Task.isCancelled else { return }
             session = s
             currentEpisodeIndex = s.currentEpisodeIndex ?? epIdx
             if let firstSub = s.subtitles?.first {
@@ -2330,7 +2384,8 @@ struct VideoPlayerView: View {
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = s.isLive ? 1.5 : min(max(1.0, bufferSeconds), 1.5)
+            // Keep generous forward buffer for high-bitrate 2K/4K VOD so frames never stutter.
+            item.preferredForwardBufferDuration = s.isLive ? 2.5 : max(5.0, bufferSeconds)
             // Tear down previous item's audio render graph before replacing so
             // switching live/VOD quality (e.g. 蓝光/高清) never loses audio on iOS.
             player.pause()
@@ -2338,7 +2393,7 @@ struct VideoPlayerView: View {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
             try? AVAudioSession.sharedInstance().setActive(true)
             player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = false
+            player.automaticallyWaitsToMinimizeStalling = true
 
             // Restore local position across tab switches (or server resumePositionSec / skipIntroSec)
             let localSaved = ActiveAudioPlayerRegistry.shared.savedPosition(for: card.uniqueKey)
@@ -2357,7 +2412,12 @@ struct VideoPlayerView: View {
                 ActiveAudioPlayerRegistry.shared.claim(player)
                 player.isMuted = false
                 player.volume = 1.0
-                player.playImmediately(atRate: s.isLive ? 1.0 : playbackRate)
+                if s.isLive {
+                    player.playImmediately(atRate: 1.0)
+                } else {
+                    player.play()
+                    player.rate = playbackRate
+                }
                 isPaused = false
             } else {
                 ActiveAudioPlayerRegistry.shared.release(player)
@@ -2368,15 +2428,16 @@ struct VideoPlayerView: View {
             if s.isLive, let wsPath = s.danmaku?.wsEndpoint, !wsPath.isEmpty {
                 startLiveDanmakuWS(path: wsPath)
             }
-            // Watchdog: if first frame still hasn't rendered after 5.5s on a dead/slow
-            // CDN mirror, automatically refresh the play session once instead of spinning.
+            // Watchdog: only auto-refresh if genuinely stuck with zero playback after 12s
+            // (prevents prematurely killing & reloading slow-buffering 2K/4K streams at 5s).
             stallRetryTask?.cancel()
             if !forceRefresh && !didAutoRetryStall {
                 stallRetryTask = Task {
-                    try? await Task.sleep(nanoseconds: 5_500_000_000)
+                    try? await Task.sleep(nanoseconds: 12_000_000_000)
                     guard !Task.isCancelled else { return }
                     await MainActor.run {
-                        if isActive && !isPaused && !hasFirstFrame && loadError == nil && !didAutoRetryStall {
+                        let progressing = currentTime > 0.1 || player.timeControlStatus == .playing
+                        if isActive && !isPaused && !hasFirstFrame && !progressing && loadError == nil && !didAutoRetryStall {
                             didAutoRetryStall = true
                             Task {
                                 await loadPlaySession(episodeIndex: epIdx, qualityOverride: q, forceRefresh: true)
@@ -2476,7 +2537,12 @@ struct VideoPlayerView: View {
                     ActiveAudioPlayerRegistry.shared.claim(player)
                     player.isMuted = false
                     player.volume = 1.0
-                    player.playImmediately(atRate: isLiveSession ? 1.0 : playbackRate)
+                    if isLiveSession {
+                        player.playImmediately(atRate: 1.0)
+                    } else {
+                        player.play()
+                        player.rate = playbackRate
+                    }
                 }
             }
         }
@@ -2495,6 +2561,8 @@ struct VideoPlayerView: View {
             if time.seconds.isFinite {
                 currentTime = time.seconds
                 if !hasFirstFrame && time.seconds > 0.02 {
+                    stallRetryTask?.cancel()
+                    isLoading = false
                     withAnimation(.easeOut(duration: 0.15)) {
                         hasFirstFrame = true
                     }
@@ -2760,7 +2828,7 @@ struct VideoPlayerView: View {
             HStack(spacing: 8) {
                 ForEach(Array(pics.enumerated()), id: \.offset) { idx, pic in
                     let raw = pic.thumb.isEmpty ? pic.full : pic.thumb
-                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif") || raw.lowercased().contains(".webp")
+                    let isAnim = (pic.animated == true) || raw.lowercased().contains(".gif")
                     let hasLive = !(pic.liveVideo ?? "").isEmpty
                     Button {
                         previewCommentGallery = CommentPicGallery(pics: pics, initialIndex: idx)
@@ -2769,7 +2837,7 @@ struct VideoPlayerView: View {
                             .frame(width: 84, height: 84)
                             .overlay {
                                 if isAnim {
-                                    AnimatedImageView(urlString: raw, contentMode: .scaleAspectFill)
+                                    AnimatedImageView(urlString: raw, contentMode: .scaleAspectFill, maxPixelSize: 220)
                                 } else {
                                     AsyncImage(url: URL(string: raw)) { phase in
                                         if case .success(let image) = phase {

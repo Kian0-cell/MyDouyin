@@ -33,7 +33,7 @@ import (
 // events reach Go through one COM object, made once, that wakes the
 // window.
 
-const ringSize = 3
+const ringSize = 4
 
 // mp4Start is where the engine has Media Foundation begin an MP4, in
 // place of 0. Played from 0 (as it opens, sought to 0, or looping by
@@ -725,6 +725,8 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 			if e.transferWithVSR(f, w, h, outW, outH, mode) {
 				return true
 			}
+		} else if w > 0 && h > 0 {
+			setActiveSuperResBackend(fmt.Sprintf("原片已达 %dx%d（原生直出防卡顿）", w, h))
 		}
 	}
 	if f.tex == 0 || f.w != w || f.h != h {

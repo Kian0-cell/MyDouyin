@@ -1755,13 +1755,16 @@ func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
 	return stageVideoFit(bounds, w, h)
 }
 
+// stageVideoFit uses ui.Cover ONLY for nearly exact aspect-ratio matches
+// (>= 96% width fill, i.e. <= 2% vertical trim per edge) so tiny 1-2% pillarbox
+// slivers vanish without ever cropping burned-in subtitles or subjects.
 func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
 	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 || vidW <= vidH {
 		return ui.Contain
 	}
 	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
 	fitW := float32(vidW) * scale
-	if fitW >= bounds.W*0.86 && bounds.W-fitW > 2 {
+	if fitW >= bounds.W*0.96 && bounds.W-fitW > 2 {
 		return ui.Cover
 	}
 	return ui.Contain

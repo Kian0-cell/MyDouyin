@@ -462,6 +462,9 @@ struct FeedView: View {
                         let q = preferredQuality
                         let second = finalItems[1]
                         Task(priority: .utility) {
+                            // Let video #0 finish DNS/TLS/initial buffer before prefetching video #1.
+                            try? await Task.sleep(nanoseconds: 3_500_000_000)
+                            guard !Task.isCancelled else { return }
                             await client.prefetchPlay(source: second.source, id: second.id, quality: q)
                         }
                     }

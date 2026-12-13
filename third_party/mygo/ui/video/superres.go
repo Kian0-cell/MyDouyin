@@ -56,8 +56,10 @@ func setActiveSuperResBackend(label string) {
 	superResBackend.Store(label)
 }
 
-// vsrOutputSize computes a 2x upscaled output size capped at 4K (3840 on the
-// long edge, 2160 on the short edge) while keeping even dimensions and aspect ratio.
+// vsrOutputSize computes a 2x upscaled output size for <=1080p sources capped
+// at 4K (3840x2160) while keeping even dimensions and aspect ratio.
+// Native 2K (1440p) and 4K (2160p) sources bypass VSR and play at native 1x so
+// high-bitrate 2K/4K playback stays silky smooth with zero extra GPU load.
 func vsrOutputSize(w, h int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return w, h
@@ -68,8 +70,8 @@ func vsrOutputSize(w, h int) (int, int) {
 	if h > w {
 		long, short = h, w
 	}
-	// Already 4K or above: keep native resolution.
-	if long >= maxLong || short >= maxShort {
+	// Already 2K (1440p) or 4K (2160p): keep native resolution for zero-stutter playback.
+	if long >= 2200 || short >= 1200 {
 		return w, h
 	}
 	scale := 2.0

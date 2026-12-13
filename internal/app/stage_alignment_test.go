@@ -11,14 +11,25 @@ import (
 func TestStageVideoInsetsCalculation(t *testing.T) {
 	t.Parallel()
 
-	// 16:9 landscape video in a near-matching wide stage (1400x700 -> fitW=1244.4 >= 86% of 1400)
-	// uses Smart Cover so narrow left/right black bars disappear completely (inset=0,0).
-	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1920, 1080); got != ui.Cover {
+	// 16:9 landscape video in an almost-matching stage (1280x700 -> fitW=1244.4 >= 96% of 1280)
+	// uses Smart Cover to eliminate tiny side slivers without cutting subtitles (inset=0,0).
+	if got := stageVideoFit(ui.Rect{W: 1280, H: 700}, 1920, 1080); got != ui.Cover {
 		t.Fatalf("near-matching 16:9 landscape: got fit=%v, want ui.Cover", got)
 	}
-	ix, iy := stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1920, 1080)
+	ix, iy := stageVideoInsets(ui.Rect{W: 1280, H: 700}, 1920, 1080)
 	if ix != 0 || iy != 0 {
 		t.Fatalf("Smart Cover 16:9 landscape: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+	}
+
+	// 16:9 landscape video in a much wider 2:1 stage (1400x700 -> fitW=1244.4, 88.9% < 96%)
+	// stays ui.Contain so burned-in bottom subtitles and top heads are never cropped.
+	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1920, 1080); got != ui.Contain {
+		t.Fatalf("wide 2:1 stage with 16:9 landscape: got fit=%v, want ui.Contain", got)
+	}
+	ix, iy = stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1920, 1080)
+	wantWideX := float32((1400 - 700*16.0/9.0) / 2)
+	if math.Abs(float64(ix-wantWideX)) > 0.5 || iy != 0 {
+		t.Fatalf("wide 2:1 stage 16:9 landscape: got inset=(%.2f, %.2f), want (%.2f, 0)", ix, iy, wantWideX)
 	}
 
 	// 4:3 landscape video in a wide stage stays ui.Contain and returns exact horizontal inset for danmaku.

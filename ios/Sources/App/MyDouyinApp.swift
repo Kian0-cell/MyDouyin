@@ -176,7 +176,9 @@ struct RootShellView: View {
             do {
                 let list = try await c.listModes()
                 if !list.isEmpty {
-                    modes = list
+                    if modes != list {
+                        modes = list
+                    }
                     if !list.contains(where: { $0.id == selectedModeID }) {
                         selectedModeID = list.first(where: { $0.id == defaultStartMode })?.id
                             ?? list.first(where: { $0.id == "douyin" })?.id
