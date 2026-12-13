@@ -25,6 +25,7 @@ import (
 	"douyin/internal/yt"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	uivideo "github.com/egoist/mygo/ui/video"
 )
 
 // settings are what the app keeps between launches: the choices of the
@@ -1359,17 +1360,17 @@ func (a *app) settingsDialog(c *ui.Context) {
 		a.reconfigureHG()
 	}
 	a.hgSignerURLFocused, a.hgSignerTokenFocused = urlFocused, tokFocused
-	panelW, panelH, topPad := dialogSafeSize(c, 920, 660, 32, 44)
-	navW := min(float32(220), max(float32(150), panelW*0.26))
+	panelW, panelH, topPad := dialogSafeSize(c, 960, 680, 28, 40)
+	navW := min(float32(232), max(float32(156), panelW*0.25))
 	searching := strings.TrimSpace(a.settingsQuery) != ""
 	ui.DialogBase(c.Key("settings"), &a.settingsOpen, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, 0.56))
+		back.Background(ui.RGBA(0, 0, 0, 0.62))
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		panel.Width(panelW).Height(panelH).Radius(20).Clip().Background(pal.popover).
+		panel.Width(panelW).Height(panelH).Radius(22).Clip().Background(pal.popover).
 			Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.searchInset).
-			Shadow(0, 28, 72, -12, pal.cardShadow).Label(tl("设置"))
+			Shadow(0, 32, 84, -12, pal.cardShadow).Label(tl("设置"))
 		// Window theme leaves Background transparent for the native video hole;
 		// restore an opaque background inside the dialog so ui.Select popups do
 		// not render transparent over the rows behind them.
@@ -1381,28 +1382,39 @@ func (a *app) settingsDialog(c *ui.Context) {
 				return
 			}
 			ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-				navBg := onOff(pal.dark, ui.Hex("#11131b"), ui.Hex("#f3f5fa"))
+				navBg := onOff(pal.dark, ui.Hex("#0f1119"), ui.Hex("#f1f4fa"))
 				ui.Column(c.Key("settings-nav")).Width(navW).Padding(18, 12, 14, 12).Gap(3).
 					Background(navBg).Role(ui.RoleTabList).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Padding(0, 4, 10, 8).Gap(6).Children(func() {
-						ui.Text(c, tl("设置")).FontSize(17).FontWeight(700).TextColor(pal.strong).Grow(1).Shrink(1).MinWidth(0).SingleLine()
-						curBadge := ui.ButtonBase(c.Key("settings-nav-cur-mode")).Row().Height(24).PaddingX(8).Gap(5).Radius(12).
+					// Brand identity header with current-mode pill
+					ui.Row(c).AlignItems(ui.Center).Padding(0, 4, 12, 6).Gap(9).Children(func() {
+						ui.Box(c).Size(32, 32).Radius(10).Center().Shrink(0).
+							Gradient(pal.accent.Alpha(0.28), pal.accent.Alpha(0.10), 135).
+							Border(1, pal.accent.Alpha(0.36)).Children(func() {
+							if bmp := a.modeLogo(a.mode); bmp != nil {
+								ui.Image(c, bmp).Size(18, 18).Radius(4)
+							} else {
+								ui.Icon(c, iconSettings).Size(16, 16).TextColor(pal.accent)
+							}
+						})
+						ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+							ui.Text(c, tl("设置")).FontSize(15.5).FontWeight(700).TextColor(pal.strong).SingleLine()
+							ui.Text(c, a.displayBrandName()).FontSize(11).FontWeight(500).TextColor(pal.faint).SingleLine()
+						})
+						curBadge := ui.ButtonBase(c.Key("settings-nav-cur-mode")).Row().Height(23).PaddingX(8).Gap(4).Radius(11.5).
 							AlignItems(ui.Center).FocusRing(false).Border(1, pal.pillBorder).Label(tl("当前模式"))
 						curBadge.Background(onOff(curBadge.Hovered(), pal.pillHoverBg, pal.pillBg))
 						curBadge.Children(func() {
-							if bmp := a.modeLogo(a.mode); bmp != nil {
-								ui.Image(c, bmp).Size(13, 13).Radius(3)
-							}
-							ui.Text(c, tl(a.modeAboutOf(a.mode).short)).FontSize(11).FontWeight(600).TextColor(pal.text).SingleLine()
+							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+							ui.Text(c, tl(a.modeAboutOf(a.mode).short)).FontSize(10.5).FontWeight(600).TextColor(pal.text).SingleLine()
 						})
 						if curBadge.Clicked() {
 							a.openModeSettings(a.mode)
 						}
 					})
 					searchFocused := c.Focused(a.settingsSearchBox)
-					ui.Row(c.Key("settings-search-wrap")).Height(34).PaddingX(11).Gap(6).Radius(17).Margin(0, 2, 8, 2).AlignItems(ui.Center).
+					ui.Row(c.Key("settings-search-wrap")).Height(35).PaddingX(11).Gap(6).Radius(17.5).Margin(0, 2, 10, 2).AlignItems(ui.Center).
 						Background(onOff(searchFocused, pal.searchFocus, pal.searchTint)).
-						Border(1, onOff(searchFocused, pal.accent.Alpha(0.55), pal.searchBorder)).
+						Border(1, onOff(searchFocused, pal.accent.Alpha(0.60), pal.searchBorder)).
 						InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
 						ui.Icon(c, iconSearch).Size(13, 13).TextColor(onOff(searchFocused, pal.accent, pal.muted))
 						ui.TextInputBase(c.Key("settings-search"), &a.settingsQuery).Bind(&a.settingsSearchBox).Grow(1).MinWidth(0).
@@ -1423,25 +1435,29 @@ func (a *app) settingsDialog(c *ui.Context) {
 							name := settingsPageNames[p]
 							on := !searching && p == a.settingsPage
 							b := ui.ButtonBase(c.Key("settings-nav-"+name)).Role(ui.RoleTab).AccessSelected(on).Label(tl(name)).
-								Row().Height(36).Padding(0, 10, 0, 0).Gap(9).Radius(10).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false)
+								Row().Height(38).Padding(0, 10, 0, 4).Gap(9).Radius(11).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false)
 							switch {
 							case on:
-								b.Background(pal.accent.Alpha(onOff(pal.dark, float32(0.16), 0.11))).
-									Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.32), 0.24)))
+								b.Gradient(pal.accent.Alpha(onOff(pal.dark, float32(0.20), 0.14)), pal.accent.Alpha(onOff(pal.dark, float32(0.06), 0.04)), 90).
+									Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.36), 0.28))).
+									InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.08), 0.75)))
 							case b.Hovered() || b.FocusVisible():
 								b.Background(pal.hover)
 							}
 							b.Children(func() {
 								ui.Box(c).Width(3.5).Height(18).Radius(2).Background(onOff(on, pal.accent, ui.Transparent))
-								if p == settingsModes {
-									if bmp := a.modeLogo(a.mode); bmp != nil {
-										ui.Image(c, bmp).Size(15, 15).Radius(3)
+								iconWrapBg := onOff(on, pal.accent.Alpha(0.18), onOff(pal.dark, ui.RGBA(255, 255, 255, 0.05), ui.RGBA(15, 23, 42, 0.045)))
+								ui.Box(c).Size(24, 24).Radius(7).Background(iconWrapBg).Center().Shrink(0).Children(func() {
+									if p == settingsModes {
+										if bmp := a.modeLogo(a.mode); bmp != nil {
+											ui.Image(c, bmp).Size(14, 14).Radius(3)
+										} else {
+											ui.Icon(c, settingsPageIcons[p]).Size(13.5, 13.5).TextColor(onOff(on, pal.accent, pal.muted))
+										}
 									} else {
-										ui.Icon(c, settingsPageIcons[p]).Size(15, 15).TextColor(onOff(on, pal.accent, pal.muted))
+										ui.Icon(c, settingsPageIcons[p]).Size(13.5, 13.5).TextColor(onOff(on, pal.accent, pal.muted))
 									}
-								} else {
-									ui.Icon(c, settingsPageIcons[p]).Size(15, 15).TextColor(onOff(on, pal.accent, pal.muted))
-								}
+								})
 								ui.Text(c, tl(name)).FontSize(13).FontWeight(onOff(on, 600, 500)).TextColor(onOff(on, pal.strong, pal.muted)).Grow(1).Shrink(1).MinWidth(0).SingleLine()
 								if p == settingsPlugins && a.pluginUpdateCount() > 0 {
 									ui.Box(c.Key("settings-nav-plg-dot")).Size(6, 6).Radius(3).Background(pal.accent)
@@ -1462,29 +1478,41 @@ func (a *app) settingsDialog(c *ui.Context) {
 					if v := mygo.App.Version(); v != "" {
 						verTag = "v" + v
 					}
-					vb := ui.ButtonBase(c.Key("settings-nav-version")).Row().Height(36).PaddingX(10).Gap(6).Radius(10).
-						AlignItems(ui.Center).FocusRing(false).Border(1, pal.hairline).Label(tl("关于与更新"))
-					vb.Background(onOff(vb.Hovered() || vb.FocusVisible(), pal.press, pal.hover))
-					vb.Children(func() {
-						ui.Text(c, a.displayBrandName()).FontSize(12.5).FontWeight(600).TextColor(pal.text).Grow(1).SingleLine()
-						if a.upd.found != nil || a.upd.ready {
-							ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(pal.accent)
-						}
-						ui.Row(c).Height(20).PaddingX(7).Radius(10).AlignItems(ui.Center).
-							Background(onOff(a.upd.found != nil || a.upd.ready, pal.accent.Alpha(0.18), pal.pillBg)).Children(func() {
-							ui.Text(c, tl(verTag)).FontSize(11).FontWeight(600).
-								TextColor(onOff(a.upd.found != nil || a.upd.ready, pal.accent, pal.muted)).SingleLine()
+					ui.Row(c.Key("settings-nav-footer")).Gap(6).AlignItems(ui.Center).Children(func() {
+						vb := ui.ButtonBase(c.Key("settings-nav-version")).Grow(1).Row().Height(36).PaddingX(10).Gap(6).Radius(11).
+							AlignItems(ui.Center).FocusRing(false).Border(1, pal.hairline).Label(tl("关于与更新"))
+						vb.Background(onOff(vb.Hovered() || vb.FocusVisible(), pal.press, pal.hover))
+						vb.Children(func() {
+							ui.Text(c, a.displayBrandName()).FontSize(12.5).FontWeight(600).TextColor(pal.text).Grow(1).SingleLine()
+							if a.upd.found != nil || a.upd.ready {
+								ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(pal.accent)
+							}
+							ui.Row(c).Height(20).PaddingX(7).Radius(10).AlignItems(ui.Center).
+								Background(onOff(a.upd.found != nil || a.upd.ready, pal.accent.Alpha(0.18), pal.pillBg)).Children(func() {
+								ui.Text(c, tl(verTag)).FontSize(11).FontWeight(600).
+									TextColor(onOff(a.upd.found != nil || a.upd.ready, pal.accent, pal.muted)).SingleLine()
+							})
 						})
+						if vb.Clicked() {
+							a.settingsQuery = ""
+							a.settingsPage = settingsAbout
+							a.keyRec = nil
+						}
+						isDark := a.orbitIsDark()
+						tb := ui.ButtonBase(c.Key("settings-nav-theme")).Size(36, 36).Radius(11).Center().
+							FocusRing(false).Border(1, pal.hairline).Label(tl(onOff(isDark, "切换浅色主题", "切换深色主题")))
+						tb.Background(onOff(tb.Hovered(), pal.press, pal.hover)).Children(func() {
+							ui.Icon(c, onOff(isDark, iconSun, iconMoon)).Size(15, 15).TextColor(onOff(tb.Hovered(), pal.accent, pal.muted))
+						})
+						if tb.Clicked() {
+							a.toggleOrbitTheme()
+						}
 					})
-					if vb.Clicked() {
-						a.settingsQuery = ""
-						a.settingsPage = settingsAbout
-						a.keyRec = nil
-					}
 				})
 				ui.Box(c).Width(1).Background(pal.hairline)
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					ui.Row(c).Height(62).AlignItems(ui.Center).Padding(0, 18, 0, 24).Gap(10).Children(func() {
+					ui.Row(c.Key("settings-content-head")).Height(68).AlignItems(ui.Center).Padding(0, 18, 0, 24).Gap(12).
+						Gradient(pal.accent.Alpha(onOff(pal.dark, float32(0.10), 0.055)), ui.Transparent, 115).Children(func() {
 						headerTitle := settingsPageNames[a.settingsPage]
 						headerSub := settingsPageSubtitles[a.settingsPage]
 						headerIcon := settingsPageIcons[a.settingsPage]
@@ -1493,18 +1521,19 @@ func (a *app) settingsDialog(c *ui.Context) {
 							headerSub = "跨全部设置分组实时匹配"
 							headerIcon = iconSearch
 						}
-						ui.Box(c).Size(32, 32).Radius(10).Background(pal.accent.Alpha(0.14)).
-							Border(1, pal.accent.Alpha(0.24)).Center().Shrink(0).Children(func() {
-							ui.Icon(c, headerIcon).Size(15, 15).TextColor(pal.accent)
+						ui.Box(c).Size(36, 36).Radius(11).Center().Shrink(0).
+							Gradient(pal.accent.Alpha(0.24), pal.accent.Alpha(0.10), 135).
+							Border(1, pal.accent.Alpha(0.32)).Children(func() {
+							ui.Icon(c, headerIcon).Size(16, 16).TextColor(pal.accent)
 						})
 						ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-							ui.Text(c, tl(headerTitle)).FontSize(15.5).FontWeight(700).TextColor(pal.strong).SingleLine()
+							ui.Text(c, tl(headerTitle)).FontSize(16.5).FontWeight(700).TextColor(pal.strong).SingleLine()
 							if headerSub != "" {
 								ui.Text(c, tl(headerSub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
 							}
 						})
 						if !searching && a.settingsPage != settingsModes {
-							jb := ui.ButtonBase(c.Key("settings-jump-mode")).Row().Height(30).PaddingX(11).Gap(6).Radius(15).
+							jb := ui.ButtonBase(c.Key("settings-jump-mode")).Row().Height(30).PaddingX(12).Gap(6).Radius(15).
 								AlignItems(ui.Center).FocusRing(false).Border(1, pal.pillBorder).Label(tl("当前模式设置"))
 							jb.Background(onOff(jb.Hovered() || jb.FocusVisible(), pal.pillHoverBg, pal.pillBg))
 							jb.Children(func() {
@@ -1943,17 +1972,24 @@ func (a *app) settingsModeHeader(s *settingsUI, m appMode, title string, isCurre
 	}
 	hdrRow := func() {
 		if bmp := a.modeLogo(m); bmp != nil {
-			ui.Image(s.c, bmp).Size(15, 15).Radius(3)
+			ui.Box(s.c).Size(24, 24).Radius(7).Center().Shrink(0).
+				Background(onOff(isCurrent, pal.accent.Alpha(0.18), pal.pillBg)).
+				Border(1, onOff(isCurrent, pal.accent.Alpha(0.32), pal.hairline)).Children(func() {
+				ui.Image(s.c, bmp).Size(15, 15).Radius(3)
+			})
 		}
-		ui.Text(s.c, tl(title)).FontSize(12.5).FontWeight(600).TextColor(onOff(isCurrent, pal.strong, pal.muted)).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+		ui.Text(s.c, tl(title)).FontSize(13).FontWeight(700).TextColor(onOff(isCurrent, pal.strong, pal.muted)).Grow(1).Shrink(1).MinWidth(0).SingleLine()
 		if isCurrent {
-			ui.Row(s.c).Height(20).PaddingX(7).Radius(5).AlignItems(ui.Center).Background(pal.accent.Alpha(0.14)).Children(func() {
+			ui.Row(s.c).Height(22).PaddingX(8).Gap(5).Radius(11).AlignItems(ui.Center).
+				Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.34)).Children(func() {
+				ui.Box(s.c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
 				ui.Text(s.c, tl("当前正在使用")).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
 			})
 		} else if collapsible {
-			ui.Row(s.c).Gap(3).AlignItems(ui.Center).Children(func() {
-				ui.Text(s.c, tl(onOff(collapsed, "展开", "收起"))).FontSize(11.5).TextColor(pal.muted).SingleLine()
-				ui.Icon(s.c, onOff(collapsed, iconNext, iconChevronDown)).Size(12, 12).TextColor(pal.muted)
+			ui.Row(s.c).Height(22).PaddingX(8).Gap(3).Radius(11).AlignItems(ui.Center).
+				Background(pal.pillBg).Border(1, pal.hairline).Children(func() {
+				ui.Text(s.c, tl(onOff(collapsed, "展开", "收起"))).FontSize(11).FontWeight(500).TextColor(pal.muted).SingleLine()
+				ui.Icon(s.c, onOff(collapsed, iconNext, iconChevronDown)).Size(11, 11).TextColor(pal.muted)
 			})
 		}
 	}
@@ -2405,6 +2441,9 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			a.extPlayerAdvRows(c, s.row, s.seg)
 		})
 	})
+	if !s.searching() {
+		a.settingsWatchEngineStrip(c)
+	}
 	a.builtinSuperResSettings(c, s.group, s.row)
 	a.edgeTurboSettings(c, s.group, s.row)
 
@@ -2511,8 +2550,140 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 	}
 }
 
+func (a *app) settingsWatchEngineStrip(c *ui.Context) {
+	srOn := a.superResMode != "off"
+	srStatus := "已关闭"
+	if srOn {
+		srStatus = "边缘收细 · 开启"
+		if st := uivideo.ActiveSuperResStats(); st.Active && st.Badge != "" {
+			srStatus = st.Badge
+		}
+	}
+	borderOn := !a.smartBorderlessOff
+	edgeOn := !a.edgeOff
+
+	tile := func(key, title, status string, on bool, tint ui.Color, onClick func()) {
+		b := ui.ButtonBase(c.Key(key)).Grow(1).Shrink(1).MinWidth(0).Column().Gap(5).Padding(11, 13).Radius(14).
+			FocusRing(false).AlignItems(ui.Start).Label(tl(title + "：" + status))
+		bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.035), ui.RGBA(255, 255, 255, 0.90))
+		bd := pal.hairline
+		if on {
+			bg = bg.Mix(tint, onOff(pal.dark, float32(0.11), 0.06))
+			bd = tint.Alpha(onOff(pal.dark, float32(0.38), 0.30))
+		}
+		if b.Hovered() {
+			bd = onOff(on, tint.Alpha(0.65), pal.focusBorder)
+		}
+		b.Background(bg).Border(1, bd).InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(onOff(on, tint, pal.faint))
+				ui.Text(c, tl(title)).FontSize(12).FontWeight(700).TextColor(pal.strong).SingleLine()
+			})
+			ui.Text(c, tl(status)).FontSize(11).FontWeight(600).TextColor(onOff(on, tint, pal.muted)).SingleLine()
+		})
+		if b.Clicked() && onClick != nil {
+			onClick()
+		}
+	}
+
+	ui.Row(c.Key("settings-engine-strip")).Gap(10).Margin(16, 0, 2, 0).Children(func() {
+		tile("eng-sr", "D3D11 显卡超分", srStatus, srOn, ui.Hex("#22d3ee"), func() {
+			if srOn {
+				a.superResMode = "off"
+			} else {
+				a.superResMode = "auto"
+			}
+			a.applySuperResMode()
+			a.saveSettings()
+		})
+		tile("eng-border", "智能无黑边", onOff(borderOn, "零裁剪已开启", "已关闭"), borderOn, pal.accent, func() {
+			a.smartBorderlessOff = borderOn
+			a.saveSettings()
+		})
+		tile("eng-edge", "Edge DNS 加速", onOff(edgeOn, "就近并发竞速", "已关闭"), edgeOn, tvOKColor, func() {
+			a.edgeOff = edgeOn
+			a.syncEdgeTurboConfig()
+			a.saveSettings()
+		})
+	})
+}
+
+func (a *app) settingsThemeGallery(c *ui.Context) {
+	type cardSpec struct {
+		id, label, sub string
+		mode           string
+	}
+	cards := []cardSpec{
+		{"sys", "跟随系统", "自动匹配系统明暗", ""},
+		{"dark", "深色", "深空黑与液态玻璃", "dark"},
+		{"light", "浅色", "瓷白磨砂通透感", "light"},
+	}
+	ui.Row(c.Key("settings-theme-gallery")).Gap(10).Margin(2, 0, 14, 0).Children(func() {
+		for _, tc := range cards {
+			on := a.orbit.theme == tc.mode
+			b := ui.ButtonBase(c.Key("theme-card:"+tc.id)).Grow(1).Shrink(1).MinWidth(0).Column().Gap(8).
+				Padding(10, 10, 11, 10).Radius(15).FocusRing(false).AlignItems(ui.Stretch).Label(tl("外观卡片：" + tc.label))
+			bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.038), ui.RGBA(255, 255, 255, 0.92))
+			if on {
+				bg = bg.Mix(pal.accent, onOff(pal.dark, float32(0.10), 0.05))
+			}
+			bd := onOff(on, pal.accent, onOff(b.Hovered(), pal.focusBorder, pal.hairline))
+			b.Background(bg).Border(onOff(on, float32(1.5), 1), bd).InsetShadow(0, 1, 0, 0, pal.dockInset)
+			b.Children(func() {
+				// Miniature desktop window preview swatch
+				ui.Row(c).Height(56).Radius(9).Clip().Border(1, pal.hairline).Children(func() {
+					drawHalf := func(dark bool, full bool) {
+						winBg := onOff(dark, ui.Hex("#090b12"), ui.Hex("#f2f5fb"))
+						cardBg := onOff(dark, ui.Hex("#181c29"), ui.Hex("#ffffff"))
+						dockBg := onOff(dark, ui.Hex("#131622"), ui.Hex("#e7ecf5"))
+						barBg := onOff(dark, ui.RGBA(255, 255, 255, 0.14), ui.RGBA(15, 23, 42, 0.12))
+						ui.Row(c).Grow(1).Fill().Background(winBg).Padding(6).Gap(5).Children(func() {
+							ui.Column(c).Width(10).Radius(4).Background(dockBg).Padding(3).Gap(3).AlignItems(ui.Center).Children(func() {
+								ui.Box(c).Size(4, 4).Radius(2).Background(pal.accent)
+								ui.Box(c).Size(4, 4).Radius(2).Background(barBg)
+								ui.Box(c).Size(4, 4).Radius(2).Background(barBg)
+							})
+							ui.Column(c).Grow(1).Gap(4).Children(func() {
+								ui.Box(c).Height(7).Radius(3.5).Background(barBg).Width(onOff(full, float32(56), 28))
+								ui.Box(c).Grow(1).Radius(5).Background(cardBg).Border(1, onOff(dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.06)))
+							})
+						})
+					}
+					switch tc.mode {
+					case "dark":
+						drawHalf(true, true)
+					case "light":
+						drawHalf(false, true)
+					default:
+						drawHalf(true, false)
+						drawHalf(false, false)
+					}
+				})
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+						ui.Text(c, tl(tc.label)).FontSize(12.5).FontWeight(700).TextColor(onOff(on, pal.strong, pal.text)).SingleLine()
+						ui.Text(c, tl(tc.sub)).FontSize(10.5).TextColor(pal.muted).SingleLine()
+					})
+					if on {
+						ui.Box(c).Size(18, 18).Radius(9).Background(pal.accent).Center().Shrink(0).Children(func() {
+							ui.Icon(c, iconCheck).Size(10, 10).TextColor(white)
+						})
+					}
+				})
+			})
+			if b.Clicked() {
+				a.orbit.theme = tc.mode
+				a.applyThemeSource()
+			}
+		}
+	})
+}
+
 func (a *app) settingsLookBody(s *settingsUI) {
 	c := s.c
+	if !s.searching() {
+		a.settingsThemeGallery(c)
+	}
 	s.group("界面外观", func() {
 		s.row("左上角品牌名称", "自定义电脑端左上角与窗口标题名称（默认 XoDouyin，例如改为 XXDouyin，修改后实时生效）", func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2688,7 +2859,8 @@ func (a *app) settingsLookBody(s *settingsUI) {
 		if runtime.GOOS == "windows" {
 			s.row("兼容渲染模式（禁用 GPU 界面渲染）", "遇到画面泛白、过曝、花屏或与游戏监控叠加层冲突时开启，重启后生效", func() {
 				if ui.Switch(c.Key("softwareRender"), &a.softwareRender).Label(tl("兼容渲染模式开关")).Changed() {
-					a.toast = tl(onOff(a.softwareRender, "已开启兼容渲染模式，重启 MyDouyin 后生效", "已恢复 GPU 加速渲染，重启 MyDouyin 后生效"))
+					brand := a.displayBrandName()
+					a.toast = tl(onOff(a.softwareRender, "已开启兼容渲染模式，重启 "+brand+" 后生效", "已恢复 GPU 加速渲染，重启 "+brand+" 后生效"))
 				}
 			})
 		}
@@ -2697,6 +2869,30 @@ func (a *app) settingsLookBody(s *settingsUI) {
 
 func (a *app) settingsNetworkBody(s *settingsUI) {
 	c := s.c
+	if !s.searching() {
+		proxyBadge := "自动检测系统代理"
+		if strings.TrimSpace(a.proxyURL) != "" {
+			proxyBadge = strings.TrimSpace(a.proxyURL)
+		}
+		ui.Row(c.Key("settings-net-cards")).Gap(10).Margin(2, 0, 14, 0).Children(func() {
+			routeCard := func(title, sites, status string, tint ui.Color) {
+				bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.038), ui.RGBA(255, 255, 255, 0.92)).Mix(tint, onOff(pal.dark, float32(0.09), 0.05))
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(13, 15).Gap(6).Radius(15).
+					Background(bg).Border(1, tint.Alpha(0.32)).InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Size(7, 7).Radius(3.5).Background(tint)
+						ui.Text(c, tl(title)).FontSize(13).FontWeight(700).TextColor(pal.strong).Grow(1).SingleLine()
+						ui.Row(c).Height(20).PaddingX(8).Radius(10).AlignItems(ui.Center).Background(tint.Alpha(0.16)).Children(func() {
+							ui.Text(c, tl(status)).FontSize(10.5).FontWeight(600).TextColor(tint).SingleLine()
+						})
+					})
+					ui.Text(c, tl(sites)).FontSize(11.5).TextColor(pal.muted).SingleLine()
+				})
+			}
+			routeCard("国内直连通道", "抖音 · 红果 · B站 · 人人 · 直播 · 番茄 · 喜马拉雅", "直连低延迟", tvOKColor)
+			routeCard("海外代理通道", "TikTok · YouTube · MyTV", proxyBadge, pal.accent)
+		})
+	}
 	s.group("海外网络分流", func() {
 		s.row("海外网络代理", "TikTok、YouTube 与 MyTV 共用，留空自动检测系统代理，支持 http:// 与 socks5://", func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2735,8 +2931,12 @@ func (a *app) settingsNetworkBody(s *settingsUI) {
 
 func (a *app) settingsKeysBody(s *settingsUI) {
 	c := s.c
-	ui.Row(c.Key("keys-search-wrap")).Height(34).PaddingX(12).Gap(8).Radius(9).Margin(0, 0, 10, 0).AlignItems(ui.Center).
-		Background(pal.searchTint).Border(1, onOff(c.Focused(a.settingsKeyBox), pal.focusBorder, pal.searchBorder)).Children(func() {
+	keySearchFocused := c.Focused(a.settingsKeyBox)
+	ui.Row(c.Key("keys-search-wrap")).Height(36).PaddingX(12).Gap(8).Radius(18).Margin(0, 0, 10, 0).AlignItems(ui.Center).
+		Background(onOff(keySearchFocused, pal.searchFocus, pal.searchTint)).
+		Border(1, onOff(keySearchFocused, pal.accent.Alpha(0.55), pal.searchBorder)).
+		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		ui.Icon(c, iconSearch).Size(13, 13).TextColor(onOff(keySearchFocused, pal.accent, pal.muted))
 		ui.TextInputBase(c.Key("keys-search"), &a.settingsKeyQuery).Bind(&a.settingsKeyBox).Grow(1).
 			Placeholder(tl("搜索快捷键，如「老板键」「清屏」「点赞」")).FontSize(12.5).Label(tl("搜索快捷键"))
 		if a.settingsKeyQuery != "" {
@@ -2752,15 +2952,15 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 	ui.Row(c.Key("keys-scope-bar")).Wrap().Gap(6).Margin(0, 0, 12, 0).AlignItems(ui.Center).Children(func() {
 		for _, sc := range settingsKeyScopes {
 			on := sc.id == activeScope
-			b := ui.ButtonBase(c.Key("keys-scope-" + sc.id)).Height(26).PaddingX(10).Radius(13).Center().FocusRing(false).
+			b := ui.ButtonBase(c.Key("keys-scope-" + sc.id)).Height(28).PaddingX(11).Radius(14).Center().FocusRing(false).
 				AccessSelected(on).Label(tl(sc.label))
 			switch {
 			case on:
-				b.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.45))
+				b.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.48))
 			case b.Hovered() || b.FocusVisible():
 				b.Background(pal.press).Border(1, pal.hairline)
 			default:
-				b.Background(pal.hover).Border(1, pal.hairline)
+				b.Background(pal.pillBg).Border(1, pal.hairline)
 			}
 			b.Children(func() {
 				ui.Text(c, tl(sc.label)).FontSize(11.5).FontWeight(onOff(on, 600, 500)).
@@ -2772,8 +2972,12 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 		}
 	})
 	pill := func(e ui.Element, name string, color ui.Color) {
-		e.Height(26).PaddingX(10).Radius(6).AlignItems(ui.Center).Background(pal.raised).Border(1, color).Children(func() {
-			ui.Text(c, tl(name)).FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
+		keyBg := onOff(pal.dark, ui.Hex("#1e2230"), ui.Hex("#ffffff"))
+		keyLip := onOff(pal.dark, ui.RGBA(0, 0, 0, 0.72), ui.RGBA(15, 23, 42, 0.14))
+		e.Height(28).PaddingX(11).Radius(8).AlignItems(ui.Center).Background(keyBg).Border(1, color).
+			InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(255, 255, 255, 0.12), ui.RGBA(255, 255, 255, 1))).
+			Shadow(0, 2, 0, 0, keyLip).Children(func() {
+			ui.Text(c, tl(name)).FontSize(12).FontWeight(700).TextColor(pal.strong).SingleLine()
 		})
 	}
 	q := strings.ToLower(strings.TrimSpace(a.settingsKeyQuery))
@@ -2874,6 +3078,37 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 
 func (a *app) settingsAboutBody(s *settingsUI) {
 	c := s.c
+	if !s.searching() {
+		ver := "开发版"
+		if v := mygo.App.Version(); v != "" {
+			ver = "v" + v
+		}
+		heroBg := onOff(pal.dark, ui.Hex("#171b28"), ui.Hex("#ffffff")).Mix(pal.accent, onOff(pal.dark, float32(0.10), 0.05))
+		ui.Row(c.Key("settings-about-hero")).Padding(16, 18).Margin(2, 0, 14, 0).Gap(14).Radius(16).AlignItems(ui.Center).
+			Background(heroBg).Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.32), 0.24))).
+			InsetShadow(0, 1, 0, 0, pal.searchInset).Children(func() {
+			ui.Box(c).Size(46, 46).Radius(14).Center().Shrink(0).
+				Gradient(pal.accent.Alpha(0.32), pal.accent.Alpha(0.12), 135).
+				Border(1, pal.accent.Alpha(0.42)).Children(func() {
+				if bmp := a.modeLogo(a.mode); bmp != nil {
+					ui.Image(c, bmp).Size(26, 26).Radius(6)
+				} else {
+					ui.Icon(c, iconSpark).Size(22, 22).TextColor(pal.accent)
+				}
+			})
+			ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, a.displayBrandName()).FontSize(18).FontWeight(700).TextColor(pal.strong).SingleLine()
+					ui.Row(c).Height(21).PaddingX(8).Radius(10.5).AlignItems(ui.Center).
+						Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.34)).Children(func() {
+						ui.Text(c, tl(ver)).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine()
+					})
+				})
+				ui.Text(c, tl("跨平台原生桌面影音 · 内置 D3D11 边缘收细超分 · 零裁剪智能无黑边")).
+					FontSize(12).TextColor(pal.muted).SingleLine()
+			})
+		})
+	}
 	s.group("备份与同步", func() {
 		a.backupInlineRows(c, s.row, s.disclosure)
 	})
