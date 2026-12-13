@@ -11,18 +11,27 @@ import (
 func TestStageVideoInsetsCalculation(t *testing.T) {
 	t.Parallel()
 
-	// 16:9 landscape video in an almost-matching stage (1280x700 -> fitW=1244.4 >= 96% of 1280)
-	// uses Smart Cover to eliminate tiny side slivers without cutting subtitles (inset=0,0).
-	if got := stageVideoFit(ui.Rect{W: 1280, H: 700}, 1920, 1080); got != ui.Cover {
-		t.Fatalf("near-matching 16:9 landscape: got fit=%v, want ui.Cover", got)
+	// 16:9 landscape video in a maximized 16:9 desktop stage (1816x968 -> fitW=1720.9, 94.8% >= 90%)
+	// uses Zero-Crop Smart Borderless (ui.FillBox) so thin side black bars disappear with 0% subtitle crop.
+	if got := stageVideoFit(ui.Rect{W: 1816, H: 968}, 960, 540); got != ui.FillBox {
+		t.Fatalf("maximized 16:9 desktop stage: got fit=%v, want ui.FillBox", got)
+	}
+	if ix, iy := stageVideoInsets(ui.Rect{W: 1816, H: 968}, 960, 540); ix != 0 || iy != 0 {
+		t.Fatalf("maximized 16:9 Smart Borderless: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+	}
+
+	// 16:9 landscape video in an almost-matching stage (1280x700 -> fitW=1244.4 >= 90% of 1280)
+	// uses Zero-Crop Smart Borderless (ui.FillBox, inset=0,0).
+	if got := stageVideoFit(ui.Rect{W: 1280, H: 700}, 1920, 1080); got != ui.FillBox {
+		t.Fatalf("near-matching 16:9 landscape: got fit=%v, want ui.FillBox", got)
 	}
 	ix, iy := stageVideoInsets(ui.Rect{W: 1280, H: 700}, 1920, 1080)
 	if ix != 0 || iy != 0 {
-		t.Fatalf("Smart Cover 16:9 landscape: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+		t.Fatalf("Smart Borderless 16:9 landscape: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
 	}
 
-	// 16:9 landscape video in a much wider 2:1 stage (1400x700 -> fitW=1244.4, 88.9% < 96%)
-	// stays ui.Contain so burned-in bottom subtitles and top heads are never cropped.
+	// 16:9 landscape video in a true 2:1 ultrawide stage (1400x700 -> fitW=1244.4, 88.9% < 90%)
+	// stays ui.Contain so faces are never distorted and burned-in subtitles are never cropped.
 	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1920, 1080); got != ui.Contain {
 		t.Fatalf("wide 2:1 stage with 16:9 landscape: got fit=%v, want ui.Contain", got)
 	}

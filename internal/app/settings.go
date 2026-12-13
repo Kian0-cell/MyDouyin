@@ -93,7 +93,8 @@ type settings struct {
 	EdgeVideoMode         string        `json:"edgeVideoMode,omitempty"`         // "smart", "all", or "off"
 	SuperResMode          string        `json:"superResMode,omitempty"`          // "auto", "rtx", "intel", "hq", or "off"
 	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
-	SuperResSkip2K        bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
+	SuperResSkip2K         bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
+	DisableSmartBorderless bool          `json:"disableSmartBorderless,omitempty"` // when true, disable zero-crop smart borderless fill; default false (ON)
 	BrandTitle            string        `json:"brandTitle,omitempty"`            // custom top-left brand name (default "XoDouyin")
 	TikTokRegion          string        `json:"tiktokRegion,omitempty"`          // e.g. "US", "JP", "GB"
 	Subtitles             *bool         `json:"subtitles,omitempty"`             // nil or true shows WebVTT subtitles on TikTok
@@ -275,6 +276,7 @@ func (s settings) equal(other settings) bool {
 		s.SuperResMode == other.SuperResMode &&
 		s.SuperResStrength == other.SuperResStrength &&
 		s.SuperResSkip2K == other.SuperResSkip2K &&
+		s.DisableSmartBorderless == other.DisableSmartBorderless &&
 		s.BrandTitle == other.BrandTitle &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
@@ -781,6 +783,7 @@ func (a *app) loadSettings(file string) {
 		a.superResStrength = s.SuperResStrength
 	}
 	a.superResSkip2K = s.SuperResSkip2K
+	a.smartBorderlessOff = s.DisableSmartBorderless
 	if s.BrandTitle != "" {
 		a.brandTitle = strings.TrimSpace(s.BrandTitle)
 	}
@@ -931,7 +934,8 @@ func (a *app) current() settings {
 		EdgeVideoMode:         strings.TrimSpace(a.edgeVideoMode),
 		SuperResMode:          strings.TrimSpace(a.superResMode),
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),
-		SuperResSkip2K:        a.superResSkip2K,
+		SuperResSkip2K:         a.superResSkip2K,
+		DisableSmartBorderless: a.smartBorderlessOff,
 		BrandTitle:            strings.TrimSpace(a.brandTitle),
 		TikTokRegion:          region,
 		Subtitles:             subs,
@@ -2572,6 +2576,12 @@ func (a *app) settingsLookBody(s *settingsUI) {
 		})
 		s.row("播放时隐藏侧栏", "播放视频时左侧栏收起，画面用满宽度；鼠标移到窗口左边缘时滑出", func() {
 			ui.Switch(c.Key("dockAway"), &a.dockAwayWhilePlaying).Label(tl("播放时隐藏侧栏开关"))
+		})
+		s.row("智能无黑边", "横屏视频在接近满屏的桌面窗口下自动消除细微黑边，不裁剪底部字幕与人物画面（默认开启）", func() {
+			on := !a.smartBorderlessOff
+			if ui.Switch(c.Key("smartBorderless"), &on).Label(tl("智能无黑边开关")).Changed() {
+				a.smartBorderlessOff = !on
+			}
 		})
 	})
 

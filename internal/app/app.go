@@ -734,6 +734,7 @@ type app struct {
 	superResStrength     string
 	superResSkip2K       bool
 	superResMenuOpen     bool
+	smartBorderlessOff   bool
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

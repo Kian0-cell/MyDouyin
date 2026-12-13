@@ -145,11 +145,17 @@ func (m dyScaleMode) isDefault() bool { return m == dyScaleFit }
 
 // renderStageVideo paints the stage video using the active dyScale mode and
 // any Ctrl/Cmd+Wheel zoom & pan (#455, #484), strictly clipping enlarged frames
-// to the stage bounds.
-func (a *app) renderStageVideo(c *ui.Context, vp videoPlayer, viewport ui.Element, radius float32) {
+// to the stage bounds. When dyScale is at its default (适应) with no custom zoom,
+// defaultFit allows Smart Borderless (智能无黑边) to eliminate narrow black bars
+// without cropping subtitles.
+func (a *app) renderStageVideo(c *ui.Context, vp videoPlayer, defaultFit ui.Fit, viewport ui.Element, radius float32) {
 	st := a.dyZoom()
 	zoom := a.effectiveVideoZoom()
-	renderScaledVideoWithPan(c, &a.mainVideo, vp, a.dyScale.fit(), zoom, &st.panX, &st.panY, viewport, radius)
+	fit := a.dyScale.fit()
+	if a.dyScale.isDefault() && !a.hasCustomZoom() {
+		fit = defaultFit
+	}
+	renderScaledVideoWithPan(c, &a.mainVideo, vp, fit, zoom, &st.panX, &st.panY, viewport, radius)
 }
 
 func renderScaledVideo(c *ui.Context, surface *nativeSurface, vp videoPlayer, mode dyScaleMode, viewport ui.Element, radius float32) {

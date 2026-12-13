@@ -1491,13 +1491,14 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		}
 
 		picture.Children(func() {
+			fit := a.smartVideoFit(bounds, yp.pl.vp, 16, 9)
 			if yp.pl.vp != nil {
-				a.mainVideo.video(c, yp.pl.vp, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
+				a.mainVideo.videoFit(c, yp.pl.vp, fit, ui.Element{}, radius).Fill().Fit(fit)
 			}
 			if !videoPictureReady(yp.pl.vp) && y != nil && y.img != nil && yp.video.Cover != "" {
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(0, 0, 0)).PassThrough().Children(func() {
 					if bmp := y.img.get(yp.video.Cover); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Contain).PassThrough()
+						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(fit).PassThrough()
 					}
 				})
 			}

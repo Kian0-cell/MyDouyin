@@ -2186,18 +2186,22 @@ func (a *app) stage(c *ui.Context, p *page) {
 				a.albumPicture(c, s, &a.mainVideo, radius)
 			} else {
 				fit := a.stageMediaFit(s, bounds)
+				effectiveFit := a.dyScale.fit()
+				if a.dyScale.isDefault() && !a.hasCustomZoom() {
+					effectiveFit = fit
+				}
 				if s.vp != nil {
-					a.renderStageVideo(c, s.vp, box, radius)
+					a.renderStageVideo(c, s.vp, fit, box, radius)
 				}
 				if !videoPictureReady(s.vp) {
-					coverFit := a.dyScale.fit()
-					if a.dyScale.isDefault() && fit == ui.Cover {
-						coverFit = ui.Cover
-					}
-					a.playbackCover(c, a.img.get(s.v.Poster), coverFit)
+					a.playbackCover(c, a.img.get(s.v.Poster), effectiveFit)
 				}
 			}
-			a.slideInFit(c, s, s.v.Poster, a.img, bounds.H, a.dyScale.fit())
+			slideFit := a.dyScale.fit()
+			if a.dyScale.isDefault() && !a.hasCustomZoom() {
+				slideFit = a.stageMediaFit(s, bounds)
+			}
+			a.slideInFit(c, s, s.v.Poster, a.img, bounds.H, slideFit)
 			a.drawLikeHeart(c, s, bounds)
 			if a.paused && s.opened() {
 				ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Children(func() {
@@ -2353,43 +2357,78 @@ func (a *app) stageMediaDims(s *slot) (w, h int) {
 	return w, h
 }
 
-// stageMediaFit uses ui.Cover ONLY for nearly exact aspect-ratio matches.
+// stageMediaFit computes Zero-Crop Smart Borderless fit for Douyin/TikTok videos.
 func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
+	if a.smartBorderlessOff {
+		return ui.Contain
+	}
 	w, h := a.stageMediaDims(s)
 	return stageVideoFit(bounds, w, h)
 }
 
-// stageVideoFit uses ui.Cover ONLY for nearly exact aspect-ratio matches
-// (>= 96% width fill, i.e. <= 2% vertical trim per edge) so tiny 1-2% pillarbox
-// slivers vanish without ever cropping burned-in subtitles or subjects.
+// smartVideoFit computes Zero-Crop Smart Borderless fit for any videoPlayer
+// (used across B站 & YouTube players as well).
+func (a *app) smartVideoFit(bounds ui.Rect, vp videoPlayer, fallbackW, fallbackH int) ui.Fit {
+	if a.smartBorderlessOff {
+		return ui.Contain
+	}
+	var w, h int
+	if vp != nil {
+		w, h = vp.Size()
+	}
+	if w <= 0 || h <= 0 {
+		w, h = fallbackW, fallbackH
+	}
+	return stageVideoFit(bounds, w, h)
+}
+
+// stageVideoFit uses Zero-Crop Smart Borderless (ui.FillBox) for landscape
+// videos that already fill >= 90% of the stage width or height (e.g. 16:9 video
+// inside a maximized 16:9 Windows/macOS window with dock & title bar where
+// fitW/bounds.W is ~94-95%). Using ui.FillBox removes the thin side/top-bottom
+// black pillarboxes with ZERO cropping of burned-in subtitles or subjects, while
+// keeping 4:3, portrait, ultra-wide 2:1/21:9, and narrow drawer stages ui.Contain.
 func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
 	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 || vidW <= vidH {
 		return ui.Contain
 	}
 	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
 	fitW := float32(vidW) * scale
-	if fitW >= bounds.W*0.96 && bounds.W-fitW > 2 {
-		return ui.Cover
+	fitH := float32(vidH) * scale
+	if (fitW >= bounds.W*0.90 && bounds.W-fitW > 2) ||
+		(fitH >= bounds.H*0.90 && bounds.H-fitH > 2) {
+		return ui.FillBox
 	}
 	return ui.Contain
 }
 
 // stageMediaInsets returns the horizontal and vertical margins of the
-// media frame inside the stage box (0, 0 when Smart Cover fills the stage).
+// media frame inside the stage box (0, 0 when Smart Borderless fills the stage).
 func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32) {
+	if a.smartBorderlessOff {
+		w, h := a.stageMediaDims(s)
+		return stageContainInsets(bounds, w, h)
+	}
 	w, h := a.stageMediaDims(s)
 	return stageVideoInsets(bounds, w, h)
 }
 
 // stageVideoInsets computes the pillarbox/letterbox margins of a fitted media
-// frame inside bounds. Near-matching widescreen videos use ui.Cover (0, 0);
+// frame inside bounds. Near-matching widescreen videos use Smart Borderless (0, 0);
 // wider-margin landscape frames (e.g. 4:3) return exact horizontal inset so
 // danmaku stays inside the video picture.
 func stageVideoInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
 	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
 		return 0, 0
 	}
-	if stageVideoFit(bounds, vidW, vidH) == ui.Cover {
+	if stageVideoFit(bounds, vidW, vidH) != ui.Contain {
+		return 0, 0
+	}
+	return stageContainInsets(bounds, vidW, vidH)
+}
+
+func stageContainInsets(bounds ui.Rect, vidW, vidH int) (insetX, insetY float32) {
+	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
 		return 0, 0
 	}
 	scale := min(bounds.W/float32(vidW), bounds.H/float32(vidH))
