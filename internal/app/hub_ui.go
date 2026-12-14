@@ -175,12 +175,23 @@ const (
 	hubRecentExpandedLimit  = 30
 )
 
-func hubRecentChipStyle(src ui.Color, hovered bool) (bg, border ui.Color) {
+func hubRecentChipStyle(source hub.Source, src ui.Color, hovered bool) (bg, border ui.Color) {
+	// Keep the brand dot, but separate sources with similar reds on the larger chip surface.
+	switch source {
+	case hub.Bili:
+		src = ui.Hex("#00aeec")
+	case hub.Douyin:
+		src = ui.Hex("#b471ff")
+	case hub.Hongguo:
+		src = ui.Hex("#ed609e")
+	case hub.Ximalaya:
+		src = ui.Hex("#f59e0b")
+	}
 	base := onOff(pal.dark, ui.Hex("#242630"), ui.Hex("#f3f4f8"))
-	tint := onOff(pal.dark, float32(0.14), 0.08)
+	tint := onOff(pal.dark, float32(0.21), 0.14)
 	bdAlpha := onOff(pal.dark, float32(0.30), 0.28)
 	if hovered {
-		tint = onOff(pal.dark, float32(0.24), 0.16)
+		tint = onOff(pal.dark, float32(0.32), 0.24)
 		bdAlpha = onOff(pal.dark, float32(0.58), 0.54)
 	}
 	return base.Mix(src, tint), src.Alpha(bdAlpha)
@@ -222,7 +233,7 @@ func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
 			chip := ui.Row(c.Key("hub-recent:"+text)).Height(28).Padding(0, 5, 0, 9).Gap(5).Radius(8).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(text)).Tooltip(tl(srcLabel))
 			hovered := chip.Hovered()
-			bg, bd := hubRecentChipStyle(srcColor, hovered)
+			bg, bd := hubRecentChipStyle(s.Source, srcColor, hovered)
 			chip.Background(bg).Border(1, bd)
 			chip.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
@@ -317,15 +328,15 @@ type hubUIState struct {
 	lastForgot       *hub.Item
 	lastForgotAt     time.Time
 
-	items     []hub.Item // the merged timeline
-	itemsRev  uint64
-	counts    hubFilterCounts
-	timeline  hubTimelineCache
-	list      ui.ListState
-	loading   bool
-	gen       int
-	loaded    time.Time
-	loadedRev int // a.hubRev as of that load
+	items        []hub.Item // the merged timeline
+	itemsRev     uint64
+	counts       hubFilterCounts
+	timeline     hubTimelineCache
+	list         ui.ListState
+	loading      bool
+	gen          int
+	loaded       time.Time
+	loadedRev    int // a.hubRev as of that load
 	// clearAsk shows the 清空 confirmation, for the chip clearFor.
 	clearAsk bool
 	clearFor hub.Source
@@ -453,19 +464,36 @@ func (a *app) forgetFinishedHubItems() {
 	a.toast = fmt.Sprintf("已清理 %d 条已看完的记录", removed)
 }
 
+// Discard both cached rows and late results from the previous account.
+func (a *app) hubHongguoAccountChanged() {
+	a.hubRev++
+	u := &a.hubUI
+	u.gen++
+	u.loading = false
+	u.items = slices.DeleteFunc(u.items, func(it hub.Item) bool { return it.Source == hub.Hongguo })
+	u.itemsRev++
+	delete(a.split.picker.hist, hub.Hongguo)
+	if u.open && u.mode == hubPanelHistory {
+		a.refreshHubHistory()
+	}
+}
+
 // refreshHubHistory merges the local log with every server history ready.
 func (a *app) refreshHubHistory() {
 	if a.hub == nil {
 		return
 	}
 	a.hubEnsureWatched()
+	a.hgRestoreAuth()
+	a.hgRefreshHistory()
+	providers := a.hubProviders()
 	a.hubUI.gen++
 	gen, rev := a.hubUI.gen, a.hubRev
 	a.hubUI.loading = true
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		items := a.hubHistoryNow(ctx)
+		items := a.hubHistoryNow(ctx, providers)
 		a.post(func() {
 			if gen != a.hubUI.gen {
 				return
@@ -478,16 +506,19 @@ func (a *app) refreshHubHistory() {
 }
 
 // hubEnsureWatched sets up every mode the timeline has entries from, so its
-// own history joins in and its covers load: 红果 too when its history file
-// predates the hub.
+// own history joins in and its covers load. A phone-only 红果 account can
+// have a saved session or cache without a single local watch.
 func (a *app) hubEnsureWatched() {
 	seen := map[hub.Source]bool{}
 	for _, it := range a.hub.Recent(0) {
 		seen[it.Source] = true
 	}
 	if dir := a.hgDir(); dir != "" {
-		if _, err := os.Stat(filepath.Join(dir, "hongguo-history.json")); err == nil {
-			seen[hub.Hongguo] = true
+		for _, name := range []string{"hongguo-history.json", "hongguo-session.json", hgCloudHistoryCacheFile} {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				seen[hub.Hongguo] = true
+				break
+			}
 		}
 		if hp := a.xmHistoryPath(); hp != "" {
 			if _, err := os.Stat(hp); err == nil {
@@ -701,7 +732,7 @@ func (a *app) hubOpenItem(it hub.Item) {
 
 func (a *app) hubOpenShort(it hub.Item, fetch func(string) (dy.Video, error)) {
 	if a.hubUI.mode == hubPanelHistory {
-		p := &page{title: "观看历史", idx: -1, done: true}
+		p := &page{title: "观看历史", watchHistory: it.Source == hub.Douyin, idx: -1, done: true}
 		for _, row := range a.hubUI.items {
 			if row.Source != it.Source || row.Live || row.ID == "" || a.hubUI.unfinished && !row.Unfinished() {
 				continue
@@ -917,6 +948,9 @@ func (a *app) hubOverlay(c *ui.Context) {
 			})
 			ui.Box(c).Height(1).Background(pal.hairline)
 			if a.hubUI.mode == hubPanelHistory {
+				ui.Row(c.Key("hub-history-search")).Padding(0, 20, 6, 20).Children(func() {
+					historySearchField(c, &a.hubUI.historyQuery, nil)
+				})
 				a.hubFilters(c)
 				a.hubSubToolbar(c, panelW)
 				a.hubUndoBanner(c)
@@ -1085,8 +1119,36 @@ func (a *app) hubUndoBanner(c *ui.Context) {
 	ui.Box(c).Height(1).Background(pal.hairline)
 }
 
+func historySearchField(c *ui.Context, query *string, handle *ui.Handle) {
+	ui.Row(c.Key("history-field")).Width(300).Shrink(1).Height(32).Radius(8).Padding(0, 4, 0, 10).Gap(6).
+		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).Children(func() {
+		ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.faint)
+		in := ui.TextInputBase(c.Key("history-input"), query).Grow(1).MinWidth(0).
+			Placeholder(tl("搜索标题或作者")).FontSize(13).Label(tl("搜索观看历史"))
+		if handle != nil {
+			in.Bind(handle)
+		}
+		if *query != "" && iconButton(c.Key("history-clear"), iconClose, 12, pal.muted, "清空搜索").Clicked() {
+			*query = ""
+			in.Focus()
+		}
+	})
+}
+
+func matchesHistory(words []string, title, author string) bool {
+	text := strings.ToLower(title + "\n" + author)
+	for _, w := range words {
+		if !strings.Contains(text, w) {
+			return false
+		}
+	}
+	return true
+}
+
 type hubFilterCounts struct {
 	rev             uint64
+	query           string
+	matches         []hub.Item
 	all, unfinished map[hub.Source]int
 }
 
@@ -1094,9 +1156,20 @@ type hubFilterCounts struct {
 // plus the 继续观看 toggle chip that narrows to unfinished items.
 func (a *app) hubFilters(c *ui.Context) {
 	u := &a.hubUI
-	if u.counts.all == nil || u.counts.rev != u.itemsRev {
-		u.counts = hubFilterCounts{rev: u.itemsRev, all: map[hub.Source]int{}, unfinished: map[hub.Source]int{}}
+	query := strings.TrimSpace(u.historyQuery)
+	if u.counts.all == nil || u.counts.rev != u.itemsRev || u.counts.query != query {
+		u.counts = hubFilterCounts{rev: u.itemsRev, query: query, all: map[hub.Source]int{}, unfinished: map[hub.Source]int{}}
+		words := strings.Fields(strings.ToLower(query))
+		if len(words) == 0 {
+			u.counts.matches = u.items
+		}
 		for _, it := range u.items {
+			if len(words) > 0 {
+				if !matchesHistory(words, it.Title, it.Author) {
+					continue
+				}
+				u.counts.matches = append(u.counts.matches, it)
+			}
 			u.counts.all[""]++
 			if it.Source != "" {
 				u.counts.all[it.Source]++
@@ -1424,7 +1497,10 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	y, m, d := now.Date()
 	qNorm := strings.ToLower(strings.TrimSpace(u.historyQuery))
 	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
-	if u.timeline.key != key {
+	if prev := u.timeline.key; prev != key {
+		if prev.query != key.query || prev.filter != key.filter || prev.unfinished != key.unfinished || prev.timeRange != key.timeRange || prev.sortUnfinished != key.sortUnfinished {
+			u.list = ui.ListState{}
+		}
 		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
 	}
 	lines := u.timeline.lines

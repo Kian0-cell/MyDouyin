@@ -63,15 +63,16 @@ func (l *biliLiveList) appendUnique(items []bili.LiveRoom) {
 }
 
 type biliLivePlayer struct {
-	room    bili.LiveRoom
-	pb      bili.LivePlayback
-	wantQN  int
-	pl      players
-	loading bool
-	cancel  context.CancelFunc
-	loadGen int
-	errMsg  string
-	paused  bool
+	room      bili.LiveRoom
+	pb        bili.LivePlayback
+	wantQN    int
+	pl        players
+	loading   bool
+	cancel    context.CancelFunc
+	loadGen   int
+	errMsg    string
+	paused    bool
+	audioOnly bool
 
 	hud            hgStageHUD
 	qualityOpen    bool
@@ -170,15 +171,26 @@ func (a *app) biliStopLive() {
 	}
 }
 
+func (b *biliApp) activeLiveList() *biliLiveList {
+	if b.root == biliRootLiveFollowing {
+		return b.liveFollowing
+	}
+	return b.liveLobby
+}
+
 func (a *app) biliLoadLiveLobby(reset bool) {
 	b := a.bili
 	if b == nil || b.svc == nil {
 		return
 	}
-	if b.liveLobby == nil {
-		b.liveLobby = newBiliLiveList()
+	load := b.svc.LiveRecommend
+	if b.root == biliRootLiveFollowing {
+		if !b.signedIn {
+			return
+		}
+		load = b.svc.LiveFollowing
 	}
-	l := b.liveLobby
+	l := b.activeLiveList()
 	if reset {
 		l.reset()
 	}
@@ -187,11 +199,11 @@ func (a *app) biliLoadLiveLobby(reset bool) {
 	}
 	l.loading = true
 	l.err = ""
-	gen, reqPage, svc := l.gen, max(1, l.page), b.svc
+	gen, reqPage := l.gen, max(1, l.page)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		items, hasMore, err := svc.LiveRecommend(ctx, reqPage)
+		items, hasMore, err := load(ctx, reqPage)
 		cancel()
 		a.post(func() {
 			if a.bili != b || l.gen != gen {
@@ -341,15 +353,26 @@ func (a *app) openBiliLiveDefault(ctx context.Context, rawURL string, opts media
 }
 
 func (a *app) biliLoadLiveStream(lp *biliLivePlayer) {
-	a.biliOpenLiveLine(lp, 0)
+	if lp != nil {
+		a.biliOpenLiveLine(lp, 0, lp.audioOnly)
+	}
 }
 
-func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
+func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int, audioOnly bool) {
 	b := a.bili
-	if b == nil || b.svc == nil || lp == nil || lp.room.RoomID <= 0 {
+	if b == nil || b.svc == nil || lp.room.RoomID <= 0 {
 		return
 	}
-	lp.releaseStream()
+	// Keep the active feed and chat running until the replacement is ready.
+	switching := lp.audioOnly != audioOnly && lp.pl.vp != nil
+	if switching {
+		if lp.loading {
+			return
+		}
+		lp.loadGen++
+	} else {
+		lp.releaseStream()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	lp.cancel = cancel
 	lp.loading = true
@@ -358,7 +381,10 @@ func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 	pauseOnOpen := a.pauseOnOpen()
 	native := a.win != nil && media.NativeAvailable
 	openFn := a.openBiliStream
-	if openFn == nil {
+	if audioOnly {
+		openFn = a.biliAudioOpener(true)
+		native = false
+	} else if openFn == nil {
 		openFn = a.openBiliLiveDefault
 	}
 
@@ -367,7 +393,17 @@ func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 		var err error
 		if first == 0 {
 			rctx, rcancel := context.WithTimeout(ctx, biliRequestTimeout)
-			pb, err = svc.LivePlayURL(rctx, roomID, qn)
+			if audioOnly {
+				if provider, ok := svc.(interface {
+					LiveAudioURL(context.Context, int64) (bili.LivePlayback, error)
+				}); ok {
+					pb, err = provider.LiveAudioURL(rctx, roomID)
+				} else {
+					err = errors.New("此直播间没有独立音轨")
+				}
+			} else {
+				pb, err = svc.LivePlayURL(rctx, roomID, qn)
+			}
 			rcancel()
 		}
 		var pl players
@@ -388,7 +424,7 @@ func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 				}
 				attemptCtx := ctx
 				var attemptCancel context.CancelFunc
-				if i < len(pb.URLs)-1 {
+				if audioOnly || i < len(pb.URLs)-1 {
 					attemptCtx, attemptCancel = context.WithTimeout(ctx, 12*time.Second)
 				}
 				p, perr := openFn(attemptCtx, u, opts, native)
@@ -415,6 +451,11 @@ func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 			lp.loading = false
 			lp.cancel = nil
 			cancel()
+			if switching && err != nil {
+				pl.close()
+				a.toast = onOff(audioOnly, "无法播放独立音轨，继续播放视频", "无法恢复视频，继续播放音频")
+				return
+			}
 			if pb.Quality > 0 || len(pb.AcceptQualities) > 0 {
 				lp.pb = pb
 			}
@@ -423,11 +464,15 @@ func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 				lp.errMsg = err.Error()
 				return
 			}
+			if switching {
+				lp.pl.close()
+			}
+			lp.audioOnly = audioOnly
 			lp.pb = pb
 			lp.pl = pl
 			lp.errMsg = ""
 			if first == 0 {
-				lp.paused = pauseOnOpen()
+				lp.paused = pauseOnOpen() || (switching && lp.paused)
 			}
 			if lp.paused {
 				lp.pl.pause()
@@ -656,27 +701,34 @@ func (a *app) biliLiveFly(lp *biliLivePlayer, w, h float32, late time.Duration, 
 // --- Live Lobby View ---
 
 func (a *app) biliLiveLobbyView(c *ui.Context, b *biliApp) {
-	if b.liveLobby == nil {
-		b.liveLobby = newBiliLiveList()
+	title, subtitle, action := "bilibili 直播", "原生 HLS 直播流与实时弹幕互动", "换一换"
+	key, empty := "live-lobby", "暂无正在直播的房间"
+	if b.root == biliRootLiveFollowing {
+		title, subtitle, action = "关注直播", "只显示你关注且正在直播的 UP 主", "刷新"
+		key, empty = "live-following", "关注的 UP 主暂未开播"
+		if !b.signedIn {
+			a.biliLoginRequiredCard(c, key, "登录查看关注直播", subtitle)
+			return
+		}
 	}
-	l := b.liveLobby
+	l := b.activeLiveList()
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Row(c.Key("bili-live-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl("bilibili 直播")).FontSize(17).FontWeight(700).TextColor(pal.strong)
-		ui.Text(c, tl("原生 HLS 直播流与实时弹幕互动")).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
+		ui.Text(c, tl(title)).FontSize(17).FontWeight(700).TextColor(pal.strong)
+		ui.Text(c, tl(subtitle)).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
 		rb := ui.ButtonBase(c.Key("bili-live-refresh")).Height(30).PaddingX(12).Gap(5).Radius(6).
-			AlignItems(ui.Center).FocusRing(false).Label(tl("换一换"))
+			AlignItems(ui.Center).FocusRing(false).Label(tl(action))
 		rb.Background(onOff(rb.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
 		rb.Children(func() {
 			spinningRefresh(c, rb, iconRefresh, 13).TextColor(onOff(rb.Hovered(), pal.accent, pal.text))
-			ui.Text(c, tl("换一换")).FontSize(12.5).FontWeight(500).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
+			ui.Text(c, tl(action)).FontSize(12.5).FontWeight(500).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
 		})
 		if rb.Clicked() {
 			a.biliLoadLiveLobby(true)
 		}
 	})
-	a.biliLiveRoomGrid(c, b, "live-lobby", l, "暂无正在直播的房间", func() {
+	a.biliLiveRoomGrid(c, b, key, l, empty, func() {
 		a.biliLoadLiveLobby(false)
 	}, func() {
 		a.biliLoadLiveLobby(len(l.items) == 0)
@@ -688,8 +740,8 @@ func (a *app) biliLiveRoomGrid(c *ui.Context, b *biliApp, key string, l *biliLiv
 		return
 	}
 	w, _ := a.roomSize(c)
-	inset := biliFeedInset(w)
-	inner := max(480, w-contentLeft-inset*2-barGutter)
+	inset := biliFeedMargin(w - a.pageLeft())
+	inner := max(480, w-a.pageLeft()-inset*2-barGutter)
 	cols := max(3, min(5, int((inner+18)/(248+18))))
 	nRows := 0
 	if len(l.items) > 0 {
@@ -826,7 +878,7 @@ func (a *app) biliLivePlayerView(c *ui.Context, b *biliApp, p *biliPage) {
 		return
 	}
 
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	// Main Column: Anchor Header Card directly above 16:9 Live Video Stage
 	liveMain := func() {
 		ui.Column(c.Key("bili-live-main")).Grow(1).MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
@@ -955,9 +1007,9 @@ func (a *app) biliLiveHeaderBar(c *ui.Context, b *biliApp, lp *biliLivePlayer) {
 
 func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attachHeader bool) {
 	// Media Foundation can reject a live stream after open has succeeded.
-	if lp.pl.vp != nil && lp.pl.stream+1 < len(lp.pb.URLs) {
+	if !lp.loading && lp.pl.vp != nil && lp.pl.stream+1 < len(lp.pb.URLs) {
 		if err := lp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
-			a.biliOpenLiveLine(lp, lp.pl.stream+1)
+			a.biliOpenLiveLine(lp, lp.pl.stream+1, lp.audioOnly)
 		}
 	}
 	radius := float32(8)
@@ -998,6 +1050,10 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 					cover = b.img.get(bili.ResizeImageURL(lp.room.Cover, 960, 540))
 				}
 				a.inPip(c, cover)
+				return
+			}
+			if lp.audioOnly {
+				biliListeningStage(c, b, biliFirstNonEmpty(lp.room.Cover, lp.room.Face), lp.room.Title, lp.room.UName, lp.paused, bounds)
 				return
 			}
 			if lp.pl.vp != nil {
@@ -1081,7 +1137,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 			// 收起栏 / 展开栏 only in 网页全屏 and 全屏, as the video's (#296): elsewhere the
 			// chat's × closes it and 展开互动 over the video opens it again.
 			show := fitBar(bounds.W-fit.width(), biliLiveBarBase, []float32{
-				biliLiveBarDrawer: onOff(a.theater, float32(63), 0), biliLiveBarSplit: 38, biliLiveBarPip: 38, biliLiveBarExt: 38, biliLiveBarDanmaku: 38, biliLiveBarQuality: 82, biliLiveBarSubtitle: 49, biliLiveBarReload: 37, biliLiveBarDanmakuSet: 36, biliLiveBarClear: 75, biliLiveBarRotate: onOff(a.canShowRotateButton(), float32(rotationButtonSize+6), 0),
+				biliLiveBarDrawer: onOff(a.theater, float32(63), 0), biliLiveBarSplit: 38, biliLiveBarPip: onOff(lp.audioOnly, float32(0), 38), biliLiveBarExt: 38, biliLiveBarDanmaku: 38, biliLiveBarQuality: onOff(lp.audioOnly, float32(0), 82), biliLiveBarSubtitle: 49, biliLiveBarReload: 37, biliLiveBarDanmakuSet: 36, biliLiveBarClear: 75, biliLiveBarRotate: onOff(a.canShowRotateButton(), float32(rotationButtonSize+6), 0),
 			})
 			bar.Children(func() {
 				if iconButton(c.Key("blive-toggle"), onOff(lp.paused, iconPlay, iconPause), 16, white, onOff(lp.paused, "继续", "暂停")).Clicked() {
@@ -1107,7 +1163,14 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 				if show[biliLiveBarSubtitle] {
 					a.biliLiveSubtitleMenu(c, lp)
 				}
-				if show[biliLiveBarQuality] { // Live quality selector
+				if biliListenButton(c, "blive-listen", "听直播", lp.audioOnly, lp.loading) {
+					lp.qualityOpen = false
+					if a.pipOn {
+						a.leavePip()
+					}
+					a.biliOpenLiveLine(lp, 0, !lp.audioOnly)
+				}
+				if !lp.audioOnly && show[biliLiveBarQuality] { // Live quality selector
 					qLabel := biliFirstNonEmpty(lp.pb.QualityLabel, "画质")
 					qBtn := chip(c.Key("blive-q"), qLabel, lp.pb.Quality > 0)
 					if qBtn.Clicked() {
@@ -1128,7 +1191,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 				// Volume slider popover (consistent with VOD player)
 				a.biliLiveVolumeButton(c, lp)
 				a.fitButton(c, "blive-fit", fit)
-				if show[biliLiveBarPip] && iconButton(c.Key("blive-pip"), iconPip, 16, onOff(a.pipOn, vid.accent, white), onOff(a.pipOn, "关闭小窗", "小窗")).Clicked() {
+				if !lp.audioOnly && show[biliLiveBarPip] && iconButton(c.Key("blive-pip"), iconPip, 16, onOff(a.pipOn, vid.accent, white), onOff(a.pipOn, "关闭小窗", "小窗")).Clicked() {
 					a.setPip(!a.pipOn)
 				}
 				if show[biliLiveBarExt] {
@@ -1223,16 +1286,16 @@ const (
 	biliLiveBarRotate
 )
 
-// biliLiveBarBase is what the live bar always shows: padding, play, volume,
+// biliLiveBarBase is what the live bar always shows: padding, play, listen, volume,
 // the two fills, gaps, the least room between.
-const biliLiveBarBase = 24 + 32 + 33 + 32 + 32 + 4*6 + 8
+const biliLiveBarBase = 24 + 32 + 32 + 33 + 32 + 32 + 5*6 + 8
 
 func (a *app) biliLiveVolumeButton(c *ui.Context, lp *biliLivePlayer) {
 	icon := iconVolume
 	if a.muted || a.volume == 0 {
 		icon = iconMuted
 	}
-	btn := iconButton(c.Key("blive-volume"), icon, 17, white, "音量")
+	btn := iconButton(c.Key("blive-volume"), icon, 17, white, "音量").HandleInput(volumeWheel(a.nudgeVolume))
 	if btn.Clicked() {
 		lp.volumeOpen = !lp.volumeOpen
 		if lp.volumeOpen {

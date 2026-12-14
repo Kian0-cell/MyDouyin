@@ -250,11 +250,18 @@ private fun LazyListScope.searchResultItems(
     result: SearchResponse,
     availableWidth: Dp,
     isTv: Boolean,
+    gridInset: Dp = 4.dp,
 ) {
     val scope = submission.mode?.let { vm.modeInfo(it).label } ?: "所有来源"
     val singleMode = submission.mode != null
+    val hongguo = submission.mode == Mode.HONGGUO
+    val list = hongguo && vm.hongguoList
     item(key = "search-header") {
-        Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge,
+                color = TvColors.text, modifier = Modifier.weight(1f))
+            if (hongguo) HongguoLayoutButton(vm)
+        }
     }
     result.sections.forEach { section ->
         val secKey = section.sectionKey
@@ -262,6 +269,9 @@ private fun LazyListScope.searchResultItems(
         val countSuffix = if (section.nextCursor.isNotEmpty()) "+" else ""
         item(key = "sec-title:$secKey") {
             SectionTitle("${section.label} · ${section.items.size}$countSuffix", Modifier.padding(top = 4.dp, bottom = 2.dp))
+            if (section.source == Mode.TVBOX && vm.settings.tvboxLocalT3) {
+                T3Diagnostics(section.localType3, section.skippedType3)
+            }
         }
         if (section.items.isEmpty()) {
             if (singleMode && section.error.isEmpty()) {
@@ -287,13 +297,15 @@ private fun LazyListScope.searchResultItems(
                 }
             }
         } else if (section.renderAsGrid(singleMode)) {
-            val sectionAspect = sectionGridAspect(section)
-            val columns = searchGridColumns(availableWidth, isTv, sectionAspect)
+            val sectionAspect = if (hongguo) Aspect.PORTRAIT else sectionGridAspect(section)
+            val columns = if (hongguo) {
+                hongguoColumns(availableWidth - gridInset * 2, isTv, list)
+            } else searchGridColumns(availableWidth, isTv, sectionAspect)
             val rows = section.items.chunked(columns)
             val qKey = searchQueueFeedKey(submission.query, secKey)
             itemsIndexed(rows, key = { rowIndex, row -> "sec-grid:$secKey:$rowIndex:${row.first().id}" }) { rowIndex, row ->
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = if (LocalCompactTouch.current) 0.dp else 4.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = gridInset),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     row.forEachIndexed { colIndex, card ->
@@ -303,8 +315,10 @@ private fun LazyListScope.searchResultItems(
                             card = card,
                             aspect = sectionAspect,
                             width = null,
+                            compactRow = list,
                             modifier = Modifier.weight(1f),
                             onClick = { vm.openCard(card, section.items, qKey) },
+                            onLongClick = { vm.openCardMenu(card, focusKey, section.items, qKey) },
                             onFocused = {
                                 vm.onCardFocused(card, focusKey, section.items, qKey)
                                 if (isTv && section.nextCursor.isNotEmpty() && nearGridEnd(flatIndex, section.items.size, columns)) {
@@ -408,6 +422,7 @@ private fun SearchHorizontalRow(
                     card = card,
                     aspect = aspect,
                     onClick = { vm.openCard(card, section.items, qKey) },
+                    onLongClick = { vm.openCardMenu(card, focusKey, section.items, qKey) },
                     width = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp,
                     onFocused = {
                         vm.onCardFocused(card, focusKey, section.items, qKey)
@@ -637,6 +652,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val listWidth = maxWidth
+            val gridInset = if (LocalCompactTouch.current) 0.dp else 4.dp
             val listState = rememberLazyListState()
             val submission = state.submission
             val ready = submission?.load?.valueOrNull
@@ -676,7 +692,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
                 if (submission != null) when (val result = submission.load) {
                     Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
                     is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
-                    is Load.Ready -> searchResultItems(vm, submission, result.value, listWidth, isTv = false)
+                    is Load.Ready -> searchResultItems(vm, submission, result.value, listWidth, isTv = false, gridInset = gridInset)
                 }
             }
         }
@@ -727,7 +743,7 @@ fun HistoryPane(vm: AppViewModel) {
                                     Aspect.LANDSCAPE,
                                     width = null,
                                     onClick = { vm.openCard(card) },
-                                    onLongClick = { vm.deleteHistory(card) },
+                                    onLongClick = { vm.openCardMenu(card, focusKey, h.value, null) },
                                     onFocused = { vm.onCardFocused(card, focusKey, h.value, null) },
                                     restoreFocus = vm.restoreFocusKey == focusKey || (i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
                                     onRestored = { vm.restoreFocusKey = null },
@@ -746,6 +762,17 @@ fun HistoryPane(vm: AppViewModel) {
 private fun <T> cycle(options: List<T>, current: T): T = options[(options.indexOf(current) + 1).mod(options.size)]
 
 private fun pct(v: Float) = "${(v * 100).toInt()}%"
+
+private val biliAudioTiers = linkedMapOf(
+    "" to "最高（含杜比）",
+    "flac" to "无损（跳过杜比）",
+    "192k" to "高音质 192K",
+    "132k" to "标准 132K",
+    "64k" to "流畅 64K",
+)
+
+internal fun biliAudioTierLabel(tier: String) = biliAudioTiers[tier] ?: biliAudioTiers.getValue("")
+internal fun nextBiliAudioTier(tier: String) = cycle(biliAudioTiers.keys.toList(), tier)
 
 /** Settings.PreferredQuality's values (internal/core qualityRank), "" for 自动 (Douyin's 智能). */
 private val PREFERRED_QUALITIES = listOf("", "4K", "2K", "1080P", "720P", "540P")
@@ -924,6 +951,13 @@ private fun LazyListScope.generalSettingsItems(
             vm.cycleThemeMode()
         }
     }
+    item {
+        if (isTv) {
+            SettingRow("播放时间显示", vm.tvPlayerClockMode.label) { vm.cycleTvPlayerClockMode() }
+        } else {
+            SettingRow("屏幕方向", vm.touchOrientation.label) { vm.cycleTouchOrientation() }
+        }
+    }
     item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
     item {
         SettingRow("短视频画面缩放", s.shortVideoScale.label) {
@@ -932,7 +966,7 @@ private fun LazyListScope.generalSettingsItems(
     }
     item { SettingsHeader("版本与更新") }
     item { SettingRow("当前版本", appVersionLine()) { vm.checkUpdate() } }
-    item { SettingRow("检查更新", updateLabel(vm.update)) { if (vm.update.release == null) vm.checkUpdate() } }
+    item { SettingRow("检查更新", updateLabel(vm.update)) { vm.checkUpdate() } }
     item { SettingRow("诊断信息", "查看与复制") { vm.openDiagnostics() } }
     vm.update.release?.let { release -> item(key = "update-card") { UpdateCard(vm, vm.update, release) } }
 }
@@ -1022,6 +1056,14 @@ private fun LazyListScope.platformAccountSettingsItems(
             }
         }
     }
+    if (Mode.BILI !in hidden) {
+        item { SettingsHeader("哔哩哔哩") }
+        item {
+            SettingRow("B 站默认最高音质", biliAudioTierLabel(s.biliAudioQuality)) {
+                set { it.copy(biliAudioQuality = nextBiliAudioTier(it.biliAudioQuality)) }
+            }
+        }
+    }
     item { SettingsHeader("网络与代理") }
     item { SettingRow("海外代理（YouTube / TikTok）", s.proxyUrl.ifEmpty { "跟随系统" } + " · 用手机修改") { vm.openPhoneRemote() } }
     item {
@@ -1033,6 +1075,7 @@ private fun LazyListScope.platformAccountSettingsItems(
             set { it.copy(tvboxUseProxy = !it.tvboxUseProxy) }
         }
     }
+    if (Mode.TVBOX !in hidden) item { LocalT3Setting(vm) }
     if (vis.accountModes.isNotEmpty()) {
         item { SettingsHeader("平台账号") }
         items(vis.accountModes, key = { "acct-${it.id}" }) { m -> // MyTV has no account

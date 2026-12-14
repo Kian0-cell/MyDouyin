@@ -54,6 +54,7 @@ type dyAPI interface {
 	Profile(secUID string) (dy.User, error)
 	Posts(secUID string) dy.Pager[dy.Video]
 	SetFollowed(uid, secUID string, on bool) (int, error)
+	PublishComment(req dy.PublishCommentReq) (dy.Comment, error)
 }
 
 type dyQRStage int
@@ -1085,7 +1086,38 @@ func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 	if err != nil {
 		return CommentPage{}, dyErr(err)
 	}
-	return shortComments(m.e, ModeDouyin, cs, next), nil
+	out := shortComments(m.e, ModeDouyin, cs, next)
+	out.CanPost = true
+	return out, nil
+}
+
+func (m *dyMode) PostComment(ctx context.Context, req CommentPostRequest) (Comment, error) {
+	if !m.signedIn() {
+		return Comment{}, ErrNeedLogin("登录抖音后才能发表评论")
+	}
+	if strings.HasPrefix(req.ID, "live:") {
+		v, err := m.video(ctx, req.ID)
+		if err != nil || v.Live == nil {
+			return Comment{}, ErrUpstream(fmt.Errorf("未找到直播间信息"))
+		}
+		w := m.e.Web("douyin")
+		if w == nil {
+			return Comment{}, ErrUnsupported("当前未连接浏览器桥，无法发送直播弹幕")
+		}
+		eval := func(ec context.Context, js string) (any, error) {
+			return w.Eval(ec, js)
+		}
+		msg, err := dy.SendLiveComment(ctx, eval, *v.Live, req.Text)
+		if err != nil {
+			return Comment{}, dyErr(err)
+		}
+		return Comment{ID: fmt.Sprintf("live-%d", time.Now().UnixNano()), Author: msg.User, Text: firstNonEmptyString(msg.Text, req.Text), TimeText: "刚刚"}, nil
+	}
+	c, err := m.api().PublishComment(dy.PublishCommentReq{VideoID: req.ID, Text: req.Text, ReplyID: req.ReplyID, ReplyToReplyID: req.ReplyToReplyID})
+	if err != nil {
+		return Comment{}, dyErr(err)
+	}
+	return shortComment(m.e, ModeDouyin, c), nil
 }
 
 func (m *dyMode) AuthorVideos(ctx context.Context, authorID, name, cursor string) (AuthorPage, error) {
@@ -1150,44 +1182,6 @@ func (m *dyMode) LikeComment(_ context.Context, videoID, commentID string, isRep
 		return dyErr(err)
 	}
 	return nil
-}
-
-func (m *dyMode) PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
-	if !m.signedIn() {
-		return Comment{}, ErrNeedLogin("请先登录抖音后再发表评论")
-	}
-	if strings.HasPrefix(videoID, "live:") {
-		v, err := m.video(ctx, videoID)
-		if err != nil || v.Live == nil {
-			return Comment{}, ErrUpstream(fmt.Errorf("未找到直播间信息"))
-		}
-		w := m.e.Web("douyin")
-		if w == nil {
-			return Comment{}, ErrUnsupported("当前未连接浏览器桥，无法发送直播弹幕")
-		}
-		eval := func(ec context.Context, js string) (any, error) {
-			return w.Eval(ec, js)
-		}
-		msg, err := dy.SendLiveComment(ctx, eval, *v.Live, text)
-		if err != nil {
-			return Comment{}, dyErr(err)
-		}
-		return Comment{ID: fmt.Sprintf("live-%d", time.Now().UnixNano()), Author: msg.User, Text: firstNonEmptyString(msg.Text, text), TimeText: "刚刚"}, nil
-	}
-	c, err := m.c.PublishComment(dy.PublishCommentReq{
-		VideoID:        videoID,
-		Text:           text,
-		ReplyID:        replyID,
-		ReplyToReplyID: replyToReplyID,
-	})
-	if err != nil {
-		return Comment{}, dyErr(err)
-	}
-	page := shortComments(m.e, ModeDouyin, []dy.Comment{c}, "")
-	if len(page.Items) > 0 {
-		return page.Items[0], nil
-	}
-	return Comment{ID: c.ID, Author: c.Author, Text: c.Text, TimeText: "刚刚"}, nil
 }
 
 func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
@@ -1757,7 +1751,8 @@ func (m *dyMode) confirmWebCookies(ctx context.Context, id string) (QRPoll, bool
 	}
 	cs := make([]dy.Cookie, 0, len(confirmed.Cookies))
 	for _, c := range confirmed.Cookies {
-		cs = append(cs, dy.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
+		c.LocalWeb = c.Name == "sessionid"
+		cs = append(cs, c)
 	}
 	if !dy.LoggedIn(cs) {
 		return QRPoll{Status: QRWaiting, Message: "正在同步抖音主站登录态…"}, true
@@ -1787,6 +1782,19 @@ func isAllowedDouyinRedirect(raw string) bool {
 		host == "bytedance.com" || strings.HasSuffix(host, ".bytedance.com")
 }
 
+// The shared text parser assigns its own default domain to every pasted
+// pair. Older Douyin profiles also contain this exact header export shape.
+func fixDouyinHeaderDomain(cs []dy.Cookie) {
+	for _, ck := range cs {
+		if ck.Domain != ".tiktok.com" || !ck.Secure || ck.Expires <= 0 {
+			return
+		}
+	}
+	for i := range cs {
+		cs[i].Domain = ".douyin.com"
+	}
+}
+
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
 // cookies), or what a browser exports.
 func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
@@ -1796,6 +1804,7 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 		if cs, err = tiktok.ParseImportedCookies(string(raw)); err != nil {
 			return AuthState{}, errBadRequest("Cookie 格式不对：" + err.Error())
 		}
+		fixDouyinHeaderDomain(cs)
 	}
 	if !dy.LoggedIn(cs) {
 		return AuthState{}, errBadRequest("这份 Cookie 里没有 sessionid，不是登录后的抖音 Cookie")
@@ -2075,19 +2084,8 @@ func dyUserCards(e *env, videos *videoCache, users *userCache, us []dy.User, sig
 
 func dyUserCard(e *env, videos *videoCache, users *userCache, u dy.User, signedIn bool) MediaCard {
 	users.put(u)
-	extra := map[string]any{
-		"kind":      "user",
-		"uid":       u.UID,
-		"handle":    u.Handle,
-		"place":     u.Place,
-		"signature": u.Signature,
-		"followers": u.Followers,
-		"following": u.Following,
-		"liked":     u.Liked,
-		"works":     u.Works,
-		"followed":  u.FollowStatus > 0,
-		"canFollow": signedIn && (u.UID != "" || u.ID != ""),
-	}
+	extra := creatorExtra(u.FollowStatus > 0, signedIn && (u.UID != "" || u.ID != ""), u.Signature, u.Followers, int64(u.Liked), int64(u.Works))
+	extra["uid"], extra["handle"], extra["place"], extra["following"] = u.UID, u.Handle, u.Place, u.Following
 	badge := ""
 	if u.Live != nil {
 		if rid := cardID(*u.Live); rid != "" && rid != "live:" {
@@ -2221,40 +2219,48 @@ func shortDetail(e *env, mode Mode, v dy.Video, signed bool) Detail {
 func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage {
 	out := CommentPage{Items: make([]Comment, 0, len(cs)), NextCursor: next, HasMore: next != ""}
 	for _, c := range cs {
-		when := ""
-		if !c.Time.IsZero() {
-			when = c.Time.Format("01-02")
-		}
-		var pics []CommentPic
-		for _, p := range c.Pics {
-			thumb := e.ImageURL(mode, p.Thumb)
-			full := e.ImageURL(mode, p.Full())
-			if thumb != "" || full != "" {
-				if thumb == "" {
-					thumb = full
-				}
-				if full == "" {
-					full = thumb
-				}
-				lowFull := strings.ToLower(p.Full())
-				// Only true stickers or GIFs are animated; Douyin serves ordinary static
-				// comment photos as .webp, so never mark generic .webp as animated.
-				isAnim := p.Sticker || strings.Contains(lowFull, ".gif")
-				pics = append(pics, CommentPic{
-					Thumb:     thumb,
-					Full:      full,
-					Animated:  isAnim,
-					LiveVideo: p.LiveVideo,
-				})
-			}
-		}
-		out.Items = append(out.Items, Comment{
-			ID: c.ID, Author: c.Author, AuthorID: c.AuthorID, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text,
-			TimeText: joinNonEmpty(" · ", when, c.Place), LikeCount: int64(c.Likes), ReplyCount: int64(c.Replies),
-			Pics: pics,
-		})
+		out.Items = append(out.Items, shortComment(e, mode, c))
 	}
 	return out
+}
+
+func shortComment(e *env, mode Mode, c dy.Comment) Comment {
+	when := ""
+	if !c.Time.IsZero() {
+		when = c.Time.Format("01-02")
+	}
+	var images []string
+	var pics []CommentPic
+	for _, p := range c.Pics {
+		if raw := p.Full(); raw != "" {
+			images = append(images, e.ImageURL(mode, raw))
+		}
+		thumb := e.ImageURL(mode, p.Thumb)
+		full := e.ImageURL(mode, p.Full())
+		if thumb != "" || full != "" {
+			if thumb == "" {
+				thumb = full
+			}
+			if full == "" {
+				full = thumb
+			}
+			lowFull := strings.ToLower(p.Full())
+			// Only true stickers or GIFs are animated; Douyin serves ordinary static
+			// comment photos as .webp, so never mark generic .webp as animated.
+			isAnim := p.Sticker || strings.Contains(lowFull, ".gif")
+			pics = append(pics, CommentPic{
+				Thumb:     thumb,
+				Full:      full,
+				Animated:  isAnim,
+				LiveVideo: p.LiveVideo,
+			})
+		}
+	}
+	return Comment{
+		ID: c.ID, Author: c.Author, AuthorID: c.AuthorID, Avatar: e.ImageURL(mode, c.Avatar), Text: c.Text, Images: images,
+		TimeText: joinNonEmpty(" · ", when, c.Place), LikeCount: int64(c.Likes), ReplyCount: int64(c.Replies),
+		Pics: pics,
+	}
 }
 
 func shortSession(e *env, mode Mode, v dy.Video, signed bool) PlaySession {

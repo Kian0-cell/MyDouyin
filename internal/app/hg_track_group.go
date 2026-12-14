@@ -23,7 +23,7 @@ var (
 	hgTailCNSeasonRe    = regexp.MustCompile(`[\s·:：\-—_/]*第\s*([0-9一二三四五六七八九十百零两]+)\s*([季部期辑])\s*$`)
 	hgTailENSeasonRe    = regexp.MustCompile(`(?i)[\s·:：\-—_/]+season\s*([0-9]{1,3})\s*$`)
 	hgTailSSeasonRe     = regexp.MustCompile(`(?i)(?:[\s·:：\-—_/]+|([^\x00-\x7F]))s([0-9]{1,2})\s*$`)
-	hgBareTrailingNumRe = regexp.MustCompile(`[\s·:：\-—_/]*([0-9]{1,2})\s*$`)
+	hgBareTrailingNumRe = regexp.MustCompile(`[\s·:：\-—_/]*([0-9]+)\s*$`)
 	hgLabelCNSeasonRe   = regexp.MustCompile(`^\s*第\s*([0-9一二三四五六七八九十百零两]+)\s*([季部期辑])\s*$`)
 	hgLabelENSeasonRe   = regexp.MustCompile(`(?i)^\s*(?:season\s*|s)([0-9]{1,3})\s*$`)
 )
@@ -285,20 +285,21 @@ func hgParseSeasonInfo(title, seasonLabel, albumID string) hgParsedSeason {
 		}
 	}
 
-	// Capture a trailing bare positive integer ONLY as a join candidate when
-	// another entry under the exact same base carries an explicit season marker.
-	if !p.explicit && p.displayBase != "" {
-		if loc := hgBareTrailingNumRe.FindStringSubmatchIndex(p.displayBase); loc != nil && loc[0] > 0 {
-			n := hgParseChineseOrArabicInt(p.displayBase[loc[2]:loc[3]])
-			if n >= 1 && n <= 99 {
-				if bare := hgCleanDisplayBase(p.displayBase[:loc[0]]); bare != "" {
-					if bn := hgNormSeasonBase(bare); bn != "" {
-						p.bareBase = bare
-						p.bareNormBase = bn
-						p.bareNum = n
-					}
-				}
-			}
+	// A reservation can have both a numbered title and a separate season label.
+	if explicitTitle {
+		return p
+	}
+	loc := hgBareTrailingNumRe.FindStringSubmatchIndex(p.displayBase)
+	if loc == nil || loc[0] == 0 || loc[3]-loc[2] > 2 {
+		return p
+	}
+	n := hgParseChineseOrArabicInt(p.displayBase[loc[2]:loc[3]])
+	bare := hgCleanDisplayBase(p.displayBase[:loc[0]])
+	if bn := hgNormSeasonBase(bare); bn != "" && n > 0 {
+		if p.explicit && p.seasonNum == n {
+			p.displayBase, p.normBase = bare, bn
+		} else if !p.explicit {
+			p.bareBase, p.bareNormBase, p.bareNum = bare, bn, n
 		}
 	}
 	return p
@@ -307,10 +308,8 @@ func hgParseSeasonInfo(title, seasonLabel, albumID string) hgParsedSeason {
 // hgGroupBySeason folds multi-season entries into one group positioned at the
 // group's first (highest-priority) entry in items.
 //
-// Invariant: bare trailing digits alone (e.g. "待上线剧0".."待上线剧34") NEVER
-// merge; grouping by title requires at least one entry under that base title
-// to carry an explicit season marker (第X季/部/期/辑, Season N, S02, or non-empty
-// SeasonLabel) or a shared non-empty AlbumID.
+// Numbered titles alone can be ordinary serial numbers. Without a season
+// marker, require the unnumbered original and a consecutive pair (#682).
 func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, albumID string)) []hgSeasonGroup[T] {
 	n := len(items)
 	if n == 0 {
@@ -319,13 +318,24 @@ func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, alb
 	ids := make([]string, n)
 	parsed := make([]hgParsedSeason, n)
 	explicitBases := map[string]bool{}
+	type suffix struct {
+		base string
+		num  int
+	}
+	titles := map[suffix]bool{}
+	titleOwner := map[string]int{}
 	for i, it := range items {
 		id, title, seasonLabel, albumID := meta(it)
 		ids[i] = id
 		p := hgParseSeasonInfo(title, seasonLabel, albumID)
 		parsed[i] = p
-		if p.explicit && p.normBase != "" {
+		switch {
+		case p.explicit:
 			explicitBases[p.normBase] = true
+		case p.bareNum > 1:
+			titles[suffix{p.bareNormBase, p.bareNum}] = true
+		case strings.TrimRight(p.normBase, "0123456789") == p.normBase:
+			titleOwner[p.normBase] = i
 		}
 	}
 
@@ -354,26 +364,26 @@ func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, alb
 	}
 
 	albumOwner := map[string]int{}
-	titleOwner := map[string]int{}
 	for i := range n {
 		p := &parsed[i]
-		titleKey := ""
-		if p.normBase != "" && explicitBases[p.normBase] {
-			titleKey = p.normBase
-		} else if !p.explicit && p.bareNormBase != "" && explicitBases[p.bareNormBase] {
-			titleKey = p.bareNormBase
-			p.displayBase = p.bareBase
-			p.normBase = p.bareNormBase
-			p.seasonNum = p.bareNum
-			p.seasonUnit = hgUnitSeason
-			p.seasonLabel = hgFormatSeasonLabel(p.bareNum, hgUnitSeason)
-		}
 		if p.albumID != "" {
 			if prev, ok := albumOwner[p.albumID]; ok {
 				union(prev, i)
 			} else {
 				albumOwner[p.albumID] = i
 			}
+		}
+		titleKey := p.normBase
+		if !explicitBases[titleKey] {
+			base, num := p.bareNormBase, p.bareNum
+			original, found := titleOwner[base]
+			sameAlbum := found && p.albumID != "" && parsed[original].albumID == p.albumID
+			sequence := num > 1 && found && (num == 2 || titles[suffix{base, num - 1}] || titles[suffix{base, num + 1}])
+			if base == "" || !(explicitBases[base] || sameAlbum || sequence) {
+				continue
+			}
+			titleKey = base
+			p.displayBase, p.normBase, p.seasonNum = p.bareBase, base, num
 		}
 		if titleKey != "" {
 			if prev, ok := titleOwner[titleKey]; ok {
@@ -712,6 +722,7 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 			ui.Row(c).FillWidth().Padding(12, 14).Gap(14).AlignItems(ui.Center).Children(func() {
 				openBtn := ui.ButtonBase(c.Key("track-grp-open:" + g.Key)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(14).
 					AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(g.BaseTitle))
+				a.coverMenu(openBtn, h.img, ps.CoverURL, platformHongguo, ps.Title, ps.ID)
 				openBtn.Children(func() {
 					ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 						if bmp := h.img.getSized(ps.CoverURL, thumbEdge); bmp != nil {
@@ -790,6 +801,7 @@ func (a *app) hgTrackSeasonSubRow(c *ui.Context, h *hgApp, tab int, m hgSeasonMe
 		AlignItems(ui.Center).Background(rowBg).Border(1, onOff(m.IsPrimary, pal.accent.Alpha(0.25), pal.hairline)).Children(func() {
 		openBtn := ui.ButtonBase(c.Key("track-sub-open:" + s.ID)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(10).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(hgFirstNonEmpty(s.Title, seasonBadge)))
+		a.coverMenu(openBtn, h.img, s.CoverURL, platformHongguo, s.Title, s.ID)
 		openBtn.Children(func() {
 			ui.Box(c).Size(30, 40).Radius(5).Clip().Background(pal.bg).Children(func() {
 				if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
@@ -868,6 +880,7 @@ func (a *app) hgResGroupListCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 			ui.Row(c).FillWidth().Padding(12, 14).Gap(14).AlignItems(ui.Center).Children(func() {
 				openBtn := ui.ButtonBase(c.Key("res-grp-open:" + g.Key)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(14).
 					AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(g.BaseTitle)).Disabled(!primary.Playable)
+				a.coverMenu(openBtn, h.img, ps.CoverURL, platformHongguo, ps.Title, ps.ID)
 				openBtn.Children(func() {
 					ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 						if bmp := h.img.getSized(ps.CoverURL, thumbEdge); bmp != nil {
@@ -942,6 +955,7 @@ func (a *app) hgResSeasonSubRow(c *ui.Context, h *hgApp, m hgSeasonMember[hgRese
 		AlignItems(ui.Center).Background(rowBg).Border(1, onOff(m.IsPrimary, pal.accent.Alpha(0.25), pal.hairline)).Children(func() {
 		openBtn := ui.ButtonBase(c.Key("res-sub-open:" + s.ID)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(10).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(hgFirstNonEmpty(s.Title, seasonBadge))).Disabled(!it.Playable)
+		a.coverMenu(openBtn, h.img, s.CoverURL, platformHongguo, s.Title, s.ID)
 		openBtn.Children(func() {
 			ui.Box(c).Size(30, 40).Radius(5).Clip().Background(pal.bg).Children(func() {
 				if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
@@ -1145,6 +1159,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 	card.Children(func() {
 		toggledSeason := false
 		coverBtn := ui.ButtonBase(c.Key("wf-open:" + g.Key)).Column().FillWidth().FocusRing(false).Label(tl(title))
+		a.coverMenu(coverBtn, h.img, ps.CoverURL, platformHongguo, title, ps.ID)
 		coverBtn.Children(func() {
 			ui.Box(c).FillWidth().AspectRatio(3.0 / 4.0).Clip().Background(pal.well).Children(func() {
 				if bmp := h.img.getSized(ps.CoverURL, coverEdge); bmp != nil {
@@ -1414,6 +1429,7 @@ func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 	card.Children(func() {
 		toggledSeason := false
 		coverBtn := ui.ButtonBase(c.Key("wf-res-open:" + g.Key)).Column().FillWidth().FocusRing(false).Label(tl(title)).Disabled(!primary.Playable)
+		a.coverMenu(coverBtn, h.img, ps.CoverURL, platformHongguo, title, ps.ID)
 		coverBtn.Children(func() {
 			ui.Box(c).FillWidth().AspectRatio(3.0 / 4.0).Clip().Background(pal.well).Children(func() {
 				if bmp := h.img.getSized(ps.CoverURL, coverEdge); bmp != nil {

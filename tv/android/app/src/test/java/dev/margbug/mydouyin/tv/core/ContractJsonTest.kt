@@ -77,6 +77,12 @@ class ContractJsonTest {
         assertEquals("BV1xx411c7mD", detail.card!!.id)
         assertEquals(2700, detail.routes.single().episodes.single().durationSec)
         assertTrue(detail.canCollect)
+        assertNull(detail.postBody)
+        val article = fixture("dynamicDetail", Detail.serializer()).postBody!!
+        assertEquals(listOf("heading", "image", "quote"), article.blocks.map { it.kind })
+        assertEquals("https://example.com/post.jpg", article.images[article.blocks[1].imageIndex])
+        assertEquals(1.5f, article.blocks[1].ratio)
+        assertEquals("https://example.com/", article.blocks.last().runs.single().url)
 
         val placeholderDetail = CoreJson.decodeFromString(Detail.serializer(), """{"card":{},"routes":[]}""")
         assertNull("placeholder card {} is read as absent", placeholderDetail.card)
@@ -86,11 +92,14 @@ class ContractJsonTest {
     fun playRequestSessionProgressAndSocial() {
         val req = fixture("playRequest", PlayRequest.serializer())
         assertEquals(Mode.BILI, req.source)
+        assertEquals("30280", req.audioQuality)
         val session = fixture("playSession", PlaySession.serializer())
         assertEquals("12345", session.authorId)
+        assertEquals(req.audioQuality, session.audioQualities.single { it.active }.id)
         assertTrue(session.authorAvatar.contains("source=bili"))
         assertEquals(StreamType.HLS, session.streamKind)
         assertEquals(DanmakuMode.VOD, session.danmaku.mode)
+        assertEquals(Chapter("正文", 15, 90, "https://example.com/chapter.jpg"), session.chapters.single())
         assertTrue(session.subtitles.single().bilingual)
         assertEquals(SubtitleFormat.VTT, session.subtitles.single().format)
         val actions: PlayActions = session.actions
@@ -108,12 +117,18 @@ class ContractJsonTest {
 
         val comments = fixture("commentPage", CommentPage.serializer())
         assertEquals("c1", comments.items.single().id)
+        assertEquals("https://example.com/comment.jpg", comments.items.single().images.single())
+        assertEquals("https://example.com/reply.jpg", comments.items.single().replies.single().images.single())
         assertTrue(comments.hasMore)
 
         val search = fixture("searchResponse", SearchResponse.serializer())
         assertEquals(Mode.BILI, search.sections.single().source)
         assertEquals("video", search.sections.single().kind)
         assertEquals("2", search.sections.single().nextCursor)
+        assertTrue(search.sections.single().localType3.isEmpty())
+        val tvboxSearch = fixture("tvboxSearch", SearchSection.serializer())
+        assertEquals(listOf("本机站"), tvboxSearch.localType3)
+        assertEquals(listOf("伴侣站"), tvboxSearch.skippedType3)
 
         val danmaku: DanmakuItem = fixture("danmakuPage", DanmakuPage.serializer()).items.single()
         assertEquals("前方高能", danmaku.text)
@@ -148,6 +163,8 @@ class ContractJsonTest {
         assertEquals("BV1xx411c7mD", history.items.single().id)
 
         val sources = fixture("tvboxSources", TvboxSources.serializer())
+        assertEquals(listOf("本机站"), sources.localType3)
+        assertTrue(CoreJson.decodeFromString(TvboxSources.serializer(), "{}").localType3.isEmpty())
         assertEquals("sub-1", sources.activeSubId)
         assertEquals("sub-1", sources.subscriptions.single().id)
 
@@ -287,8 +304,11 @@ class ContractJsonTest {
         assertEquals(VideoScaleMode.FIT_CENTER, s.shortVideoScale)
         assertEquals(Mode.TVBOX, s.defaultMode)
         assertFalse(s.tvboxUseProxy)
+        assertFalse(s.tvboxLocalT3)
+        assertFalse(CoreJson.decodeFromString(TvSettings.serializer(), "{}").tvboxLocalT3)
         assertTrue(s.hideDouyinPicks)
         assertEquals("1080P", s.preferredQuality)
+        assertEquals("flac", s.biliAudioQuality)
         assertEquals(listOf(Mode.TIKTOK), s.hiddenModes)
         assertTrue(s.newModesDisabled)
         assertEquals(Mode.entries, s.knownModes)
@@ -525,5 +545,15 @@ class ContractJsonTest {
         )
         assertEquals("SubUA/1.0", sources.subscriptions.single().userAgent)
         assertEquals("AptvPlayer/1.4.10", sources.lives.single().userAgent)
+    }
+
+    @Test
+    fun diagnosticsSnapshotRoundTrip() {
+        val snap = fixture("diagnosticsSnapshot", DiagnosticsSnapshot.serializer())
+        assertEquals("0.3.12", snap.version)
+        assertEquals("Android TV", snap.platform)
+        assertEquals("红果短剧（MyHongguo）", snap.mode)
+        assertTrue(snap.report.contains("SDK=28"))
+        assertEquals(snap, CoreJson.decodeFromString(DiagnosticsSnapshot.serializer(), CoreJson.encodeToString(DiagnosticsSnapshot.serializer(), snap)))
     }
 }

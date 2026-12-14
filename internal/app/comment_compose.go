@@ -931,6 +931,20 @@ func prepareCommentImage(raw []byte, fileName string, pasted bool) (*draftImage,
 	return nil, errors.New("图片超过 10MB，压缩后仍超出抖音限制")
 }
 
+// A page can already contain the posted reply outside the visible batch.
+// Move it to the front without displacing a visible reply or counting it twice.
+func (th *thread) showPublishedReply(id string) {
+	th.open = true
+	shown := th.visibleReplies()
+	i := slices.IndexFunc(th.items, func(r dy.Comment) bool { return r.ID == id })
+	if i >= shown {
+		posted := th.items[i]
+		copy(th.items[1:i+1], th.items[:i])
+		th.items[0] = posted
+		th.limit = shown + 1
+	}
+}
+
 func (a *app) sendComment(sh *sheet) {
 	if sh == nil || sh.draft.sending {
 		return
@@ -974,7 +988,8 @@ func (a *app) sendComment(sh *sheet) {
 	sh.draft.closeMention()
 	sh.draft.err = ""
 	var mentions []dy.PublishMention
-	if !a.isTikTok() {
+	douyin := !a.isTikTok()
+	if douyin {
 		pruneDraftMentions(&sh.draft)
 		mentions = slices.Clone(sh.draft.mention.selected)
 	}
@@ -1053,6 +1068,15 @@ func (a *app) sendComment(sh *sheet) {
 			sh.draft.reply = nil
 			sh.draft.err = ""
 			sh.draft.resetMention()
+			a.toast = "评论已发送"
+			if cm.ID != "" && sh.find(cm.ID) != nil { // A page arrived before the publish callback.
+				if douyin && reply != nil {
+					if th := sh.threads[reply.rootID]; th != nil {
+						th.showPublishedReply(cm.ID)
+					}
+				}
+				return
+			}
 			sh.total++
 
 			if reply == nil {
@@ -1072,6 +1096,9 @@ func (a *app) sendComment(sh *sheet) {
 				} else {
 					th.open = true
 				}
+				if douyin {
+					th.limit = max(th.limit, th.visibleReplies()) + 1
+				}
 				th.items = append([]dy.Comment{cm}, th.items...)
 				for i := range sh.items {
 					if sh.items[i].ID == reply.rootID {
@@ -1080,7 +1107,6 @@ func (a *app) sendComment(sh *sheet) {
 					}
 				}
 			}
-			a.toast = "评论已发送"
 		}
 		cm, err := publish(req)
 		a.post(func() {

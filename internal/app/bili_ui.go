@@ -11,16 +11,19 @@ import (
 )
 
 const (
-	biliMaxContentW = 1500
-	biliFeedMaxW    = 2400
-	biliCardMinW    = 280 // a home grid card's least width
-	biliCardGap     = 24
+	biliMaxContentW  = 1500
+	biliFeedMaxW     = 2400
+	biliCardMinW     = 280 // a home grid card's least width
+	biliCardGap      = 24
+	biliFramePadding = 10
+	biliPostPadding  = 12
 )
 
-// biliPageInset returns balanced left/right margins inside the right-of-dock
-// content canvas, capping the live room and YouTube width cleanly on ultra-wide monitors.
 func biliPageInset(winW float32) float32 {
-	avail := winW - contentLeft
+	return pageMargin(winW - contentLeft)
+}
+
+func pageMargin(avail float32) float32 {
 	if avail > biliMaxContentW+40 {
 		return (avail - biliMaxContentW) / 2
 	}
@@ -31,7 +34,10 @@ func biliPageInset(winW float32) float32 {
 // across wide desktop monitors (inspired by BewlyCat's full-width grid),
 // capping only on super-ultrawide screens.
 func biliFeedInset(winW float32) float32 {
-	avail := winW - contentLeft
+	return biliFeedMargin(winW - contentLeft)
+}
+
+func biliFeedMargin(avail float32) float32 {
 	if avail > biliFeedMaxW+48 {
 		return (avail - biliFeedMaxW) / 2
 	}
@@ -92,7 +98,40 @@ func normalizeBiliGridDensity(raw string) string {
 	}
 }
 
+func normalizeBiliDynamicGridDensity(raw string) string {
+	switch raw {
+	case "large", "compact":
+		return raw
+	default:
+		return "medium"
+	}
+}
+
+func (a *app) biliDensity(scope string) string {
+	if scope == "dynamic" {
+		return normalizeBiliDynamicGridDensity(a.biliDynamicGridDensity)
+	}
+	return a.biliGridDensity
+}
+
+func (a *app) setBiliDensity(scope, key string) {
+	if scope == "dynamic" {
+		// The shared large-card spec has an empty key, which means Standard on 动态.
+		a.biliDynamicGridDensity = onOff(key == "", "large", key)
+	} else {
+		a.biliGridDensity = key
+	}
+}
+
 func biliGridLayout(winW float32, density string) (int, biliGridSpec) {
+	return biliGridLayoutAt(winW, contentLeft, density)
+}
+
+func biliGridLayoutAt(winW, left float32, density string) (int, biliGridSpec) {
+	return biliGridForWidth(winW-left, density, 0)
+}
+
+func biliGridForWidth(avail float32, density string, padding float32) (int, biliGridSpec) {
 	norm := normalizeBiliGridDensity(density)
 	spec := biliGridSpecs[0]
 	for _, s := range biliGridSpecs {
@@ -101,20 +140,23 @@ func biliGridLayout(winW float32, density string) (int, biliGridSpec) {
 			break
 		}
 	}
-	inset := biliFeedInset(winW)
-	inner := max(0, winW-contentLeft-inset*2-barGutter)
-	cols := max(1, min(spec.maxCols, int((inner+spec.gap)/(spec.cardMinW+spec.gap))))
+	inner := avail - 2*biliFeedMargin(avail) - barGutter
+	cols := max(1, min(spec.maxCols, int((inner+spec.gap)/(spec.cardMinW+2*padding+spec.gap))))
 	return cols, spec
 }
 
 func (a *app) biliGridDensityBar(c *ui.Context, scope string) {
-	cur := normalizeBiliGridDensity(a.biliGridDensity)
+	cur := normalizeBiliGridDensity(a.biliDensity(scope))
 	ui.Row(c.Key("bili-density:"+scope)).Height(32).Padding(3, 4).Gap(2).Radius(16).AlignItems(ui.Center).
 		Background(pal.pillBg).Border(1, pal.pillBorder).Shrink(0).Children(func() {
 		for _, spec := range biliGridSpecs {
 			active := cur == spec.key
+			tooltip := spec.tooltip
+			if scope == "dynamic" && spec.key == "" {
+				tooltip = "宽屏大卡（3 列）"
+			}
 			btn := ui.ButtonBase(c.Key("bdens:"+scope+":"+spec.label)).Size(30, 26).Radius(13).
-				Center().FocusRing(false).Label(tl(spec.label)).Tooltip(tl(spec.tooltip))
+				Center().FocusRing(false).AccessSelected(active).Label(tl(spec.label)).Tooltip(tl(tooltip))
 			switch {
 			case active:
 				btn.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.4))
@@ -125,7 +167,7 @@ func (a *app) biliGridDensityBar(c *ui.Context, scope string) {
 				ui.Icon(c, spec.icon).Size(14, 14).TextColor(onOff(active, pal.accent, onOff(btn.Hovered(), pal.text, pal.muted)))
 			})
 			if btn.Clicked() {
-				a.biliGridDensity = spec.key
+				a.setBiliDensity(scope, spec.key)
 			}
 		}
 	})
@@ -180,10 +222,14 @@ func (a *app) biliView(c *ui.Context) {
 				a.biliRankView(c, b)
 			case biliRootPGC:
 				a.biliPGCView(c, b)
-			case biliRootLive:
+			case biliRootLive, biliRootLiveFollowing:
 				a.biliLiveLobbyView(c, b)
 			case biliRootMine:
-				a.biliMineView(c, b)
+				if b.signedIn && b.mine != nil && b.mine.tab == biliMineTabHistory {
+					a.biliHistoryView(c, b)
+				} else {
+					a.biliMineView(c, b)
+				}
 			default:
 				a.biliHomeView(c, b)
 			}
@@ -263,7 +309,7 @@ func (a *app) biliWantImmTopBar(c *ui.Context, root ui.Element, b *biliApp) bool
 }
 
 // biliDock mirrors MyDouyin / MyHongguo's floating glass left dock for MyBili's
-// primary roots (首页 / 动态 / 热门 / 排行榜 / 番剧 / 直播 / 我的).
+// primary roots (首页 / 动态 / 热门 / 排行榜 / 番剧 / 直播 / 关注直播 / 我的).
 func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
 	type biliDockItem struct {
 		key   string
@@ -278,6 +324,7 @@ func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
 		{key: "rank", icon: iconTrend, label: "排行榜", root: biliRootRank},
 		{key: "pgc", icon: iconDrama, label: "番剧", root: biliRootPGC},
 		{key: "live", icon: iconLive, label: "直播", root: biliRootLive},
+		{key: "live-following", icon: iconHeart, label: "关注直播", root: biliRootLiveFollowing},
 		{key: "mine", icon: iconUser, label: "我的", root: biliRootMine},
 	}
 
@@ -356,6 +403,7 @@ func (a *app) biliTopBar(c *ui.Context, b *biliApp) {
 			if a.query != "" {
 				if iconButton(c.Key("bili-search-clear"), iconClose, 12, pal.muted, "清空搜索").Clicked() {
 					a.query = ""
+					a.cancelSuggestions()
 					b.sugs, b.sugFor = nil, ""
 				}
 			}
@@ -380,19 +428,36 @@ func (a *app) biliTopBar(c *ui.Context, b *biliApp) {
 
 func (a *app) biliWindowManager(c *ui.Context, windows []*biliWindow) {
 	label := fmt.Sprintf("播放窗口 · %d", len(windows))
-	badge := ui.ButtonBase(c.Key("bili-windows")).Absolute().Right(20).Bottom(20).ZIndex(35).
-		Row().Height(36).PaddingX(14).Gap(7).Radius(18).AlignItems(ui.Center).Label(tl(label)).
-		Border(1, pal.popoverBd).Shadow(0, 6, 18, -4, pal.cardShadow)
-	open := ui.Local(badge, "open", func() bool { return false })
-	if badge.Clicked() {
-		*open = !*open
-	}
-	badge.Background(onOff(*open || badge.Hovered(), pal.popoverHover.Over(pal.popover), pal.popover)).Children(func() {
-		ui.Icon(c, iconExternalWindow).Size(15, 15).TextColor(pal.accent)
-		ui.Text(c, tl(label)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+	w, h := a.roomSize(c)
+	row := ui.Row(c.Key("bili-windows")).Absolute().Right(20).Bottom(20).ZIndex(35).Gap(6).AlignItems(ui.Center)
+	open := ui.Local(row, "open", func() bool { return false })
+	var badge ui.Element
+	row.Children(func() {
+		space := (w-a.pageLeft()-210)/float32(max(1, len(windows))) - 6
+		if !*open && len(windows) <= 7 && space >= 94 {
+			for _, bw := range windows {
+				title := bw.title()
+				btn := ui.ButtonBase(c.Key(fmt.Sprintf("quick:%d", bw.id))).Height(32).MaxWidth(min(space, 152)).PaddingX(10).Radius(10).
+					Center().Label(tl(title)).Tooltip(tl(title)).Border(1, pal.popoverBd)
+				btn.Background(onOff(btn.Hovered() || btn.FocusVisible(), pal.popoverHover.Over(pal.popover), pal.popover)).Children(func() {
+					ui.Text(c, tl(title)).FontSize(12).TextColor(pal.text).SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
+				})
+				if btn.Clicked() {
+					bw.focus()
+				}
+			}
+		}
+		badge = ui.ButtonBase(c.Key("manage")).Row().Height(36).PaddingX(14).Gap(7).Radius(18).AlignItems(ui.Center).Label(tl(label)).
+			Border(1, pal.popoverBd).Shadow(0, 6, 18, -4, pal.cardShadow)
+		if badge.Clicked() {
+			*open = !*open
+		}
+		badge.Background(onOff(*open || badge.Hovered(), pal.popoverHover.Over(pal.popover), pal.popover)).Children(func() {
+			ui.Icon(c, iconExternalWindow).Size(15, 15).TextColor(pal.accent)
+			ui.Text(c, tl(label)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+		})
 	})
 	ui.PopoverBase(c.Key("bili-window-list"), badge, open, func(panel ui.Element) {
-		w, h := a.roomSize(c)
 		panel.AttachTo(badge, ui.AnchorTopRight, ui.AnchorBottomRight).MarginBottom(8).
 			Width(min(360, max(200, w-40))).Padding(8).Gap(6).Radius(12).Background(pal.popover).
 			Border(1, pal.popoverBd).Shadow(0, 12, 28, -6, pal.cardShadow)
@@ -587,8 +652,8 @@ func (a *app) biliErrorBanner(c *ui.Context, key, msg string, onRetry func()) {
 func (a *app) biliHomeView(c *ui.Context, b *biliApp) {
 	l := b.homeList(b.partitionID)
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
-	inner := max(480, winW-contentLeft-inset*2-barGutter)
+	inset := biliFeedMargin(winW - a.pageLeft())
+	inner := max(480, winW-a.pageLeft()-inset*2-barGutter)
 
 	parts := bili.HomePartitions
 	// Reserve room on the right for the rec-source switcher, filter button, density switcher, 换一换, and 更多 toggle.
@@ -712,7 +777,7 @@ func (a *app) biliHomeView(c *ui.Context, b *biliApp) {
 
 func (a *app) biliPopularView(c *ui.Context, b *biliApp) {
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Row(c.Key("bili-popular-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("综合热门")).FontSize(17).FontWeight(700).TextColor(pal.strong)
 		ui.Text(c, tl("当前全站热度飙升视频")).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
@@ -740,7 +805,7 @@ func (a *app) biliPopularView(c *ui.Context, b *biliApp) {
 
 func (a *app) biliRankView(c *ui.Context, b *biliApp) {
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Row(c.Key("bili-rank-bar")).Padding(6, inset+barGutter, barGutter, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.ScrollHorizontal(c.Key("bili-rank-cats")).Grow(1).MinWidth(0).Height(42).Gap(8).AlignItems(ui.Center).Children(func() {
 			for _, rc := range bili.RankCategories {
@@ -754,7 +819,7 @@ func (a *app) biliRankView(c *ui.Context, b *biliApp) {
 
 	l := b.rankList(b.rankRID)
 	nItems := len(l.items)
-	cols, spec := biliGridLayout(winW, a.biliGridDensity)
+	cols, spec := biliGridLayoutAt(winW, a.pageLeft(), a.biliGridDensity)
 	nRows := (nItems + cols - 1) / cols
 	l.list.KeepOffset = true
 	l.list.Key = func(row int) any {
@@ -830,6 +895,7 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 		titleSize = 14
 	}
 	card := ui.Column(c.Key(wc.key)).Grow(1).Basis(0).MinWidth(0).Gap(8).AlignItems(ui.Stretch)
+	a.coverMenu(card, b.img, wc.cover, platformBili, wc.title, "")
 	hov := card.Hovered()
 	open := false
 	card.Children(func() {
@@ -965,9 +1031,61 @@ func (a *app) biliRankCard(c *ui.Context, b *biliApp, idx int, v bili.Video, spe
 	}
 }
 
+func (a *app) biliHistoryView(c *ui.Context, b *biliApp) {
+	winW, _ := a.roomSize(c)
+	inset := biliFeedMargin(winW - a.pageLeft())
+	s := &b.historySearch
+	ui.Row(c.Key("bili-history-search")).Padding(8, inset+barGutter, 0, inset).Gap(12).AlignItems(ui.Center).Children(func() {
+		// The short-video input is absent in MyBili. Its shared focus handle
+		// blocks plain keys without opening the Bilibili suggestions dropdown.
+		historySearchField(c, &s.query, &a.searchBox)
+	})
+	if strings.TrimSpace(s.query) == "" {
+		*s = biliHistorySearch{query: s.query}
+		a.biliMineView(c, b)
+		return
+	}
+	h := b.mine.history
+	s.filter(h, c.Now())
+	v := &s.view
+	ui.Row(c.Key("history-results")).Height(50).Padding(8, inset+barGutter, 0, inset).Gap(10).AlignItems(ui.Center).Children(func() {
+		if iconButton(c.Key("history-back"), iconBack, 16, pal.muted, "返回").Clicked() {
+			s.query = ""
+			c.Invalidate()
+		}
+		ui.Text(c, tl("历史记录")).FontSize(14).FontWeight(600).TextColor(pal.text)
+		ui.Text(c, tl(fmt.Sprintf("已匹配 %d 条，共搜索 %d 条", len(v.items), s.scanned))).FontSize(12.5).TextColor(pal.muted).SingleLine()
+		ui.Spacer(c)
+		a.biliGridDensityBar(c, "mine")
+		if refreshIconButton(c.Key("history-refresh"), 15, pal.muted, "刷新历史").Clicked() {
+			a.biliLoadHistory(true)
+			c.Invalidate()
+		}
+	})
+	ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
+	// Pace requests for older pages while typing or scanning sparse results.
+	if wait := s.nextPage.Sub(c.Now()); wait > 0 && v.hasMore && !v.loading && v.err == "" {
+		v.loading = true
+		c.After(wait)
+	}
+	if len(v.items) > 0 {
+		a.biliMineHistoryBody(c, b, v)
+		return
+	}
+	if v.err != "" {
+		a.biliErrorBanner(c, "history", v.err, func() { a.biliLoadHistory(false) })
+		return
+	}
+	if v.hasMore && !v.loading {
+		a.biliLoadHistory(false)
+	}
+	msg := onOff(v.loading || v.hasMore, "载入历史记录中…", "没有匹配的观看记录")
+	ui.Text(c, tl(msg)).FontSize(13).TextColor(pal.muted).Padding(20, inset)
+}
+
 func (a *app) biliSearchView(c *ui.Context, b *biliApp, p *biliPage) {
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Column(c.Key("bili-search-head-wrap")).FillWidth().Children(func() {
 		ui.Row(c.Key("bili-search-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(22).AlignItems(ui.Center).Children(func() {
 			tabs := []struct {
@@ -992,6 +1110,26 @@ func (a *app) biliSearchView(c *ui.Context, b *biliApp, p *biliPage) {
 				a.biliGridDensityBar(c, "search")
 			}
 		})
+		if p.searchTab == biliSearchTabVideo {
+			ui.Row(c.Key("bsrch-order")).Padding(2, inset, 8, inset).Gap(8).Children(func() {
+				for _, opt := range []struct {
+					order bili.SearchOrder
+					label string
+				}{
+					{bili.SearchDefault, "综合排序"},
+					{bili.SearchViews, "最多播放"},
+					{bili.SearchNewest, "最新发布"},
+					{bili.SearchDanmaku, "最多弹幕"},
+					{bili.SearchFavorites, "最多收藏"},
+				} {
+					active := opt.order == p.searchOrder
+					if a.biliPill(c, "bsrch-order:"+string(opt.order), opt.label, active) && !active {
+						p.searchOrder = opt.order
+						a.biliLoadSearch(p, true)
+					}
+				}
+			})
+		}
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 	})
 
@@ -1025,7 +1163,7 @@ func (a *app) biliSearchUsersList(c *ui.Context, b *biliApp, p *biliPage) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	nItems := len(l.items)
 	totalRows := nItems + 1
 	l.list.KeepOffset = true
@@ -1094,17 +1232,20 @@ func (a *app) biliSearchUsersList(c *ui.Context, b *biliApp, p *biliPage) {
 	}).Grow(1).Padding(8, 0, 0, 0)
 }
 
-// biliVideoGrid renders a full-width responsive 16:9 video card grid whose
-// density follows a.biliGridDensity (BewlyCat-style wide 3-column default,
-// switchable to medium 4-column or compact 5-column).
+// biliVideoGrid lays out the cards in the space left by the dock and any UP panel.
 func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoList, emptyText string, onMore, onRetry func()) {
 	if l == nil {
 		return
 	}
 	w, _ := a.roomSize(c)
-	w -= l.side
-	inset := biliFeedInset(w)
-	cols, spec := biliGridLayout(w, a.biliGridDensity)
+	avail := w - l.side - a.pageLeft()
+	inset := biliFeedMargin(avail)
+	var padding float32
+	if key == "dynamic" && b.dynamic.all {
+		// 综合 includes text previews. Keep the minimum readable width inside both insets.
+		padding = biliFramePadding + biliPostPadding
+	}
+	cols, spec := biliGridForWidth(avail, a.biliDensity(key), padding)
 	spec.framed = l.framed
 	spec.canDislike = l.allowDislike
 	spec.batchMode = l.isSelected != nil
@@ -1182,9 +1323,10 @@ func (a *app) biliVideoCard(c *ui.Context, b *biliApp, v bili.Video, spec biliGr
 
 func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spec biliGridSpec, customOpen func()) ui.Element {
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(onOff(spec.wide, float32(10), 8))
+	a.coverMenu(wrap, b.img, v.Cover, platformBili, v.Title, v.BVID)
 	cardHov := wrap.Hovered()
 	if spec.framed {
-		wrap.Padding(10).Radius(8).Background(pal.raised).Border(1, onOff(cardHov, pal.cardHoverBd, pal.cardBorder))
+		wrap.Padding(biliFramePadding).Radius(8).Background(pal.raised).Border(1, onOff(cardHov, pal.cardHoverBd, pal.cardBorder))
 	}
 	open := func() {
 		if v.Dynamic != nil && v.BVID == "" && v.EPID == 0 {
@@ -1210,7 +1352,7 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 			coverBtn := ui.ButtonBase(c.Key("open")).Absolute().Top(0).Left(0).Right(0).Bottom(0).FocusRing(false).Label(tl(displayTitle))
 			coverBtn.Children(func() {
 				if textPost {
-					ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Padding(12).Justify(ui.Center).Children(func() {
+					ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Padding(biliPostPadding).Justify(ui.Center).Children(func() {
 						ui.Text(c, rawStr(biliFirstNonEmpty(v.Dynamic.ForwardText, v.Dynamic.Text, displayTitle))).FontSize(14).LineHeight(1.48).TextColor(pal.text).MaxLines(4)
 					})
 					return

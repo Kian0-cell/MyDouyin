@@ -50,6 +50,7 @@ func (c *Core) routes() http.Handler {
 	}
 	mode := func(pattern string, fn endpoint) { h(pattern, c.usingModes(fn)) }
 	h("GET /api/v1/health", c.health)
+	h("POST /api/v1/diagnostics/snapshot", c.putDiagnosticsSnapshot)
 	h("GET /api/v1/update", c.checkUpdate)
 	h("GET /api/v1/update/download", c.downloadStatus)
 	h("POST /api/v1/update/download", c.startDownload)
@@ -70,6 +71,7 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/modes/{mode}/comments/like", c.commentLike)
 	mode("POST /api/v1/modes/{mode}/comments/post", c.commentPost)
 	mode("GET /api/v1/modes/{mode}/author", c.authorPage)
+	mode("POST /api/v1/modes/{mode}/comments", c.postComment)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -81,6 +83,13 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/danmaku/send", c.sendDanmaku)
 	mux.HandleFunc("GET /api/v1/subtitle", c.subtitle)
 	mux.HandleFunc("GET /api/v1/danmaku/ws", c.liveDanmaku)
+	h("GET /api/v1/downloads", c.listDownloads)
+	h("POST /api/v1/downloads", c.addDownload)
+	h("POST /api/v1/downloads/{jobId}/cancel", c.cancelDownloadJob)
+	h("POST /api/v1/downloads/{jobId}/retry", c.retryDownload)
+	h("DELETE /api/v1/downloads/{jobId}", c.deleteDownload)
+	mux.HandleFunc("GET /api/v1/downloads/{jobId}/file", c.downloadFile)
+	mux.HandleFunc("GET /api/v1/downloads/{jobId}/hls/{path...}", c.downloadHLS)
 	mode("GET /api/v1/hub/history", c.history)
 	mode("DELETE /api/v1/hub/history", c.deleteHistory)
 	mode("GET /api/v1/tvbox/sources", c.tvSources)
@@ -352,7 +361,6 @@ func (c *Core) authorPage(r *http.Request) (any, error) {
 type commentActionsAdapter interface {
 	CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error)
 	LikeComment(ctx context.Context, videoID, commentID string, isReply, on bool) error
-	PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error)
 }
 
 func (c *Core) commentReplies(r *http.Request) (any, error) {
@@ -397,10 +405,6 @@ func (c *Core) commentPost(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ca, ok := a.(commentActionsAdapter)
-	if !ok {
-		return nil, ErrUnsupported("当前平台暂不支持发表评论")
-	}
 	var req struct {
 		VideoID        string `json:"videoId"`
 		Text           string `json:"text"`
@@ -410,7 +414,31 @@ func (c *Core) commentPost(r *http.Request) (any, error) {
 	if err := decodeBody(r, &req); err != nil {
 		return nil, err
 	}
-	return ca.PostComment(r.Context(), req.VideoID, req.Text, req.ReplyID, req.ReplyToReplyID)
+	return a.PostComment(r.Context(), CommentPostRequest{
+		ID:             strings.TrimSpace(req.VideoID),
+		Text:           strings.TrimSpace(req.Text),
+		ReplyID:        strings.TrimSpace(req.ReplyID),
+		ReplyToReplyID: strings.TrimSpace(req.ReplyToReplyID),
+	})
+}
+
+func (c *Core) postComment(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	var req CommentPostRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	req.ID, req.Text = strings.TrimSpace(req.ID), strings.TrimSpace(req.Text)
+	if req.ID == "" {
+		return nil, errBadRequest("缺少 id")
+	}
+	if req.Text == "" {
+		return nil, errBadRequest("评论内容不能为空")
+	}
+	return a.PostComment(r.Context(), req)
 }
 
 const searchTimeout = 12 * time.Second
@@ -536,6 +564,7 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 			return sec
 		}
 		sec.Items, sec.NextCursor = ans.s.Items, ans.s.NextCursor
+		sec.LocalType3, sec.SkippedType3 = ans.s.LocalType3, ans.s.SkippedType3
 	case <-ctx.Done(): // Douyin's and TikTok's searches take no context
 		sec.Error = hub.ErrTimeout
 	}
@@ -606,7 +635,7 @@ func (c *Core) play(r *http.Request) (any, error) {
 	if s.Headers == nil {
 		s.Headers = map[string]string{}
 	}
-	c.addSession(scope)
+	c.addSession(scope, req.KeepLive)
 	return s, nil
 }
 
@@ -1029,6 +1058,13 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 				if _, isPlugin := a.(*pluginMode); !isPlugin {
 					_ = a.SetProxy(cur.ProxyURL)
 				}
+			}
+		}
+	}
+	if old.TVBoxLocalT3 != cur.TVBoxLocalT3 {
+		if l := c.lazyModeOf(ModeTVBox); l != nil {
+			if tv, ok := l.loaded().(*tvboxMode); ok {
+				tv.applyLocalT3()
 			}
 		}
 	}

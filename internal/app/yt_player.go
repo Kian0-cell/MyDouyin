@@ -298,6 +298,7 @@ type ytPlayer struct {
 	cancel   context.CancelFunc
 	loadGen  int
 	errMsg   string
+	errHint  string
 	signIn   bool // the error is YouTube wanting a sign-in
 	paused   bool
 	resume   time.Duration
@@ -822,7 +823,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 		yp.status = "当前显示输出不支持此视频轨，正在切换到 SDR…"
 	}
 	yp.loadGen++
-	yp.errMsg = ""
+	yp.errMsg, yp.errHint = "", ""
 	yp.signIn = false
 	yp.resume = max(0, resume)
 
@@ -959,6 +960,9 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.loading = false
 				yp.errMsg = "YouTube 提示：" + ws.PlayabilityErr
 				yp.signIn = ws.NeedSignIn
+				if y.signedIn && ws.NeedSignIn {
+					yp.errHint = ytProxyHint
+				}
 			})
 			return
 		}
@@ -1062,7 +1066,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			yp.curHeight = selH
 			yp.curFPS = selFPS
 			yp.curAudioTrackID = selAudioID
-			yp.errMsg = ""
+			yp.errMsg, yp.errHint = "", ""
 			yp.finished = false
 			speed := a.speedOf(modeYouTube)
 			if speed <= 0 {
@@ -1575,6 +1579,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		radius = 0
 	}
 	box := ui.Box(c.Key("yt-stage")).Grow(1).MinHeight(280).Radius(radius).Clip().Background(ui.RGB(0, 0, 0))
+	a.coverMenu(box, y.img, ytFirstNonEmpty(yp.detail.Cover, yp.video.Cover), "YouTube", yp.video.Title, yp.video.ID)
 	if nativePlayer(yp.pl.vp) {
 		box.Background(ui.Color{})
 	}
@@ -1687,6 +1692,9 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 			ui.Column(c.Key("yt-err")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(12).PaddingX(24).
 				Background(ui.RGBA(0, 0, 0, 0.72)).ZIndex(14).Children(func() {
 				ui.Text(c, tl(yp.errMsg)).FontSize(13.5).TextColor(white).MaxLines(4)
+				if yp.errHint != "" {
+					ui.Text(c, tl(yp.errHint)).FontSize(13.5).TextColor(white).MaxLines(4)
+				}
 				ui.Row(c).Gap(10).Children(func() {
 					if yp.signIn && ui.Button(c.Key("yt-verify"), tl("登录验证")).Clicked() {
 						a.ytOpenVerify(yp)
@@ -2201,6 +2209,9 @@ func (a *app) ytWatchFoot(c *ui.Context, yp *ytPlayer, winH float32) {
 			if watchQuiet(c, "yt-act-download", iconDownload, onOff(a.yt.downloading(yp.video.ID), "下载中…", "下载")).Clicked() {
 				a.ytChooseDownload(yp)
 			}
+			if cover := ytFirstNonEmpty(yp.detail.Cover, yp.video.Cover); cover != "" && watchQuiet(c, "yt-act-cover", iconImage, "下载封面").Clicked() {
+				a.downloadCover(cover, "YouTube", yp.video.Title, yp.video.ID, a.yt.img.fetch)
+			}
 			if watchQuiet(c, "yt-act-browser", iconGlobe, "浏览器打开").Clicked() {
 				u := "https://www.youtube.com/watch?v=" + yp.video.ID
 				go func() { _ = openExternalBrowser(u) }()
@@ -2355,6 +2366,7 @@ func (a *app) ytDrawerVideos(c *ui.Context, y *ytApp, yp *ytPlayer, width float3
 				})
 			}
 		})
+		a.coverMenu(row, y.img, v.Cover, "YouTube", v.Title, v.ID)
 		if row.Hovered() {
 			a.ytNoteCardHover(c, v)
 		}

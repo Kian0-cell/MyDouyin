@@ -119,6 +119,9 @@ func biliPartitionFilter(key, label string, ps []bili.Partition) FilterGroup {
 func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	svc := b.service()
 	page := max(1, adaptAtoi(q.Cursor))
+	if id, ok := strings.CutPrefix(q.Channel, "author:"); ok {
+		return b.authorFeed(ctx, svc, strings.TrimSpace(id), page)
+	}
 	var (
 		vs   []bili.Video
 		more bool
@@ -173,14 +176,37 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	case biliChPGC:
 		out.Filters = []FilterGroup{biliPartitionFilter("type", "类型", bili.PGCCategories)}
 		st := max(1, adaptAtoi(q.Filter.Get("type")))
-		ss, smore, serr := svc.PGCIndex(ctx, st, page)
-		if serr != nil {
-			return FeedPage{}, serr
+		filters, ok := svc.(bili.PGCFilterService)
+		var groups []bili.PGCFilterGroup
+		if ok {
+			groups, _ = filters.PGCConditions(ctx, st)
+		}
+		if len(groups) == 0 {
+			groups = bili.DefaultPGCConditions(st)
+		}
+		for _, g := range groups {
+			group := FilterGroup{Key: g.Key, Label: g.Label}
+			for _, o := range g.Options {
+				group.Options = append(group.Options, FilterOption(o))
+			}
+			out.Filters = append(out.Filters, group)
+		}
+		query := bili.PGCIndexQuery{SeasonType: st, Page: page, Order: q.Filter.Get("order"), Sort: q.Filter.Get("sort"),
+			IsFinish: q.Filter.Get("is_finish"), SeasonStatus: q.Filter.Get("season_status"), Area: q.Filter.Get("area"),
+			Year: q.Filter.Get("year"), StyleID: q.Filter.Get("style_id")}
+		var ss []bili.PGCSeason
+		if ok && (query.Order != "" || query.IsFinish != "" || query.SeasonStatus != "" || query.Area != "" || query.Year != "" || query.StyleID != "") {
+			ss, more, err = filters.PGCIndexFiltered(ctx, query)
+		} else {
+			ss, more, err = svc.PGCIndex(ctx, st, page)
+		}
+		if err != nil {
+			return FeedPage{}, err
 		}
 		for _, s := range ss {
 			out.Items = append(out.Items, b.seasonCard(s))
 		}
-		if smore {
+		if more {
 			out.NextCursor, out.HasMore = strconv.Itoa(page+1), true
 		}
 		return out, nil
@@ -197,7 +223,7 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		return out, nil
 	case biliChMine:
-		return b.mine(ctx, svc)
+		return b.mine(ctx, svc, q.Filter.Get("tab"))
 	default:
 		return FeedPage{}, errNotFound("未知频道：" + q.Channel)
 	}
@@ -211,21 +237,78 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	return out, nil
 }
 
-func (b *biliMode) mine(ctx context.Context, svc bili.CollectionService) (FeedPage, error) {
+// authorFeed is an uploader's page: page 1 with their card as the hero
+// (kept when the card fails but the videos come), later pages by number.
+func (b *biliMode) authorFeed(ctx context.Context, svc bili.CollectionService, id string, page int) (FeedPage, error) {
+	mid, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || mid <= 0 {
+		return FeedPage{}, errBadRequest("缺少作者 ID")
+	}
+	var (
+		prof    bili.SpaceProfile
+		profErr error
+		wg      sync.WaitGroup
+	)
+	if page == 1 {
+		wg.Add(1)
+		go func() { defer wg.Done(); prof, profErr = svc.SpaceProfile(ctx, mid) }()
+	}
+	vs, more, _, err := svc.SpaceVideos(ctx, mid, page, "pubdate", "")
+	wg.Wait()
+	out := FeedPage{Items: b.videoCards(vs)}
+	if more {
+		out.NextCursor, out.HasMore = strconv.Itoa(page+1), true
+	}
+	if page > 1 {
+		return out, err
+	}
+	switch {
+	case profErr == nil && prof.Name != "":
+		sub := strings.TrimSpace(prof.Sign)
+		if sub == "" {
+			sub = joinNonEmpty(" · ", biliCount(prof.Fans, "粉丝"), biliCount(prof.ArchiveCount, "投稿"))
+		}
+		out.Hero = authorHero(b.e, ModeBili, id, prof.Name, bili.NormalizeImageURL(prof.Avatar), sub,
+			creatorExtra(prof.IsFollowing, svc.LoggedIn(), prof.Sign, prof.Fans, prof.Likes, prof.ArchiveCount))
+	case err == nil && len(vs) > 0:
+		o := vs[0].Owner
+		out.Hero = authorHero(b.e, ModeBili, id, o.Name, bili.NormalizeImageURL(o.Avatar), "",
+			creatorExtra(false, svc.LoggedIn(), "", 0, 0, 0))
+	case err == nil:
+		err = profErr
+	}
+	if err != nil && out.Hero == nil {
+		return FeedPage{}, err
+	}
+	return out, nil
+}
+
+func biliCount(n int64, unit string) string {
+	if n <= 0 {
+		return ""
+	}
+	return adaptCount(n) + unit
+}
+
+func (b *biliMode) mine(ctx context.Context, svc bili.CollectionService, tab string) (FeedPage, error) {
 	if !svc.LoggedIn() {
 		return FeedPage{}, ErrNeedLogin("登录哔哩哔哩后查看我的")
+	}
+	if tab == "collections" {
+		cards, err := b.collectedCards(ctx, svc)
+		return FeedPage{Items: cards}, err
 	}
 	var (
 		wg          sync.WaitGroup
 		hist        bili.HistoryPage
 		later       []bili.Video
 		favs        []bili.Video
-		collections []bili.Collection
+		collections []MediaCard
 		favName     = "收藏"
 		herr        error
 	)
 	wg.Add(4)
-	go func() { defer wg.Done(); collections, _ = svc.CollectedFolders(ctx) }()
+	go func() { defer wg.Done(); collections, _ = b.collectedCards(ctx, svc) }()
 	go func() { defer wg.Done(); hist, herr = svc.History(ctx, bili.HistoryCursor{}) }()
 	go func() { defer wg.Done(); later, _ = svc.WatchLater(ctx) }()
 	go func() {
@@ -270,13 +353,21 @@ func (b *biliMode) mine(ctx context.Context, svc bili.CollectionService) (FeedPa
 		shelves = append(shelves, Shelf{ID: "fav", Title: favName, Aspect: Aspect16x9, Items: b.videoCards(favs)})
 	}
 	if len(collections) > 0 {
-		shelf := Shelf{ID: "collections", Title: "收藏的合集与订阅", Aspect: Aspect16x9}
-		for _, f := range collections {
-			shelf.Items = append(shelf.Items, b.collectionCard(f))
-		}
-		shelves = append(shelves, shelf)
+		shelves = append(shelves, Shelf{ID: "collections", Title: "收藏的合集与订阅", Aspect: Aspect16x9, Items: collections})
 	}
 	return FeedPage{Shelves: shelves}, nil
+}
+
+func (b *biliMode) collectedCards(ctx context.Context, svc bili.CollectionService) ([]MediaCard, error) {
+	folders, err := svc.CollectedFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cards := make([]MediaCard, 0, len(folders))
+	for _, f := range folders {
+		cards = append(cards, b.collectionCard(f))
+	}
+	return cards, nil
 }
 
 func (b *biliMode) collectionCard(f bili.Collection) MediaCard {
@@ -338,9 +429,6 @@ func (b *biliMode) dynamicCards(vs []bili.Video) []MediaCard {
 			}
 			if c.Badge == "" && v.TName == "转发" {
 				c.Badge = "转发"
-			}
-			if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(v.Owner.Avatar)); avatar != "" {
-				c.Extra["authorAvatar"] = avatar
 			}
 			out = append(out, c)
 			continue
@@ -458,6 +546,12 @@ func (b *biliMode) dynamicPostCard(v bili.Video) (MediaCard, bool) {
 		"dynamicType": kind,
 		"dynamicId":   postID,
 	}
+	if post != nil && post.BodyRef.OpusID != "" {
+		extra["opusId"] = post.BodyRef.OpusID
+		if post.BodyRef.CVID != "" {
+			extra["cvid"] = post.BodyRef.CVID
+		}
+	}
 	if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(v.Owner.Avatar)); avatar != "" {
 		extra["authorAvatar"] = avatar
 	}
@@ -554,12 +648,23 @@ func (b *biliMode) videoCard(v bili.Video) MediaCard {
 	if v.Stat.View > 0 {
 		sub = strings.TrimPrefix(sub+" · "+adaptCount(v.Stat.View)+"播放", " · ")
 	}
+	extra := map[string]any{"aid": v.AID}
+	if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(v.Owner.Avatar)); avatar != "" {
+		extra["authorAvatar"] = avatar
+	}
+	// Counts for the card's cover overlay, as the Bilibili app shows them.
+	if v.Stat.View > 0 {
+		extra["viewCount"] = adaptCount(v.Stat.View)
+	}
+	if v.Stat.Danmaku > 0 {
+		extra["danmakuCount"] = adaptCount(v.Stat.Danmaku)
+	}
 	return MediaCard{
 		Source: ModeBili, ID: v.BVID, Title: v.Title, Subtitle: sub,
 		Author: v.Owner.Name, AuthorID: adaptID(v.Owner.MID),
 		Cover:       b.e.ImageURL(ModeBili, bili.ResizeImageURL(bili.NormalizeImageURL(v.Cover), 640, 360)),
 		CoverFormat: "auto", Aspect: Aspect16x9, Badge: v.RcmdReason,
-		DurationSec: int(v.Duration.Seconds()), Extra: map[string]any{"aid": v.AID},
+		DurationSec: int(v.Duration.Seconds()), Extra: extra,
 	}
 }
 
@@ -714,6 +819,23 @@ const (
 )
 
 func (b *biliMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
+	if id, ok := strings.CutPrefix(q.ID, "dyn:"); ok {
+		svc, ok := b.service().(bili.PostBodyService)
+		if !ok {
+			return Detail{}, ErrUnsupported("动态正文暂不可用")
+		}
+		opusID, _ := q.Extra["opusId"].(string)
+		if opusID == "" {
+			opusID = id
+		}
+		cvid, _ := q.Extra["cvid"].(string)
+		body, err := svc.PostBody(ctx, bili.PostRef{OpusID: opusID, CVID: cvid})
+		if err != nil {
+			return Detail{}, err
+		}
+		body.Images = b.proxyBiliImages(body.Images)
+		return Detail{Card: MediaCard{ID: q.ID, Source: ModeBili, Title: body.Title}, PostBody: &body}, nil
+	}
 	t, err := parseBiliID(q.ID)
 	if err != nil {
 		return Detail{}, err
@@ -833,23 +955,33 @@ func (b *biliMode) AuthorVideos(ctx context.Context, authorID, name, cursor stri
 	}, nil
 }
 
-func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
+func (b *biliMode) commentImages(pictures []bili.CommentPicture) []string {
+	urls := make([]string, len(pictures))
+	for i, pic := range pictures {
+		urls[i] = pic.URL
+	}
+	return b.proxyBiliImages(urls)
+}
+
+// commentAID is the aid whose comment thread id (a video, a season or an
+// episode) shows.
+func (b *biliMode) commentAID(ctx context.Context, id string) (int64, error) {
 	t, err := parseBiliID(id)
 	if err != nil {
-		return CommentPage{}, err
+		return 0, err
 	}
 	var aid int64
 	switch {
 	case t.bvid != "":
 		d, err := b.detail(ctx, t.bvid)
 		if err != nil {
-			return CommentPage{}, err
+			return 0, err
 		}
 		aid = d.AID
 	case t.season > 0 || t.ep > 0:
 		s, err := b.season(ctx, t)
 		if err != nil {
-			return CommentPage{}, err
+			return 0, err
 		}
 		if t.ep > 0 {
 			for _, ep := range s.Episodes {
@@ -864,50 +996,43 @@ func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage
 		}
 	}
 	if aid <= 0 {
-		return CommentPage{}, ErrUnsupported("这里没有评论")
+		return 0, ErrUnsupported("这里没有评论")
+	}
+	return aid, nil
+}
+
+func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
+	aid, err := b.commentAID(ctx, id)
+	if err != nil {
+		return CommentPage{}, err
 	}
 	p, err := b.service().Comments(ctx, aid, cursor, 3)
 	if err != nil {
 		return CommentPage{}, err
 	}
-	out := CommentPage{Items: []Comment{}, NextCursor: p.NextOffset, HasMore: p.HasMore && p.NextOffset != ""}
+	out := CommentPage{Items: []Comment{}, NextCursor: p.NextOffset, HasMore: p.HasMore && p.NextOffset != "", CanPost: true}
 	for _, c := range p.Items {
-		out.Items = append(out.Items, Comment{
-			ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: c.Content,
-			TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
-		})
+		out.Items = append(out.Items, b.comment(c))
 	}
 	return out, nil
+}
+
+func (b *biliMode) comment(c bili.Comment) Comment {
+	item := Comment{
+		ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: c.Content, Images: b.commentImages(c.Pictures),
+		TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
+	}
+	for _, reply := range c.PreviewReplies {
+		item.Replies = append(item.Replies, CommentReply{
+			Author: reply.Author, Text: reply.Content, Images: b.commentImages(reply.Pictures),
+		})
+	}
+	return item
 }
 
 type biliCommentActionSvc interface {
 	Replies(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
 	LikeComment(ctx context.Context, aid, rpid int64, like bool) error
-	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error)
-}
-
-func (b *biliMode) resolveAID(ctx context.Context, id string) (int64, error) {
-	t, err := parseBiliID(id)
-	if err != nil {
-		return 0, err
-	}
-	if t.bvid != "" {
-		d, err := b.detail(ctx, t.bvid)
-		if err != nil {
-			return 0, err
-		}
-		return d.AID, nil
-	}
-	if t.season > 0 || t.ep > 0 {
-		s, err := b.season(ctx, t)
-		if err != nil {
-			return 0, err
-		}
-		if len(s.Episodes) > 0 {
-			return s.Episodes[0].AID, nil
-		}
-	}
-	return 0, ErrUnsupported("当前视频不支持评论操作")
 }
 
 func (b *biliMode) CommentReplies(ctx context.Context, videoID, commentID, cursor string) (CommentPage, error) {
@@ -915,7 +1040,7 @@ func (b *biliMode) CommentReplies(ctx context.Context, videoID, commentID, curso
 	if !ok {
 		return CommentPage{}, ErrUnsupported("当前平台暂不支持查看评论回复")
 	}
-	aid, err := b.resolveAID(ctx, videoID)
+	aid, err := b.commentAID(ctx, videoID)
 	if err != nil || aid <= 0 {
 		return CommentPage{}, err
 	}
@@ -939,10 +1064,7 @@ func (b *biliMode) CommentReplies(ctx context.Context, videoID, commentID, curso
 	}
 	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), NextCursor: next, HasMore: p.HasMore}
 	for _, c := range p.Items {
-		out.Items = append(out.Items, Comment{
-			ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: c.Content,
-			TimeText: adaptTimeText(c.Created), LikeCount: c.Likes, ReplyCount: c.ReplyCount,
-		})
+		out.Items = append(out.Items, b.comment(c))
 	}
 	return out, nil
 }
@@ -955,7 +1077,7 @@ func (b *biliMode) LikeComment(ctx context.Context, videoID, commentID string, _
 	if !b.service().LoggedIn() {
 		return ErrNeedLogin("请先登录 B 站后再点赞评论")
 	}
-	aid, err := b.resolveAID(ctx, videoID)
+	aid, err := b.commentAID(ctx, videoID)
 	if err != nil || aid <= 0 {
 		return err
 	}
@@ -966,31 +1088,27 @@ func (b *biliMode) LikeComment(ctx context.Context, videoID, commentID string, _
 	return svc.LikeComment(ctx, aid, rpid, on)
 }
 
-func (b *biliMode) PostComment(ctx context.Context, videoID, text, replyID, replyToReplyID string) (Comment, error) {
-	svc, ok := b.service().(biliCommentActionSvc)
-	if !ok {
-		return Comment{}, ErrUnsupported("当前平台暂不支持发表评论")
+// PostComment comments on the thread id shows; ReplyID is the thread's root
+// comment and ReplyToReplyID the reply answered (the root when empty).
+func (b *biliMode) PostComment(ctx context.Context, req CommentPostRequest) (Comment, error) {
+	svc := b.service()
+	if !svc.LoggedIn() {
+		return Comment{}, ErrNeedLogin("登录哔哩哔哩后才能发表评论")
 	}
-	if !b.service().LoggedIn() {
-		return Comment{}, ErrNeedLogin("请先登录 B 站后再发表评论")
-	}
-	aid, err := b.resolveAID(ctx, videoID)
-	if err != nil || aid <= 0 {
-		return Comment{}, err
-	}
-	rootID, _ := strconv.ParseInt(strings.TrimSpace(replyID), 10, 64)
-	parentID, _ := strconv.ParseInt(strings.TrimSpace(replyToReplyID), 10, 64)
-	if parentID == 0 {
-		parentID = rootID
-	}
-	c, err := svc.PostComment(ctx, aid, rootID, parentID, text)
+	aid, err := b.commentAID(ctx, req.ID)
 	if err != nil {
 		return Comment{}, err
 	}
-	return Comment{
-		ID: adaptID(c.RPID), Author: c.Author, AuthorID: adaptID(c.MID), Avatar: b.e.ImageURL(ModeBili, c.Avatar), Text: firstNonEmptyString(c.Content, text),
-		TimeText: "刚刚", LikeCount: c.Likes, ReplyCount: c.ReplyCount,
-	}, nil
+	root, _ := strconv.ParseInt(req.ReplyID, 10, 64)
+	parent, _ := strconv.ParseInt(req.ReplyToReplyID, 10, 64)
+	if parent == 0 && root > 0 {
+		parent = root
+	}
+	c, err := svc.PostComment(ctx, aid, root, parent, req.Text)
+	if err != nil {
+		return Comment{}, err
+	}
+	return b.comment(c), nil
 }
 
 func (b *biliMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
@@ -1081,23 +1199,37 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, t biliTarget
 	}
 	episodes := biliPartEpisodes(d)
 	part := min(max(req.EpisodeIndex, 0), max(len(d.Pages)-1, 0))
-	cur := part
+	inSeason := t.collection.ID == 0 && req.RouteID == biliRouteSeason && hasSeason
+	cur := 0
+	cid, _ := strconv.ParseInt(req.EpisodeID, 10, 64)
 	if t.collection.ID > 0 {
 		part = 0
-	} else if req.RouteID == biliRouteSeason && hasSeason {
+	} else if inSeason {
 		episodes = biliSeasonEpisodes(d.Season)
-		idx := min(max(req.EpisodeIndex, 0), len(d.Season.Episodes)-1)
-		if se := d.Season.Episodes[idx]; se.BVID != "" && se.BVID != bvid {
+		// Explicit season picks carry a BVID. Switching from 选集 carries
+		// the playing part's CID, whose index has no meaning in the season.
+		cur = min(max(req.EpisodeIndex, 0), len(episodes)-1)
+		part = 0
+		for i, se := range d.Season.Episodes {
+			picked := req.EpisodeID != "" && se.BVID == req.EpisodeID
+			current := se.BVID == bvid || (d.AID > 0 && se.AID == d.AID)
+			if picked || (cid > 0 && current) {
+				cur = i
+				break
+			}
+		}
+		if se := d.Season.Episodes[cur]; se.BVID != "" && se.BVID != bvid {
 			if d, err = b.detail(ctx, se.BVID); err != nil {
 				return PlaySession{}, err
 			}
 		}
-		part, cur = 0, idx
 		routes[0].Active, routes[1].Active = false, true
-	} else if req.EpisodeID != "" {
+	}
+	if cid > 0 && t.collection.ID == 0 {
 		for i, p := range d.Pages {
-			if strconv.FormatInt(p.CID, 10) == req.EpisodeID {
-				part, cur = i, i
+			if p.CID == cid {
+				part = i
+				break
 			}
 		}
 	}
@@ -1105,6 +1237,11 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, t biliTarget
 		return PlaySession{}, ErrUpstream(errors.New("这个视频没有可播放的分P"))
 	}
 	pg := d.Pages[part]
+	if inSeason {
+		episodes[cur].ID, episodes[cur].Ref = d.BVID, pg.CID
+	} else {
+		cur = part
+	}
 	b.rememberRef(pg.CID, d.AID, pg.CID)
 
 	var (
@@ -1132,6 +1269,7 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, t biliTarget
 	if err != nil {
 		return PlaySession{}, err
 	}
+	pb = pb.WithAudio(adaptAtoi(req.AudioQuality), b.e.settings.Get().BiliAudioQuality)
 	s, err := b.openPlayback(ctx, scope, svc, pb)
 	if err != nil {
 		return PlaySession{}, err
@@ -1152,6 +1290,12 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, t biliTarget
 	if infoErr == nil {
 		s.ResumePositionSec = int(info.LastPlayTime.Seconds())
 		s.Subtitles = b.subtitles(scope, svc, info.Subtitles)
+		for _, ch := range info.Chapters {
+			s.Chapters = append(s.Chapters, Chapter{
+				Title: ch.Title, StartSec: int(ch.From.Seconds()), EndSec: int(ch.To.Seconds()),
+				Cover: b.e.ImageURL(ModeBili, bili.NormalizeImageURL(ch.Image)),
+			})
+		}
 	}
 	if t.collection.ID > 0 {
 		setCollection(&s, collection, ep)
@@ -1206,6 +1350,7 @@ func (b *biliMode) playPGC(ctx context.Context, scope *PlayScope, t biliTarget, 
 	if err != nil {
 		return PlaySession{}, err
 	}
+	pb = pb.WithAudio(adaptAtoi(req.AudioQuality), b.e.settings.Get().BiliAudioQuality)
 	out, err := b.openPlayback(ctx, scope, svc, pb)
 	if err != nil {
 		return PlaySession{}, err
@@ -1249,6 +1394,11 @@ func (b *biliMode) openPlayback(ctx context.Context, scope *PlayScope, svc bili.
 			cancel()
 			if err == nil {
 				streamURL, s.StreamType, active = u, "hls", cand.Video.ID
+				if streamURL != "" {
+					for _, aq := range pb.AcceptAudioQualities {
+						s.AudioQualities = append(s.AudioQualities, Quality{ID: strconv.Itoa(aq.QN), Label: aq.Label, Active: aq.QN == pb.AudioQuality})
+					}
+				}
 				break
 			}
 			lastErr = err
@@ -1379,6 +1529,33 @@ func biliVTT(cues []bili.SubtitleCue) string {
 	return sb.String()
 }
 
+// openBiliLiveStream tries the same-quality lines in playback order. Share one
+// startup budget across CDNs and leave time for another format if one stalls.
+func openBiliLiveStream(ctx context.Context, scope *PlayScope, urls []string, opts media.StreamOptions) (string, int, error) {
+	if len(urls) == 0 {
+		return "", 0, errors.New("未获取到直播流地址")
+	}
+	if len(urls) > 1 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, biliAttemptTimeout)
+		defer cancel()
+	}
+	last := len(urls) - 1
+	for i, raw := range urls[:last] {
+		attempt, stop := context.WithTimeout(ctx, 4*time.Second)
+		u, err := scope.Stream(attempt, raw, opts, false)
+		stop()
+		if err == nil {
+			return u, i, nil
+		}
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+	}
+	u, err := scope.Stream(ctx, urls[last], opts, false)
+	return u, last, err
+}
+
 func (b *biliMode) playLive(ctx context.Context, scope *PlayScope, room int64, req PlayRequest) (PlaySession, error) {
 	svc := b.service()
 	pb, err := svc.LivePlayURL(ctx, room, adaptAtoi(req.Quality))
@@ -1388,17 +1565,14 @@ func (b *biliMode) playLive(ctx context.Context, scope *PlayScope, room int64, r
 	if pb.LiveStatus != 1 && len(pb.URLs) == 0 {
 		return PlaySession{}, ErrUnsupported("主播还没有开播")
 	}
-	if len(pb.URLs) == 0 {
-		return PlaySession{}, ErrUpstream(errors.New("未获取到直播流地址"))
-	}
-	u, err := scope.Stream(ctx, pb.URLs[0], media.StreamOptions{Headers: pb.MediaHeaders, Client: svc.MediaClient()}, false)
+	u, _, err := openBiliLiveStream(ctx, scope, pb.URLs, media.StreamOptions{Headers: pb.MediaHeaders, Client: svc.MediaClient()})
 	if err != nil {
 		return PlaySession{}, err
 	}
 	s := PlaySession{
 		ID: biliLiveKey(room), Title: pb.Title, Author: pb.UName, Subtitle: pb.AreaName,
 		Cover: b.e.ImageURL(ModeBili, pb.Face), IsLive: true, AspectRatio: 16.0 / 9,
-		StreamURL: u, StreamType: adaptStreamType(pb.URLs[0]),
+		StreamURL: u, StreamType: adaptStreamType(u),
 		Routes: []RouteRef{{ID: biliRouteParts, Name: "直播", Active: true}},
 		Danmaku: DanmakuInfo{Supported: true, Mode: "live",
 			WSEndpoint: "/api/v1/danmaku/ws?" + url.Values{"source": {string(ModeBili)}, "roomId": {strconv.FormatInt(room, 10)}}.Encode()},
@@ -1499,9 +1673,12 @@ func (b *biliMode) Interact(ctx context.Context, in Interaction) (PlayActions, e
 	if !svc.LoggedIn() {
 		return PlayActions{}, ErrNeedLogin("登录哔哩哔哩后才能" + biliActionName(in.Action))
 	}
-	t, err := parseBiliID(in.ID)
-	if err != nil {
-		return PlayActions{}, err
+	var t biliTarget
+	if in.ID != "" { // a creator page follows with only the author's mid
+		var err error
+		if t, err = parseBiliID(in.ID); err != nil {
+			return PlayActions{}, err
+		}
 	}
 	if t.bvid == "" {
 		if in.Action == "follow" && in.AuthorID != "" {
