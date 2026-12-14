@@ -166,6 +166,9 @@ func (w *web) destroy() {
 	if w.v != nil {
 		w.v.Destroy()
 		w.v = nil
+		if w.a != nil {
+			w.a.scheduleHeapTrim()
+		}
 	}
 	w.signOnly = false
 	w.touch()

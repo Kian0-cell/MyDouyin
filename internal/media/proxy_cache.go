@@ -11,8 +11,8 @@ import (
 
 const (
 	vodCacheChunkSize   int64 = 256 << 10 // 256 KiB fixed chunk index
-	vodRouteCacheLimit  int64 = 24 << 20  // 24 MiB per-route LRU budget
-	vodGlobalCacheLimit int64 = 64 << 20  // 64 MiB global LRU budget across all routes
+	vodRouteCacheLimit  int64 = 12 << 20  // 12 MiB per-route LRU budget
+	vodGlobalCacheLimit int64 = 32 << 20  // 32 MiB global LRU budget across all routes
 	vodCacheMaxReadSpan int64 = 1 << 20   // cap single locked copy span to 1 MiB
 	vodCacheHoleScanMax int64 = 64        // scan up to 64 chunks (16 MiB) for next cached chunk
 )

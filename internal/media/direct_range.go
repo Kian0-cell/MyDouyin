@@ -28,8 +28,8 @@ func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
 }
 
 const (
-	directRangeBlockSize = 4 << 20 // 4 MiB aligned read-ahead blocks for direct 4K/2K MP4 Range streams
-	directRangeKeep      = 2       // at most 2 blocks (8 MiB) retained per route
+	directRangeBlockSize = 2 << 20 // 2 MiB aligned read-ahead blocks for direct 4K/2K MP4 Range streams
+	directRangeKeep      = 2       // at most 2 blocks (4 MiB) retained per route
 )
 
 type directRangeBlock struct {
@@ -54,6 +54,26 @@ type directRangeCache struct {
 
 func newDirectRangeCache(r *proxyRoute) *directRangeCache {
 	return &directRangeCache{route: r, blocks: make(map[int64]*directRangeBlock, directRangeKeep+1)}
+}
+
+// close cancels any in-flight prefetch goroutines and drops all cached blocks
+// immediately so swiping away from a video releases RAM right away.
+func (c *directRangeCache) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for idx, b := range c.blocks {
+		if b != nil {
+			if b.cancel != nil {
+				b.cancel()
+			}
+			b.data = nil
+		}
+		delete(c.blocks, idx)
+	}
+	c.recent = nil
+	c.mu.Unlock()
 }
 
 // serve handles a single byte-range GET when the route already has verified

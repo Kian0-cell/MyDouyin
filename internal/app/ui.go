@@ -419,6 +419,7 @@ func (a *app) view(c *ui.Context) {
 		a.scaleOpen = false
 	}
 	a.tickPictureTap(c)
+	a.tickSpaceTap(c)
 	if a.spaceTap.held && !c.KeyDown(ui.KeySpace) {
 		a.spaceTap.held = false
 	}
@@ -1927,13 +1928,14 @@ type pictureTap struct {
 const doubleClickWait = 250 * time.Millisecond
 
 // spaceTap tracks Space key taps on a short video so a double tap within
-// doubleClickWait likes the video at the center of the frame while keeping
-// the pre-double-tap playback state intact (#391).
+// doubleClickWait likes the video at the center of the frame without pausing
+// playback on the first tap, matching mouse double-click like (#282, #391).
 type spaceTap struct {
 	slot    *slot
 	nav     time.Time
 	at      time.Time
-	toggled bool // true when the previous Space tap toggled playback
+	pending bool // first tap waits doubleClickWait before toggling play/pause
+	toggled bool // true when the previous Space tap already toggled playback
 	held    bool // true while Space stays held down without a key release
 }
 
@@ -2042,18 +2044,39 @@ func (a *app) tickPictureTap(c *ui.Context) {
 	}
 }
 
-// pressSpacePlayPause handles Space in short-video playback: a single tap
-// toggles play/pause immediately, while a second tap within doubleClickWait
-// restores the pre-tap playback state, likes the video (without unliking),
-// and bursts a centered heart animation (#391). Key auto-repeat while held is
-// ignored so holding Space never triggers a false double-tap like.
+// tickSpaceTap toggles play/pause for a single Space tap once doubleClickWait
+// passes without a second tap, mirroring tickPictureTap so a rapid double-Space
+// like never causes a brief pause/resume hiccup.
+func (a *app) tickSpaceTap(c *ui.Context) {
+	tap := &a.spaceTap
+	if !tap.pending {
+		return
+	}
+	if left := tap.at.Add(doubleClickWait).Sub(c.Now()); left > 0 {
+		c.After(left)
+		return
+	}
+	tap.pending = false
+	if tap.slot == a.shownVideo() && tap.nav == a.lastNav {
+		a.toggle()
+		tap.toggled = true
+	}
+}
+
+// pressSpacePlayPause handles Space in short-video playback: when
+// double-space-like is enabled, the first tap defers play/pause by
+// doubleClickWait (just like mouse click) so a rapid second tap likes the video
+// and bursts a centered heart with zero pause/audio hiccup. When
+// double-space-like is disabled or on live rooms, Space toggles immediately.
+// Key auto-repeat while held is ignored so holding Space never triggers a false
+// double-tap like.
 func (a *app) pressSpacePlayPause(c *ui.Context) {
 	if c.ShortcutRepeated() || a.spaceTap.held {
 		return
 	}
 	held := c.KeyDown(ui.KeySpace)
 	s := a.shownVideo()
-	if s == nil || s.v.Live != nil {
+	if a.doubleSpaceLikeOff || s == nil || s.v.Live != nil {
 		a.toggle()
 		a.spaceTap = spaceTap{held: held}
 		return
@@ -2074,11 +2097,11 @@ func (a *app) pressSpacePlayPause(c *ui.Context) {
 			id:       a.likeHeartSeq,
 			centered: true,
 		}
-		a.spaceTap = spaceTap{slot: s, nav: a.lastNav, at: now, toggled: false, held: held}
+		a.spaceTap = spaceTap{slot: s, nav: a.lastNav, at: now, pending: false, toggled: false, held: held}
 		return
 	}
-	a.toggle()
-	a.spaceTap = spaceTap{slot: s, nav: a.lastNav, at: now, toggled: true, held: held}
+	a.spaceTap = spaceTap{slot: s, nav: a.lastNav, at: now, pending: true, toggled: false, held: held}
+	c.After(doubleClickWait)
 }
 
 // drawLikeHeart shows, where a double click or double Space liked s, a heart

@@ -2490,7 +2490,9 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			on := !a.doubleSpaceLikeOff
 			if ui.Switch(c.Key("doubleSpaceLike"), &on).Label(tl("连按两次空格点赞开关")).Changed() {
 				a.doubleSpaceLikeOff = !on
-				a.spaceTapArmed = false
+				a.cancelPendingSpaceTap()
+				a.spaceTap = spaceTap{}
+				a.saveSettings()
 			}
 		})
 		s.row("右侧操作栏按钮", "常用操作已支持快捷键，点选可隐藏不需要的右侧按钮（高亮为显示）", func() {

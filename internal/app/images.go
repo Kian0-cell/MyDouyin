@@ -49,8 +49,8 @@ func (p *picture) drop() {
 }
 
 const (
-	keepPictures    = 48
-	pictureBudget   = 12 << 20 // decoded pixels; GPU textures may hold another copy
+	keepPictures    = 36
+	pictureBudget   = 8 << 20 // decoded pixels; GPU textures may hold another copy
 	commentFullEdge = 1600
 	wideCoverEdge   = 1280 // 精选's 16:9 cover capped at 720p (-47% RGBA/GPU memory vs 1760)
 	pictureEdge     = 720

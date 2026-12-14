@@ -29,7 +29,7 @@ const (
 	// integrityToken (#191). LoadHTML serves the page locally at this origin.
 	ytWebOriginURL    = "https://www.youtube.com/robots.txt"
 	ytWebPageHTML     = "<!doctype html><title>YouTube</title>"
-	ytWebIdleInYT     = 15 * time.Minute
+	ytWebIdleInYT     = 3 * time.Minute
 	ytWebIdleAway     = 15 * time.Second
 	ytJSCacheMaxFiles = 4
 	ytSigningCacheTTL = 24 * time.Hour

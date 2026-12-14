@@ -862,6 +862,9 @@ type app struct {
 	doubleSpaceLikeOff bool
 	spaceTapAt         time.Time
 	spaceTapArmed      bool
+	spaceTapToggle     func()
+	spaceTapTimer      *time.Timer
+	spaceTapGen        uint64
 }
 
 // notes is the notifications, loaded a page at a time.

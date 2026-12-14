@@ -759,23 +759,30 @@ func TestSpaceDoubleTapLikesShortVideo(t *testing.T) {
 	tt.Frame()
 	s := p.list[0]
 
-	// 1. Single tap pauses, waiting past doubleClickWait and tapping again resumes without liking.
-	tt.Key(0, ui.KeySpace)
-	tt.Frame()
-	if !a.paused || s.v.Liked || len(sent) != 0 {
-		t.Fatalf("single tap pause: paused=%v liked=%v sent=%d", a.paused, s.v.Liked, len(sent))
-	}
-	tt.Advance(doubleClickWait + 20*time.Millisecond)
+	// 1. Single tap defers pause until doubleClickWait passes (matching mouse
+	// single click), then pauses; tapping again and waiting resumes without liking.
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
 	if a.paused || s.v.Liked || len(sent) != 0 {
-		t.Fatalf("single tap resume: paused=%v liked=%v sent=%d", a.paused, s.v.Liked, len(sent))
+		t.Fatalf("single tap should defer pause during doubleClickWait: paused=%v liked=%v sent=%d", a.paused, s.v.Liked, len(sent))
 	}
 	tt.Advance(doubleClickWait + 20*time.Millisecond)
-
-	// 2. Double tap while playing: likes v1, bursts centered heart, stays playing.
+	if !a.paused || s.v.Liked || len(sent) != 0 {
+		t.Fatalf("single tap pause after window: paused=%v liked=%v sent=%d", a.paused, s.v.Liked, len(sent))
+	}
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
+	tt.Advance(doubleClickWait + 20*time.Millisecond)
+	if a.paused || s.v.Liked || len(sent) != 0 {
+		t.Fatalf("single tap resume after window: paused=%v liked=%v sent=%d", a.paused, s.v.Liked, len(sent))
+	}
+
+	// 2. Double tap while playing: NEVER pauses on tap 1, likes v1, bursts centered heart, stays playing.
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	if a.paused {
+		t.Fatal("first tap of double-space must not pause playback")
+	}
 	tt.Advance(100 * time.Millisecond)
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
@@ -797,15 +804,18 @@ func TestSpaceDoubleTapLikesShortVideo(t *testing.T) {
 
 	// 4. Double tap on an already-liked video while paused keeps it paused and does not unlike.
 	tt.Advance(doubleClickWait + 20*time.Millisecond)
-	tt.Key(0, ui.KeySpace) // single tap -> pause
+	tt.Key(0, ui.KeySpace) // single tap -> pause after doubleClickWait
 	tt.Frame()
+	tt.Advance(doubleClickWait + 20*time.Millisecond)
 	if !a.paused {
 		t.Fatal("expected single tap to pause before paused double-tap check")
 	}
-	tt.Advance(doubleClickWait + 20*time.Millisecond)
 	heartID = a.likeHeart.id
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
+	if !a.paused {
+		t.Fatal("first tap of double-space while paused must not unpause")
+	}
 	tt.Advance(80 * time.Millisecond)
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
@@ -845,19 +855,19 @@ func TestSpaceHoldRepeatDoesNotFalseDoubleTapLike(t *testing.T) {
 	// Hold Space down and emit multiple auto-repeat frames within doubleClickWait.
 	tt.KeyDown(ui.KeySpace)
 	tt.Frame()
-	if !a.paused {
-		t.Fatal("initial KeyDown did not pause")
+	if a.paused {
+		t.Fatal("initial KeyDown must defer pause during doubleClickWait")
 	}
 	for range 4 {
 		tt.Advance(30 * time.Millisecond)
 		tt.KeyRepeat(0, ui.KeySpace)
 		tt.Frame()
 	}
-	if !a.paused || s.v.Liked || likedCalls.Load() != 0 || a.likeHeart.slot != nil {
+	if s.v.Liked || likedCalls.Load() != 0 || a.likeHeart.slot != nil {
 		t.Fatalf("held Space triggered false double-tap: paused=%v liked=%v calls=%d heart=%+v", a.paused, s.v.Liked, likedCalls.Load(), a.likeHeart)
 	}
 
-	// Release Space and perform a genuine second press within doubleClickWait -> likes and restores playing state.
+	// Release Space and perform a genuine second press within doubleClickWait -> likes without ever pausing.
 	tt.KeyUp(ui.KeySpace)
 	tt.Frame()
 	tt.Advance(40 * time.Millisecond)

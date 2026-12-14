@@ -42,7 +42,7 @@ const (
 	tiktokLoginURL      = "https://www.tiktok.com/login"
 	tiktokLoginEmailURL = "https://www.tiktok.com/login/phone-or-email/email"
 	tiktokLoginQRURL    = "https://www.tiktok.com/login/qrcode"
-	ttWebIdle           = 20 * time.Second
+	ttWebIdle           = 12 * time.Second
 )
 
 func (w *ttWeb) open(u string) error {

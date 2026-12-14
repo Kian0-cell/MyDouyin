@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -38,14 +39,15 @@ func TestDirectRangeCachePrefetchesAndServesFromRAM(t *testing.T) {
 	}
 	cache := newDirectRangeCache(route)
 
-	// Read 2.5 MiB inside block 0 (past halfway -> triggers background prefetch of block 1).
+	// Read past halfway inside block 0 (triggers background prefetch of block 1).
+	req0End := directRangeBlockSize*3/4 - 1
 	req0 := httptest.NewRequest(http.MethodGet, "/s/tok/stream.mp4", nil)
-	req0.Header.Set("Range", "bytes=0-2621439")
+	req0.Header.Set("Range", fmt.Sprintf("bytes=0-%d", req0End))
 	w0 := httptest.NewRecorder()
 	if !cache.serve(ctx, w0, req0) || w0.Code != http.StatusPartialContent {
 		t.Fatalf("req0 served=%v HTTP=%d", true, w0.Code)
 	}
-	if !bytes.Equal(w0.Body.Bytes(), payload[:2621440]) {
+	if !bytes.Equal(w0.Body.Bytes(), payload[:req0End+1]) {
 		t.Fatal("req0 payload mismatch")
 	}
 
@@ -56,17 +58,27 @@ func TestDirectRangeCachePrefetchesAndServesFromRAM(t *testing.T) {
 	}
 	beforeBlock1 := hits.Load()
 
-	// Read start of block 1 (4 MiB .. 5 MiB) -> must hit RAM without extra upstream request.
+	// Read start of block 1 -> must hit RAM without extra upstream request.
+	b1Start := int64(directRangeBlockSize)
+	b1End := b1Start + int64(directRangeBlockSize)/4 - 1
 	req1 := httptest.NewRequest(http.MethodGet, "/s/tok/stream.mp4", nil)
-	req1.Header.Set("Range", "bytes=4194304-5242879")
+	req1.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", b1Start, b1End))
 	w1 := httptest.NewRecorder()
 	if !cache.serve(ctx, w1, req1) || w1.Code != http.StatusPartialContent {
 		t.Fatalf("req1 HTTP=%d", w1.Code)
 	}
-	if !bytes.Equal(w1.Body.Bytes(), payload[4194304:5242880]) {
+	if !bytes.Equal(w1.Body.Bytes(), payload[b1Start:b1End+1]) {
 		t.Fatal("req1 payload mismatch")
 	}
 	if hits.Load() != beforeBlock1 {
 		t.Fatalf("block 1 caused extra upstream fetch: before=%d after=%d", beforeBlock1, hits.Load())
+	}
+
+	cache.close()
+	cache.mu.Lock()
+	remaining := len(cache.blocks)
+	cache.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("close() left %d blocks retained", remaining)
 	}
 }

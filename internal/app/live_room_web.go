@@ -81,7 +81,7 @@ func (a *app) touchGuestLiveSignerLocked() {
 	}
 	a.guestSigner.gen++
 	gen := a.guestSigner.gen
-	a.guestSigner.idle = time.AfterFunc(45*time.Second, func() {
+	a.guestSigner.idle = time.AfterFunc(15*time.Second, func() {
 		a.post(func() {
 			if a.guestSigner.gen != gen || a.guestSigner.wv == nil {
 				return
@@ -92,6 +92,7 @@ func (a *app) touchGuestLiveSignerLocked() {
 			}
 			a.guestSigner.wv.Destroy()
 			a.guestSigner.wv = nil
+			a.scheduleHeapTrim()
 		})
 	})
 }

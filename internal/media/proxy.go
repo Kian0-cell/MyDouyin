@@ -527,6 +527,14 @@ func (r *proxyRoute) getDirectRange() *directRangeCache {
 	return r.directRange
 }
 
+func (r *proxyRoute) closeDirectRange() {
+	r.mu.Lock()
+	dr := r.directRange
+	r.directRange = nil
+	r.mu.Unlock()
+	dr.close()
+}
+
 var serverNotFoundLogged atomic.Bool
 
 func (r *proxyRoute) takeHeadRest() io.ReadCloser {
@@ -1915,6 +1923,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		}
 		if plan == nil {
 			route.vodCache.Close()
+			route.closeDirectRange()
 			routeCancel()
 			return "", nil, lastErr
 		}
@@ -2316,6 +2325,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 			delete(p.routes, token)
 			p.mu.Unlock()
 			route.vodCache.Close()
+			route.closeDirectRange()
 			routeCancel()
 		})
 	}

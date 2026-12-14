@@ -5,7 +5,6 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -918,6 +917,7 @@ func (a *app) switchMode(next appMode) {
 		a.redrawerMode(next)
 	}
 	a.saveSettings()
+	a.releaseIdleWebViews()
 	a.scheduleHeapTrim()
 	a.redraw()
 }
@@ -946,7 +946,7 @@ func (a *app) scheduleHeapTrim() {
 		if a.win == nil {
 			return
 		}
-		fn = debug.FreeOSMemory
+		fn = trimOSMemory
 	}
 	if !a.heapTrimBusy.CompareAndSwap(false, true) {
 		return

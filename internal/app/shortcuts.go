@@ -1078,25 +1078,57 @@ func (a *app) likeActive() bool {
 	return false
 }
 
+// cancelPendingSpaceTap cancels any deferred single-space toggle timer.
+func (a *app) cancelPendingSpaceTap() {
+	a.spaceTapArmed = false
+	a.spaceTapToggle = nil
+	a.spaceTapGen++
+	if a.spaceTapTimer != nil {
+		a.spaceTapTimer.Stop()
+		a.spaceTapTimer = nil
+	}
+}
+
+// flushPendingSpaceTap runs a deferred single-space toggle immediately if its
+// double-tap window has elapsed on a.clockNow(). Used in deterministic tests
+// and by the timer callback.
+func (a *app) flushPendingSpaceTap() {
+	if !a.spaceTapArmed || a.spaceTapToggle == nil {
+		return
+	}
+	if a.clockNow().Sub(a.spaceTapAt) < doubleSpaceLikeWindow {
+		return
+	}
+	fn := a.spaceTapToggle
+	a.cancelPendingSpaceTap()
+	fn()
+}
+
 // playPause is what the 播放/暂停 keys do in the player showing, nil without
-// one that takes them now. When double-space-like is enabled, a second press
-// within doubleSpaceLikeWindow restores the prior play/pause state and likes
-// the active video with zero single-tap latency.
+// one that takes them now. When double-space-like is enabled on a likeable
+// player, the first press defers play/pause by doubleSpaceLikeWindow so a rapid
+// second press likes the video with zero pause/audio hiccup. Non-likeable modes
+// (Live, YouTube, TVBox, Renren, Ximalaya, Plugin) toggle immediately.
 func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
 	if a.fqBeside() && !a.split.detached && a.split.zoomed {
 		return nil
 	}
 	var toggle func()
+	canDoubleSpaceLike := false
 	switch {
 	case a.isShortVideo():
 		if !shortVideoBlocked {
 			toggle = a.toggle
+			s := a.shownVideo()
+			canDoubleSpaceLike = s != nil && s.v.Live == nil
 		}
 	case blocked:
 	case a.hgPlaying():
 		toggle = a.hgTogglePlay
+		canDoubleSpaceLike = true
 	case a.biliPlaying():
 		toggle = a.biliTogglePlay
+		canDoubleSpaceLike = true
 	case a.biliLivePlaying():
 		toggle = a.biliToggleLivePlay
 	case a.ytPlaying():
@@ -1115,17 +1147,41 @@ func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
 	if toggle == nil {
 		return nil
 	}
+	if !canDoubleSpaceLike || a.doubleSpaceLikeOff {
+		return func() {
+			a.cancelPendingSpaceTap()
+			toggle()
+		}
+	}
 	return func() {
 		now := a.clockNow()
-		if !a.doubleSpaceLikeOff && a.spaceTapArmed && now.Sub(a.spaceTapAt) <= doubleSpaceLikeWindow {
-			a.spaceTapArmed = false
-			toggle() // restore play/pause state before liking
+		if a.spaceTapArmed && now.Sub(a.spaceTapAt) <= doubleSpaceLikeWindow {
+			a.cancelPendingSpaceTap()
 			a.likeActive()
 			return
 		}
+		if a.spaceTapArmed && a.spaceTapToggle != nil {
+			// Previous tap already expired on the clock before its timer ran.
+			prev := a.spaceTapToggle
+			a.cancelPendingSpaceTap()
+			prev()
+		}
 		a.spaceTapAt = now
-		a.spaceTapArmed = !a.doubleSpaceLikeOff
-		toggle()
+		a.spaceTapArmed = true
+		a.spaceTapToggle = toggle
+		a.spaceTapGen++
+		gen := a.spaceTapGen
+		if a.now == nil {
+			a.spaceTapTimer = time.AfterFunc(doubleSpaceLikeWindow, func() {
+				a.post(func() {
+					if a.spaceTapArmed && a.spaceTapGen == gen && a.spaceTapToggle != nil {
+						fn := a.spaceTapToggle
+						a.cancelPendingSpaceTap()
+						fn()
+					}
+				})
+			})
+		}
 	}
 }
 
