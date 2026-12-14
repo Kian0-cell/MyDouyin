@@ -135,7 +135,12 @@ func TestEdgeTurboV5CrossOceanHairpinGuard(t *testing.T) {
 	orig := GetEdgeConfig()
 	defer func() {
 		SetEdgeConfig(orig.Enabled, orig.BaseURL, orig.Token, orig.VideoMode)
-		recordEdgePoPInfo("", "", false)
+		edgeMu.Lock()
+		edgePhysicalCN = false
+		edgeAutoColo = ""
+		edgeCountry = ""
+		edgeCrossOcn = false
+		edgeMu.Unlock()
 	}()
 
 	SetEdgeConfig(true, DefaultEdgeBaseURL, "", "all")
@@ -159,10 +164,53 @@ func TestEdgeTurboV5CrossOceanHairpinGuard(t *testing.T) {
 		t.Fatalf("CN+HKG domestic plan = (%v, %v), want (280ms, true)", delay, failover)
 	}
 
-	// Case 3: German user reaches nearby FRA PoP (dynamic global Anycast).
+	// Case 3: Genuine German resident reaches nearby FRA PoP (dynamic global Anycast).
+	edgeMu.Lock()
+	edgePhysicalCN = false
+	edgeMu.Unlock()
 	recordEdgePoPInfo("FRA", "DE", false)
 	if delay, failover := edgeMediaPlan(domReq); delay != 280*time.Millisecond || !failover {
 		t.Fatalf("DE+FRA domestic plan = (%v, %v), want (280ms, true)", delay, failover)
+	}
+}
+
+func TestEdgeTurboV5PhysicalChinaBypassOverseasVPN(t *testing.T) {
+	edgeMu.Lock()
+	origPrefDirect := edgePreferDirect
+	origPhysCN := edgePhysicalCN
+	origAutoIP := edgeAutoIP
+	edgeMu.Unlock()
+	defer func() {
+		edgeMu.Lock()
+		edgePreferDirect = origPrefDirect
+		edgePhysicalCN = origPhysCN
+		edgeAutoIP = origAutoIP
+		edgeCountry = ""
+		edgeCrossOcn = false
+		edgeMu.Unlock()
+		SetEdgeProxy("")
+	}()
+
+	// Simulate user physically in China behind a Germany VPN proxy on 127.0.0.1:7890.
+	SetEdgeProxy("http://127.0.0.1:7890")
+	req, _ := http.NewRequest(http.MethodGet, "https://edge.661299.xyz/ping", nil)
+	if p, err := edgeProxyFunc(req); err != nil || p != nil {
+		t.Fatalf("edgeProxyFunc should bypass overseas proxy when preferDirect=true, got (%v, %v)", p, err)
+	}
+
+	// Even if TUN drags CF exit to FRA (DE), physical China detection protects domestic videos.
+	edgeMu.Lock()
+	edgePhysicalCN = true
+	edgeMu.Unlock()
+	recordEdgePoPInfo("FRA", "DE", false)
+	cfg := GetEdgeConfig()
+	if cfg.PhysicalCountry != "CN" || !cfg.CrossOcean {
+		t.Fatalf("GetEdgeConfig = (phys=%q cross=%v), want (CN, true)", cfg.PhysicalCountry, cfg.CrossOcean)
+	}
+	SetEdgeConfig(true, DefaultEdgeBaseURL, "", "all")
+	domReq, _ := http.NewRequest(http.MethodGet, "https://v26-web.douyinvod.com/test.mp4", nil)
+	if delay, failover := edgeMediaPlan(domReq); delay >= 0 || !failover {
+		t.Fatalf("CN user with DE TUN exit domestic plan = (%v, %v), want (-1, true)", delay, failover)
 	}
 }
 

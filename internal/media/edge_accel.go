@@ -39,13 +39,16 @@ var (
 	edgeBaseURL   = initEdgeBaseURL()
 	edgeToken     = initEdgeToken()
 	edgeVideoMode = DefaultEdgeVideoMode
-	edgeOptIP     = initEdgeOptIP() // optional manual Cloudflare preferred IP/host
-	edgeAutoIP    string            // dynamically discovered fastest global Anycast IP (never hardcoded to one region)
-	edgeAutoColo  string            // active Cloudflare PoP IATA code (e.g. HKG, NRT, FRA, SEA)
-	edgeCountry   string            // detected client country code from CF (e.g. CN, DE, JP, US)
-	edgeCrossOcn  bool              // true when CF Anycast detoured client across ocean (e.g. CN -> SEA)
-	edgeProxyURL  *url.URL          // optional overseas/system proxy URL for reaching CF when VPN is active
-	edgeHost      = parseHost(edgeBaseURL)
+	edgeOptIP        = initEdgeOptIP() // optional manual Cloudflare preferred IP/host
+	edgeAutoIP       string            // dynamically discovered fastest global Anycast IP (never hardcoded to one region)
+	edgeAutoColo     string            // active Cloudflare PoP IATA code (e.g. HKG, NRT, FRA, SEA)
+	edgeCountry      string            // detected Cloudflare PoP exit country code (e.g. CN, DE, JP, US)
+	edgePhysicalCN   bool              // true when physically in Mainland China (even if VPN/TUN exits abroad, e.g. DE)
+	edgePreferDirect = true            // prefer direct CF over system proxy unless direct CF is unreachable
+	edgeCrossOcn     bool              // true when direct/CF Anycast detours Mainland user across ocean (e.g. CN -> SEA/FRA)
+	edgeProxyURL     *url.URL          // optional overseas/system proxy URL for overseas video when VPN is active
+	edgeHost         = parseHost(edgeBaseURL)
+	edgeRouteProbed  atomic.Bool
 
 	// Automatic circuit breaker state: prevents CF packet loss or Mainland
 	// peak-hour congestion from ever slowing down playback.
@@ -127,15 +130,36 @@ var (
 	edgeMediaClient = &http.Client{
 		Transport: edgeTransport,
 	}
+
+	// Large-file updater/asset client without whole-request timeout (per-chunk stall watchdog guards stalls).
+	edgeDownloadClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 edgeProxyFunc,
+			DialContext:           edgeDialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 8 * time.Second,
+			ReadBufferSize:        128 << 10,
+			WriteBufferSize:       64 << 10,
+		},
+	}
 )
 
 func edgeProxyFunc(req *http.Request) (*url.URL, error) {
 	edgeMu.RLock()
 	optIP := edgeOptIP
+	autoIP := edgeAutoIP
+	preferDirect := edgePreferDirect
 	pURL := edgeProxyURL
 	edgeMu.RUnlock()
-	// Manual preferred IP dials direct (bypassing VPN).
-	if optIP != "" {
+	// Bypass VPN/system proxy when:
+	//  1. A manual or auto-selected global Anycast IP is active, OR
+	//  2. Direct CF path is preferred (so Mainland China users are NOT dragged
+	//     through a distant overseas VPN like Germany just to speed-test or update).
+	if optIP != "" || autoIP != "" || preferDirect {
 		return nil, nil
 	}
 	if pURL != nil {
@@ -258,65 +282,74 @@ func resetEdgeHealth() {
 
 // EdgeConfigSnapshot holds the active Edge Turbo v5 runtime configuration.
 type EdgeConfigSnapshot struct {
-	Enabled        bool   `json:"enabled"`
-	BaseURL        string `json:"baseUrl"`
-	Token          string `json:"token"`
-	OptIP          string `json:"optIp"`
-	AutoIP         string `json:"autoIp"`
-	ActiveColo     string `json:"activeColo"`
-	ClientCountry  string `json:"clientCountry"`
-	CrossOcean     bool   `json:"crossOcean"`
-	VideoMode      string `json:"videoMode"` // off | smart | all
-	CachedHosts    int    `json:"cachedHosts"`
-	VideoHits      int64  `json:"videoHits"`
-	CacheHits      int64  `json:"cacheHits"`
-	FailoverHits   int64  `json:"failoverHits"`
-	CircuitOpenSec int    `json:"circuitOpenSec"`
-	LastLatencyMs  int64  `json:"lastLatencyMs"`
+	Enabled         bool   `json:"enabled"`
+	BaseURL         string `json:"baseUrl"`
+	Token           string `json:"token"`
+	OptIP           string `json:"optIp"`
+	AutoIP          string `json:"autoIp"`
+	ActiveColo      string `json:"activeColo"`
+	ClientCountry   string `json:"clientCountry"`
+	PhysicalCountry string `json:"physicalCountry"`
+	CrossOcean      bool   `json:"crossOcean"`
+	PreferDirect    bool   `json:"preferDirect"`
+	VideoMode       string `json:"videoMode"` // off | smart | all
+	CachedHosts     int    `json:"cachedHosts"`
+	VideoHits       int64  `json:"videoHits"`
+	CacheHits       int64  `json:"cacheHits"`
+	FailoverHits    int64  `json:"failoverHits"`
+	CircuitOpenSec  int    `json:"circuitOpenSec"`
+	LastLatencyMs   int64  `json:"lastLatencyMs"`
 }
 
 // EdgeStatusResult is returned by EdgePing.
 type EdgeStatusResult struct {
-	Enabled      bool   `json:"enabled"`
-	BaseURL      string `json:"baseUrl"`
-	VideoMode    string `json:"videoMode"`
-	OK           bool   `json:"ok"`
-	Colo         string `json:"colo"`
-	Country      string `json:"country"`
-	City         string `json:"city"`
-	ISP          string `json:"isp"`
-	CrossOcean   bool   `json:"crossOcean"`
-	ActiveIP     string `json:"activeIp,omitempty"`
-	LatencyMs    int64  `json:"latencyMs"`
-	CachedHosts  int    `json:"cachedHosts"`
-	VideoHits    int64  `json:"videoHits"`
-	FailoverHits int64  `json:"failoverHits"`
-	Error        string `json:"error,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	BaseURL         string `json:"baseUrl"`
+	VideoMode       string `json:"videoMode"`
+	OK              bool   `json:"ok"`
+	Colo            string `json:"colo"`
+	Country         string `json:"country"`
+	PhysicalCountry string `json:"physicalCountry"`
+	City            string `json:"city"`
+	ISP             string `json:"isp"`
+	CrossOcean      bool   `json:"crossOcean"`
+	ViaProxy        bool   `json:"viaProxy"`
+	ActiveIP        string `json:"activeIp,omitempty"`
+	LatencyMs       int64  `json:"latencyMs"`
+	CachedHosts     int    `json:"cachedHosts"`
+	VideoHits       int64  `json:"videoHits"`
+	FailoverHits    int64  `json:"failoverHits"`
+	Error           string `json:"error,omitempty"`
 }
 
 // EdgeAutoSelectResult summarizes a dynamic global Anycast PoP race.
 type EdgeAutoSelectResult struct {
-	OK             bool   `json:"ok"`
-	SelectedIP     string `json:"selectedIp"`
-	SelectedColo   string `json:"selectedColo"`
-	SelectedMs     int64  `json:"selectedMs"`
-	CrossOcean     bool   `json:"crossOcean"`
-	DefaultColo    string `json:"defaultColo"`
-	DefaultMs      int64  `json:"defaultMs"`
-	ClientCountry  string `json:"clientCountry"`
-	UsedDefaultDNS bool   `json:"usedDefaultDns"`
-	TestedCount    int    `json:"testedCount"`
-	Error          string `json:"error,omitempty"`
+	OK              bool   `json:"ok"`
+	SelectedIP      string `json:"selectedIp"`
+	SelectedColo    string `json:"selectedColo"`
+	SelectedMs      int64  `json:"selectedMs"`
+	CrossOcean      bool   `json:"crossOcean"`
+	DefaultColo     string `json:"defaultColo"`
+	DefaultMs       int64  `json:"defaultMs"`
+	ClientCountry   string `json:"clientCountry"`
+	PhysicalCountry string `json:"physicalCountry"`
+	ViaProxy        bool   `json:"viaProxy"`
+	UsedDefaultDNS  bool   `json:"usedDefaultDns"`
+	TestedCount     int    `json:"testedCount"`
+	Error           string `json:"error,omitempty"`
 }
 
 // EdgeSpeedResult is returned by EdgeSpeedTest.
 type EdgeSpeedResult struct {
-	OK        bool    `json:"ok"`
-	Bytes     int64   `json:"bytes"`
-	ElapsedMs int64   `json:"elapsedMs"`
-	MBps      float64 `json:"mbps"`
-	Colo      string  `json:"colo"`
-	Error     string  `json:"error,omitempty"`
+	OK              bool    `json:"ok"`
+	Bytes           int64   `json:"bytes"`
+	ElapsedMs       int64   `json:"elapsedMs"`
+	MBps            float64 `json:"mbps"`
+	Colo            string  `json:"colo"`
+	Country         string  `json:"country"`
+	PhysicalCountry string  `json:"physicalCountry"`
+	ViaProxy        bool    `json:"viaProxy"`
+	Error           string  `json:"error,omitempty"`
 }
 
 // EdgePlatformProbe is one platform health check entry.
@@ -348,9 +381,13 @@ type EdgeExpandResult struct {
 // GetEdgeConfig returns the current Edge Turbo v5 configuration.
 func GetEdgeConfig() EdgeConfigSnapshot {
 	edgeMu.RLock()
-	en, base, tok, opt, autoIP, colo, country, cross, vm :=
-		edgeEnabled, edgeBaseURL, edgeToken, edgeOptIP, edgeAutoIP, edgeAutoColo, edgeCountry, edgeCrossOcn, edgeVideoMode
+	en, base, tok, opt, autoIP, colo, country, physCN, prefDirect, cross, vm :=
+		edgeEnabled, edgeBaseURL, edgeToken, edgeOptIP, edgeAutoIP, edgeAutoColo, edgeCountry, edgePhysicalCN, edgePreferDirect, edgeCrossOcn, edgeVideoMode
 	edgeMu.RUnlock()
+	physCountry := country
+	if physCN {
+		physCountry = "CN"
+	}
 	mediaDNSMu.RLock()
 	n := len(mediaDNSCache)
 	mediaDNSMu.RUnlock()
@@ -358,21 +395,23 @@ func GetEdgeConfig() EdgeConfigSnapshot {
 	lastMs := edgeLastLatencyMs
 	edgeHealthMu.Unlock()
 	return EdgeConfigSnapshot{
-		Enabled:        en,
-		BaseURL:        base,
-		Token:          tok,
-		OptIP:          opt,
-		AutoIP:         autoIP,
-		ActiveColo:     colo,
-		ClientCountry:  country,
-		CrossOcean:     cross,
-		VideoMode:      vm,
-		CachedHosts:    n,
-		VideoHits:      edgeVideoHits.Load(),
-		CacheHits:      edgeCacheHits.Load(),
-		FailoverHits:   edgeFailoverHits.Load(),
-		CircuitOpenSec: edgeCircuitRemainingSec(),
-		LastLatencyMs:  lastMs,
+		Enabled:         en,
+		BaseURL:         base,
+		Token:           tok,
+		OptIP:           opt,
+		AutoIP:          autoIP,
+		ActiveColo:      colo,
+		ClientCountry:   country,
+		PhysicalCountry: physCountry,
+		CrossOcean:      cross || (physCN && country != "" && country != "CN"),
+		PreferDirect:    prefDirect,
+		VideoMode:       vm,
+		CachedHosts:     n,
+		VideoHits:       edgeVideoHits.Load(),
+		CacheHits:       edgeCacheHits.Load(),
+		FailoverHits:    edgeFailoverHits.Load(),
+		CircuitOpenSec:  edgeCircuitRemainingSec(),
+		LastLatencyMs:   lastMs,
 	}
 }
 
@@ -380,15 +419,53 @@ func recordEdgePoPInfo(colo, country string, crossOcean bool) {
 	if colo == "" && country == "" {
 		return
 	}
+	cc := strings.ToUpper(strings.TrimSpace(country))
+	c := strings.ToUpper(strings.TrimSpace(colo))
 	edgeMu.Lock()
-	if colo != "" {
-		edgeAutoColo = strings.ToUpper(strings.TrimSpace(colo))
+	if c != "" {
+		edgeAutoColo = c
 	}
-	if country != "" {
-		edgeCountry = strings.ToUpper(strings.TrimSpace(country))
+	if cc != "" {
+		edgeCountry = cc
+		if cc == "CN" {
+			edgePhysicalCN = true
+		}
 	}
-	edgeCrossOcn = crossOcean
+	edgeCrossOcn = crossOcean || (edgePhysicalCN && cc != "" && cc != "CN")
 	edgeMu.Unlock()
+}
+
+// probeMainlandChina detects physical Mainland China residence reliably even when
+// a VPN/Clash/TUN is active and exits in Germany/US.
+func probeMainlandChina(ctx context.Context) bool {
+	pCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://223.5.5.5/resolve?name=www.douyin.com&type=A", nil)
+	if err != nil {
+		return false
+	}
+	t0 := time.Now()
+	resp, err := domesticDoHClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	rtt := time.Since(t0)
+	_, tzOffset := time.Now().Zone()
+	if rtt < 95*time.Millisecond || (tzOffset == 8*3600 && rtt < 140*time.Millisecond) {
+		edgeMu.Lock()
+		edgePhysicalCN = true
+		if edgeCountry != "" && edgeCountry != "CN" {
+			edgeCrossOcn = true
+		}
+		edgeMu.Unlock()
+		return true
+	}
+	return false
 }
 
 // SetEdgeConfig updates Edge Turbo v5 settings at runtime.
@@ -451,13 +528,16 @@ func SetEdgeProxy(rawProxy string) {
 	}
 	edgeMu.Lock()
 	edgeProxyURL = parsed
-	// Network path changed (VPN toggled/switched): clear cached auto Anycast IP
-	// so the new network's nearest PoP is discovered cleanly.
+	// Proxy setting changed: keep preferring direct first for Edge until probed;
+	// clear cached auto Anycast IP so the active route's nearest PoP is re-evaluated.
 	edgeAutoIP = ""
+	edgePreferDirect = true
 	edgeCrossOcn = false
 	edgeMu.Unlock()
+	edgeRouteProbed.Store(false)
 	resetEdgeHealth()
 	edgeTransport.CloseIdleConnections()
+	edgeDownloadClient.CloseIdleConnections()
 }
 
 func currentEdge() (bool, string, string) {
@@ -516,12 +596,12 @@ func edgeMediaPlan(req *http.Request) (raceDelay time.Duration, allowFailover bo
 		return 80 * time.Millisecond, true
 	}
 	if vm == "all" {
-		// Cross-ocean hairpin guard: if the user is in Mainland China and CF Anycast
-		// still landed across the Pacific (e.g. Seattle SEA), NEVER detour domestic
-		// China CDNs (Douyin/Bili/Hongguo) through a US PoP even in "all" mode.
+		// Cross-ocean hairpin guard: if the user is physically in Mainland China
+		// (or CF Anycast exited across ocean, e.g. SEA or Germany DE/FRA VPN),
+		// NEVER detour domestic China CDNs (Douyin/Bili/Hongguo) abroad!
 		edgeMu.RLock()
-		isCN := edgeCountry == "CN"
-		cross := edgeCrossOcn
+		isCN := edgeCountry == "CN" || edgePhysicalCN
+		cross := edgeCrossOcn || (edgePhysicalCN && edgeCountry != "" && edgeCountry != "CN")
 		edgeMu.RUnlock()
 		if isCN && cross {
 			return -1, true
@@ -579,6 +659,35 @@ func doEdgeMediaFetch(ctx context.Context, orig *http.Request, isFailover bool) 
 		edgeVideoHits.Add(1)
 	}
 	return resp, nil
+}
+
+// EdgeHTTPClient returns the configured Edge HTTP client (10s API/probe timeout).
+func EdgeHTTPClient() *http.Client { return edgeHTTPClient }
+
+// EdgeDownloadClient returns the streaming Edge download client (no total deadline;
+// idle header/TLS timeouts guard stalls while large updates keep flowing).
+func EdgeDownloadClient() *http.Client { return edgeDownloadClient }
+
+// AttachEdgeToken attaches the optional X-Edge-Token header to req when configured.
+func AttachEdgeToken(req *http.Request) {
+	if req == nil {
+		return
+	}
+	_, _, _, tok, _ := currentEdgeFull()
+	attachEdgeToken(req, tok)
+}
+
+// EdgeReleaseEndpoints returns Edge /gh/latest and /gh/dl/<tag>/<file> URLs when enabled.
+func EdgeReleaseEndpoints(tag, fileName string) (enabled bool, latestURL, downloadURL string) {
+	en, base, _, _, _ := currentEdgeFull()
+	if !en || base == "" {
+		return false, "", ""
+	}
+	latestURL = base + "/gh/latest"
+	if tag != "" && fileName != "" {
+		downloadURL = base + "/gh/dl/" + url.PathEscape(tag) + "/" + url.PathEscape(fileName)
+	}
+	return true, latestURL, downloadURL
 }
 
 // PrewarmEdgeMediaAsync asynchronously asks Edge Turbo v5.2 (/media/prewarm)
@@ -817,7 +926,17 @@ type edgeProbeOutcome struct {
 	latencyMs  int64
 }
 
-func probeEdgeViaIP(ctx context.Context, base, eHost, candidateIP string) edgeProbeOutcome {
+// ensureEdgeRouteProbed runs AutoSelectNearestEdge once lazily if no PoP/region
+// probe has completed yet (with a short bounded timeout).
+func ensureEdgeRouteProbed(ctx context.Context) {
+	if edgeRouteProbed.CompareAndSwap(false, true) {
+		pCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		_ = AutoSelectNearestEdge(pCtx)
+		cancel()
+	}
+}
+
+func probeEdgeViaIP(ctx context.Context, base, eHost, candidateIP string, bypassProxy bool) edgeProbeOutcome {
 	out := edgeProbeOutcome{ip: candidateIP}
 	pCtx, cancel := context.WithTimeout(ctx, 2200*time.Millisecond)
 	defer cancel()
@@ -839,7 +958,15 @@ func probeEdgeViaIP(ctx context.Context, base, eHost, candidateIP string) edgePr
 		}
 		tr.TLSClientConfig = &tls.Config{ServerName: eHost}
 	} else {
-		tr.Proxy = edgeProxyFunc
+		if !bypassProxy {
+			tr.Proxy = (*netproxy.Resolver)(nil).Proxy
+			edgeMu.RLock()
+			explicitP := edgeProxyURL
+			edgeMu.RUnlock()
+			if explicitP != nil {
+				tr.Proxy = http.ProxyURL(explicitP)
+			}
+		}
 		tr.DialContext = edgeRawDialer.DialContext
 	}
 	defer tr.CloseIdleConnections()
@@ -875,15 +1002,11 @@ func probeEdgeViaIP(ctx context.Context, base, eHost, candidateIP string) edgePr
 	return out
 }
 
-// AutoSelectNearestEdge dynamically discovers the fastest / nearest Cloudflare
-// Anycast PoP for the user's CURRENT location & network (Germany -> FRA,
-// HK/China -> HKG/NRT/SIN, US -> SJC, etc.) with zero hardcoded region lock.
-//
-// If default Anycast DNS is already fast (< 110ms) and local (not cross-ocean),
-// or if a proxy/manual IP is active, it immediately keeps the default route.
-// Otherwise it races Cloudflare's global Anycast entry prefixes concurrently
-// and locks onto the closest non-cross-ocean PoP automatically.
+// AutoSelectNearestEdge dynamically discovers the user's true region (including
+// physical China residence even behind an overseas VPN/TUN) and locks onto the
+// fastest global Anycast PoP with zero hardcoded region lock.
 func AutoSelectNearestEdge(ctx context.Context) EdgeAutoSelectResult {
+	edgeRouteProbed.Store(true)
 	enabled, base, eHost, _, _ := currentEdgeFull()
 	if !enabled || base == "" || eHost == "" {
 		return EdgeAutoSelectResult{Error: "边缘加速未启用"}
@@ -893,28 +1016,27 @@ func AutoSelectNearestEdge(ctx context.Context) EdgeAutoSelectResult {
 	explicitProxy := edgeProxyURL
 	edgeMu.RUnlock()
 
+	cnCh := make(chan bool, 1)
+	go func() { cnCh <- probeMainlandChina(ctx) }()
+
 	// If user manually locked a preferred IP, respect it.
 	if manualIP != "" {
+		<-cnCh
 		st := EdgePing(ctx)
 		return EdgeAutoSelectResult{
-			OK:            st.OK,
-			SelectedIP:    manualIP,
-			SelectedColo:  st.Colo,
-			SelectedMs:    st.LatencyMs,
-			CrossOcean:    st.CrossOcean,
-			ClientCountry: st.Country,
-			TestedCount:   1,
-			Error:         st.Error,
+			OK:              st.OK,
+			SelectedIP:      manualIP,
+			SelectedColo:    st.Colo,
+			SelectedMs:      st.LatencyMs,
+			CrossOcean:      st.CrossOcean,
+			ClientCountry:   st.Country,
+			PhysicalCountry: st.PhysicalCountry,
+			TestedCount:     1,
+			Error:           st.Error,
 		}
 	}
 
-	// Step 1: Probe default Anycast DNS first.
-	def := probeEdgeViaIP(ctx, base, eHost, "")
-	if def.ok {
-		recordEdgePoPInfo(def.colo, def.country, def.crossOcean)
-	}
-
-	// Check whether an active proxy (explicit or OS system proxy) is routing CF traffic.
+	// Check whether a system/explicit proxy exists.
 	hasProxy := explicitProxy != nil
 	if !hasProxy {
 		if testReq, err := http.NewRequest(http.MethodGet, base+"/ping", nil); err == nil {
@@ -924,43 +1046,114 @@ func AutoSelectNearestEdge(ctx context.Context) EdgeAutoSelectResult {
 		}
 	}
 
-	// If proxy is active OR default Anycast already gave a fast local PoP (<110ms, non cross-ocean),
-	// keep default Anycast DNS untouched! (e.g. Germany -> FRA 18ms, VPN HK -> HKG 25ms)
-	if hasProxy || (def.ok && !def.crossOcean && def.latencyMs < 110) {
+	// Step 1: Probe DIRECT Anycast DNS (bypassing proxy!) concurrently with Proxy (if configured).
+	var defDirect, defProxy edgeProbeOutcome
+	var probeWG sync.WaitGroup
+	probeWG.Add(1)
+	go func() {
+		defer probeWG.Done()
+		defDirect = probeEdgeViaIP(ctx, base, eHost, "", true)
+	}()
+	if hasProxy {
+		probeWG.Add(1)
+		go func() {
+			defer probeWG.Done()
+			defProxy = probeEdgeViaIP(ctx, base, eHost, "", false)
+		}()
+	}
+	probeWG.Wait()
+	physCN := <-cnCh
+
+	if defDirect.ok {
+		recordEdgePoPInfo(defDirect.colo, defDirect.country, defDirect.crossOcean)
+	} else if defProxy.ok {
+		recordEdgePoPInfo(defProxy.colo, defProxy.country, defProxy.crossOcean)
+	}
+
+	effectiveCountry := defDirect.country
+	if effectiveCountry == "" {
+		effectiveCountry = defProxy.country
+	}
+	if physCN {
+		effectiveCountry = "CN"
+	}
+
+	// Prefer direct over proxy when direct CF works (so a Chinese user with a Germany VPN
+	// reaches Cloudflare directly as CN instead of detouring via Frankfurt -> back to China!).
+	useProxy := false
+	if !defDirect.ok && defProxy.ok {
+		useProxy = true
+	} else if defProxy.ok && !defProxy.crossOcean && (defDirect.crossOcean || defProxy.latencyMs+40 < defDirect.latencyMs) && (!physCN || defProxy.country == "HK" || defProxy.country == "TW" || defProxy.country == "JP" || defProxy.country == "SG") {
+		useProxy = true
+	}
+
+	if useProxy {
 		edgeMu.Lock()
+		edgePreferDirect = false
 		edgeAutoIP = ""
+		if defProxy.colo != "" {
+			edgeAutoColo = defProxy.colo
+		}
+		if defProxy.country != "" {
+			edgeCountry = defProxy.country
+		}
+		if physCN {
+			edgePhysicalCN = true
+		}
+		edgeCrossOcn = defProxy.crossOcean || (physCN && defProxy.country != "" && defProxy.country != "CN")
 		edgeMu.Unlock()
 		edgeTransport.CloseIdleConnections()
-		if !def.ok {
-			return EdgeAutoSelectResult{UsedDefaultDNS: true, TestedCount: 1, Error: "默认节点不可达"}
-		}
+		edgeDownloadClient.CloseIdleConnections()
 		return EdgeAutoSelectResult{
-			OK:             true,
-			SelectedColo:   def.colo,
-			SelectedMs:     def.latencyMs,
-			CrossOcean:     def.crossOcean,
-			DefaultColo:    def.colo,
-			DefaultMs:      def.latencyMs,
-			ClientCountry:  def.country,
-			UsedDefaultDNS: true,
-			TestedCount:    1,
+			OK:              true,
+			SelectedColo:    defProxy.colo,
+			SelectedMs:      defProxy.latencyMs,
+			CrossOcean:      defProxy.crossOcean || (physCN && defProxy.country != "" && defProxy.country != "CN"),
+			DefaultColo:     defProxy.colo,
+			DefaultMs:       defProxy.latencyMs,
+			ClientCountry:   defProxy.country,
+			PhysicalCountry: effectiveCountry,
+			ViaProxy:        true,
+			UsedDefaultDNS:  true,
+			TestedCount:     2,
 		}
 	}
 
-	// Step 2: Default Anycast was slow or detoured across the ocean (e.g. CN Free-tier -> SEA).
-	// Race diverse global Cloudflare Anycast prefixes concurrently to find a closer PoP!
+	if defDirect.ok && !defDirect.crossOcean && defDirect.latencyMs < 110 {
+		edgeMu.Lock()
+		edgePreferDirect = true
+		edgeAutoIP = ""
+		edgeMu.Unlock()
+		edgeTransport.CloseIdleConnections()
+		edgeDownloadClient.CloseIdleConnections()
+		return EdgeAutoSelectResult{
+			OK:              true,
+			SelectedColo:    defDirect.colo,
+			SelectedMs:      defDirect.latencyMs,
+			CrossOcean:      defDirect.crossOcean,
+			DefaultColo:     defDirect.colo,
+			DefaultMs:       defDirect.latencyMs,
+			ClientCountry:   defDirect.country,
+			PhysicalCountry: effectiveCountry,
+			UsedDefaultDNS:  true,
+			TestedCount:     1,
+		}
+	}
+
+	// Step 2: Direct Anycast was slow or detoured across ocean (e.g. CN -> SEA).
+	// Race diverse global Cloudflare Anycast prefixes directly (`bypassProxy=true`).
 	results := make([]edgeProbeOutcome, len(cloudflareAnycastCandidates))
 	var wg sync.WaitGroup
 	for i, ip := range cloudflareAnycastCandidates {
 		wg.Add(1)
 		go func(idx int, cand string) {
 			defer wg.Done()
-			results[idx] = probeEdgeViaIP(ctx, base, eHost, cand)
+			results[idx] = probeEdgeViaIP(ctx, base, eHost, cand, true)
 		}(i, ip)
 	}
 	wg.Wait()
 
-	best := def
+	best := defDirect
 	foundBetter := false
 	for _, r := range results {
 		if !r.ok {
@@ -971,7 +1164,6 @@ func AutoSelectNearestEdge(ctx context.Context) EdgeAutoSelectResult {
 			foundBetter = true
 			continue
 		}
-		// Strongly prefer a nearby PoP (non cross-ocean) over a cross-ocean detour (e.g. HKG/SIN/NRT over SEA).
 		if best.crossOcean && !r.crossOcean {
 			best = r
 			foundBetter = true
@@ -985,55 +1177,63 @@ func AutoSelectNearestEdge(ctx context.Context) EdgeAutoSelectResult {
 
 	if !best.ok {
 		return EdgeAutoSelectResult{
-			DefaultColo: def.colo,
-			DefaultMs:   def.latencyMs,
-			TestedCount: 1 + len(cloudflareAnycastCandidates),
-			Error:       "所有 Anycast 节点探测失败",
+			DefaultColo:     defDirect.colo,
+			DefaultMs:       defDirect.latencyMs,
+			PhysicalCountry: effectiveCountry,
+			TestedCount:     1 + len(cloudflareAnycastCandidates),
+			Error:           "所有 Anycast 节点探测失败",
 		}
 	}
 
+	edgeMu.Lock()
+	edgePreferDirect = true
 	if foundBetter && best.ip != "" {
-		edgeMu.Lock()
 		edgeAutoIP = best.ip
-		edgeAutoColo = best.colo
-		if best.country != "" {
-			edgeCountry = best.country
-		}
-		edgeCrossOcn = best.crossOcean
-		edgeMu.Unlock()
-		resetEdgeHealth()
-		edgeTransport.CloseIdleConnections()
 	} else {
-		edgeMu.Lock()
 		edgeAutoIP = ""
-		edgeMu.Unlock()
-		edgeTransport.CloseIdleConnections()
 	}
+	edgeAutoColo = best.colo
+	if best.country != "" {
+		edgeCountry = best.country
+	}
+	if physCN {
+		edgePhysicalCN = true
+	}
+	edgeCrossOcn = best.crossOcean || (physCN && best.country != "" && best.country != "CN")
+	edgeMu.Unlock()
+	resetEdgeHealth()
+	edgeTransport.CloseIdleConnections()
+	edgeDownloadClient.CloseIdleConnections()
 
 	return EdgeAutoSelectResult{
-		OK:             true,
-		SelectedIP:     best.ip,
-		SelectedColo:   best.colo,
-		SelectedMs:     best.latencyMs,
-		CrossOcean:     best.crossOcean,
-		DefaultColo:    def.colo,
-		DefaultMs:      def.latencyMs,
-		ClientCountry:  best.country,
-		UsedDefaultDNS: !foundBetter || best.ip == "",
-		TestedCount:    1 + len(cloudflareAnycastCandidates),
+		OK:              true,
+		SelectedIP:      best.ip,
+		SelectedColo:    best.colo,
+		SelectedMs:      best.latencyMs,
+		CrossOcean:      best.crossOcean || (physCN && best.country != "" && best.country != "CN"),
+		DefaultColo:     defDirect.colo,
+		DefaultMs:       defDirect.latencyMs,
+		ClientCountry:   best.country,
+		PhysicalCountry: effectiveCountry,
+		UsedDefaultDNS:  !foundBetter || best.ip == "",
+		TestedCount:     1 + len(cloudflareAnycastCandidates),
 	}
 }
 
 // EdgePing probes /ping on the configured Edge Turbo v5 node.
 func EdgePing(ctx context.Context) EdgeStatusResult {
+	ensureEdgeRouteProbed(ctx)
+	probeMainlandChina(ctx)
 	cfg := GetEdgeConfig()
 	res := EdgeStatusResult{
-		Enabled:      cfg.Enabled,
-		BaseURL:      cfg.BaseURL,
-		VideoMode:    cfg.VideoMode,
-		CachedHosts:  cfg.CachedHosts,
-		VideoHits:    cfg.VideoHits,
-		FailoverHits: cfg.FailoverHits,
+		Enabled:         cfg.Enabled,
+		BaseURL:         cfg.BaseURL,
+		VideoMode:       cfg.VideoMode,
+		PhysicalCountry: cfg.PhysicalCountry,
+		ViaProxy:        !cfg.PreferDirect,
+		CachedHosts:     cfg.CachedHosts,
+		VideoHits:       cfg.VideoHits,
+		FailoverHits:    cfg.FailoverHits,
 	}
 	if cfg.BaseURL == "" {
 		res.Error = "未配置边缘节点地址"
@@ -1078,17 +1278,30 @@ func EdgePing(ctx context.Context) EdgeStatusResult {
 	res.Country = payload.Country
 	res.City = payload.City
 	res.ISP = payload.ISP
-	res.CrossOcean = payload.CrossOcean
 	res.ActiveIP = cfg.OptIP
 	if res.ActiveIP == "" {
 		res.ActiveIP = cfg.AutoIP
 	}
 	recordEdgePoPInfo(payload.Colo, payload.Country, payload.CrossOcean)
+	edgeMu.RLock()
+	physCN := edgePhysicalCN
+	cross := edgeCrossOcn
+	prefDirect := edgePreferDirect
+	edgeMu.RUnlock()
+	res.CrossOcean = cross
+	res.ViaProxy = !prefDirect
+	if physCN {
+		res.PhysicalCountry = "CN"
+	} else {
+		res.PhysicalCountry = payload.Country
+	}
 	return res
 }
 
 // EdgeSpeedTest measures real downlink throughput against /speed?kb=....
 func EdgeSpeedTest(ctx context.Context, kb int) EdgeSpeedResult {
+	ensureEdgeRouteProbed(ctx)
+	probeMainlandChina(ctx)
 	if kb < 64 {
 		kb = 512
 	}
@@ -1124,12 +1337,27 @@ func EdgeSpeedTest(ctx context.Context, kb int) EdgeSpeedResult {
 	if sec <= 0.001 {
 		sec = 0.001
 	}
+	edgeMu.RLock()
+	country := edgeCountry
+	physCN := edgePhysicalCN
+	prefDirect := edgePreferDirect
+	edgeMu.RUnlock()
+	physCountry := country
+	if physCN {
+		physCountry = "CN"
+	}
+	if c := resp.Header.Get("X-Edge-Country"); c != "" {
+		country = c
+	}
 	return EdgeSpeedResult{
-		OK:        true,
-		Bytes:     n,
-		ElapsedMs: elapsed.Milliseconds(),
-		MBps:      (float64(n) / (1024.0 * 1024.0)) / sec,
-		Colo:      resp.Header.Get("X-Edge-Colo"),
+		OK:              true,
+		Bytes:           n,
+		ElapsedMs:       elapsed.Milliseconds(),
+		MBps:            (float64(n) / (1024.0 * 1024.0)) / sec,
+		Colo:            resp.Header.Get("X-Edge-Colo"),
+		Country:         country,
+		PhysicalCountry: physCountry,
+		ViaProxy:        !prefDirect,
 	}
 }
 

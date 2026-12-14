@@ -21,7 +21,11 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/hub"
+	"douyin/internal/media"
 	"douyin/internal/netproxy"
+	"net/url"
+	"sync"
+	"sync/atomic"
 )
 
 // MyDouyin updates itself with MyGo's signed updates: mygo build signs each
@@ -105,38 +109,98 @@ func (a *app) watchUpdates() {
 	}()
 }
 
-func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, currentVer string) (*release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+type githubReleasePayload struct {
+	TagName     string `json:"tag_name"`
+	Body        string `json:"body"`
+	HTMLURL     string `json:"html_url"`
+	PublishedAt string `json:"published_at"`
+	Assets      []struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+		Size               int64  `json:"size"`
+	} `json:"assets"`
+}
+
+func fetchGitHubReleasePayload(ctx context.Context, client *http.Client, endpoint string, isEdge bool) (*githubReleasePayload, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
+	req.Header.Set("User-Agent", "XoDouyin-Updater")
+	if isEdge {
+		media.AttachEdgeToken(req)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
+		return nil, resp.StatusCode, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	var payload struct {
-		TagName     string `json:"tag_name"`
-		Body        string `json:"body"`
-		HTMLURL     string `json:"html_url"`
-		PublishedAt string `json:"published_at"`
-		Assets      []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-			Size               int64  `json:"size"`
-		} `json:"assets"`
-	}
+	var payload githubReleasePayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return &payload, resp.StatusCode, nil
+}
+
+func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, currentVer string) (*release, error) {
+	var payload *githubReleasePayload
+	var err error
+	var status int
+
+	if apiURL == forkLatestReleaseAPI {
+		if enabled, edgeLatest, _ := media.EdgeReleaseEndpoints("", ""); enabled && edgeLatest != "" {
+			// Race Edge Turbo /gh/latest against api.github.com so Mainland users
+			// avoid GitHub API 403 rate limits and high latency while staying resilient.
+			type checkRes struct {
+				p      *githubReleasePayload
+				status int
+				err    error
+			}
+			raceCtx, cancelRace := context.WithCancel(ctx)
+			defer cancelRace()
+			ch := make(chan checkRes, 2)
+			go func() {
+				eCtx, eCancel := context.WithTimeout(raceCtx, 5*time.Second)
+				defer eCancel()
+				p, st, e := fetchGitHubReleasePayload(eCtx, media.EdgeHTTPClient(), edgeLatest, true)
+				ch <- checkRes{p, st, e}
+			}()
+			go func() {
+				p, st, e := fetchGitHubReleasePayload(raceCtx, client, apiURL, false)
+				ch <- checkRes{p, st, e}
+			}()
+			for i := 0; i < 2; i++ {
+				res := <-ch
+				if res.err == nil && res.p != nil && res.p.TagName != "" {
+					payload, status, err = res.p, res.status, nil
+					cancelRace()
+					break
+				}
+				if i == 0 {
+					payload, status, err = res.p, res.status, res.err
+				} else if payload == nil && (res.err == nil || err == nil) {
+					payload, status, err = res.p, res.status, res.err
+				}
+			}
+		}
+	}
+	if payload == nil && err == nil && status != http.StatusNotFound {
+		payload, status, err = fetchGitHubReleasePayload(ctx, client, apiURL, false)
+	}
+	if err != nil {
 		return nil, err
 	}
+	if status == http.StatusNotFound || payload == nil {
+		return nil, nil
+	}
+
 	latest := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
 	if latest == "" || compareSemver(latest, strings.TrimPrefix(strings.TrimSpace(currentVer), "v")) <= 0 {
 		return nil, nil
@@ -147,7 +211,7 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 		URL:     strings.TrimSpace(payload.HTMLURL),
 	}
 	if runtime.GOOS == "windows" {
-		var exeURL, setupURL, setupName string
+		var exeURL, exeName, setupURL, setupName string
 		var exeSize, setupSize int64
 		archSuffix := "-" + runtime.GOARCH + ".exe"
 		for _, asset := range payload.Assets {
@@ -157,9 +221,9 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 			nameLower := strings.ToLower(asset.Name)
 			switch {
 			case nameLower == "xodouyin.exe":
-				exeURL, exeSize = asset.BrowserDownloadURL, asset.Size
+				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
 			case nameLower == "mydouyin.exe" && exeURL == "":
-				exeURL, exeSize = asset.BrowserDownloadURL, asset.Size
+				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
 			case (strings.HasPrefix(nameLower, "xodouyin-setup-") || strings.HasPrefix(nameLower, "mydouyin-setup-")) && strings.HasSuffix(nameLower, ".exe"):
 				if setupURL == "" || strings.HasSuffix(nameLower, archSuffix) || strings.HasPrefix(nameLower, "xodouyin-setup-") {
 					setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
@@ -172,6 +236,7 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 				return nil, nil
 			}
 		}
+		tagName := strings.TrimSpace(payload.TagName)
 		if exeURL != "" || setupURL != "" {
 			dlClient := &http.Client{Transport: client.Transport}
 			rel.install = func(ctx context.Context, progress func(done, total int64)) error {
@@ -183,12 +248,12 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 					exe = resolved
 				}
 				if exeURL != "" && canWriteDir(filepath.Dir(exe)) {
-					return downloadAndReplaceFile(ctx, dlClient, exeURL, exeSize, exe, progress)
+					return downloadAndReplaceRelease(ctx, dlClient, tagName, exeName, exeURL, exeSize, exe, progress)
 				}
 				if setupURL != "" {
-					return downloadAndRunInstaller(ctx, dlClient, setupURL, setupName, setupSize, progress)
+					return downloadAndRunInstallerRelease(ctx, dlClient, tagName, setupURL, setupName, setupSize, progress)
 				}
-				return downloadAndReplaceFile(ctx, dlClient, exeURL, exeSize, exe, progress)
+				return downloadAndReplaceRelease(ctx, dlClient, tagName, exeName, exeURL, exeSize, exe, progress)
 			}
 		}
 	}
@@ -206,37 +271,249 @@ func canWriteDir(dir string) bool {
 	return true
 }
 
-func downloadAndRunInstaller(ctx context.Context, client *http.Client, url, name string, expectedSize int64, progress func(done, total int64)) error {
-	if name == "" {
-		name = "mydouyin-setup.exe"
-	}
-	dst := filepath.Join(os.TempDir(), name)
-	if err := downloadToFile(ctx, client, url, expectedSize, dst, progress); err != nil {
-		return err
-	}
-	return exec.Command(dst).Start()
+type releaseDownloadSource struct {
+	url    string
+	client *http.Client
+	isEdge bool
 }
 
-func downloadToFile(ctx context.Context, client *http.Client, url string, expectedSize int64, dst string, progress func(done, total int64)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
+func parseGitHubReleaseAsset(rawURL string) (tag, file string) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+		return "", ""
+	}
+	const marker = "/releases/download/"
+	idx := strings.Index(u.Path, marker)
+	if idx < 0 {
+		return "", ""
+	}
+	rest := u.Path[idx+len(marker):]
+	t, f, ok := strings.Cut(rest, "/")
+	if !ok || t == "" || f == "" || strings.Contains(f, "/") {
+		return "", ""
+	}
+	tDec, _ := url.PathUnescape(t)
+	fDec, _ := url.PathUnescape(f)
+	if tDec == "" {
+		tDec = t
+	}
+	if fDec == "" {
+		fDec = f
+	}
+	return tDec, fDec
+}
+
+func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, directURL string) []releaseDownloadSource {
+	if tag == "" || assetName == "" {
+		t, f := parseGitHubReleaseAsset(directURL)
+		if tag == "" {
+			tag = t
+		}
+		if assetName == "" {
+			assetName = f
+		}
+	}
+	var sources []releaseDownloadSource
+	if tag != "" && assetName != "" {
+		if enabled, _, edgeDL := media.EdgeReleaseEndpoints(tag, assetName); enabled && edgeDL != "" {
+			sources = append(sources, releaseDownloadSource{
+				url:    edgeDL,
+				client: media.EdgeDownloadClient(),
+				isEdge: true,
+			})
+		}
+	}
+	if directURL != "" {
+		sources = append(sources, releaseDownloadSource{
+			url:    directURL,
+			client: directClient,
+			isEdge: false,
+		})
+	}
+	return sources
+}
+
+const (
+	updateParallelMinBytes  = 2 << 20   // 2 MiB threshold for 4-way Range download
+	updateParallelChunkSize = 1 << 20   // 1 MiB per Range request
+	updateParallelWorkers   = 4         // 4 concurrent streams
+	updateReadStallTimeout  = 12 * time.Second
+)
+
+func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, bestSrc int) {
+	for idx, src := range sources {
+		hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(hCtx, http.MethodHead, src.url, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("User-Agent", "XoDouyin-Updater")
+		if src.isEdge {
+			media.AttachEdgeToken(req)
+		}
+		resp, err := src.client.Do(req)
+		cancel()
+		if err != nil {
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+			cl := resp.ContentLength
+			ar := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
+			if cl > 0 {
+				return cl, ar, idx
+			}
+		}
+	}
+	return 0, false, 0
+}
+
+// readChunkWithWatchdog reads from body while cancelling the request if no bytes
+// arrive for updateReadStallTimeout, preventing indefinite 1% hangs on stalled TCP.
+func readWithStallWatchdog(reqCancel context.CancelFunc, body io.Reader, buf []byte, onBytes func([]byte) error) error {
+	for {
+		timer := time.AfterFunc(updateReadStallTimeout, reqCancel)
+		n, err := body.Read(buf)
+		timer.Stop()
+		if n > 0 {
+			if werr := onBytes(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource, total int64, f *os.File, progress func(done, total int64)) error {
+	if err := f.Truncate(total); err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	type seg struct{ start, end int64 }
+	var segs []seg
+	for off := int64(0); off < total; off += updateParallelChunkSize {
+		end := min(off+updateParallelChunkSize, total) - 1
+		segs = append(segs, seg{off, end})
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	work := make(chan seg, len(segs))
+	for _, s := range segs {
+		work <- s
 	}
-	total := resp.ContentLength
-	if total <= 0 {
-		total = expectedSize
+	close(work)
+
+	var (
+		done     atomic.Int64
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	runCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
+	workers := min(updateParallelWorkers, len(segs))
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			buf := make([]byte, 64<<10)
+			for s := range work {
+				if runCtx.Err() != nil {
+					return
+				}
+				var segErr error
+				// Retry failed/stalled segment up to 4 attempts, cycling across available sources.
+				curOff := s.start
+				for attempt := 0; attempt < 4 && curOff <= s.end; attempt++ {
+					// Attempt 0 always uses the fastest primary source (Edge /gh/dl);
+					// retries fail over cleanly across backup sources if stalled or errored.
+					src := sources[0]
+					if attempt > 0 && len(sources) > 1 {
+						src = sources[attempt%len(sources)]
+					}
+					reqCtx, reqCancel := context.WithCancel(runCtx)
+					req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, src.url, nil)
+					if rerr != nil {
+						reqCancel()
+						segErr = rerr
+						continue
+					}
+					req.Header.Set("User-Agent", "XoDouyin-Updater")
+					req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", curOff, s.end))
+					if src.isEdge {
+						media.AttachEdgeToken(req)
+					}
+					resp, derr := src.client.Do(req)
+					if derr != nil {
+						reqCancel()
+						segErr = derr
+						continue
+					}
+					if resp.StatusCode != http.StatusPartialContent && !(curOff == 0 && resp.StatusCode == http.StatusOK) {
+						_ = resp.Body.Close()
+						reqCancel()
+						segErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+						continue
+					}
+					segErr = readWithStallWatchdog(reqCancel, resp.Body, buf, func(p []byte) error {
+						need := s.end - curOff + 1
+						if int64(len(p)) > need {
+							p = p[:need]
+						}
+						if len(p) == 0 {
+							return io.EOF
+						}
+						if _, werr := f.WriteAt(p, curOff); werr != nil {
+							return werr
+						}
+						curOff += int64(len(p))
+						d := done.Add(int64(len(p)))
+						if progress != nil {
+							progress(min(d, total), total)
+						}
+						if curOff > s.end {
+							return io.EOF
+						}
+						return nil
+					})
+					_ = resp.Body.Close()
+					reqCancel()
+					if segErr == nil || segErr == io.EOF {
+						if curOff > s.end {
+							segErr = nil
+							break
+						}
+					}
+				}
+				if curOff <= s.end {
+					if segErr == nil {
+						segErr = fmt.Errorf("incomplete range [%d..%d]", curOff, s.end)
+					}
+					errOnce.Do(func() {
+						firstErr = segErr
+						cancelAll()
+					})
+					return
+				}
+			}
+		}(w)
 	}
-	_ = os.Remove(dst)
-	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	wg.Wait()
+	return firstErr
+}
+
+func downloadAssetToPath(ctx context.Context, directClient *http.Client, tag, assetName, directURL string, expectedSize int64, dstPath string, verifyPE bool, progress func(done, total int64)) error {
+	sources := buildReleaseDownloadSources(directClient, tag, assetName, directURL)
+	if len(sources) == 0 {
+		return fmt.Errorf("missing download URL")
+	}
+
+	_ = os.Remove(dstPath)
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
@@ -244,27 +521,119 @@ func downloadToFile(ctx context.Context, client *http.Client, url string, expect
 	defer func() {
 		_ = f.Close()
 		if cleanup {
-			_ = os.Remove(dst)
+			_ = os.Remove(dstPath)
 		}
 	}()
-	buf := make([]byte, 64<<10)
-	var done int64
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return werr
-			}
-			done += int64(n)
-			if progress != nil {
-				progress(done, total)
+
+	probedTotal, acceptRanges, bestIdx := probeReleaseDownload(ctx, sources)
+	if bestIdx > 0 && bestIdx < len(sources) {
+		ordered := make([]releaseDownloadSource, 0, len(sources))
+		ordered = append(ordered, sources[bestIdx])
+		for i, s := range sources {
+			if i != bestIdx {
+				ordered = append(ordered, s)
 			}
 		}
-		if rerr == io.EOF {
-			break
+		sources = ordered
+	}
+	if probedTotal <= 0 {
+		probedTotal = expectedSize
+	}
+
+	downloadedOK := false
+	if probedTotal >= updateParallelMinBytes && acceptRanges {
+		if err := downloadParallelRanges(ctx, sources, probedTotal, f, progress); err == nil {
+			downloadedOK = true
+		} else if _, rerr := f.Seek(0, io.SeekStart); rerr == nil {
+			_ = f.Truncate(0)
 		}
-		if rerr != nil {
-			return rerr
+	}
+
+	var total int64 = probedTotal
+	if !downloadedOK {
+		buf := make([]byte, 64<<10)
+		var lastErr error
+		var done int64
+		for idx, src := range sources {
+			reqCtx, reqCancel := context.WithCancel(ctx)
+			req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, src.url, nil)
+			if rerr != nil {
+				reqCancel()
+				lastErr = rerr
+				continue
+			}
+			req.Header.Set("User-Agent", "XoDouyin-Updater")
+			if src.isEdge {
+				media.AttachEdgeToken(req)
+			}
+			if done > 0 && acceptRanges {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", done))
+			} else if done > 0 {
+				done = 0
+				_, _ = f.Seek(0, io.SeekStart)
+				_ = f.Truncate(0)
+			}
+			resp, derr := src.client.Do(req)
+			if derr != nil {
+				reqCancel()
+				lastErr = derr
+				continue
+			}
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				_ = resp.Body.Close()
+				reqCancel()
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				continue
+			}
+			if done > 0 && resp.StatusCode == http.StatusOK {
+				// Server ignored Range: restart cleanly from offset 0.
+				done = 0
+				_, _ = f.Seek(0, io.SeekStart)
+				_ = f.Truncate(0)
+			}
+			if total <= 0 && resp.ContentLength > 0 {
+				total = done + resp.ContentLength
+			}
+			rerr = readWithStallWatchdog(reqCancel, resp.Body, buf, func(p []byte) error {
+				if _, werr := f.Write(p); werr != nil {
+					return werr
+				}
+				done += int64(len(p))
+				if progress != nil {
+					progress(done, total)
+				}
+				return nil
+			})
+			_ = resp.Body.Close()
+			reqCancel()
+			if rerr == nil && (total <= 0 || done == total) {
+				downloadedOK = true
+				break
+			}
+			lastErr = rerr
+			if idx+1 < len(sources) {
+				acceptRanges = true // allow backup source to attempt resume if it supports ranges
+			}
+		}
+		if !downloadedOK {
+			if lastErr != nil {
+				return lastErr
+			}
+			return fmt.Errorf("download failed")
+		}
+	}
+
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if expectedSize > 0 && st.Size() != expectedSize {
+		return fmt.Errorf("size mismatch: got %d, want %d", st.Size(), expectedSize)
+	}
+	if verifyPE && runtime.GOOS == "windows" {
+		var hdr [2]byte
+		if n, rerr := f.ReadAt(hdr[:], 0); rerr != nil || n < 2 || hdr[0] != 'M' || hdr[1] != 'Z' {
+			return fmt.Errorf("invalid executable payload")
 		}
 	}
 	if err := f.Close(); err != nil {
@@ -275,6 +644,25 @@ func downloadToFile(ctx context.Context, client *http.Client, url string, expect
 	}
 	cleanup = false
 	return nil
+}
+
+func downloadAndRunInstaller(ctx context.Context, client *http.Client, url, name string, expectedSize int64, progress func(done, total int64)) error {
+	return downloadAndRunInstallerRelease(ctx, client, "", url, name, expectedSize, progress)
+}
+
+func downloadAndRunInstallerRelease(ctx context.Context, client *http.Client, tag, url, name string, expectedSize int64, progress func(done, total int64)) error {
+	if name == "" {
+		name = "xodouyin-setup.exe"
+	}
+	dst := filepath.Join(os.TempDir(), name)
+	if err := downloadAssetToPath(ctx, client, tag, name, url, expectedSize, dst, true, progress); err != nil {
+		return err
+	}
+	return exec.Command(dst).Start()
+}
+
+func downloadToFile(ctx context.Context, client *http.Client, url string, expectedSize int64, dst string, progress func(done, total int64)) error {
+	return downloadAssetToPath(ctx, client, "", "", url, expectedSize, dst, false, progress)
 }
 
 func cleanupOldExecutable() {
@@ -289,75 +677,25 @@ func cleanupOldExecutable() {
 }
 
 func downloadAndReplaceFile(ctx context.Context, client *http.Client, url string, expectedSize int64, targetPath string, progress func(done, total int64)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "MyDouyin-Fork-Updater")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	total := resp.ContentLength
-	if total <= 0 {
-		total = expectedSize
-	}
+	return downloadAndReplaceRelease(ctx, client, "", "", url, expectedSize, targetPath, progress)
+}
 
+func downloadAndReplaceRelease(ctx context.Context, client *http.Client, tag, assetName, url string, expectedSize int64, targetPath string, progress func(done, total int64)) error {
 	tmpPath := targetPath + ".new"
-	_ = os.Remove(tmpPath)
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
+	if err := downloadAssetToPath(ctx, client, tag, assetName, url, expectedSize, tmpPath, true, progress); err != nil {
 		return err
 	}
-	cleanupTmp := true
-	defer func() {
-		_ = f.Close()
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	buf := make([]byte, 64<<10)
-	var done int64
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return werr
-			}
-			done += int64(n)
-			if progress != nil {
-				progress(done, total)
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return rerr
-		}
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if progress != nil && total > 0 {
-		progress(total, total)
-	}
-
 	oldPath := targetPath + ".old"
 	_ = os.Remove(oldPath)
 	if err := os.Rename(targetPath, oldPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Rename(oldPath, targetPath)
+		_ = os.Remove(tmpPath)
 		return err
 	}
-	cleanupTmp = false
 	return nil
 }
 

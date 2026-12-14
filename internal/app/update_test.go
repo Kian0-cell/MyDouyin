@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"douyin/internal/media"
 )
 
 // A newer version shows as a compact pill in the top-right bar (never over the
@@ -303,5 +305,106 @@ func TestRelaunchUpdatedAndHideToTrayFlushPendingSettings(t *testing.T) {
 	}
 	if !s.CloseToTray || s.Volume != 0.45 {
 		t.Fatalf("hideToTray did not flush pending settings: closeToTray=%v volume=%v", s.CloseToTray, s.Volume)
+	}
+}
+
+func TestEdgeTurboReleaseParallelRangeAndFailover(t *testing.T) {
+	// 2.5 MiB fake Windows binary starting with "MZ" to trigger 4-way Range download.
+	const payloadSize = 2*1024*1024 + 512*1024
+	payload := make([]byte, payloadSize)
+	payload[0], payload[1] = 'M', 'Z'
+	for i := 2; i < len(payload); i++ {
+		payload[i] = byte((i * 31) & 0xff)
+	}
+
+	var rangeCalls, headCalls int
+	var edgeTokenSeen string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gh/latest":
+			edgeTokenSeen = r.Header.Get("X-Edge-Token")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{
+				"tag_name":"v0.3.20",
+				"body":"- Edge parallel update",
+				"assets":[{"name":"XoDouyin.exe","browser_download_url":"https://github.com/Kian0-cell/MyDouyin/releases/download/v0.3.20/XoDouyin.exe","size":%d}]
+			}`, payloadSize)
+		case "/gh/dl/v0.3.20/XoDouyin.exe":
+			w.Header().Set("Accept-Ranges", "bytes")
+			if r.Method == http.MethodHead {
+				headCalls++
+				w.Header().Set("Content-Length", fmt.Sprint(payloadSize))
+				return
+			}
+			rng := r.Header.Get("Range")
+			if rng == "" {
+				w.Header().Set("Content-Length", fmt.Sprint(payloadSize))
+				_, _ = w.Write(payload)
+				return
+			}
+			rangeCalls++
+			var s, e int
+			if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &s, &e); err != nil || s < 0 || e >= payloadSize || e < s {
+				http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, payloadSize))
+			w.Header().Set("Content-Length", fmt.Sprint(e-s+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[s : e+1])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	orig := media.GetEdgeConfig()
+	defer func() {
+		media.SetEdgeConfig(orig.Enabled, orig.BaseURL, orig.Token, orig.VideoMode)
+	}()
+	media.SetEdgeConfig(true, srv.URL, "test-tok", "smart")
+
+	latestOK, edgeLatest, _ := media.EdgeReleaseEndpoints("", "")
+	if !latestOK || edgeLatest != srv.URL+"/gh/latest" {
+		t.Fatalf("EdgeReleaseEndpoints = (%v, %q)", latestOK, edgeLatest)
+	}
+	p, st, err := fetchGitHubReleasePayload(context.Background(), media.EdgeHTTPClient(), edgeLatest, true)
+	if err != nil || st != http.StatusOK || p.TagName != "v0.3.20" || edgeTokenSeen != "test-tok" {
+		t.Fatalf("fetchGitHubReleasePayload = (%+v, %d, %v), tok=%q", p, st, err, edgeTokenSeen)
+	}
+
+	target := filepath.Join(t.TempDir(), "XoDouyin.exe")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var lastDone, lastTotal int64
+	if err := downloadAndReplaceRelease(context.Background(), srv.Client(), "v0.3.20", "XoDouyin.exe", "", payloadSize, target, func(done, total int64) {
+		lastDone, lastTotal = done, total
+	}); err != nil {
+		t.Fatalf("downloadAndReplaceRelease: %v", err)
+	}
+	if headCalls == 0 || rangeCalls < 3 {
+		t.Fatalf("expected parallel Range downloads via Edge: headCalls=%d rangeCalls=%d", headCalls, rangeCalls)
+	}
+	if lastDone != payloadSize || lastTotal != payloadSize {
+		t.Fatalf("progress = (%d, %d), want %d", lastDone, lastTotal, payloadSize)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || len(got) != payloadSize || got[0] != 'M' || got[1] != 'Z' || string(got[payloadSize-32:]) != string(payload[payloadSize-32:]) {
+		t.Fatalf("downloaded binary corrupted: len=%d err=%v", len(got), err)
+	}
+
+	// Verify reject non-MZ payload before overwriting .exe.
+	badTarget := filepath.Join(t.TempDir(), "Bad.exe")
+	_ = os.WriteFile(badTarget, []byte("keep-original"), 0o755)
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "<html>403 error</html>")
+	}))
+	defer badSrv.Close()
+	if err := downloadAndReplaceFile(context.Background(), badSrv.Client(), badSrv.URL+"/x.exe", 0, badTarget, nil); err == nil {
+		t.Fatal("expected non-MZ payload to be rejected")
+	}
+	if origData, _ := os.ReadFile(badTarget); string(origData) != "keep-original" {
+		t.Fatalf("failed download modified existing exe: %q", origData)
 	}
 }

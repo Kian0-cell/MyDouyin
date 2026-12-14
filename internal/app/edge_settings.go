@@ -88,15 +88,34 @@ func (a *app) edgeTurboSettings(
 			})
 		})
 
+		edgeRegionText := func(physCountry, exitCountry, colo string) string {
+			p := strings.ToUpper(strings.TrimSpace(physCountry))
+			e := strings.ToUpper(strings.TrimSpace(exitCountry))
+			if p == "" {
+				p = e
+			}
+			if p == "CN" && e != "" && e != "CN" {
+				return fmt.Sprintf("中国 CN · 代理/隧道出口 %s(%s)", colo, e)
+			}
+			if p == "CN" {
+				return fmt.Sprintf("中国 CN · 机房 %s", colo)
+			}
+			if e != "" {
+				return fmt.Sprintf("%s (%s)", colo, e)
+			}
+			return colo
+		}
+
 		statusDesc := a.edgeStatusLine
 		if statusDesc == "" {
 			cfg := media.GetEdgeConfig()
 			pop := ""
 			if cfg.ActiveColo != "" {
-				if cfg.CrossOcean && cfg.ClientCountry == "CN" {
-					pop = fmt.Sprintf("机房 %s(跨洋·国内流已自动直连) · ", cfg.ActiveColo)
+				loc := edgeRegionText(cfg.PhysicalCountry, cfg.ClientCountry, cfg.ActiveColo)
+				if cfg.PhysicalCountry == "CN" && cfg.CrossOcean {
+					pop = loc + "(国内流已直连) · "
 				} else {
-					pop = fmt.Sprintf("机房 %s · ", cfg.ActiveColo)
+					pop = loc + " · "
 				}
 			}
 			cb := ""
@@ -109,7 +128,7 @@ func (a *app) edgeTurboSettings(
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				if ui.Button(c.Key("edgeAutoPop"), tl("自动择优")).Disabled(a.edgeBusy).Clicked() {
 					a.edgeBusy = true
-					a.edgeStatusLine = "正在全球 Anycast 并发探测最近机房…"
+					a.edgeStatusLine = "正在并发探测真实位置与全球最近 Anycast 机房…"
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 						defer cancel()
@@ -117,16 +136,17 @@ func (a *app) edgeTurboSettings(
 						a.post(func() {
 							a.edgeBusy = false
 							if res.OK {
+								loc := edgeRegionText(res.PhysicalCountry, res.ClientCountry, res.SelectedColo)
 								if res.UsedDefaultDNS {
-									if res.CrossOcean && res.ClientCountry == "CN" {
-										a.edgeStatusLine = fmt.Sprintf("当前免费版 Anycast 落点 %s（%dms 跨洋）· 国内视频已自动锁本地直连不绕路", res.SelectedColo, res.SelectedMs)
-										a.toast = fmt.Sprintf("机房 %s 跨洋，国内视频将纯直连防卡顿", res.SelectedColo)
+									if res.CrossOcean && res.PhysicalCountry == "CN" {
+										a.edgeStatusLine = fmt.Sprintf("%s · %dms（国内视频已锁本机极速直连不绕路）", loc, res.SelectedMs)
+										a.toast = fmt.Sprintf("已识别中国网络（国内视频纯直连，%s %dms）", res.SelectedColo, res.SelectedMs)
 									} else {
-										a.edgeStatusLine = fmt.Sprintf("默认 Anycast 已最优 · 机房 %s · %dms", res.SelectedColo, res.SelectedMs)
-										a.toast = fmt.Sprintf("已自动就近连接 %s（%dms）", res.SelectedColo, res.SelectedMs)
+										a.edgeStatusLine = fmt.Sprintf("自动择优 · %s · %dms", loc, res.SelectedMs)
+										a.toast = fmt.Sprintf("已就近连接 %s（%dms）", res.SelectedColo, res.SelectedMs)
 									}
 								} else {
-									a.edgeStatusLine = fmt.Sprintf("自动择优：%s · %dms（%s，原默认 %s %dms）", res.SelectedColo, res.SelectedMs, res.SelectedIP, res.DefaultColo, res.DefaultMs)
+									a.edgeStatusLine = fmt.Sprintf("自动择优：%s · %dms（%s，原 %s %dms）", loc, res.SelectedMs, res.SelectedIP, res.DefaultColo, res.DefaultMs)
 									a.toast = fmt.Sprintf("已切换至更近机房 %s（%dms）", res.SelectedColo, res.SelectedMs)
 								}
 							} else {
@@ -146,11 +166,12 @@ func (a *app) edgeTurboSettings(
 						a.post(func() {
 							a.edgeBusy = false
 							if st.OK {
+								loc := edgeRegionText(st.PhysicalCountry, st.Country, st.Colo)
 								extra := ""
-								if st.CrossOcean && st.Country == "CN" {
-									extra = " · 跨洋(国内流已自动直连防卡)"
+								if st.CrossOcean && st.PhysicalCountry == "CN" {
+									extra = " · 国内流已锁直连"
 								}
-								a.edgeStatusLine = fmt.Sprintf("在线 · %s (%s) · %dms%s", st.Colo, st.Country, st.LatencyMs, extra)
+								a.edgeStatusLine = fmt.Sprintf("在线 · %s · %dms%s", loc, st.LatencyMs, extra)
 								a.toast = fmt.Sprintf("边缘节点 %s 在线（%dms）", st.Colo, st.LatencyMs)
 							} else {
 								a.edgeStatusLine = "探测失败：" + st.Error
@@ -169,7 +190,8 @@ func (a *app) edgeTurboSettings(
 						a.post(func() {
 							a.edgeBusy = false
 							if sp.OK {
-								a.edgeStatusLine = fmt.Sprintf("下行 %.2f MB/s · 机房 %s（%dms）", sp.MBps, sp.Colo, sp.ElapsedMs)
+								loc := edgeRegionText(sp.PhysicalCountry, sp.Country, sp.Colo)
+								a.edgeStatusLine = fmt.Sprintf("下行 %.2f MB/s · %s（%dms）", sp.MBps, loc, sp.ElapsedMs)
 								a.toast = fmt.Sprintf("边缘下行测速：%.2f MB/s", sp.MBps)
 							} else {
 								a.edgeStatusLine = "测速失败：" + sp.Error
