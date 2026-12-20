@@ -2303,14 +2303,37 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 			}
 		})
 		ui.Text(c, tl("倍速播放时自动保持弹幕阅读速度")).FontSize(11).TextColor(vid.faint)
+		ui.Column(c.Key(key + "-merge-row")).Gap(5).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, tl("合并重复")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+				if !a.dmMergeOff && a.dmFoldedLive > 0 {
+					ui.Text(c, "已合 "+strconv.Itoa(a.dmFoldedLive)+" 条").FontSize(10.5).FontWeight(600).TextColor(ui.RGB(255, 198, 72)).SingleLine()
+				}
+				if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
+					a.dmMergeText = !a.dmMergeText
+				}
+			})
+			curMerge := "off"
+			if !a.dmMergeOff {
+				curMerge = a.dmMergeMode.String()
+			}
+			mergeChoices := []dmChoice[string]{
+				{val: "off", label: "关闭"},
+				{val: "standard", label: "标准"},
+				{val: "smart", label: "智能"},
+				{val: "strong", label: "强力"},
+			}
+			dmOptionButtons(c, key+"-merge-mode", "合并重复", mergeChoices, curMerge, func(v string) {
+				if v == "off" {
+					a.dmMergeOff = true
+				} else {
+					a.dmMergeOff = false
+					a.dmMergeMode = normalizeDMMergeMode(v)
+				}
+			})
+		})
 		ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
-			if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
-				a.dmMergeOff = !a.dmMergeOff
-			}
-			if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
-				a.dmMergeText = !a.dmMergeText
-			}
 			block := "屏蔽词"
 			if n := len(a.dmBlock); n > 0 {
 				block += " " + strconv.Itoa(n)
@@ -2319,35 +2342,6 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 				*open = false
 				a.openSettings(settingsWatch)
 			}
-			ui.Column(c.Key(key + "-merge-row")).Gap(5).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, tl("合并重复")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
-					if !a.dmMergeOff && a.dmFoldedLive > 0 {
-						ui.Text(c, "已合 "+strconv.Itoa(a.dmFoldedLive)+" 条").FontSize(10.5).FontWeight(600).TextColor(ui.RGB(255, 198, 72)).SingleLine()
-					}
-					if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
-						a.dmMergeText = !a.dmMergeText
-					}
-				})
-				curMerge := "off"
-				if !a.dmMergeOff {
-					curMerge = a.dmMergeMode.String()
-				}
-				mergeChoices := []dmChoice[string]{
-					{val: "off", label: "关闭"},
-					{val: "standard", label: "标准"},
-					{val: "smart", label: "智能"},
-					{val: "strong", label: "强力"},
-				}
-				dmOptionButtons(c, key+"-merge-mode", "合并重复", mergeChoices, curMerge, func(v string) {
-					if v == "off" {
-						a.dmMergeOff = true
-					} else {
-						a.dmMergeOff = false
-						a.dmMergeMode = normalizeDMMergeMode(v)
-					}
-				})
-			})
 		})
 	})
 }

@@ -165,8 +165,9 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 
 	if apiURL == forkLatestReleaseAPI {
 		if enabled, edgeLatest, _ := media.EdgeReleaseEndpoints("", ""); enabled && edgeLatest != "" {
-			// Race Edge Turbo /gh/latest against api.github.com so Mainland users
-			// avoid GitHub API 403 rate limits and high latency while staying resilient.
+			// Race Edge Turbo /gh/latest (direct AND via system proxy) against
+			// api.github.com so both Mainland direct users and global-proxy users
+			// avoid GitHub API 403 rate limits and stalls.
 			type checkRes struct {
 				p      *githubReleasePayload
 				status int
@@ -174,18 +175,31 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 			}
 			raceCtx, cancelRace := context.WithCancel(ctx)
 			defer cancelRace()
-			ch := make(chan checkRes, 2)
+			racers := 2
+			useProxyEdge := client != nil && client != media.EdgeHTTPClient()
+			if useProxyEdge {
+				racers = 3
+			}
+			ch := make(chan checkRes, racers)
 			go func() {
-				eCtx, eCancel := context.WithTimeout(raceCtx, 5*time.Second)
+				eCtx, eCancel := context.WithTimeout(raceCtx, 4500*time.Millisecond)
 				defer eCancel()
 				p, st, e := fetchGitHubReleasePayload(eCtx, media.EdgeHTTPClient(), edgeLatest, true)
 				ch <- checkRes{p, st, e}
 			}()
+			if useProxyEdge {
+				go func() {
+					eCtx, eCancel := context.WithTimeout(raceCtx, 4500*time.Millisecond)
+					defer eCancel()
+					p, st, e := fetchGitHubReleasePayload(eCtx, client, edgeLatest, true)
+					ch <- checkRes{p, st, e}
+				}()
+			}
 			go func() {
 				p, st, e := fetchGitHubReleasePayload(raceCtx, client, apiURL, false)
 				ch <- checkRes{p, st, e}
 			}()
-			for i := 0; i < 2; i++ {
+			for i := 0; i < racers; i++ {
 				res := <-ch
 				if res.err == nil && res.p != nil && res.p.TagName != "" {
 					payload, status, err = res.p, res.status, nil
@@ -330,6 +344,15 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 				client: media.EdgeDownloadClient(),
 				isEdge: true,
 			})
+			// Also add Edge via directClient (system proxy aware) so users behind a
+			// global proxy whose direct CF route is throttled still get Edge speed.
+			if directClient != nil && directClient != media.EdgeDownloadClient() {
+				sources = append(sources, releaseDownloadSource{
+					url:    edgeDL,
+					client: directClient,
+					isEdge: true,
+				})
+			}
 		}
 	}
 	if directURL != "" {
@@ -343,36 +366,58 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 }
 
 const (
-	updateParallelMinBytes  = 2 << 20   // 2 MiB threshold for 4-way Range download
-	updateParallelChunkSize = 1 << 20   // 1 MiB per Range request
-	updateParallelWorkers   = 4         // 4 concurrent streams
-	updateReadStallTimeout  = 12 * time.Second
+	updateParallelMinBytes  = 2 << 20 // 2 MiB threshold for parallel Range download
+	updateParallelChunkSize = 2 << 20 // 2 MiB per Range request (fewer round-trips)
+	updateParallelWorkers   = 6       // 6 concurrent streams
+	updateReadStallTimeout  = 8 * time.Second
 )
 
+// probeReleaseDownload races all candidate download sources concurrently so
+// whichever route (Edge direct, Edge via system proxy, or GitHub direct)
+// responds fastest with a valid Content-Length wins immediately.
 func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, bestSrc int) {
+	if len(sources) == 0 {
+		return 0, false, 0
+	}
+	type probeRes struct {
+		idx          int
+		total        int64
+		acceptRanges bool
+		ok           bool
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	ch := make(chan probeRes, len(sources))
 	for idx, src := range sources {
-		hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		req, err := http.NewRequestWithContext(hCtx, http.MethodHead, src.url, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		req.Header.Set("User-Agent", "XoDouyin-Updater")
-		if src.isEdge {
-			media.AttachEdgeToken(req)
-		}
-		resp, err := src.client.Do(req)
-		cancel()
-		if err != nil {
-			continue
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-			cl := resp.ContentLength
-			ar := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
-			if cl > 0 {
-				return cl, ar, idx
+		go func(i int, s releaseDownloadSource) {
+			req, err := http.NewRequestWithContext(pCtx, http.MethodHead, s.url, nil)
+			if err != nil {
+				ch <- probeRes{idx: i}
+				return
 			}
+			req.Header.Set("User-Agent", "XoDouyin-Updater")
+			if s.isEdge {
+				media.AttachEdgeToken(req)
+			}
+			resp, err := s.client.Do(req)
+			if err != nil {
+				ch <- probeRes{idx: i}
+				return
+			}
+			_ = resp.Body.Close()
+			if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) && resp.ContentLength > 0 {
+				ar := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
+				ch <- probeRes{idx: i, total: resp.ContentLength, acceptRanges: ar, ok: true}
+				return
+			}
+			ch <- probeRes{idx: i}
+		}(idx, src)
+	}
+	for range sources {
+		res := <-ch
+		if res.ok {
+			cancel()
+			return res.total, res.acceptRanges, res.idx
 		}
 	}
 	return 0, false, 0
@@ -416,10 +461,12 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 	close(work)
 
 	var (
-		done     atomic.Int64
-		firstErr error
-		errOnce  sync.Once
-		wg       sync.WaitGroup
+		done       atomic.Int64
+		primaryIdx atomic.Int32
+		failCounts = make([]atomic.Int32, len(sources))
+		firstErr   error
+		errOnce    sync.Once
+		wg         sync.WaitGroup
 	)
 	runCtx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
@@ -436,14 +483,13 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 				}
 				var segErr error
 				// Retry failed/stalled segment up to 4 attempts, cycling across available sources.
+				// If the active primary source fails twice, promote the next healthy source globally
+				// so remaining chunks never stall repeatedly on a dead route.
 				curOff := s.start
 				for attempt := 0; attempt < 4 && curOff <= s.end; attempt++ {
-					// Attempt 0 always uses the fastest primary source (Edge /gh/dl);
-					// retries fail over cleanly across backup sources if stalled or errored.
-					src := sources[0]
-					if attempt > 0 && len(sources) > 1 {
-						src = sources[attempt%len(sources)]
-					}
+					pIdx := int(primaryIdx.Load())
+					srcIdx := (pIdx + attempt) % len(sources)
+					src := sources[srcIdx]
 					reqCtx, reqCancel := context.WithCancel(runCtx)
 					req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, src.url, nil)
 					if rerr != nil {
@@ -456,16 +502,24 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 					if src.isEdge {
 						media.AttachEdgeToken(req)
 					}
+					hdrTimer := time.AfterFunc(updateReadStallTimeout, reqCancel)
 					resp, derr := src.client.Do(req)
+					hdrTimer.Stop()
 					if derr != nil {
 						reqCancel()
 						segErr = derr
+						if len(sources) > 1 && failCounts[srcIdx].Add(1) >= 2 && srcIdx == pIdx {
+							primaryIdx.CompareAndSwap(int32(pIdx), int32((pIdx+1)%len(sources)))
+						}
 						continue
 					}
 					if resp.StatusCode != http.StatusPartialContent && !(curOff == 0 && resp.StatusCode == http.StatusOK) {
 						_ = resp.Body.Close()
 						reqCancel()
 						segErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+						if len(sources) > 1 && failCounts[srcIdx].Add(1) >= 2 && srcIdx == pIdx {
+							primaryIdx.CompareAndSwap(int32(pIdx), int32((pIdx+1)%len(sources)))
+						}
 						continue
 					}
 					segErr = readWithStallWatchdog(reqCancel, resp.Body, buf, func(p []byte) error {
@@ -496,6 +550,8 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 							segErr = nil
 							break
 						}
+					} else if len(sources) > 1 && failCounts[srcIdx].Add(1) >= 2 && srcIdx == pIdx {
+						primaryIdx.CompareAndSwap(int32(pIdx), int32((pIdx+1)%len(sources)))
 					}
 				}
 				if curOff <= s.end {
