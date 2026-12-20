@@ -3,6 +3,7 @@
 package app
 
 import (
+	"net/http"
 	"runtime/debug"
 	"syscall"
 )
@@ -13,10 +14,14 @@ var (
 	procSetProcessWorkSetEx = kernel32TrimDLL.NewProc("SetProcessWorkingSetSizeEx")
 )
 
-// trimOSMemory returns unused Go heap spans to Windows and asks the OS memory
-// manager to trim cold working-set pages (such as idle D3D11/Media Foundation
-// and decoded bitmap pages) after mode switches, tray hides, or WebView close.
+// trimOSMemory closes idle HTTP sockets, returns unused Go heap spans to
+// Windows, and asks the OS memory manager to trim cold working-set pages (such
+// as idle D3D11/Media Foundation and decoded bitmap pages) after mode switches,
+// tray hides, or WebView close.
 func trimOSMemory() {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		dt.CloseIdleConnections()
+	}
 	debug.FreeOSMemory()
 	h, _, _ := procGetCurrentProcess.Call()
 	if h != 0 {

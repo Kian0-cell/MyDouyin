@@ -33,7 +33,7 @@ import (
 // window's device by an NT handle and ordered by a keyed mutex (key 0),
 // which the renderer opens once and reads where it is.
 
-const ringSize = 4
+const ringSize = 3
 
 // mp4Start is where the engine has Media Foundation begin an MP4, in
 // place of 0. Played from 0 (as it opens, sought to 0, or looping by
@@ -544,7 +544,11 @@ type mfEngine struct {
 	vdev               *videoDevice
 	vsr                *d3d11VSR
 	lastSRGen          uint64
-	staging            uintptr // for reading a picture back (RGBA)
+	lastPTS            int64         // last OnVideoStreamTick PTS (100ns units) for live FPS detection
+	lastPresentedPTS   int64         // last presented PTS when target FPS throttling is active
+	fpsEMA             float64       // smoothed frame duration in 100ns units
+	detectedFPS        atomic.Uint64 // math.Float64bits of snapped live FPS (24/25/30/50/60/90/120/144)
+	staging            uintptr       // for reading a picture back (RGBA)
 	stagingW, stagingH int
 
 	// ring are the shared textures the engine converts pictures into:
@@ -855,6 +859,16 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 	}
 	fresh := call(e.engine, engineOnVideoStreamTick, uintptr(unsafe.Pointer(&pts))) == 0 // S_OK: a new picture
 	e.tickMu.Unlock()
+	if fresh {
+		e.observePTS(pts)
+		if target := GetTargetFPS(); target > 0 && e.pictured && e.lastPresentedPTS > 0 {
+			minGap := int64(1e7 / float64(target))
+			// Allow 12% jitter tolerance so matching streams (e.g. 25fps at 25 target) never drop frames.
+			if dp := pts - e.lastPresentedPTS; dp > 0 && dp < minGap*88/100 {
+				fresh = false
+			}
+		}
+	}
 	if startTick {
 		go e.tickUnseen()
 	}
@@ -911,6 +925,9 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 				e.shown, changed = i, true
 				e.w, e.h = int(w), int(h)
 				e.lastSRGen = curSRGen
+				if fresh {
+					e.lastPresentedPTS = pts
+				}
 				e.mu.Lock()
 				if e.state == media.Loading {
 					e.state = media.Ready
@@ -1090,7 +1107,39 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 	return dst
 }
 
-func (e *mfEngine) Interval() time.Duration { return time.Second / 60 }
+func (e *mfEngine) observePTS(pts int64) {
+	if pts <= 0 {
+		return
+	}
+	prev := e.lastPTS
+	e.lastPTS = pts
+	if prev <= 0 {
+		return
+	}
+	// pts is in 100-nanosecond ticks (1e7 = 1 second). Filter seeks/stalls outside [4ms, 250ms].
+	dp := pts - prev
+	if dp < 40_000 || dp > 2_500_000 {
+		return
+	}
+	if e.fpsEMA <= 0 {
+		e.fpsEMA = float64(dp)
+	} else {
+		e.fpsEMA = e.fpsEMA*0.8 + float64(dp)*0.2
+	}
+	if e.fpsEMA > 0 {
+		snapped := snapStandardFPS(1e7 / e.fpsEMA)
+		e.detectedFPS.Store(math.Float64bits(snapped))
+		setActiveVideoFPS(snapped)
+	}
+}
+
+func (e *mfEngine) currentFPS() float64 {
+	return math.Float64frombits(e.detectedFPS.Load())
+}
+
+func (e *mfEngine) Interval() time.Duration {
+	return pacingInterval(e.currentFPS(), GetTargetFPS())
+}
 
 func (e *mfEngine) State() (media.State, error) {
 	e.mu.Lock()

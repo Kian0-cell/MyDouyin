@@ -54,7 +54,7 @@ func TestReleaseMirrorRetriesOnGitHub(t *testing.T) {
 
 func TestReleaseMirrorFallsBackWhenPrimaryStallsOrReturnsHTTPError(t *testing.T) {
 	const target = "https://dl.imclawd.tech/mydouyin/SHA256SUMS"
-	const mirror = "https://github.com/margbug01/MyDouyin/releases/latest/download/SHA256SUMS"
+	const mirror = "https://github.com/Kian0-cell/MyDouyin/releases/latest/download/SHA256SUMS"
 
 	t.Run("blackholed primary does not starve GitHub mirror under caller deadline", func(t *testing.T) {
 		var got []string
@@ -187,7 +187,7 @@ func TestReleaseMirrorFallsBackWhenPrimaryStallsOrReturnsHTTPError(t *testing.T)
 		if sawHeaders[1].url != "https://dl.imclawd.tech/mydouyin/mobile-latest.json" {
 			t.Fatalf("mobile-latest.json primary url = %s", sawHeaders[1].url)
 		}
-		if sawHeaders[4].url != "https://github.com/margbug01/MyDouyin/releases/download/mobile-latest/mobile-latest.json" {
+		if sawHeaders[4].url != "https://github.com/Kian0-cell/MyDouyin/releases/download/mobile-latest/mobile-latest.json" {
 			t.Fatalf("mobile-latest.json mirror url = %s", sawHeaders[4].url)
 		}
 		for i := 5; i < 8; i++ {

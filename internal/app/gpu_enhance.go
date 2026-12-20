@@ -417,12 +417,55 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 				ui.Text(c, tl(lbl)).FontSize(13).TextColor(pal.muted).Width(38)
 			})
 		})
+		fpsOpts := []struct {
+			val   int
+			label string
+		}{
+			{0, "自适应（24/25/30/50/60/90/120帧）"},
+			{25, "25 帧（影视/省电）"},
+			{30, "30 帧（均衡）"},
+			{50, "50 帧（高流畅）"},
+			{60, "60 帧（丝滑）"},
+			{90, "90 帧（高刷）"},
+			{120, "120 帧（极速高刷）"},
+		}
+		fpsLabels := make([]string, len(fpsOpts))
+		curFPSLabel := fpsOpts[0].label
+		curTargetFPS := uivideo.NormalizeTargetFPS(a.targetFPS)
+		for i, opt := range fpsOpts {
+			fpsLabels[i] = opt.label
+			if opt.val == curTargetFPS {
+				curFPSLabel = opt.label
+			}
+		}
+		liveFPS := uivideo.ActiveVideoFPS()
+		fpsDesc := "自动识别片源原生帧率并按半帧精确同步（支持 24/25/30/50/60/90/120fps），消除 25/30 帧卡顿与 60/120 帧掉帧；也可手动锁定帧率上限省电降负载"
+		if liveFPS > 0 {
+			fpsDesc = fmt.Sprintf("当前实测画面：%.0f fps · %s", liveFPS, fpsDesc)
+		}
+		row("视频帧率与同步节奏", fpsDesc, func() {
+			if trSelect(c.Key("builtin-target-fps"), &curFPSLabel, fpsLabels).Width(215).Label(tl("视频帧率与同步节奏")).Changed() {
+				for _, opt := range fpsOpts {
+					if opt.label == curFPSLabel {
+						a.targetFPS = opt.val
+						uivideo.SetTargetFPS(opt.val)
+						a.saveSettings()
+						a.toast = "视频帧率模式已切换为：" + opt.label
+						break
+					}
+				}
+			}
+		})
 		gpuName := gp.PrimaryName
 		if gpuName == "" {
 			gpuName = "自动探测中"
 		}
 		st := uivideo.ActiveSuperResStats()
-		row("当前显卡与实时管线", gpuName+" · "+st.Backend, func() {
+		pipeInfo := gpuName + " · " + st.Backend
+		if liveFPS > 0 {
+			pipeInfo += fmt.Sprintf(" · %.0ffps", liveFPS)
+		}
+		row("当前显卡与实时管线", pipeInfo, func() {
 			if ui.Button(c.Key("builtin-vsr-rescan"), tl("刷新状态")).Clicked() {
 				a.ext.gpuScanned = false
 			}
@@ -447,6 +490,9 @@ func (a *app) superResBadge(c *ui.Context) {
 	if enabled {
 		if st.Active && st.Badge != "" {
 			label = st.Badge
+			if fps := uivideo.ActiveVideoFPS(); fps > 0 {
+				label += fmt.Sprintf(" %.0ffps", fps)
+			}
 		} else {
 			label = "超分待命"
 		}

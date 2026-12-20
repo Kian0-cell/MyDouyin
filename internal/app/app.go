@@ -940,7 +940,8 @@ type app struct {
 	superResMenuOpen        bool
 	superResBadgeOpacity    float64
 	superResBadgeOpacitySet bool
-	smartBorderlessOff   bool
+	targetFPS               int // 0=auto (24/25/30/50/60/90/120fps), or explicit 25/30/50/60/90/120
+	smartBorderlessOff      bool
 	ttRegion             string
 	ttFeed               *page
 	ttFollow             *page

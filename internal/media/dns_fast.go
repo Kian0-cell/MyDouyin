@@ -84,14 +84,14 @@ func TuneDefaultTransport() {
 		KeepAlive: 30 * time.Second,
 	})
 	dt.ForceAttemptHTTP2 = true
-	dt.MaxIdleConns = 128
-	dt.MaxIdleConnsPerHost = 32
-	dt.MaxConnsPerHost = 64
-	dt.IdleConnTimeout = 90 * time.Second
-	dt.TLSHandshakeTimeout = 5 * time.Second
+	dt.MaxIdleConns = 64
+	dt.MaxIdleConnsPerHost = 16
+	dt.MaxConnsPerHost = 48
+	dt.IdleConnTimeout = 45 * time.Second
+	dt.TLSHandshakeTimeout = 4 * time.Second
 	dt.ExpectContinueTimeout = 1 * time.Second
 	dt.ReadBufferSize = 64 << 10
-	dt.WriteBufferSize = 64 << 10
+	dt.WriteBufferSize = 32 << 10
 }
 
 // PrewarmDNS asynchronously populates the in-memory DNS cache for core API & CDN hosts.

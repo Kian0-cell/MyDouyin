@@ -4,6 +4,7 @@ package video
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -623,10 +624,16 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 
 	vendor := ""
 	if wantUpscale && v.vdev != 0 && v.vctx != 0 {
+		fpsNum := uint32(math.Round(e.currentFPS()))
+		if fpsNum < 15 || fpsNum > 240 {
+			fpsNum = 60
+		}
 		cdesc := vpContentDesc{
 			InputFrameFormat: 0,
+			InputFrameRate:   [2]uint32{fpsNum, 1},
 			InputWidth:       uint32(srcTexW),
 			InputHeight:      uint32(srcTexH),
+			OutputFrameRate:  [2]uint32{fpsNum, 1},
 			OutputWidth:      uint32(outW),
 			OutputHeight:     uint32(outH),
 			Usage:            vpUsageOptimalQuality,

@@ -148,6 +148,7 @@ type settings struct {
 	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
 	SuperResSkip2K         bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
 	SuperResBadgeOpacity   *float64      `json:"superResBadgeOpacity,omitempty"`  // top-right badge opacity 0.0..1.0; nil defaults to 0.85
+	TargetFPS              int           `json:"targetFPS,omitempty"`             // 0=auto (24/25/30/50/60/90/120fps), or 25/30/50/60/90/120
 	DisableSmartBorderless bool          `json:"disableSmartBorderless,omitempty"` // when true, disable zero-crop smart borderless fill; default false (ON)
 	BrandTitle            string        `json:"brandTitle,omitempty"`            // custom top-left brand name (default "XoDouyin")
 	TikTokRegion          string        `json:"tiktokRegion,omitempty"`          // e.g. "US", "JP", "GB"
@@ -433,6 +434,7 @@ func (s settings) equal(other settings) bool {
 		s.SuperResStrength == other.SuperResStrength &&
 		s.SuperResSkip2K == other.SuperResSkip2K &&
 		eqBadgeOpacityPtr(s.SuperResBadgeOpacity, other.SuperResBadgeOpacity) &&
+		s.TargetFPS == other.TargetFPS &&
 		s.DisableSmartBorderless == other.DisableSmartBorderless &&
 		s.BrandTitle == other.BrandTitle &&
 		s.TikTokRegion == other.TikTokRegion &&
@@ -1125,6 +1127,8 @@ func (a *app) loadSettings(file string) {
 		a.superResBadgeOpacity = defaultSuperResBadgeOpacity
 		a.superResBadgeOpacitySet = false
 	}
+	a.targetFPS = uivideo.NormalizeTargetFPS(s.TargetFPS)
+	uivideo.SetTargetFPS(a.targetFPS)
 	a.smartBorderlessOff = s.DisableSmartBorderless
 	if s.BrandTitle != "" {
 		a.brandTitle = strings.TrimSpace(s.BrandTitle)
@@ -1332,6 +1336,7 @@ func (a *app) current() settings {
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),
 		SuperResSkip2K:         a.superResSkip2K,
 		SuperResBadgeOpacity:   badgeOpacityPtr,
+		TargetFPS:              uivideo.NormalizeTargetFPS(a.targetFPS),
 		DisableSmartBorderless: a.smartBorderlessOff,
 		BrandTitle:            strings.TrimSpace(a.brandTitle),
 		TikTokRegion:          region,
