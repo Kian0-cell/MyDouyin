@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"douyin/internal/hg"
 	"douyin/internal/hub"
 	livepkg "douyin/internal/live"
+	"douyin/internal/media"
 	"douyin/internal/rr"
 	"douyin/internal/yt"
 
@@ -34,18 +36,44 @@ func (a *app) openHubLog() {
 		log.Printf("douyin: hub history: %v", err)
 		l, _ = hub.OpenLog("")
 	}
+	l.SetPaused(a.incognito)
 	a.hub = l
+}
+
+// applyIncognito pauses or resumes the log as 无痕模式 was just switched,
+// and has the open 观看记录 read it again (#1151).
+func (a *app) applyIncognito() {
+	a.hub.SetPaused(a.incognito)
+	a.hubRev++
+	a.hubUI.items = a.hub.Visible(a.hubUI.items)
+	a.hubUI.itemsRev++
+	clear(a.split.picker.hist)
 }
 
 // recordItem puts one played video or series on the cross-mode timeline.
 func (a *app) recordItem(it hub.Item) {
-	if a.hub == nil || it.ID == "" {
+	if a.hub == nil || it.ID == "" || a.hub.Paused() {
 		return
 	}
 	a.hub.Record(it)
 	a.hubRev++
 	a.hubLast = it
 	a.companionClientHistoryChanged()
+	if a.comp.srv != nil {
+		a.comp.srv.HistoryChanged()
+	}
+}
+
+// hgTakeSyncedHistory moves each drama on to where a paired device's record
+// on the shared timeline has it, so a 历史 card plays from where it says
+// (#1156).
+func (a *app) hgTakeSyncedHistory() {
+	if a.hg == nil || a.hg.hist == nil || a.hub == nil {
+		return
+	}
+	if a.hg.hist.MergeSynced(a.hub.Recent(0)) > 0 {
+		a.hg.trackRev++
+	}
 }
 
 // currentHubSource is the hub source the active mode stands for.
@@ -197,14 +225,26 @@ func hubRecentChipStyle(source hub.Source, src ui.Color, hovered bool) (bg, bord
 	return base.Mix(src, tint), src.Alpha(bdAlpha)
 }
 
-// hubRecentRows lists, for an empty search box, the recent searches every
-// mode shares as wrapping color-coded chips (#545). pick runs a chosen word
-// in this mode.
-func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
-	if a.hub == nil {
-		return
+func (a *app) searchHistory(src hub.Source) hub.SearchHistory {
+	return hub.SearchHistory{Log: a.hub, Source: src, Isolated: a.isolatedSearch}
+}
+
+func (a *app) toggleSearchIsolation(src hub.Source) {
+	if a.isolatedSearch[src] {
+		delete(a.isolatedSearch, src)
+	} else {
+		if a.isolatedSearch == nil {
+			a.isolatedSearch = make(map[hub.Source]bool)
+		}
+		a.isolatedSearch[src] = true
 	}
-	recent := a.hub.Searches(hubRecentExpandedLimit)
+	a.hubUI.recentExpanded = false
+	a.saveSettings()
+}
+
+// hubRecentRows shows recent searches as wrapping color-coded chips (#545).
+func (a *app) hubRecentRows(c *ui.Context, history hub.SearchHistory, pick func(string)) {
+	recent := history.Searches(hubRecentExpandedLimit)
 	if len(recent) == 0 {
 		a.hubUI.recentExpanded = false
 		return
@@ -220,9 +260,13 @@ func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
 
 	ui.Row(c.Key("hub-recent-head")).Margin(2, 8, 2, 8).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("搜索历史")).FontSize(12).FontWeight(600).TextColor(pal.faint).Grow(1)
+		isolated := a.isolatedSearch[history.Source]
+		hubPressText(c, "hub-recent-isolate", onOff(isolated, "本模式独立", "跨模式共享"), onOff(isolated, "关闭独立搜索历史", "开启独立搜索历史"), func() {
+			a.toggleSearchIsolation(history.Source)
+		})
 		hubPressText(c, "hub-recent-clear", "清空", "清空搜索历史", func() {
 			a.hubUI.recentExpanded = false
-			a.hub.ForgetSearch("")
+			history.ForgetSearch("")
 		})
 	})
 	ui.Row(c.Key("hub-recent-chips")).Wrap().Gap(6).Padding(4, 8, 8, 8).AlignItems(ui.Center).Children(func() {
@@ -252,7 +296,7 @@ func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
 				}
 				x.HandleInput(func(ev ui.InputEvent) bool {
 					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-						a.hub.ForgetSearch(text)
+						history.ForgetSearch(text)
 						return true
 					}
 					return false
@@ -342,6 +386,7 @@ type hubUIState struct {
 	clearFor hub.Source
 
 	recentExpanded bool
+	isolationOpen  bool
 
 	query     string
 	sections  []hub.Section       // one per source searched, in hub.Sources order
@@ -689,45 +734,84 @@ func (a *app) hubCover(src hub.Source, url string, edge int) *ui.Bitmap {
 // it stopped. A Douyin or TikTok video is read again by id first: the timeline
 // keeps no play address, and one would have expired.
 func (a *app) hubOpenItem(it hub.Item) {
-	if it.ID == "" {
+	if it.ID == "" && !(it.Source == hub.Douyin && it.Live) {
 		return
 	}
 	a.hubUI.open = false
 	switch it.Source {
 	case hub.TikTok:
-		a.switchMode(modeTikTok)
+		a.switchMainMode(modeTikTok)
 		if tt := a.ensureTikTokClient(); tt != nil {
 			a.hubOpenShort(it, tt.Video)
 		}
 	case hub.Hongguo:
-		a.switchMode(modeHongguo)
+		a.switchMainMode(modeHongguo)
 	case hub.Bili:
-		a.switchMode(modeBili)
+		a.switchMainMode(modeBili)
 	case hub.YouTube:
-		a.switchMode(modeYouTube)
+		a.switchMainMode(modeYouTube)
 	case hub.Renren:
-		a.switchMode(modeRenren)
+		a.switchMainMode(modeRenren)
 	case hub.TVBox:
-		a.switchMode(modeTVBox)
+		a.switchMainMode(modeTVBox)
 	case hub.Fanqie:
-		a.switchMode(modeFanqie)
+		a.switchMainMode(modeFanqie)
 	case hub.Live:
-		a.switchMode(modeLive)
+		a.switchMainMode(modeLive)
 	case hub.Ximalaya:
-		a.switchMode(modeXimalaya)
+		a.switchMainMode(modeXimalaya)
 	default:
 		if m, ok := a.lookupPluginManifest(string(it.Source)); ok {
-			a.activePluginID = m.ID
-			a.switchMode(pluginMode(m.ID))
+			a.switchMainMode(pluginMode(m.ID))
 			break
 		}
-		a.switchMode(modeDouyin)
-		if it.Live || a.c == nil {
+		a.switchMainMode(modeDouyin)
+		if it.Live {
+			a.hubOpenDouyinLive(it)
+			return
+		}
+		if a.c == nil {
 			return
 		}
 		a.hubOpenShort(it, a.c.Video)
 	}
 	a.hubResume(it)
+}
+
+func (a *app) hubOpenDouyinLive(it hub.Item) {
+	rid := strings.TrimPrefix(strings.TrimSpace(it.ID), "live:")
+	if !liveRoomCode.MatchString(rid) {
+		a.toast = "缺少有效的直播间编号"
+		return
+	}
+	fetch := a.fetchLiveRoom
+	if fetch == nil && a.c != nil {
+		fetch = a.c.LiveRoom
+	}
+	if fetch == nil {
+		a.toast = "抖音尚未连接，请稍后重试"
+		return
+	}
+	from := a.cur()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		v, err := fetch(ctx, rid)
+		a.post(func() {
+			if a.mode != modeDouyin || a.cur() != from || a.hubUI.open {
+				return
+			}
+			switch {
+			case errors.Is(err, dy.ErrLiveEnded) || v.Live != nil && v.Live.Ended:
+				a.toast = "主播已下播"
+			case err != nil || len(liveCandidates(v, a.liveQuality, media.PreferH264)) == 0:
+				a.toast = "无法解析直播间，请稍后重试"
+			default:
+				s := &slot{v: normalizeLiveCardVideo(v), liveFreshAt: time.Now()}
+				a.open(&page{title: it.Title, done: true, list: []*slot{s}})
+			}
+		})
+	}()
 }
 
 func (a *app) hubOpenShort(it hub.Item, fetch func(string) (dy.Video, error)) {
@@ -741,7 +825,7 @@ func (a *app) hubOpenShort(it hub.Item, fetch func(string) (dy.Video, error)) {
 				p.idx = len(p.list)
 			}
 			v := dy.Video{ID: row.ID, Desc: row.Title, Author: row.Author, Cover: row.Cover, Duration: row.Duration}
-			p.list = append(p.list, &slot{v: v, resolve: fetch})
+			p.list = append(p.list, &slot{v: v, resolve: fetch, resume: row.ResumeAt()})
 		}
 		if p.idx >= 0 {
 			a.open(p)
@@ -788,7 +872,7 @@ func (a *app) hubResume(it hub.Item) {
 }
 
 func (a *app) liveHubOpen(it hub.Item) {
-	plat, roomID, ok := liveDecodeHubID(it.ID)
+	room, ok := liveDecodeHubID(it.ID)
 	if !ok {
 		return
 	}
@@ -797,7 +881,8 @@ func (a *app) liveHubOpen(it hub.Item) {
 	if a.split.on && a.split.side == modeLive {
 		slotIdx = l.focusedPlaySlot()
 	}
-	a.liveOpenRoomInSlot(slotIdx, plat, roomID, it.Title, it.Author, it.Cover, "")
+	room.Title, room.Name, room.Cover = it.Title, it.Author, it.Cover
+	a.liveOpenVideoInSlot(slotIdx, room)
 }
 
 func (a *app) liveHubSearchNative(q string) {
@@ -820,41 +905,40 @@ func (a *app) hubOpenNative(src hub.Source, q string) {
 	a.hubUI.open = false
 	switch src {
 	case hub.TikTok:
-		a.switchMode(modeTikTok)
+		a.switchMainMode(modeTikTok)
 		a.query = q
 		a.search(q)
 	case hub.Hongguo:
-		a.switchMode(modeHongguo)
+		a.switchMainMode(modeHongguo)
 		a.hgSearch(q)
 	case hub.Bili:
-		a.switchMode(modeBili)
+		a.switchMainMode(modeBili)
 		a.biliSearch(q)
 	case hub.YouTube:
-		a.switchMode(modeYouTube)
+		a.switchMainMode(modeYouTube)
 		a.ytSearch(q)
 	case hub.Renren:
-		a.switchMode(modeRenren)
+		a.switchMainMode(modeRenren)
 		a.rrSearch(q)
 	case hub.TVBox:
-		a.switchMode(modeTVBox)
+		a.switchMainMode(modeTVBox)
 		a.tvSearch(q)
 	case hub.Fanqie:
-		a.switchMode(modeFanqie)
+		a.switchMainMode(modeFanqie)
 		a.fqSearch(q)
 	case hub.Live:
-		a.switchMode(modeLive)
+		a.switchMainMode(modeLive)
 		a.liveHubSearchNative(q)
 	case hub.Ximalaya:
-		a.switchMode(modeXimalaya)
+		a.switchMainMode(modeXimalaya)
 		a.xmSearch(q)
 	default:
 		if m, ok := a.lookupPluginManifest(string(src)); ok {
-			a.activePluginID = m.ID
-			a.switchMode(pluginMode(m.ID))
+			a.switchMainMode(pluginMode(m.ID))
 			a.pluginSearch(m.ID, q)
 			return
 		}
-		a.switchMode(modeDouyin)
+		a.switchMainMode(modeDouyin)
 		a.query = q
 		a.search(q)
 	}
@@ -1512,6 +1596,9 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 				ui.Icon(c, onOff(qNorm != "" || u.timeRange != "", iconSearch, iconHistory)).Size(20, 20).TextColor(pal.faint)
 			})
 			switch {
+			case a.incognito:
+				ui.Text(c, tl("无痕模式已开启")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
+				ui.Text(c, tl("不再记录观看进度，已有记录暂时隐藏，在设置 → 观看记录里关闭后恢复显示。")).FontSize(12.5).TextColor(pal.faint)
 			case qNorm != "" || u.timeRange != "":
 				ui.Text(c, tl("没有匹配的观看记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
 				ui.Text(c, tl("试试更换关键词或切换时间范围。")).FontSize(12.5).TextColor(pal.faint)
@@ -1713,6 +1800,13 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 	wrap.Children(func() {
 		b := ui.ButtonBase(c.Key(key)).Row().Padding(9, 11).Gap(13).Radius(14).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title))
+		openInTab := func(bg bool) {
+			if !bg {
+				a.hubUI.open = false
+			}
+			a.browserOpenHubItemTab(it, bg)
+		}
+		a.browserCardGesture(b, openInTab)
 		activeHover := hovered || b.Hovered()
 		cardBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.032), ui.RGBA(255, 255, 255, 0.85))
 		cardHoverBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.068), ui.Hex("#ffffff"))
@@ -1767,7 +1861,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 				})
 			})
 		})
-		if b.Clicked() {
+		if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 			a.hubOpenItem(it)
 		}
 		if onForget != nil {
@@ -1847,7 +1941,7 @@ func hubItemSub(it hub.Item) string {
 		parts = append(parts, s)
 	}
 	if it.Episode > 0 {
-		if it.Source == hub.Fanqie {
+		if it.Source == hub.Fanqie || it.Source == hub.Weread {
 			parts = append(parts, fmt.Sprintf("第 %d 章", it.Episode))
 		} else {
 			parts = append(parts, fmt.Sprintf("第 %d 集", it.Episode))

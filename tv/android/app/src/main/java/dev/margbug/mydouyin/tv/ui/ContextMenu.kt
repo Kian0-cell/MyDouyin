@@ -39,6 +39,7 @@ import dev.margbug.mydouyin.tv.core.creatorAuthorId
 import dev.margbug.mydouyin.tv.core.hongguoReservationOnline
 import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
+import dev.margbug.mydouyin.tv.core.isPhotoNote
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.image.downloadCover
@@ -46,6 +47,7 @@ import dev.margbug.mydouyin.tv.remote.OpenAction
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.openActionFor
+import dev.margbug.mydouyin.tv.ui.phone.PhoneContextMenuSheet
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -118,7 +120,8 @@ private fun coverAction(vm: AppViewModel, url: String) =
         vm.downloadCover(url)
     }
 
-internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextMenuUi {
+/** [historyPicks] offers 继续观看's 批量删除, which only the TV pane has (#887). */
+internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState, historyPicks: Boolean = false): ContextMenuUi {
     if (returnTo is RemoteState.ShortFeed && vm.playback.session?.isDouyinShortVideo == true) {
         return ContextMenuUi(
             title = vm.playback.session?.title.orEmpty().ifBlank { "抖音 · 快捷菜单" },
@@ -245,6 +248,7 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
                     val label = when {
                         book -> if (det.collected) "移出书架" else "加入书架"
                         card.source == Mode.XIMALAYA -> if (det.collected) "取消订阅" else "订阅"
+                        card.source == Mode.YOUTUBE -> if (det.collected) "从稍后观看移除" else "稍后观看"
                         else -> if (det.collected) "取消收藏" else "收藏"
                     }
                     add(
@@ -308,7 +312,7 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
                 add(
                     ContextMenuAction(
                         id = "dynamic_post",
-                        label = "查看动态",
+                        label = if (card.isPhotoNote) "查看笔记" else "查看动态",
                         primary = true,
                     ) {
                         vm.dismissContextMenuForAction()
@@ -355,6 +359,22 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
             ) {
                 add(dislikeAction(vm, card))
             }
+            if (focusedCard.fromPage != Page.HISTORY && vm.canHideYouTube(card, focusedCard.feedKey)) {
+                add(
+                    ContextMenuAction(id = "youtube_not_interested", label = "不感兴趣", leading = "✕") {
+                        vm.closeModal()
+                        vm.hideYouTube(card, channel = false)
+                    },
+                )
+                if (card.authorId.isNotEmpty()) {
+                    add(
+                        ContextMenuAction(id = "youtube_block_channel", label = "不看此频道", leading = "⊘") {
+                            vm.closeModal()
+                            vm.hideYouTube(card, channel = true)
+                        },
+                    )
+                }
+            }
             if (card.isHongguoReservation && returnTo == RemoteState.BrowseContent) {
                 add(
                     ContextMenuAction(
@@ -364,6 +384,22 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
                     ) {
                         vm.closeModal()
                         vm.deleteHongguoReservation(card)
+                    },
+                )
+            }
+            if (card.source == Mode.YOUTUBE && returnTo == RemoteState.BrowseContent && vm.isYouTubeHistory(focusedCard.list)) {
+                add(
+                    ContextMenuAction(id = "remove_youtube_history", label = "删除这条记录", destructive = true) {
+                        vm.closeModal()
+                        vm.removeYouTubeHistory(card)
+                    },
+                )
+            }
+            if (card.source == Mode.YOUTUBE && returnTo == RemoteState.BrowseContent && vm.isYouTubeWatchLater(focusedCard.list)) {
+                add(
+                    ContextMenuAction(id = "remove_watch_later", label = "从稍后观看移除", destructive = true) {
+                        vm.closeModal()
+                        vm.removeFromWatchLater(card)
                     },
                 )
             }
@@ -381,6 +417,14 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
                         vm.deleteHistory(card)
                     },
                 )
+                if (historyPicks && focusedCard.fromPage == Page.HISTORY) {
+                    add(
+                        ContextMenuAction(id = "pick_history", label = "批量删除记录") {
+                            vm.closeModal()
+                            vm.startHistoryPicks(card)
+                        },
+                    )
+                }
             }
             if (searchable) {
                 add(
@@ -520,7 +564,9 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
 @Composable
 internal fun ContextMenuModal(vm: AppViewModel, returnTo: RemoteState) {
     val isTv = LocalIsTv.current
-    val menu = buildContextMenu(vm, returnTo)
+    // Touch browse, detail and creator menus are a phone action sheet; a menu raised inside a player keeps this modal.
+    if (!isTv && returnTo !is RemoteState.ShortFeed && returnTo !is RemoteState.LongPlayer) return PhoneContextMenuSheet(vm, returnTo)
+    val menu = buildContextMenu(vm, returnTo, historyPicks = isTv)
     val firstFocus = remember { FocusRequester() }
     OverlayFrame(TvColors.scrim, vm::closeModal) {
         Column(

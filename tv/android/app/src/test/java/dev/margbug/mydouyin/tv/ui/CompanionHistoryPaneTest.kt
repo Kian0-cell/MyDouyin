@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import dev.margbug.mydouyin.tv.core.ActivateCompanionRequest
 import dev.margbug.mydouyin.tv.core.CoreClient
@@ -33,7 +34,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class CompanionHistoryPaneTest {
 
     @get:Rule
@@ -55,12 +56,12 @@ class CompanionHistoryPaneTest {
                 val path = request.requestUrl?.encodedPath.orEmpty()
                 return when {
                     request.method == "GET" && path == "/api/v1/companion/status" ->
-                        MockResponse().setResponseCode(200).setBody(statusJson.get())
+                        MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody(statusJson.get())
                     request.method == "POST" && path == "/api/v1/companion/activate" -> {
                         val req = CoreJson.decodeFromString(ActivateCompanionRequest.serializer(), request.body.readUtf8())
                         activatedIds.add(req.peerId)
                         statusJson.set(AFTER_SWITCH_STATUS)
-                        MockResponse().setResponseCode(200).setBody(
+                        MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody(
                             """{"ok":true,"peerId":"${req.peerId}","peerName":"书房电脑","online":false,"appliedSnapshot":true,"lastSyncAt":"2026-12-02T10:00:00Z"}""",
                         )
                     }
@@ -68,17 +69,17 @@ class CompanionHistoryPaneTest {
                         val id = path.removePrefix("/api/v1/companion/saved/")
                         removedIds.add(id)
                         statusJson.set(AFTER_REMOVE_STATUS)
-                        MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                        MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"ok":true}""")
                     }
                     request.method == "GET" && path == "/api/v1/companion/discover" ->
-                        MockResponse().setResponseCode(200).setBody(
+                        MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody(
                             """{"peers":[{"id":"peer-pc","name":"书房电脑","host":"192.168.1.10","port":43220,"ver":"1"}]}""",
                         )
-                    path == "/api/v1/auth/status" -> MockResponse().setResponseCode(200).setBody("""{"modes":{}}""")
-                    path == "/api/v1/modes" -> MockResponse().setResponseCode(200).setBody("""{"modes":[]}""")
-                    path == "/api/v1/tvbox/sources" -> MockResponse().setResponseCode(200).setBody("""{"subscriptions":[],"disks":[],"lives":[],"activeSubId":"","tmdbKey":""}""")
-                    path == "/api/v1/settings" -> MockResponse().setResponseCode(200).setBody("""{"theme":"dark","defaultMode":"tvbox"}""")
-                    else -> MockResponse().setResponseCode(200).setBody("{}")
+                    path == "/api/v1/auth/status" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"modes":{}}""")
+                    path == "/api/v1/modes" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"modes":[]}""")
+                    path == "/api/v1/tvbox/sources" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"subscriptions":[],"disks":[],"lives":[],"activeSubId":"","tmdbKey":""}""")
+                    path == "/api/v1/settings" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"theme":"dark","defaultMode":"tvbox"}""")
+                    else -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("{}")
                 }
             }
         }
@@ -95,7 +96,7 @@ class CompanionHistoryPaneTest {
         if (app.applicationInfo.nativeLibraryDir == null) {
             app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
         }
-        val vm = AppViewModel(app)
+        val vm = AppViewModel(app, startRuntime = { _, _ -> dev.margbug.mydouyin.tv.core.CoreStart.LibraryMissing("test") })
         val initDeadline = System.currentTimeMillis() + 5_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < initDeadline) {
             Thread.sleep(10)
@@ -127,14 +128,15 @@ class CompanionHistoryPaneTest {
             }
         }
 
-        // Verify saved history section and online/offline snapshot badges.
-        composeRule.onNodeWithText("历史配对记录 · 2").assertIsDisplayed()
+        // Verify saved history section and online/offline snapshot badges (tablets use the touch companion page).
+        composeRule.onNodeWithText("已保存设备").assertIsDisplayed()
+        composeRule.onNodeWithText("2 台").assertIsDisplayed()
         composeRule.onNodeWithText("当前使用 · 在线").assertIsDisplayed()
-        composeRule.onNodeWithText("离线可用缓存").assertIsDisplayed()
-        composeRule.onNodeWithText("192.168.1.10:43220 · 上次同步：2026-12-02T10:00:00Z（已缓存 3 项配置）").assertIsDisplayed()
+        composeRule.onNodeWithText("离线可用缓存").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("192.168.1.10:43220 · 上次同步 2026-12-02T10:00:00Z · 已缓存 3 项配置").assertIsDisplayed()
 
         // Click 切换 on the offline saved companion.
-        composeRule.onNodeWithText("切换").performClick()
+        composeRule.onNodeWithText("切换").performScrollTo().performClick()
         val actDeadline = System.currentTimeMillis() + 5_000
         while ((activatedIds.isEmpty() || vm.companion.peerId != "peer-pc") && System.currentTimeMillis() < actDeadline) {
             ShadowLooper.idleMainLooper()
@@ -143,10 +145,10 @@ class CompanionHistoryPaneTest {
         assertEquals(listOf("peer-pc"), activatedIds)
         assertEquals("已切换至 书房电脑（离线配置已生效）", vm.toast?.message)
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("当前使用 · 离线缓存生效中").assertIsDisplayed()
+        composeRule.onNodeWithText("当前使用 · 离线缓存").performScrollTo().assertIsDisplayed()
 
         // Click 移除 on the second entry (peer-nas).
-        composeRule.onAllNodesWithText("移除")[1].performClick()
+        composeRule.onAllNodesWithText("移除")[1].performScrollTo().performClick()
         val delDeadline = System.currentTimeMillis() + 5_000
         while ((removedIds.isEmpty() || vm.companion.saved.size != 1) && System.currentTimeMillis() < delDeadline) {
             ShadowLooper.idleMainLooper()
@@ -173,8 +175,8 @@ class CompanionHistoryPaneTest {
             }
         }
 
-        composeRule.onNodeWithText("已保存 · 点击切换").assertIsDisplayed()
-        composeRule.onNodeWithText("已保存 · 点击切换").performClick()
+        composeRule.onNodeWithText("点击切换").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("点击切换").performClick()
 
         val actDeadline = System.currentTimeMillis() + 5_000
         while (activatedIds.isEmpty() && System.currentTimeMillis() < actDeadline) {

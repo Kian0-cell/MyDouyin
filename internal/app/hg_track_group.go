@@ -37,16 +37,24 @@ type hgSeasonMember[T any] struct {
 }
 
 // hgSeasonGroup folds multiple seasons of one drama into a single track card
-// while keeping single-season dramas unchanged.
+// while keeping single-season dramas unchanged. All is every season of the
+// drama, Members the ones a pill lists and Primary the one its card speaks
+// for: under 未看完 only the seasons left to watch (#1107, #1142).
 type hgSeasonGroup[T any] struct {
 	Key       string
 	BaseTitle string
 	Primary   hgSeasonMember[T]
 	Members   []hgSeasonMember[T]
+	All       []hgSeasonMember[T]
 }
 
 func (g hgSeasonGroup[T]) MultiSeason() bool {
-	return len(g.Members) > 1
+	return len(g.All) > 1
+}
+
+func hgSingleGroup[T any](m hgSeasonMember[T]) hgSeasonGroup[T] {
+	ms := []hgSeasonMember[T]{m}
+	return hgSeasonGroup[T]{Primary: m, Members: ms, All: ms}
 }
 
 type hgSeasonUnit uint8
@@ -256,9 +264,19 @@ func hgExtractExplicitTitleSeason(rawTitle string) (base string, num int, unit h
 	return hgCleanDisplayBase(s), 0, hgUnitSeason, false
 }
 
+// hgAlbumKey is the album a season belongs to, "" for none: Hongguo gives
+// "0" for none, as internal/hg reads it (#978), which folded every drama of
+// it into one card, and kept a season of it from its drama's.
+func hgAlbumKey(id string) string {
+	if id = strings.TrimSpace(id); id == "0" {
+		return ""
+	}
+	return id
+}
+
 func hgParseSeasonInfo(title, seasonLabel, albumID string) hgParsedSeason {
 	p := hgParsedSeason{
-		albumID: strings.TrimSpace(albumID),
+		albumID: hgAlbumKey(albumID),
 	}
 	base, num, unit, explicitTitle := hgExtractExplicitTitleSeason(title)
 	p.displayBase = base
@@ -353,13 +371,15 @@ func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, alb
 	}
 	union := func(a, b int) {
 		ra, rb := find(a), find(b)
-		if ra == rb {
+		if ra == rb || (parsed[ra].albumID != "" && parsed[rb].albumID != "" && parsed[ra].albumID != parsed[rb].albumID) {
 			return
 		}
-		if ra < rb {
-			parent[rb] = ra
-		} else {
-			parent[ra] = rb
+		if ra > rb {
+			ra, rb = rb, ra
+		}
+		parent[rb] = ra
+		if parsed[ra].albumID == "" {
+			parsed[ra].albumID = parsed[rb].albumID
 		}
 	}
 
@@ -422,12 +442,9 @@ func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, alb
 			if key == "" {
 				key = fmt.Sprintf("item:%d", primaryOrig)
 			}
-			out = append(out, hgSeasonGroup[T]{
-				Key:       key,
-				BaseTitle: hgFirstNonEmpty(p.displayBase, "未命名剧集"),
-				Primary:   m,
-				Members:   []hgSeasonMember[T]{m},
-			})
+			g := hgSingleGroup(m)
+			g.Key, g.BaseTitle = key, hgFirstNonEmpty(p.displayBase, "未命名剧集")
+			out = append(out, g)
 			continue
 		}
 
@@ -513,6 +530,7 @@ func hgGroupBySeason[T any](items []T, meta func(T) (id, title, seasonLabel, alb
 			BaseTitle: hgFirstNonEmpty(baseTitle, "未命名剧集"),
 			Primary:   primary,
 			Members:   members,
+			All:       members,
 		})
 	}
 	return out
@@ -572,7 +590,6 @@ func (h *hgApp) toggleTrackGroupExpanded(tab int, groupKey string) {
 	} else {
 		h.trackExpanded[k] = true
 	}
-	h.trackExpandedRev++
 }
 
 // hgTrackLayoutToggle renders the 列表 / 瀑布流 segmented toggle shared by
@@ -610,6 +627,199 @@ func (a *app) hgTrackLayoutToggle(c *ui.Context, h *hgApp) {
 	})
 }
 
+// hgTrackStatus is where a drama, all its released seasons, stands in 我的追剧
+// and 最近观看, its card and its list row alike (#978).
+type hgTrackStatus uint8
+
+const (
+	hgTrackNew      hgTrackStatus = iota // 查看剧集: nothing watched yet
+	hgTrackWatching                      // 继续观看: started, not through
+	hgTrackDone                          // 已看完: every released season watched, no new one reserved
+	hgTrackFollowed                      // 已追剧: every released season watched, a new one reserved to come
+)
+
+func (s hgTrackStatus) label() string {
+	return [...]string{"查看剧集", "继续观看", "已看完", "已追剧"}[s]
+}
+
+// hgTrackGroupStatus is g's status, upcoming the reservations still to
+// come. A season stopped part way into an episode, its last one too, is
+// 继续观看: there is a place to resume.
+func hgTrackGroupStatus(g hgSeasonGroup[hgTrackEntry], upcoming []hgParsedSeason) hgTrackStatus {
+	started, partWay := false, false
+	for _, m := range g.All {
+		started = started || m.Item.EpisodeIndex > 0
+		partWay = partWay || hgPartWay(m.Item.WatchEntry) || hgPartWay(m.Item.next)
+	}
+	switch {
+	case !partWay && hgGroupDone(g) && hgNewSeasonReserved(g, upcoming):
+		return hgTrackFollowed
+	case !partWay && hgGroupDone(g):
+		return hgTrackDone
+	case started:
+		return hgTrackWatching
+	}
+	return hgTrackNew
+}
+
+// hgGroupDone tells that every season of g's drama is watched to its last
+// episode, as 已看完 files a series (#343, #346). A season counts by its own
+// record: a later one watched but not followed is where 继续观看 goes, not a
+// season of 我的追剧 left to watch (#1146).
+func hgGroupDone(g hgSeasonGroup[hgTrackEntry]) bool {
+	for _, m := range g.All {
+		if !hgSeriesDone(m.Item.WatchEntry) {
+			return false
+		}
+	}
+	return true
+}
+
+// hgUnfinishedView is g as 未看完 lists it: only the seasons left to watch,
+// its card speaking for the one it showed if that is left, else the one
+// last watched of them (#1107, #1142).
+func hgUnfinishedView(g hgSeasonGroup[hgTrackEntry]) hgSeasonGroup[hgTrackEntry] {
+	var left []hgSeasonMember[hgTrackEntry]
+	for _, m := range g.All {
+		if !hgSeriesDone(m.Item.WatchEntry) {
+			left = append(left, m)
+		}
+	}
+	if len(left) == len(g.All) {
+		return g
+	}
+	pick := 0
+	for i, m := range left {
+		if m.IsPrimary {
+			pick = i
+			break
+		}
+		if m.Item.UpdatedAt.After(left[pick].Item.UpdatedAt) {
+			pick = i
+		}
+	}
+	for i := range left {
+		left[i].IsPrimary = i == pick
+	}
+	g.Primary, g.Members = left[pick], left
+	return g
+}
+
+// hgPartWay tells that e stopped where there is more to watch: before its
+// last episode, or part way into that one.
+func hgPartWay(e hg.WatchEntry) bool {
+	if e.EpisodeIndex <= 0 {
+		return false
+	}
+	return !hgSeriesDone(e) || e.Position > 0 && !e.Finished && !hg.PlayedThrough(e.Position, e.Duration)
+}
+
+// hgSeasonStatus is one season's status in an expanded group.
+func hgSeasonStatus(e hgTrackEntry) hgTrackStatus {
+	e.next = hg.WatchEntry{}
+	return hgTrackGroupStatus(hgSingleGroup(hgSeasonMember[hgTrackEntry]{Item: e, IsPrimary: true}), nil)
+}
+
+// hgNewSeasonReserved tells whether a reservation still to come is a season
+// of g's drama, by its album or its title.
+func hgNewSeasonReserved(g hgSeasonGroup[hgTrackEntry], upcoming []hgParsedSeason) bool {
+	base := hgNormSeasonBase(g.BaseTitle)
+	for _, r := range upcoming {
+		if base != "" && (r.normBase == base || r.bareNum > 1 && r.bareNormBase == base) {
+			return true
+		}
+		for _, m := range g.All {
+			if r.albumID != "" && r.albumID == hgAlbumKey(m.Item.AlbumID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hgUpcomingSeasons parses the reservations not yet out for
+// hgNewSeasonReserved.
+func hgUpcomingSeasons(items []hgReservation) []hgParsedSeason {
+	var out []hgParsedSeason
+	for _, r := range items {
+		if !r.Online {
+			out = append(out, hgParseSeasonInfo(r.Series.Title, r.SeasonLabel, r.Series.AlbumID))
+		}
+	}
+	return out
+}
+
+// hgSplitTrack folds entries into dramas, then files each drama, its seasons
+// together, under 全部 / 未看完 / 已看完, under 已看完 once every season is
+// (hgGroupDone), and under 有更新 when a season of it has an update (#978):
+// grouped after the split, a drama part watched showed its seasons apart,
+// one under each. The counts stay entries: the seasons each watched pill
+// lists (hgUnfinishedView under 未看完), the updated ones under 有更新.
+func hgSplitTrack(entries []hgTrackEntry) (split [4][]hgTrackEntry, groups [4][]hgSeasonGroup[hgTrackEntry]) {
+	all := hgGroupTrackEntries(entries)
+	split[0], groups[0] = entries, all
+	for _, g := range all {
+		i, view := 2, g
+		if !hgGroupDone(g) {
+			i, view = 1, hgUnfinishedView(g)
+		}
+		groups[i] = append(groups[i], view)
+		for _, m := range view.Members {
+			split[i] = append(split[i], m.Item)
+		}
+		updated := false
+		for _, m := range g.Members {
+			if m.Item.update != "" {
+				split[hgTrackUpdated] = append(split[hgTrackUpdated], m.Item)
+				updated = true
+			}
+		}
+		if updated {
+			groups[hgTrackUpdated] = append(groups[hgTrackUpdated], g)
+		}
+	}
+	return split, groups
+}
+
+// hgTrackResume is the season 继续观看 plays: a later season under way not
+// followed (#937), the one under way, the first left to watch otherwise.
+func hgTrackResume(g hgSeasonGroup[hgTrackEntry]) hgTrackEntry {
+	for _, m := range g.Members {
+		if hgPartWay(m.Item.next) {
+			return m.Item.resumeEntry()
+		}
+	}
+	if hgPartWay(g.Primary.Item.WatchEntry) {
+		return g.Primary.Item
+	}
+	for _, m := range g.Members {
+		if hgPartWay(m.Item.WatchEntry) {
+			return m.Item
+		}
+	}
+	for _, m := range g.Members {
+		if !hgSeriesDone(m.Item.WatchEntry) {
+			return m.Item
+		}
+	}
+	return g.Primary.Item
+}
+
+// hgTrackOpen does what a status button offers: 继续观看 plays the season
+// under way, the others open the drama's page.
+func (a *app) hgTrackOpen(st hgTrackStatus, g hgSeasonGroup[hgTrackEntry]) {
+	if st == hgTrackWatching {
+		a.hgOpenPlayer(hgTrackResume(g).series(), nil, 0)
+		return
+	}
+	a.hgOpenDetail(g.Primary.Item.series())
+}
+
+// trackStatus is g's status as the track page shows it.
+func (h *hgApp) trackStatus(g hgSeasonGroup[hgTrackEntry]) hgTrackStatus {
+	return hgTrackGroupStatus(g, h.trackCache.upcoming)
+}
+
 func hgTrackProgressText(tab int, e hgTrackEntry) string {
 	if hgSeriesDone(e.WatchEntry) {
 		return "已看完"
@@ -624,7 +834,7 @@ func hgTrackProgressText(tab int, e hgTrackEntry) string {
 	if tab == 0 && e.FanqieOnly() {
 		return "番茄收藏"
 	}
-	return onOff(tab == 0, "已追剧", "看过")
+	return onOff(tab == 0, "未开始观看", "看过") // 已追剧 is a status of its own (#978)
 }
 
 func hgGroupSourceBadge(g hgSeasonGroup[hgTrackEntry], showHongguo bool) (string, ui.Color) {
@@ -638,6 +848,37 @@ func hgGroupSourceBadge(g hgSeasonGroup[hgTrackEntry], showHongguo bool) (string
 		}
 	}
 	return hgFavSourceBadge(agg, showHongguo)
+}
+
+// hgDramaTotals is the size of g's drama: its seasons here, or Hongguo's
+// season list as the update check last read it once that has more, or as
+// many with more episodes, as when a new season is out (#1167).
+func hgDramaTotals(g hgSeasonGroup[hgTrackEntry]) hgDramaSize {
+	d := hgDramaSize{Seasons: len(g.All)}
+	known := true
+	for _, m := range g.All {
+		d.Episodes += m.Item.EpisodeCount
+		known = known && m.Item.EpisodeCount > 0
+	}
+	if !known {
+		d.Episodes = 0
+	}
+	for _, m := range g.All {
+		if s := m.Item.drama; s.Seasons > d.Seasons || s.Seasons == d.Seasons && s.Episodes > d.Episodes {
+			d = s
+		}
+	}
+	return d
+}
+
+// hgDramaText is the size of g's drama as its card says it: 共 N 季, and the
+// episodes of all of them once each season's count is known (#1167).
+func hgDramaText(g hgSeasonGroup[hgTrackEntry], short bool) string {
+	d := hgDramaTotals(g)
+	if short || d.Episodes == 0 {
+		return fmt.Sprintf("共 %d 季", d.Seasons)
+	}
+	return fmt.Sprintf("共 %d 季 · 合计 %d 集", d.Seasons, d.Episodes)
 }
 
 func hgResGroupSummary(g hgSeasonGroup[hgReservation]) (online, upcoming int, unread bool) {
@@ -733,7 +974,7 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, tl(g.BaseTitle)).FontSize(14.5).FontWeight(600).
 								TextColor(onOff(openBtn.Hovered(), pal.strong, pal.text)).SingleLine().Shrink(1).MinWidth(0)
-							hgTag(c, fmt.Sprintf("共 %d 季", len(g.Members)), pal.accent)
+							hgTag(c, hgDramaText(g, false), pal.accent)
 							hgUpdateBadge(c, primary)
 						})
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -760,15 +1001,11 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 					})
 				})
 				if openBtn.Clicked() {
-					a.hgOpenDetail(ps)
+					a.hgOpenTrackCard(tab, primary)
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					if ui.Button(c.Key("track-grp-watch:"+ps.ID), tl(onOff(primary.EpisodeIndex > 0, "继续观看", "查看剧集"))).Clicked() {
-						if primary.EpisodeIndex > 0 {
-							a.hgOpenPlayer(ps, nil, 0)
-						} else {
-							a.hgOpenDetail(ps)
-						}
+					if st := h.trackStatus(g); ui.Button(c.Key("track-grp-watch:"+ps.ID), tl(st.label())).Clicked() {
+						a.hgTrackOpen(st, g)
 					}
 					if hgExpandSeasonBtn(c, fmt.Sprintf("track-grp-exp:%d:%s", tab, g.Key), len(g.Members), expanded) {
 						h.toggleTrackGroupExpanded(tab, g.Key)
@@ -833,13 +1070,8 @@ func (a *app) hgTrackSeasonSubRow(c *ui.Context, h *hgApp, tab int, m hgSeasonMe
 			a.hgOpenDetail(s)
 		}
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			watchLbl := onOff(e.EpisodeIndex > 0, "继续观看", "查看剧集")
-			if hgCompactActionBtnLabeled(c, "track-watch:"+s.ID, watchLbl, seasonBadge, true) {
-				if e.EpisodeIndex > 0 {
-					a.hgOpenPlayer(s, nil, 0)
-				} else {
-					a.hgOpenDetail(s)
-				}
+			if st := hgSeasonStatus(e); hgCompactActionBtnLabeled(c, "track-watch:"+s.ID, st.label(), seasonBadge, true) {
+				a.hgTrackOpen(st, hgSingleGroup(m))
 			}
 			switch tab {
 			case 0:
@@ -1012,137 +1244,54 @@ func (a *app) hgResSeasonSubRow(c *ui.Context, h *hgApp, m hgSeasonMember[hgRese
 	})
 }
 
-// hgTrackWaterfallMetrics computes responsive column count, card width, and gap
-// for the track waterfall view, scaling with a.hgDenseGrid (紧凑排列).
-func (a *app) hgTrackWaterfallMetrics(c *ui.Context) (cols int, colW, gap float32) {
+func (a *app) hgWaterfallGrid(c *ui.Context, h *hgApp, key string, list *ui.ListState, count int, card func(int)) {
 	w, _ := a.roomSize(c)
 	inner := max(320, w-a.pageLeft()-24-barGutter-24)
 	targetW := float32(196)
-	gap = 14
+	gap := float32(14)
 	if a.hgDenseGrid {
 		targetW = 140
 		gap = 10
 	}
-	cols = max(2, int((inner+gap)/(targetW+gap)))
-	colW = max(120, (inner-gap*float32(cols-1))/float32(cols))
-	return cols, colW, gap
-}
-
-// hgDistributeMasonry assigns indices 0..n-1 into cols columns by placing each
-// item into the currently shortest column, creating a balanced waterfall.
-func hgDistributeMasonry(n, cols int, gap float32, estimate func(i int) float32) [][]int {
-	if cols < 1 {
-		cols = 1
+	cols := max(2, int((inner+gap)/(targetW+gap)))
+	if h.trackWaterfallCols != cols || h.trackWaterfallDense != a.hgDenseGrid {
+		h.trackWaterfallList = ui.ListState{}
+		h.resWaterfallList = ui.ListState{}
+		h.trackWaterfallCols, h.trackWaterfallDense = cols, a.hgDenseGrid
 	}
-	buckets := make([][]int, cols)
-	heights := make([]float32, cols)
-	for i := range n {
-		best := 0
-		for j := 1; j < cols; j++ {
-			if heights[j] < heights[best] {
-				best = j
-			}
-		}
-		buckets[best] = append(buckets[best], i)
-		heights[best] += estimate(i) + gap
-	}
-	return buckets
-}
-
-// hgWaterfallSlabSize returns the number of items grouped into one virtualized
-// masonry slab for ui.List. Using a small multiple of cols keeps slab bottoms
-// even while bounding per-frame widget and cover-decode work on large lists (#570).
-func hgWaterfallSlabSize(cols int) int {
-	if cols < 1 {
-		cols = 1
-	}
-	if cols >= 6 {
-		return cols * 2
-	}
-	return cols * 3
-}
-
-// hgBuildWaterfallSlabs splits 0..n-1 into masonry slabs of hgWaterfallSlabSize(cols)
-// items so ui.List can virtualize arbitrarily large waterfall collections.
-func hgBuildWaterfallSlabs(n, cols int, gap float32, estimate func(i int) float32) []hgWaterfallSlab {
-	if n <= 0 {
-		return nil
-	}
-	if cols < 1 {
-		cols = 1
-	}
-	slabSize := hgWaterfallSlabSize(cols)
-	slabs := make([]hgWaterfallSlab, 0, (n+slabSize-1)/slabSize)
-	for start := 0; start < n; start += slabSize {
-		end := min(start+slabSize, n)
-		rel := hgDistributeMasonry(end-start, cols, gap, func(i int) float32 {
-			return estimate(start + i)
-		})
-		for col := range rel {
-			for k := range rel[col] {
-				rel[col][k] += start
-			}
-		}
-		slabs = append(slabs, hgWaterfallSlab{buckets: rel})
-	}
-	return slabs
-}
-
-// hgTrackWaterfallView renders 我的追剧 or 最近观看 as a virtualized multi-column
-// masonry waterfall with poster cards and inline expandable season lists.
-func (a *app) hgTrackWaterfallView(c *ui.Context, h *hgApp, tab int, groups []hgSeasonGroup[hgTrackEntry], showSource bool) {
-	cols, colW, gap := a.hgTrackWaterfallMetrics(c)
-	posterH := colW * 4.0 / 3.0
-	dense := a.hgDenseGrid
-	au := &h.auth
-	cache := &h.trackCache
-	slabKey := hgWaterfallSlabKey{
-		version:     cache.watch,
-		tab:         tab,
-		filter:      h.trackFilter,
-		cols:        cols,
-		colW:        int(colW + 0.5),
-		dense:       dense,
-		expandedRev: h.trackExpandedRev,
-		count:       len(groups),
-	}
-	if cache.trackWFKey != slabKey || len(cache.trackWFSlabs) == 0 {
-		if cache.trackWFKey.cols != 0 && (cache.trackWFKey.cols != cols || cache.trackWFKey.dense != dense) {
-			h.trackWaterfallList = ui.ListState{}
-		}
-		cache.trackWFSlabs = hgBuildWaterfallSlabs(len(groups), cols, gap, func(i int) float32 {
-			g := groups[i]
-			est := posterH + onOff(dense, float32(96), 116)
-			if len([]rune(g.BaseTitle)) > 11 {
-				est += 18
-			}
-			if au.signedIn && g.Primary.Item.InLocal && !g.Primary.Item.InCloud {
-				est += 22
-			}
-			if g.MultiSeason() && h.isTrackGroupExpanded(tab, g.Key) {
-				est += 18 + float32(len(g.Members))*64
-			}
-			return est
-		})
-		cache.trackWFKey = slabKey
-	}
-	slabs := cache.trackWFSlabs
-	now := time.Now()
-	h.trackWaterfallList.KeepOffset = true
-	h.trackWaterfallList.Key = func(row int) any { return row }
-	a.registerBackToTopList(&h.trackWaterfallList)
-	ui.List(c.Key(fmt.Sprintf("hg-track-wf:%d:%d:%d:%t", tab, h.trackSourceFilter, h.trackFilter, dense)), &h.trackWaterfallList, len(slabs), func(row int) {
-		slab := slabs[row]
-		ui.Row(c.Key(fmt.Sprintf("hg-track-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {
-			for colIdx := range cols {
-				ui.Column(c.Key(fmt.Sprintf("wf-col:%d", colIdx))).Grow(1).Basis(0).MinWidth(0).Gap(gap).Children(func() {
-					for _, idx := range slab.buckets[colIdx] {
-						a.hgTrackWaterfallCard(c, h, tab, groups[idx], dense, showSource, now)
-					}
-				})
+	list.KeepOffset = true
+	list.Key = func(row int) any { return row }
+	a.registerBackToTopList(list)
+	ui.List(c.Key(key), list, (count+cols-1)/cols, func(row int) {
+		ui.Row(c).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Stretch).Children(func() {
+			for col := range cols {
+				if idx := row*cols + col; idx < count {
+					card(idx)
+				} else {
+					ui.Box(c).Grow(1).Basis(0).MinWidth(0)
+				}
 			}
 		})
 	}).Grow(1).Padding(6, 0, 20, 0)
+}
+
+func (a *app) hgTrackWaterfallView(c *ui.Context, h *hgApp, tab int, groups []hgSeasonGroup[hgTrackEntry], showSource bool) {
+	now := time.Now()
+	key := fmt.Sprintf("hg-track-wf:%d:%d:%d:%t", tab, h.trackSourceFilter, h.trackFilter, a.hgDenseGrid)
+	a.hgWaterfallGrid(c, h, key, &h.trackWaterfallList, len(groups), func(idx int) {
+		a.hgTrackWaterfallCard(c, h, tab, groups[idx], a.hgDenseGrid, showSource, now)
+	})
+}
+
+func hgWaterfallTitle(c *ui.Context, key, title string, dense, playable bool) bool {
+	const lineHeight = 1.4
+	size := onOff(dense, float32(12.5), 13.5)
+	btn := ui.ButtonBase(c.Key(key)).Row().FillWidth().Height(2 * size * lineHeight).AlignItems(ui.Start).Justify(ui.Start).FocusRing(false).Label(tl(title)).Disabled(!playable)
+	btn.Children(func() {
+		ui.Text(c, tl(title)).FontSize(size).FontWeight(600).LineHeight(lineHeight).MaxLines(2).Shrink(1).MinWidth(0).
+			TextColor(onOff(playable && btn.Hovered(), pal.strong, pal.text))
+	})
+	return playable && btn.Clicked()
 }
 
 func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonGroup[hgTrackEntry], dense, showSource bool, now time.Time) {
@@ -1154,7 +1303,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 	onlyHere := au.signedIn && primary.InLocal && !primary.InCloud
 	title := hgFirstNonEmpty(onOff(multi, g.BaseTitle, ps.Title), "未命名剧集")
 
-	card := ui.Column(c.Key(fmt.Sprintf("wf-track:%d:%s", tab, g.Key))).FillWidth().Radius(12).Clip().
+	card := ui.Column(c.Key(fmt.Sprintf("wf-track:%d:%s", tab, g.Key))).Grow(1).Basis(0).MinWidth(0).Radius(12).Clip().
 		Background(pal.raised).Border(1, pal.hairline)
 	card.Children(func() {
 		toggledSeason := false
@@ -1180,7 +1329,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 					}
 				}
 				if multi {
-					badgeText := fmt.Sprintf("共 %d 季", len(g.Members))
+					badgeText := hgDramaText(g, dense)
 					badge := ui.ButtonBase(c.Key("wf-badge:" + g.Key)).Absolute().Top(8).Right(8).Row().Height(22).PaddingX(8).Radius(11).
 						AlignItems(ui.Center).FocusRing(false).Label(tl(badgeText))
 					badge.Background(onOff(badge.Hovered() || expanded, pal.accent, ui.RGBA(0, 0, 0, 0.72))).Children(func() {
@@ -1202,47 +1351,36 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 			})
 		})
 		if coverBtn.Clicked() && !toggledSeason {
-			a.hgOpenDetail(ps)
+			a.hgOpenTrackCard(tab, primary)
 		}
 
 		pad := onOff(dense, float32(8), 10)
 		ui.Column(c).FillWidth().Padding(pad).Gap(onOff(dense, float32(5), 7)).Children(func() {
-			titleBtn := ui.ButtonBase(c.Key("wf-title:" + g.Key)).Row().FillWidth().Justify(ui.Start).FocusRing(false).Label(tl(title))
-			titleBtn.Children(func() {
-				ui.Text(c, tl(title)).FontSize(onOff(dense, float32(12.5), 13.5)).FontWeight(600).
-					TextColor(onOff(titleBtn.Hovered(), pal.strong, pal.text)).MaxLines(2)
-			})
-			if titleBtn.Clicked() {
-				a.hgOpenDetail(ps)
+			if hgWaterfallTitle(c, "wf-title:"+g.Key, title, dense, true) {
+				a.hgOpenTrackCard(tab, primary)
 			}
 
 			when := ago(primary.UpdatedAt, now)
-			if primary.EpisodeCount > 0 || onlyHere || (!dense && when != "") {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					if primary.EpisodeCount > 0 {
-						ui.Text(c, tl(fmt.Sprintf("共%d集", primary.EpisodeCount))).FontSize(11).TextColor(pal.muted).SingleLine()
-					}
-					if onlyHere {
-						hgTag(c, "仅本机", pal.muted)
-					}
-					if !dense && when != "" {
-						ui.Spacer(c)
-						ui.Text(c, tl(when)).FontSize(10.5).TextColor(pal.faint).SingleLine()
-					}
-				})
-			}
+			ui.Row(c).FillWidth().Height(22).Gap(6).AlignItems(ui.Center).Children(func() {
+				if primary.EpisodeCount > 0 {
+					ui.Text(c, tl(fmt.Sprintf("共%d集", primary.EpisodeCount))).FontSize(11).TextColor(pal.muted).SingleLine()
+				}
+				if onlyHere {
+					hgTag(c, "仅本机", pal.muted)
+				}
+				if !dense && when != "" {
+					ui.Spacer(c)
+					ui.Text(c, tl(when)).FontSize(10.5).TextColor(pal.faint).SingleLine()
+				}
+			})
 
 			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 				watchKey := "wf-watch:" + ps.ID
 				if !multi {
 					watchKey = "track-watch:" + ps.ID
 				}
-				if hgCompactActionBtn(c, watchKey, onOff(primary.EpisodeIndex > 0, "继续观看", "查看剧集"), true) {
-					if primary.EpisodeIndex > 0 {
-						a.hgOpenPlayer(ps, nil, 0)
-					} else {
-						a.hgOpenDetail(ps)
-					}
+				if st := h.trackStatus(g); hgCompactActionBtn(c, watchKey, st.label(), true) {
+					a.hgTrackOpen(st, g)
 				}
 				if multi {
 					if hgExpandSeasonBtn(c, fmt.Sprintf("wf-exp:%d:%s", tab, g.Key), len(g.Members), expanded) {
@@ -1322,13 +1460,8 @@ func (a *app) hgTrackWaterfallSeasonItem(c *ui.Context, h *hgApp, tab int, m hgS
 			}
 		})
 		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-			watchLbl := onOff(e.EpisodeIndex > 0, "继续观看", "查看剧集")
-			if hgCompactActionBtnLabeled(c, "track-watch:"+s.ID, watchLbl, seasonBadge, true) {
-				if e.EpisodeIndex > 0 {
-					a.hgOpenPlayer(s, nil, 0)
-				} else {
-					a.hgOpenDetail(s)
-				}
+			if st := hgSeasonStatus(e); hgCompactActionBtnLabeled(c, "track-watch:"+s.ID, st.label(), seasonBadge, true) {
+				a.hgTrackOpen(st, hgSingleGroup(m))
 			}
 			switch tab {
 			case 0:
@@ -1356,58 +1489,11 @@ func (a *app) hgTrackWaterfallSeasonItem(c *ui.Context, h *hgApp, tab int, m hgS
 	})
 }
 
-// hgResWaterfallView renders 我的预约 as a virtualized multi-column masonry waterfall.
 func (a *app) hgResWaterfallView(c *ui.Context, h *hgApp, groups []hgSeasonGroup[hgReservation]) {
-	cols, colW, gap := a.hgTrackWaterfallMetrics(c)
-	posterH := colW * 4.0 / 3.0
-	dense := a.hgDenseGrid
-	cache := &h.trackCache
-	slabKey := hgWaterfallSlabKey{
-		version:     cache.reservations,
-		tab:         2,
-		filter:      h.resFilter,
-		cols:        cols,
-		colW:        int(colW + 0.5),
-		dense:       dense,
-		expandedRev: h.trackExpandedRev,
-		count:       len(groups),
-	}
-	if cache.resWFKey != slabKey || len(cache.resWFSlabs) == 0 {
-		if cache.resWFKey.cols != 0 && (cache.resWFKey.cols != cols || cache.resWFKey.dense != dense) {
-			h.resWaterfallList = ui.ListState{}
-		}
-		cache.resWFSlabs = hgBuildWaterfallSlabs(len(groups), cols, gap, func(i int) float32 {
-			g := groups[i]
-			est := posterH + onOff(dense, float32(94), 112)
-			if len([]rune(g.BaseTitle)) > 11 {
-				est += 18
-			}
-			if !g.Primary.Item.Online && g.Primary.Item.When != "" {
-				est += 18
-			}
-			if g.MultiSeason() && h.isTrackGroupExpanded(2, g.Key) {
-				est += 18 + float32(len(g.Members))*64
-			}
-			return est
-		})
-		cache.resWFKey = slabKey
-	}
-	slabs := cache.resWFSlabs
-	h.resWaterfallList.KeepOffset = true
-	h.resWaterfallList.Key = func(row int) any { return row }
-	a.registerBackToTopList(&h.resWaterfallList)
-	ui.List(c.Key(fmt.Sprintf("hg-res-wf:%d:%t", h.resFilter, dense)), &h.resWaterfallList, len(slabs), func(row int) {
-		slab := slabs[row]
-		ui.Row(c.Key(fmt.Sprintf("hg-res-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {
-			for colIdx := range cols {
-				ui.Column(c.Key(fmt.Sprintf("res-wf-col:%d", colIdx))).Grow(1).Basis(0).MinWidth(0).Gap(gap).Children(func() {
-					for _, idx := range slab.buckets[colIdx] {
-						a.hgResWaterfallCard(c, h, groups[idx], dense)
-					}
-				})
-			}
-		})
-	}).Grow(1).Padding(6, 0, 20, 0)
+	key := fmt.Sprintf("hg-res-wf:%d:%t", h.resFilter, a.hgDenseGrid)
+	a.hgWaterfallGrid(c, h, key, &h.resWaterfallList, len(groups), func(idx int) {
+		a.hgResWaterfallCard(c, h, groups[idx], a.hgDenseGrid)
+	})
 }
 
 func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgReservation], dense bool) {
@@ -1424,7 +1510,7 @@ func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 		title = title + " · " + primary.SeasonLabel
 	}
 
-	card := ui.Column(c.Key("wf-res:"+g.Key)).FillWidth().Radius(12).Clip().
+	card := ui.Column(c.Key("wf-res:"+g.Key)).Grow(1).Basis(0).MinWidth(0).Radius(12).Clip().
 		Background(pal.raised).Border(1, pal.hairline)
 	card.Children(func() {
 		toggledSeason := false
@@ -1482,18 +1568,15 @@ func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 
 		pad := onOff(dense, float32(8), 10)
 		ui.Column(c).FillWidth().Padding(pad).Gap(onOff(dense, float32(5), 7)).Children(func() {
-			titleBtn := ui.ButtonBase(c.Key("wf-res-title:" + g.Key)).Row().FillWidth().Justify(ui.Start).FocusRing(false).Label(tl(title)).Disabled(!primary.Playable)
-			titleBtn.Children(func() {
-				ui.Text(c, tl(title)).FontSize(onOff(dense, float32(12.5), 13.5)).FontWeight(600).
-					TextColor(onOff(primary.Playable && titleBtn.Hovered(), pal.strong, pal.text)).MaxLines(2)
-			})
-			if primary.Playable && titleBtn.Clicked() {
+			if hgWaterfallTitle(c, "wf-res-title:"+g.Key, title, dense, primary.Playable) {
 				a.hgOpenDetail(ps)
 			}
 
-			if !primary.Online && primary.When != "" {
-				ui.Text(c, tl(primary.When)).FontSize(11).TextColor(pal.muted).SingleLine()
-			}
+			ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Children(func() {
+				if !primary.Online && primary.When != "" {
+					ui.Text(c, tl(primary.When)).FontSize(11).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
+				}
+			})
 
 			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 				switch {

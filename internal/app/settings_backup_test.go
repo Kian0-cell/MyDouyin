@@ -148,7 +148,7 @@ func TestWebDAVJianguoyunRootBacksUpIntoAFolder(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 	}
 	d := davClient{cfg: webdavConfig{URL: "http://dav.jianguoyun.com/dav/", User: "me", Password: "dav-pass"}, http: &http.Client{Transport: tr}}
-	if err := d.check(t.Context()); err != nil {
+	if err := d.dav().Check(t.Context()); err != nil {
 		t.Fatalf("测试连接: %v", err)
 	}
 	data := []byte(`{"settings":{}}`)
@@ -580,10 +580,10 @@ func TestWebDAVTVBoxStateBackupAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	dav.mu.Lock()
-	_, uploaded := dav.files["/dav/MyDouyin/"+webdavTVBoxStateName]
+	_, uploaded := dav.files["/dav/MyDouyin/"+tvbox.BackupName]
 	dav.mu.Unlock()
 	if !uploaded {
-		t.Fatalf("WebDAV server missing %s", webdavTVBoxStateName)
+		t.Fatalf("WebDAV server missing %s", tvbox.BackupName)
 	}
 
 	to := settingsApp(t, `{"autoNext":false}`)

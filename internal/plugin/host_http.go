@@ -1,10 +1,12 @@
 package plugin
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moejs/webapi"
@@ -291,9 +294,12 @@ func (s *sessionStore) importCookie(rawCookie string, targetHost string, default
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked(defaultHost)
 	for _, ck := range parsed {
-		// Remove existing cookies with the same name on this host regardless of narrower path (e.g. /v1 guest cookie).
+		// Remove existing cookies with the same name on this host regardless of narrower path (e.g. /v1 guest cookie),
+		// and any parent-domain one the host would also receive: a Set-Cookie on .example.com must not ride along
+		// with, or shadow, the value imported for api.example.com.
 		s.data.Cookies = slices.DeleteFunc(s.data.Cookies, func(existing persistedCookie) bool {
-			return existing.Name == ck.Name && (existing.Domain == "" || existing.Domain == host || existing.Domain == defaultHost)
+			return existing.Name == ck.Name && (existing.Domain == "" || existing.Domain == host || existing.Domain == defaultHost ||
+				!existing.HostOnly && strings.HasSuffix(host, "."+existing.Domain))
 		})
 		s.data.Cookies = append(s.data.Cookies, ck)
 	}
@@ -426,13 +432,17 @@ func (b *brotliReadCloser) Close() error {
 }
 
 type pluginNetHost struct {
+	webLogin    bool
 	manifest    Manifest
 	sessions    *sessionStore
 	tr          *http.Transport
+	h1          *http.Transport // offers only http/1.1 in ALPN
+	h1Hosts     sync.Map        // host -> struct{}: spoke HTTP/2 without announcing it
 	client      *http.Client
 	mediaClient *http.Client
 
 	mu       sync.RWMutex
+	web      *webBinding
 	cfg      RuntimeConfig
 	baseURL  string
 	baseHost string
@@ -442,6 +452,7 @@ type pluginNetHost struct {
 
 func newPluginNetHost(m Manifest, cfg RuntimeConfig, onAuthState func(bool)) (*pluginNetHost, error) {
 	h := &pluginNetHost{
+		webLogin: m.HasCapability(CapWebLogin),
 		manifest: m,
 		sessions: newSessionStore(m, cfg.ProfileDir, onAuthState),
 	}
@@ -449,6 +460,10 @@ func newPluginNetHost(m Manifest, cfg RuntimeConfig, onAuthState func(bool)) (*p
 		return nil, err
 	}
 	h.tr = netproxy.NewTransport(h.proxyFor)
+	h.h1 = netproxy.NewTransport(h.proxyFor)
+	h.h1.Protocols = new(http.Protocols)
+	h.h1.Protocols.SetHTTP1(true)
+	h.h1.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	h.client = &http.Client{
 		Transport: &pluginRoundTripper{host: h},
 		Timeout:   2 * time.Minute,
@@ -496,6 +511,9 @@ func (h *pluginNetHost) applyConfig(cfg RuntimeConfig) error {
 	h.sessions.reconfigure(cfg.ProfileDir)
 
 	h.mu.Lock()
+	if h.cfg.ProfileDir != cfg.ProfileDir || h.baseURL != base {
+		h.detachWebLocked()
+	}
 	h.cfg = cfg
 	h.cfg.BaseURL = base
 	h.baseURL = base
@@ -506,14 +524,62 @@ func (h *pluginNetHost) applyConfig(cfg RuntimeConfig) error {
 
 	if h.tr != nil {
 		h.tr.CloseIdleConnections()
+		h.h1.CloseIdleConnections()
 	}
 	return nil
 }
 
 func (h *pluginNetHost) close() {
+	h.mu.Lock()
+	h.detachWebLocked()
+	h.mu.Unlock()
 	if h.tr != nil {
 		h.tr.CloseIdleConnections()
+		h.h1.CloseIdleConnections()
 	}
+}
+
+// roundTrip sends req over HTTP/1.1 only to a host whose TLS endpoint
+// switched to HTTP/2 when offered h2 in ALPN but never said so (#1109): Go
+// then reads the server's SETTINGS frame as a status line ("malformed HTTP
+// response \x00\x00…"), or the server's reset wipes it first and the read
+// ends in EOF. A failure on a connection with no ALPN answer is the only sign
+// left in the second case; such a connection was HTTP/1.1 already, so
+// dropping h2 from the offer costs nothing.
+func (h *pluginNetHost) roundTrip(req *http.Request) (*http.Response, error) {
+	if _, ok := h.h1Hosts.Load(req.URL.Host); ok {
+		return h.h1.RoundTrip(req)
+	}
+	var noALPN atomic.Bool
+	traced := req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			tc, ok := info.Conn.(*tls.Conn)
+			noALPN.Store(ok && tc.ConnectionState().NegotiatedProtocol == "")
+		},
+	}))
+	resp, err := h.tr.RoundTrip(traced)
+	if err == nil || !noALPN.Load() {
+		return resp, err
+	}
+	h.h1Hosts.Store(req.URL.Host, struct{}{})
+	// HTTP/2 frames mean the server dropped the request unread (GOAWAY on
+	// stream 0); after a bare EOF only a GET or HEAD is safe to send again.
+	if req.Method != http.MethodGet && req.Method != http.MethodHead &&
+		!strings.Contains(err.Error(), `malformed HTTP response "\x00\x00`) {
+		return nil, err
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		if req.GetBody == nil {
+			return nil, err
+		}
+		body, berr := req.GetBody()
+		if berr != nil {
+			return nil, err
+		}
+		req = req.Clone(req.Context())
+		req.Body = body
+	}
+	return h.h1.RoundTrip(req)
 }
 
 func (h *pluginNetHost) snapshotConfig() (baseURL, proxyURL, baseHost string, direct bool) {
@@ -566,32 +632,40 @@ type pluginRoundTripper struct {
 
 func (rt *pluginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	_, _, baseHost, _ := rt.host.snapshotConfig()
-
-	needClone := false
-	wantAcceptEnc := req.Header.Get("Accept-Encoding") == "" && req.Method != http.MethodHead && req.Header.Get("Range") == ""
-	var cookieHdr string
-	if req.Header.Get("Cookie") == "" && req.URL != nil {
-		cookieHdr = rt.host.sessions.cookieHeader(req.URL, baseHost)
-	}
-	if wantAcceptEnc || cookieHdr != "" {
-		needClone = true
-	}
 	outReq := req
-	if needClone {
-		outReq = req.Clone(req.Context())
-		if wantAcceptEnc {
-			outReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	if web := rt.host.webSession(); web != nil {
+		var err error
+		outReq, err = web.request(req)
+		if err != nil {
+			if req.Body != nil {
+				req.Body.Close()
+			}
+			return nil, err
 		}
-		if cookieHdr != "" {
-			outReq.Header.Set("Cookie", cookieHdr)
+	} else if !rt.host.webLogin && req.Header.Get("Cookie") == "" && req.URL != nil {
+		if cookies := rt.host.sessions.cookieHeader(req.URL, baseHost); cookies != "" {
+			outReq = req.Clone(req.Context())
+			outReq.Header.Set("Cookie", cookies)
 		}
 	}
+	if outReq.Header.Get("Accept-Encoding") == "" && outReq.Method != http.MethodHead && outReq.Header.Get("Range") == "" {
+		if outReq == req {
+			outReq = req.Clone(req.Context())
+		}
+		outReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	}
 
-	resp, err := rt.host.tr.RoundTrip(outReq)
+	resp, err := rt.host.roundTrip(outReq)
 	if err != nil {
 		return nil, err
 	}
-	rt.host.sessions.captureResponse(resp, baseHost)
+	if rt.host.webLogin {
+		resp.Request = req
+		resp.Header.Del("Set-Cookie")
+		resp.Header.Del("Set-Cookie2")
+	} else {
+		rt.host.sessions.captureResponse(resp, baseHost)
+	}
 
 	if req.Method != http.MethodHead && resp.Body != nil &&
 		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified &&

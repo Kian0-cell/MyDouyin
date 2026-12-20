@@ -7,6 +7,12 @@ extension Notification.Name {
     static let myDouyinLibraryDidChange = Notification.Name("MyDouyin.LibraryDidChange")
     static let myDouyinCompanionDidChange = Notification.Name("MyDouyin.CompanionDidChange")
     static let myDouyinCoreStateDidChange = Notification.Name("MyDouyin.CoreStateDidChange")
+    static let myDouyinCoreDidRecover = Notification.Name("MyDouyin.CoreDidRecover")
+    static let myDouyinWillEnterForeground = Notification.Name("MyDouyin.WillEnterForeground")
+    /// The core pulled 红果's cloud history, 追剧 and reservations: its 追剧 lists are stale.
+    static let myDouyinHongguoDidSync = Notification.Name("MyDouyin.HongguoDidSync")
+    /// MyLive's followed rooms changed outside its page (a backup import): its feeds are stale.
+    static let myDouyinLiveFollowsDidChange = Notification.Name("MyDouyin.LiveFollowsDidChange")
     /// A mode's login changed (`auth.updated`, a login or a logout): its channels and feeds may differ.
     static let myDouyinAuthDidChange = Notification.Name("MyDouyin.AuthDidChange")
     /// The core refused a settings change; `userInfo["message"]` says why and the settings were rolled back.
@@ -53,6 +59,7 @@ final class AppStore {
     private(set) var coreClient: CoreClient?
     private(set) var coreRepository: CoreMediaRepository?
     private(set) var coreState: CoreRuntimeState = .stopped
+    private(set) var loopbackProxyIntercepted: Bool = false
     var isCoreReady: Bool { coreClient != nil }
 
     /// Demo data instead of the core.
@@ -63,10 +70,15 @@ final class AppStore {
     var audioPlaybackDelegate: (any AudioPlaybackControlling)?
 
     private var bootTask: Task<Void, Never>?
+    private var recoveryTask: Task<Bool, Never>?
+    private var recoveryTaskForced = false
     private var eventStream: CoreEventStream?
     private var eventTask: Task<Void, Never>?
     private var bridge: NativeReverseBridge?
     private var eventsConnectedBefore = false
+    private var hongguoSyncTask: Task<Void, Never>?
+    private var lastHongguoSync: Date?
+    private static let hongguoSyncInterval: TimeInterval = 45
 
     func attachCore(state: CoreRuntimeState, client: CoreClient?, repository: CoreMediaRepository?) {
         self.coreState = state
@@ -90,7 +102,15 @@ final class AppStore {
         .readListen: .fanqie,
     ]
     private(set) var selectedChannelByMode: [ModeID: String] = [:]
-    private(set) var hongguoCompactList: Bool = UserDefaults.standard.bool(forKey: LocalSettingsKey.hongguoCompactList)
+    private(set) var hongguoCompactList: Bool
+    /// The mode the app opens on (#1112), kept on this device only.
+    private(set) var launchMode: ModeID
+    /// The tab each mode opens on until one is picked this session (#1112); a mode without one opens
+    /// on its first tab.
+    private(set) var launchChannels: [ModeID: String]
+    /// The live player's layout as last chosen; one room until then (#1111).
+    private(set) var liveGridLayout: LiveGridLayout
+    private let defaults: UserDefaults
 
     var settings = AppSettings() {
         didSet {
@@ -120,9 +140,17 @@ final class AppStore {
     /// Persistent background audio track (Ximalaya / audiobook) powering the floating mini bar.
     private(set) var activeAudio: AudioTrackState?
 
-    init(repository: MediaRepository) {
+    init(repository: MediaRepository, defaults: UserDefaults = .standard) {
         self.repository = repository
-        settings = Self.loadLocalSettings(over: AppSettings())
+        self.defaults = defaults
+        hongguoCompactList = defaults.bool(forKey: LocalSettingsKey.hongguoCompactList)
+        launchMode = defaults.string(forKey: LocalSettingsKey.launchMode).map(ModeID.init(rawValue:)) ?? .douyin
+        let savedChannels = defaults.dictionary(forKey: LocalSettingsKey.launchChannels) as? [String: String] ?? [:]
+        launchChannels = Dictionary(uniqueKeysWithValues: savedChannels.map { (ModeID(rawValue: $0.key), $0.value) })
+        liveGridLayout = defaults.string(forKey: LocalSettingsKey.liveGridLayout).flatMap(LiveGridLayout.init(rawValue:)) ?? .single
+        settings = Self.loadLocalSettings(over: AppSettings(), defaults: defaults)
+        activeMode = launchMode
+        rememberedModes[launchMode.group] = launchMode
         if forcesMock {
             seedMockData()
         }
@@ -146,17 +174,221 @@ final class AppStore {
             return
         }
         do {
-            let client = try CoreClient(endpoint: endpoint)
+            let client = try makeCoreClient(endpoint: endpoint)
             let repository = CoreMediaRepository(client: client)
             let bridge = NativeReverseBridge(client: client)
             bridge.start()
             self.bridge = bridge
             startEvents(client: client)
             attachCore(state: state, client: client, repository: repository)
-            await refreshAll()
+            async let probe: Void = refreshLoopbackProxyProbe()
+            async let refresh: Void = refreshAll()
+            _ = await (probe, refresh)
         } catch {
             attachCore(state: .failed(error.localizedDescription), client: nil, repository: nil)
         }
+    }
+
+    private func makeCoreClient(endpoint: CoreEndpoint) throws -> CoreClient {
+        try CoreClient(endpoint: endpoint) { [weak self] in
+            guard let self else { return nil }
+            return await self.recoverAndReturnClient()
+        }
+    }
+
+    private func recoverAndReturnClient() async -> CoreClient? {
+        guard await recoverCoreIfNeeded(force: false) else { return nil }
+        return coreClient
+    }
+
+    /// Probes loopback health with a direct session and with the system proxy (0.6s timeout).
+    /// When direct loopback answers `204`/`200` but the system-proxy session fails (e.g.
+    /// Shadowrocket intercepts `127.0.0.1` without `skip-proxy`), marks `loopbackProxyIntercepted`.
+    func refreshLoopbackProxyProbe() async {
+        guard let endpoint = coreState.endpoint else {
+            setLoopbackProxyIntercepted(false)
+            return
+        }
+        guard let request = Self.loopbackProbeRequest(for: endpoint) else {
+            setLoopbackProxyIntercepted(false)
+            return
+        }
+        async let directStatus = Self.probeLoopbackStatus(request: request, bypassProxy: true)
+        async let proxyStatus = Self.probeLoopbackStatus(request: request, bypassProxy: false)
+        let (direct, proxied) = await (directStatus, proxyStatus)
+        let directOK = direct.map { (200..<300).contains($0) } ?? false
+        let proxyOK: Bool
+        if let direct, let proxied {
+            proxyOK = direct == 204 ? proxied == 204 : (200..<300).contains(proxied)
+        } else {
+            proxyOK = false
+        }
+        setLoopbackProxyIntercepted(directOK && !proxyOK)
+    }
+
+    private func setLoopbackProxyIntercepted(_ intercepted: Bool) {
+        guard intercepted != loopbackProxyIntercepted else { return }
+        loopbackProxyIntercepted = intercepted
+        NotificationCenter.default.post(name: .myDouyinCoreStateDidChange, object: self)
+    }
+
+    private static func loopbackProbeRequest(for endpoint: CoreEndpoint) -> URLRequest? {
+        let mediaRaw = endpoint.mediaBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mediaRaw.isEmpty, let mediaBase = URL(string: mediaRaw), mediaBase.host != nil {
+            var request = URLRequest(url: mediaBase.appending(path: "_health"))
+            request.httpMethod = "GET"
+            request.timeoutInterval = 0.6
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            return request
+        }
+        let apiRaw = endpoint.apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !apiRaw.isEmpty, let apiBase = URL(string: apiRaw), apiBase.host != nil {
+            var request = URLRequest(url: apiBase.appending(path: "api/v1/health"))
+            request.httpMethod = "GET"
+            request.timeoutInterval = 0.6
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if !endpoint.token.isEmpty {
+                request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+            }
+            return request
+        }
+        return nil
+    }
+
+    nonisolated private static func probeLoopbackStatus(request: URLRequest, bypassProxy: Bool) async -> Int? {
+        let config: URLSessionConfiguration
+        if bypassProxy {
+            config = CoreClient.loopbackConfiguration(.ephemeral)
+        } else {
+            config = .ephemeral
+            config.waitsForConnectivity = false
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.urlCache = nil
+        }
+        config.timeoutIntervalForRequest = 0.6
+        config.timeoutIntervalForResource = 0.6
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (_, response) = try await session.data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode
+        } catch {
+            return nil
+        }
+    }
+
+    /// Flushes pending settings and drops idle Go sockets before iOS freezes the process,
+    /// unless background audio or background video listening is actively playing.
+    func handleDidEnterBackground() {
+        let keepAliveForAudio = activeAudio?.isPlaying == true || PlaybackEngine.hasActiveBackgroundPlayback
+        if pendingCoreSave != nil {
+            let application = UIApplication.shared
+            let work = Task {
+                try? await self.saveSettingsToCore()
+                if !keepAliveForAudio {
+                    await CoreRuntime.shared.suspend()
+                }
+            }
+            let taskID = application.beginBackgroundTask(withName: "MyDouyin.backgroundSuspend") { work.cancel() }
+            Task {
+                await work.value
+                application.endBackgroundTask(taskID)
+            }
+            return
+        }
+        guard !keepAliveForAudio else { return }
+        let application = UIApplication.shared
+        let suspendTask = Task { await CoreRuntime.shared.suspend() }
+        let taskID = application.beginBackgroundTask(withName: "MyDouyin.suspendCore") { suspendTask.cancel() }
+        Task {
+            await suspendTask.value
+            application.endBackgroundTask(taskID)
+        }
+    }
+
+    /// Posts `.myDouyinWillEnterForeground`, heals the Go core if iOS reclaimed its sockets,
+    /// refreshes the loopback proxy-interception probe, and wakes WebSockets immediately.
+    func handleWillEnterForeground() {
+        NotificationCenter.default.post(name: .myDouyinWillEnterForeground, object: self)
+        guard !usesMockData else { return }
+        Task { @MainActor in
+            let ok = await self.recoverCoreIfNeeded(force: false)
+            await self.refreshLoopbackProxyProbe()
+            if !ok {
+                self.eventStream?.reconnectNow()
+                self.bridge?.reconnectNow()
+            }
+        }
+    }
+
+    /// Single-flight core health check & recovery. Rebuilds `CoreClient`, `CoreMediaRepository`,
+    /// `CoreEventStream`, and `NativeReverseBridge` if the core rebound to a new endpoint.
+    @discardableResult
+    func recoverCoreIfNeeded(force: Bool = false) async -> Bool {
+        if usesMockData { return false }
+        if let existing = recoveryTask {
+            if !force || recoveryTaskForced {
+                return await existing.value
+            }
+            _ = await existing.value
+        }
+        recoveryTaskForced = force
+        let task = Task { @MainActor in
+            await self.performCoreRecovery(force: force)
+        }
+        recoveryTask = task
+        let ok = await task.value
+        recoveryTask = nil
+        recoveryTaskForced = false
+        return ok
+    }
+
+    private func performCoreRecovery(force: Bool) async -> Bool {
+        if coreClient == nil, let bootTask {
+            await bootTask.value
+        }
+        if usesMockData { return false }
+        let previousEndpoint = coreState.endpoint
+        let nextState = force ? await CoreRuntime.shared.resume() : await CoreRuntime.shared.ensureHealthy()
+        guard let nextEndpoint = nextState.endpoint else {
+            attachCore(state: nextState, client: nil, repository: nil)
+            return false
+        }
+
+        if previousEndpoint != nextEndpoint || coreClient == nil {
+            do {
+                let client = try makeCoreClient(endpoint: nextEndpoint)
+                let repository = CoreMediaRepository(client: client)
+                stopCoreSockets()
+                let bridge = NativeReverseBridge(client: client)
+                bridge.start()
+                self.bridge = bridge
+                startEvents(client: client)
+                attachCore(state: nextState, client: client, repository: repository)
+                NotificationCenter.default.post(name: .myDouyinCoreDidRecover, object: self)
+                return true
+            } catch {
+                attachCore(state: .failed(error.localizedDescription), client: nil, repository: nil)
+                return false
+            }
+        }
+
+        coreClient?.resetSession()
+        eventStream?.reconnectNow()
+        bridge?.reconnectNow()
+        if force {
+            NotificationCenter.default.post(name: .myDouyinCoreDidRecover, object: self)
+        }
+        return true
+    }
+
+    private func stopCoreSockets() {
+        eventTask?.cancel()
+        eventTask = nil
+        eventStream?.stop()
+        eventStream = nil
+        bridge?.stop()
+        bridge = nil
     }
 
     /// The data source screens read: the core once it runs (waiting for it to start), else demo data.
@@ -284,16 +516,30 @@ final class AppStore {
         let statuses = coreRepository.mapModeStatuses(modes, auth: auth)
         var states: [ModeID: CoreAuthState] = [:]
         for (key, state) in auth.modes {
-            if let mode = ModeID(rawValue: key) { states[mode] = state }
+            states[ModeID(rawValue: key)] = state
         }
         let loginChanged = statuses.mapValues(\.signedIn) != modeStatuses.mapValues(\.signedIn)
+        let hongguoSignedIn = statuses[.hongguo]?.signedIn == true && modeStatuses[.hongguo]?.signedIn != true
+        ModeRegistry.shared.update(plugins: modes, iconURL: coreClient.iconURL)
         modeStatuses = statuses
         authStates = states
+        // An uninstalled plugin's page goes away: back to the default mode, else the first shown.
+        if !isInstalled(activeMode), let fallback = fallbackMode {
+            selectMode(fallback)
+        }
         if loginChanged {
             channelsByMode.removeAll()
             NotificationCenter.default.post(name: .myDouyinAuthDidChange, object: self)
         }
+        if hongguoSignedIn { syncHongguoCloud(force: true) }
         NotificationCenter.default.post(name: .myDouyinSettingsDidChange, object: self)
+    }
+
+    /// After a plugin install or uninstall: the modes it changed, and the hidden-mode list the core reconciled.
+    func reloadPlugins() async {
+        async let statuses: Void = refreshModeStatuses()
+        async let settings: Void = refreshSettings()
+        _ = await (statuses, settings)
     }
 
     func refreshHistory() async {
@@ -339,7 +585,7 @@ final class AppStore {
     ) async throws {
         let client = try await self.client()
         let item = try await client.enqueueDownload(CoreDownloadRequest(
-            source: CoreModeID(rawValue: card.rawSourceID ?? card.source.rawValue), id: card.id,
+            source: card.source, id: card.id,
             title: card.title, subtitle: card.subtitle, author: card.author, cover: client.rawImageURL(card.coverURL),
             aspect: card.aspect.rawValue, routeId: routeId, episodeIndex: episodeIndex, episodeId: episodeId,
             quality: quality, audioQuality: audioQuality
@@ -418,7 +664,17 @@ final class AppStore {
         let wanted = CoreMediaRepository.coreSettings(from: settings, base: base)
         guard wanted != base else { return }
         do {
-            applyCoreSettings(try await coreClient.saveSettings(wanted))
+            let saved = try await coreClient.saveSettings(wanted)
+            applyCoreSettings(saved)
+            if saved.hiddenDouyinChannels != base.hiddenDouyinChannels {
+                _ = try? await loadChannels(for: .douyin)
+                NotificationCenter.default.post(name: .myDouyinSettingsDidChange, object: self)
+            }
+            // MyTV's tabs follow 显示网盘页; one left on 网盘 falls back to the first tab (#1152).
+            if saved.hideTvboxDisk != base.hideTvboxDisk {
+                _ = try? await loadChannels(for: .tvbox)
+                NotificationCenter.default.post(name: .myDouyinSettingsDidChange, object: self)
+            }
         } catch {
             applyCoreSettings(base)
             throw error
@@ -431,11 +687,13 @@ final class AppStore {
         static let readerFontSize = "MyDouyin.local.readerFontSize"
         static let readerAutoScrollWPM = "MyDouyin.local.readerAutoScrollWPM"
         static let hongguoCompactList = "MyDouyin.local.hongguoCompactList"
+        static let launchMode = "MyDouyin.local.launchMode"
+        static let launchChannels = "MyDouyin.local.launchChannels"
+        static let liveGridLayout = "MyDouyin.local.liveGridLayout"
     }
 
     /// The settings only the iOS app has; the core knows nothing of them.
-    private static func loadLocalSettings(over base: AppSettings) -> AppSettings {
-        let defaults = UserDefaults.standard
+    private static func loadLocalSettings(over base: AppSettings, defaults: UserDefaults) -> AppSettings {
         var settings = base
         if let raw = defaults.string(forKey: LocalSettingsKey.appearance), let value = AppAppearanceMode(rawValue: raw) {
             settings.appearance = value
@@ -451,7 +709,6 @@ final class AppStore {
     }
 
     private func persistLocalSettings() {
-        let defaults = UserDefaults.standard
         defaults.set(settings.appearance.rawValue, forKey: LocalSettingsKey.appearance)
         defaults.set(settings.readerPaperTheme.rawValue, forKey: LocalSettingsKey.readerPaperTheme)
         defaults.set(Double(settings.readerFontSize), forKey: LocalSettingsKey.readerFontSize)
@@ -464,6 +721,7 @@ final class AppStore {
         ModeGroup.allCases.filter { !visibleModes(in: $0).isEmpty }
     }
 
+    /// The group's installed, shown modes: built-ins, then plugins the core lists in that group.
     func visibleModes(in group: ModeGroup) -> [ModeID] {
         group.modes.filter { !settings.hiddenModes.contains($0) }
     }
@@ -473,13 +731,38 @@ final class AppStore {
         if let current = rememberedModes[group], visible.contains(current) {
             return current
         }
-        return visible.first ?? group.modes[0]
+        return visible.first ?? group.modes.first ?? .douyin
+    }
+
+    /// Where the app goes when the active mode disappears: the default mode when it is still
+    /// installed and shown, else the first shown group's mode.
+    var fallbackMode: ModeID? {
+        let mode = settings.defaultMode
+        if isInstalled(mode), !settings.hiddenModes.contains(mode) { return mode }
+        return visibleGroups.first.map(primaryMode(for:))
     }
 
     func selectMode(_ mode: ModeID) {
         activeMode = mode
         rememberedModes[mode.group] = mode
         NotificationCenter.default.post(name: .myDouyinModeDidChange, object: self)
+        if mode == .hongguo { syncHongguoCloud(force: false) }
+    }
+
+    /// Pulls 红果's cloud history, 追剧 and reservations into the core (POST /api/v1/hongguo/sync)
+    /// when signed in, at most once per `hongguoSyncInterval` unless `force`d, then refreshes what
+    /// shows them.
+    private func syncHongguoCloud(force: Bool) {
+        guard let coreClient, hongguoSyncTask == nil, modeStatuses[.hongguo]?.signedIn == true else { return }
+        let now = Date()
+        if !force, let lastHongguoSync, now.timeIntervalSince(lastHongguoSync) < Self.hongguoSyncInterval { return }
+        lastHongguoSync = now
+        hongguoSyncTask = Task {
+            defer { hongguoSyncTask = nil }
+            guard (try? await coreClient.syncHongguo()) != nil else { return }
+            await refreshHistory()
+            NotificationCenter.default.post(name: .myDouyinHongguoDidSync, object: self)
+        }
     }
 
     func selectOrCycleGroup(_ group: ModeGroup) {
@@ -510,6 +793,9 @@ final class AppStore {
         if let saved = selectedChannelByMode[mode], tabs.isEmpty || tabs.contains(where: { $0.id == saved }) {
             return saved
         }
+        if let launch = launchChannels[mode], tabs.contains(where: { $0.id == launch }) {
+            return launch
+        }
         return tabs.first?.id ?? ""
     }
 
@@ -517,9 +803,61 @@ final class AppStore {
         selectedChannelByMode[mode] = channelId
     }
 
+    /// Sets the mode the app opens on, here and as the core's default mode.
+    func setLaunchMode(_ mode: ModeID) {
+        launchMode = mode
+        defaults.set(mode.rawValue, forKey: LocalSettingsKey.launchMode)
+        settings.defaultMode = mode
+    }
+
+    /// Sets the tab `mode` opens on; nil goes back to its first tab.
+    func setLaunchChannel(_ channelId: String?, for mode: ModeID) {
+        launchChannels[mode] = channelId
+        defaults.set(
+            Dictionary(uniqueKeysWithValues: launchChannels.map { ($0.key.rawValue, $0.value) }),
+            forKey: LocalSettingsKey.launchChannels
+        )
+        NotificationCenter.default.post(name: .myDouyinSettingsDidChange, object: self)
+    }
+
+    func setLiveGridLayout(_ layout: LiveGridLayout) {
+        liveGridLayout = layout
+        defaults.set(layout.rawValue, forKey: LocalSettingsKey.liveGridLayout)
+    }
+
+    /// Follows the live room a pasted link, share text or room number names (POST /api/v1/live/follows).
+    /// `added` is false when it was already followed.
+    func followLive(input: String) async throws -> (card: MediaCard, added: Bool) {
+        guard let coreClient, let coreRepository else {
+            throw AppStoreError.coreUnavailable("内核还没启动，稍后再试")
+        }
+        let result = try await coreClient.followLive(input: input)
+        return (coreRepository.card(result.card), result.added)
+    }
+
+    /// A backup file of `file`'s kind as the desktop writes it (#1110).
+    func exportBackup(_ file: BackupFile) async throws -> Data {
+        guard let coreClient else { throw AppStoreError.coreUnavailable("内核还没启动，稍后再试") }
+        return try await coreClient.exportBackup(file)
+    }
+
+    /// Merges a backup file from the desktop or a phone, then refreshes what shows it.
+    func importBackup(_ file: BackupFile, data: Data) async throws -> CoreBackupImportResult {
+        guard let coreClient else { throw AppStoreError.coreUnavailable("内核还没启动，稍后再试") }
+        let result = try await coreClient.importBackup(file, data: data)
+        switch file {
+        case .liveFollows:
+            NotificationCenter.default.post(name: .myDouyinLiveFollowsDidChange, object: self)
+        case .hongguoTrack:
+            await refreshHistory()
+            NotificationCenter.default.post(name: .myDouyinHongguoDidSync, object: self)
+        }
+        return result
+    }
+
     func toggleHongguoLayout() {
         hongguoCompactList.toggle()
-        UserDefaults.standard.set(hongguoCompactList, forKey: LocalSettingsKey.hongguoCompactList)
+        defaults.set(hongguoCompactList, forKey: LocalSettingsKey.hongguoCompactList)
     }
 
     func cycleAppearance() {
@@ -528,7 +866,7 @@ final class AppStore {
     }
 
     func toggleModeVisibility(_ mode: ModeID) -> Bool {
-        let allVisible = ModeID.allCases.filter { !settings.hiddenModes.contains($0) }
+        let allVisible = ModeRegistry.shared.allModes.filter { !settings.hiddenModes.contains($0) }
         if !settings.hiddenModes.contains(mode) && allVisible.count <= 1 {
             return false
         }
@@ -536,7 +874,7 @@ final class AppStore {
             settings.hiddenModes.remove(mode)
         } else {
             settings.hiddenModes.insert(mode)
-            if activeMode == mode, let fallback = ModeID.allCases.first(where: { !settings.hiddenModes.contains($0) }) {
+            if activeMode == mode, let fallback = allVisible.first(where: { $0 != mode }) {
                 selectMode(fallback)
             }
         }
@@ -547,14 +885,14 @@ final class AppStore {
 
     /// POST /api/v1/auth/{mode}/logout, then the new login state.
     func logout(_ mode: ModeID) async throws {
-        try await client().logout(mode: CoreModeID(mode))
+        try await client().logout(mode: mode)
         await refreshModeStatuses()
     }
 
     /// Hands cookies to the mode (POST /api/v1/auth/{mode}/import), then the new login state.
     @discardableResult
     func importCookies(_ cookies: [CoreCookie], for mode: ModeID) async throws -> CoreAuthState {
-        let state = try await client().importAuth(mode: CoreModeID(mode), payload: cookies)
+        let state = try await client().importAuth(mode: mode, payload: cookies)
         await refreshModeStatuses()
         return state
     }
@@ -572,7 +910,7 @@ final class AppStore {
         watchHistory.removeAll { $0.id == card.id && $0.source == card.source }
         NotificationCenter.default.post(name: .myDouyinLibraryDidChange, object: self)
         guard let coreClient else { return }
-        let source = CoreModeID(rawValue: card.rawSourceID ?? card.source.rawValue)
+        let source = card.source
         Task { [weak self] in
             do {
                 try await coreClient.deleteHistory(source: source, id: card.id)
@@ -601,25 +939,37 @@ final class AppStore {
 
     /// Collects (追剧, 书架, 收藏) or un-collects the card in its platform account (POST /api/v1/play/interact).
     /// The local mark flips at once and flips back when the core refuses; demo data only flips it.
-    func setCollectedRemotely(_ collected: Bool, card: MediaCard) async throws {
+    /// Returns the collect count the core reports (0 when it has none).
+    @discardableResult
+    func setCollectedRemotely(_ collected: Bool, card: MediaCard) async throws -> Int64 {
         setCollected(collected, card: card)
-        guard !usesMockData else { return }
+        guard !usesMockData else { return 0 }
         do {
-            _ = try await client().interact(CoreInteraction(
-                source: CoreModeID(rawValue: card.rawSourceID ?? card.source.rawValue),
-                id: card.id, authorId: card.authorId, action: "collect", on: collected
-            ))
+            return try await client().interact(CoreInteraction(
+                source: card.source,
+                id: card.id, authorId: card.authorId, action: .collect, on: collected
+            )).favoriteCount
         } catch {
             setCollected(!collected, card: card)
             throw error
         }
     }
 
+    /// Likes or unlikes a work (POST /api/v1/play/interact with `like`); returns the core's like
+    /// state and count, which a plugin reads back from the site.
+    func setLiked(_ on: Bool, card: MediaCard) async throws -> (liked: Bool, likeCount: Int64) {
+        guard !usesMockData else { return (on, 0) }
+        let actions = try await client().interact(CoreInteraction(
+            source: card.source, id: card.id, authorId: card.authorId, action: .like, on: on
+        ))
+        return (actions.liked, actions.likeCount)
+    }
+
     /// Follows or unfollows a creator (POST /api/v1/play/interact with `follow`); returns the core's answer.
     func setFollowing(_ on: Bool, source: ModeID, id: String, authorId: String) async throws -> Bool {
         guard !usesMockData else { return on }
         let actions = try await client().interact(CoreInteraction(
-            source: CoreModeID(source), id: id, authorId: authorId, action: "follow", on: on
+            source: source, id: id, authorId: authorId, action: .follow, on: on
         ))
         return actions.followed
     }
@@ -771,6 +1121,11 @@ final class AppStore {
     // MARK: - Demo data
 
     private func seedMockData() {
+        // The demo data has the preinstalled 懂片帝 plugin's sample, as a core would list it.
+        ModeRegistry.shared.update(plugins: [CoreModeInfo(
+            id: .dongpian, name: "MyDongpian", label: "懂片帝", group: ModeGroup.vodDrama.rawValue, accentColor: "#6366F1",
+            ready: true, capabilities: ["home", "catalog", "detail", "search", "danmaku", "ai_search"], isPlugin: true
+        )], iconURL: { _ in nil })
         modeStatuses = repository.modeStatuses()
         watchHistory = repository.initialHistory()
         collections = repository.initialCollections()
@@ -813,16 +1168,57 @@ struct MockAsyncMediaRepository: AsyncMediaRepository {
         await MainActor.run { MockMediaRepository.shared.detail(for: card) }
     }
 
-    func comments(for card: MediaCard, cursor: String) async throws -> PagedCommentResult {
-        let items = await MainActor.run { MockMediaRepository.shared.comments(for: card) }
-        return PagedCommentResult(items: items, nextCursor: "", hasMore: false)
+    func playerDetail(for card: MediaCard) async throws -> MediaDetailData {
+        try await detail(for: card)
     }
 
-    func postComment(on card: MediaCard, text: String, replyId: String?) async throws -> CommentItem {
+    func comments(for card: MediaCard, cursor: String) async throws -> PagedCommentResult {
+        try await comments(for: card, episodeId: nil, cursor: cursor)
+    }
+
+    func comments(for card: MediaCard, episodeId: String?, cursor: String) async throws -> PagedCommentResult {
+        let items = await MainActor.run {
+            if let episodeId, !episodeId.isEmpty, card.source == .hongguo {
+                return MockMediaRepository.shared.episodeComments(for: card, episodeId: episodeId)
+            }
+            return MockMediaRepository.shared.comments(for: card)
+        }
+        let total = (episodeId?.isEmpty == false && card.source == .hongguo) ? 326 : (card.source == .hongguo ? 1080 : items.count)
+        return PagedCommentResult(items: items, nextCursor: "", hasMore: false, canPost: card.source != .hongguo, totalCount: total)
+    }
+
+    func commentReplies(for card: MediaCard, parentId: String, cursor: String) async throws -> PagedCommentResult {
+        try await commentReplies(for: card, episodeId: nil, parentId: parentId, cursor: cursor)
+    }
+
+    func commentReplies(for card: MediaCard, episodeId: String?, parentId: String, cursor: String) async throws -> PagedCommentResult {
+        let replies: [CommentItem] = [
+            CommentItem(
+                id: "\(parentId)-extra-1",
+                author: "远山青黛",
+                location: "北京",
+                text: "确实，这个思路很落地，比泛泛而谈强太多了。",
+                timeText: "昨天 16:20",
+                likeCount: 38,
+                liked: false,
+                isPinned: false,
+                replies: [],
+                avatarMood: .forestJade,
+                replyTo: ""
+            ),
+        ]
+        return PagedCommentResult(items: replies, nextCursor: "", hasMore: false)
+    }
+
+    func postComment(on card: MediaCard, episodeId: String?, text: String, replyId: String?, replyToReplyId: String?) async throws -> CommentItem {
         throw Self.unsupported
     }
 
-    func chapter(bookId: String, itemId: String) async throws -> ReadChapterData {
+    func likeComment(on card: MediaCard, episodeId: String?, commentId: String, like: Bool) async throws {}
+
+    func emotePanel(for card: MediaCard) async throws -> [EmotePackageItem] { [] }
+
+    func chapter(mode: ModeID, bookId: String, itemId: String) async throws -> ReadChapterData {
         throw Self.unsupported
     }
 

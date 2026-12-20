@@ -23,14 +23,23 @@ const (
 	primaryCooldown      = time.Minute
 )
 
-// releaseMirrors maps a file name prefix to the GitHub repository whose
-// latest release carries the same file.
-var releaseMirrors = []struct{ prefix, repo string }{
-	{"update-", "Kian0-cell/MyDouyin"},
-	{"mydouyin-", "Kian0-cell/MyDouyin"},
-	{"xodouyin-", "Kian0-cell/MyDouyin"},
-	{"SHA256SUMS", "Kian0-cell/MyDouyin"}, // the TV's update check (#304)
-	{"tvbox-engine", "margbug01/xiugou-tv"},
+// releaseMirrors maps a file name prefix to the GitHub repository and release
+// tag (empty means releases/latest) that carries the same file. Specific
+// mobile prefixes must appear before the generic "mydouyin-" desktop prefix so
+// mobile releases (--latest=false) never collide with desktop's releases/latest.
+var releaseMirrors = []struct {
+	prefix, repo, tag string
+	exact             bool
+}{
+	{"mobile-latest.json", "Kian0-cell/MyDouyin", "mobile-latest", true},
+	{"mydouyin-tv-", "Kian0-cell/MyDouyin", "mobile-latest", false},
+	{"mydouyin-ios-", "Kian0-cell/MyDouyin", "mobile-latest", false},
+	{"companion-latest.json", "Kian0-cell/MyDouyin", "", true},
+	{"update-", "Kian0-cell/MyDouyin", "", false},
+	{"mydouyin-", "Kian0-cell/MyDouyin", "", false},
+	{"xodouyin-", "Kian0-cell/MyDouyin", "", false},
+	{"SHA256SUMS", "Kian0-cell/MyDouyin", "", false}, // the TV's legacy update check (#304)
+	{"tvbox-engine", "margbug01/xiugou-tv", "", false},
 }
 
 // WithReleaseMirror wraps rt so a GET of a release file that fails to
@@ -106,7 +115,9 @@ func isMutableReleaseManifest(u *url.URL) bool {
 		return false
 	}
 	name := strings.TrimPrefix(u.Path, releasePath)
-	return name == "SHA256SUMS" || (strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json"))
+	return name == "SHA256SUMS" ||
+		name == "mobile-latest.json" || name == "companion-latest.json" ||
+		(strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json"))
 }
 
 type cancelOnCloseBody struct {
@@ -129,9 +140,18 @@ func githubMirror(u *url.URL) *url.URL {
 		return nil
 	}
 	for _, m := range releaseMirrors {
-		if strings.HasPrefix(name, m.prefix) {
-			return &url.URL{Scheme: "https", Host: "github.com", Path: "/" + m.repo + "/releases/latest/download/" + name}
+		if m.exact {
+			if name != m.prefix {
+				continue
+			}
+		} else if !strings.HasPrefix(name, m.prefix) {
+			continue
 		}
+		path := "/" + m.repo + "/releases/latest/download/" + name
+		if m.tag != "" {
+			path = "/" + m.repo + "/releases/download/" + m.tag + "/" + name
+		}
+		return &url.URL{Scheme: "https", Host: "github.com", Path: path}
 	}
 	return nil
 }

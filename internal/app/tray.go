@@ -73,23 +73,68 @@ func (a *app) trimIdleMemory() {
 }
 
 // pauseForTray pauses what plays as the window goes to the tray, unless
-// 缩到托盘时继续播放 keeps it playing, as for music (#362).
+// 缩到托盘时继续播放 keeps it playing, as for music (#362): the player
+// showing, every MyLive room and the split's other side (#1191). Background
+// tabs fall silent while there (trayHushed).
 func (a *app) pauseForTray() {
+	a.blurAutoPause, a.blurResume = false, nil
 	if !a.trayKeepsPlaying {
 		a.pausePlayback()
+		if pause := a.livePlayToggle(); pause != nil {
+			pause()
+		}
+		if sp, ok := a.sidePlayback(); ok && !sp.paused && sp.vp != nil && sp.vp.Playing() {
+			sp.toggle()
+		}
 	}
 	a.syncFollowAway()
 }
 
+// trayHushed reports whether background tabs play silent: the window is in
+// the tray without 缩到托盘时继续播放, or behind 老板键 (#1191).
+func (a *app) trayHushed() bool {
+	return a.inTray && (a.bossHidden || !a.trayKeepsPlaying)
+}
+
+// reopened runs as macOS reopens the app from its Dock icon, Launchpad or
+// Finder. AppKit only brings back a minimized window, so a window hidden in
+// the tray or by 老板键 stayed hidden behind a bare Dock icon (#1191).
+func (a *app) reopened(bool) {
+	a.post(func() {
+		switch {
+		case a.bossHidden:
+			a.bossKey()
+		case a.inTray:
+			a.showFromTray()
+		}
+	})
+}
+
 // minimizedToTray runs as the main window is minimized: with 最小化窗口时缩
-// 到托盘 on (#362) the window goes on to the tray, as a close does with 关闭
-// 窗口时缩到托盘. 小窗 minimizes the window itself, and 老板键 and a quit
-// hide it their own way. Without a tray the window stays minimized.
+// 到托盘 on (#362) the window goes on to the tray. Minimizing is leaving the
+// app, so 切走窗口时 still decides what plays (#785): 自动暂停 pauses it to
+// play on as the window comes back, 自动小窗播放 opens 小窗 instead of the
+// tray, the window left minimized for 小窗 to return to. 缩到托盘时继续播放
+// overrides both and plays on in the tray; with 不处理, or nothing for 小窗
+// to play, the tray pauses as a close does. 小窗 minimizes the window
+// itself, and 老板键 and a quit hide it their own way. Without a tray the
+// window stays minimized, and the blur that follows does 切走窗口时.
 func (a *app) minimizedToTray() {
 	if !a.minimizeToTray || a.pipOn || a.bossHidden || a.quitting || a.inTray {
 		return
 	}
-	if a.hideToTray() {
+	follow := !a.trayKeepsPlaying
+	if follow && a.blurAction == blurPip {
+		if a.leaveAs(blurPip); a.pipOn {
+			return
+		}
+	}
+	if !a.hideToTray() {
+		return
+	}
+	if follow && a.blurAction == blurPause {
+		a.leaveAs(blurPause)
+	} else {
 		a.pauseForTray()
 		a.trimIdleMemory()
 	}
@@ -141,6 +186,8 @@ func (a *app) playToggle() func() {
 		if p := a.activePlugin(); p != nil && p.player != nil && !p.player.paused && !p.player.finished {
 			toggle = a.pluginTogglePlay
 		}
+	case a.mode == modeLive:
+		toggle = a.livePlayToggle()
 	}
 	if toggle == nil && a.xmActivelyPlaying() {
 		toggle = a.xmTogglePlay
@@ -259,18 +306,56 @@ func (b *blurResumeClick) consumeClick(now time.Time) bool {
 	return within
 }
 
+// windowBlurred runs as any window of the app loses the keyboard (#220,
+// #1165). Windows reports no app going inactive, so the app no longer
+// active once things settle is the user gone to another app; a window of
+// its own taking the keyboard is not.
+func (a *app) windowBlurred() {
+	if a.blurAction == blurKeep {
+		return
+	}
+	time.AfterFunc(blurSettle, func() {
+		a.post(func() {
+			if !a.isAppActive() {
+				a.leftApp()
+			}
+		})
+	})
+}
+
+func (a *app) isAppActive() bool {
+	if a.appActive != nil {
+		return a.appActive()
+	}
+	return mygo.App.IsActive()
+}
+
 // leftApp runs as the user goes to another app (#220): with 自动暂停 it
 // pauses what plays, with 自动小窗播放 it plays it on in 小窗, where
 // there is one. 小窗 open already, 老板键 and a quit are left alone.
+// MyBili's video windows pause with 自动暂停 whatever the main window
+// shows (#1165).
 func (a *app) leftApp() {
-	// The tray has its own say on what plays (缩到托盘时继续播放).
+	a.clearHeldPlayerKey()
+	if a.blurAction == blurPause && !a.quitting && a.bili != nil {
+		for _, bw := range a.bili.windows {
+			bw.autoPause()
+		}
+	}
+	// The tray decided what plays there as the window went (minimizedToTray).
 	if a.pipOn || a.stealth.hidMain || a.bossHidden || a.inTray || a.quitting {
 		return
 	}
+	a.leaveAs(a.blurAction)
+}
+
+// leaveAs does one of 切走窗口时's choices to what plays as the app is left.
+func (a *app) leaveAs(action string) {
 	a.blurClick.reset()
-	switch a.blurAction {
+	switch action {
 	case blurPause:
-		if a.blurResume == nil && (!a.isShortVideo() || a.cur().plays()) {
+		a.blurAutoPause = true
+		if a.blurResume == nil && (!a.isShortVideo() || a.shortPlays()) {
 			a.blurResume = a.pausePlayback()
 		}
 	case blurPip:
@@ -283,10 +368,19 @@ func (a *app) leftApp() {
 	a.syncFollowAway()
 }
 
+// shortPlays reports whether the Douyin surface shows a video to play or
+// pause: the stage, or a search result playing in the single-column list
+// (#744), both of which a.toggle pauses.
+func (a *app) shortPlays() bool {
+	return len(a.pages) > 0 && a.cur().plays() || a.searchInline != nil
+}
+
 // cameBack undoes leftApp as the main window has the keyboard again: what
 // it paused plays on, unless it plays already, and the 小窗 it opened
 // closes, the video back in the main window. What the user paused stays.
 func (a *app) cameBack() {
+	a.restoreExternalTray()
+	a.blurAutoPause = false
 	if resume := a.blurResume; resume != nil {
 		a.blurResume = nil
 		if a.playToggle() == nil {
@@ -298,13 +392,22 @@ func (a *app) cameBack() {
 		a.blurPip = false
 		a.setPip(false)
 	}
+	if a.bili != nil {
+		for _, bw := range a.bili.windows {
+			bw.comeBack()
+		}
+	}
 	a.syncFollowAway()
+	if a.mode.isPlugin() { // back from reading on the phone, perhaps
+		a.pluginCameBack(a.activePlugin())
+	}
 }
 
 func (a *app) pauseOnScreenLock() {
+	a.blurResume = nil
 	a.screenLocked = true
 	a.screenLocks++
-	if !a.isShortVideo() || a.cur().plays() {
+	if !a.isShortVideo() || a.shortPlays() {
 		a.pausePlayback()
 	}
 	if sp, ok := a.sidePlayback(); ok && !sp.paused && sp.vp != nil && sp.vp.Playing() {
@@ -318,8 +421,22 @@ func (a *app) pauseOnScreenLock() {
 // pauseOnOpen captures whether playback should start paused when a stream
 // finishes opening, even if the screen has unlocked by then.
 func (a *app) pauseOnOpen() func() bool {
+	if a.reopeningPaused {
+		return func() bool { return true }
+	}
 	locked, locks := a.screenLocked, a.screenLocks
-	return func() bool { return locked || locks != a.screenLocks }
+	return func() bool {
+		if locked || locks != a.screenLocks || a.bossHidden {
+			return true
+		}
+		if a.blurAutoPause {
+			if a.blurResume == nil {
+				a.blurResume = a.playToggle()
+			}
+			return true
+		}
+		return a.inTray && !a.trayKeepsPlaying
+	}
 }
 
 // bossKey is 老板键 (#48): it pauses and hides the window and its Dock or
@@ -328,8 +445,7 @@ func (a *app) pauseOnOpen() func() bool {
 func (a *app) bossKey() {
 	if a.bossHidden {
 		resume := a.bossResume
-		a.showFromTray()
-		mygo.App.Focus() // the app was in the background as the key came
+		a.showFromTray() // which focuses the app, in the background as the key came
 		if resume != nil {
 			resume()
 		}
@@ -460,9 +576,9 @@ func (a *app) globalPlayPause() {
 	a.redraw()
 }
 
-// applyBossKey syncs 老板键 and 全局播放 / 暂停's system-wide shortcuts,
-// unregistering changed bindings first so swapping keys between global actions
-// never collides with an old registration (#48, #531).
+// applyBossKey syncs 老板键, 全局播放 / 暂停 and 全局静音's system-wide
+// shortcuts, unregistering changed bindings first so swapping keys between
+// global actions never collides with an old registration (#48, #531, #981).
 func (a *app) applyBossKey() {
 	gs := a.globalShortcuts()
 	if gs == nil {
@@ -470,6 +586,7 @@ func (a *app) applyBossKey() {
 	}
 	wantBoss := a.boundAccelerator(actBoss)
 	wantPlay := a.boundAccelerator(actGlobalPlay)
+	wantMute := a.boundAccelerator(actGlobalMute)
 	if a.bossAcc != "" && a.bossAcc != wantBoss {
 		gs.Unregister(a.bossAcc)
 		a.bossAcc = ""
@@ -477,6 +594,10 @@ func (a *app) applyBossKey() {
 	if a.globalPlayAcc != "" && a.globalPlayAcc != wantPlay {
 		gs.Unregister(a.globalPlayAcc)
 		a.globalPlayAcc = ""
+	}
+	if a.globalMuteAcc != "" && a.globalMuteAcc != wantMute {
+		gs.Unregister(a.globalMuteAcc)
+		a.globalMuteAcc = ""
 	}
 	sync := func(want string, acc, keyErr *string, label string, fn func()) {
 		if want == *acc && *keyErr == "" {
@@ -498,6 +619,7 @@ func (a *app) applyBossKey() {
 	}
 	sync(wantBoss, &a.bossAcc, &a.bossErr, "老板键", a.bossKey)
 	sync(wantPlay, &a.globalPlayAcc, &a.globalPlayErr, "全局播放 / 暂停", a.globalPlayPause)
+	sync(wantMute, &a.globalMuteAcc, &a.globalMuteErr, "全局静音 / 取消静音", a.toggleGlobalMute)
 }
 
 func (a *app) unregisterGlobalKeys() {
@@ -505,7 +627,7 @@ func (a *app) unregisterGlobalKeys() {
 	if gs == nil {
 		return
 	}
-	for _, acc := range []*string{&a.bossAcc, &a.globalPlayAcc, &a.stealth.acc} {
+	for _, acc := range []*string{&a.bossAcc, &a.globalPlayAcc, &a.globalMuteAcc, &a.stealth.acc} {
 		if *acc != "" {
 			gs.Unregister(*acc)
 			*acc = ""
@@ -548,7 +670,7 @@ func (a *app) syncTray() {
 	switch {
 	case a.quitting:
 		a.destroyTray()
-	case a.alwaysShowTray || a.inTray || a.dmUnread() > 0:
+	case a.alwaysShowTray || a.inTray || a.trayDMUnread() > 0:
 		a.makeTray()
 		a.refreshTrayMenu()
 	default:
@@ -604,6 +726,9 @@ func (a *app) hideToTray() bool {
 	if !a.makeTray() {
 		return false
 	}
+	if a.searchInline != nil {
+		a.release(a.searchInline)
+	}
 	a.setPip(false)
 	if a.win != nil {
 		a.win.Hide()
@@ -615,6 +740,7 @@ func (a *app) hideToTray() bool {
 		log.Printf("settings: flush on hide to tray: %v", err)
 	}
 	a.inTray = true
+	a.browserApplyAllBackgroundVolumes()
 	a.releaseIdleWebViews()
 	a.scheduleHeapTrim()
 	a.syncFollowAway()
@@ -718,7 +844,7 @@ type trayMenuState struct {
 }
 
 func (a *app) trayState() trayMenuState {
-	s := trayMenuState{unread: a.dmUnread(), english: uiEnglish.Load(), canHide: !a.inTray && !a.bossHidden, muted: a.trayIsMuted(), xm: a.xmPlaying()}
+	s := trayMenuState{unread: a.trayDMUnread(), english: uiEnglish.Load(), canHide: !a.inTray && !a.bossHidden, muted: a.trayIsMuted(), xm: a.xmPlaying()}
 	if s.xm {
 		pl := &a.xm.player
 		s.title = xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅"))
@@ -733,6 +859,7 @@ func (a *app) trayState() trayMenuState {
 	return s
 }
 
+// dmUnread is the new messages not read yet, 私信's badge.
 func (a *app) dmUnread() int {
 	if a.dmWatch == nil {
 		return 0
@@ -740,11 +867,20 @@ func (a *app) dmUnread() int {
 	return a.dmWatch.total
 }
 
+// trayDMUnread is the tray's mark of them, which only desktop notifications
+// promise (their settings row).
+func (a *app) trayDMUnread() int {
+	if !a.dmPrefs.Enabled {
+		return 0
+	}
+	return a.dmUnread()
+}
+
 func (a *app) refreshTrayMenu() {
 	if a.tray == nil || a.quitting {
 		return
 	}
-	n, english := a.dmUnread(), uiEnglish.Load()
+	n, english := a.trayDMUnread(), uiEnglish.Load()
 	if n != a.trayDMCount || n > 0 && english != a.trayDMEnglish {
 		if (n > 0) != (a.trayDMCount > 0) {
 			icon := trayPNG
@@ -860,6 +996,21 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 	return items
 }
 
+// A Dock can restore or activate the window without a tray click.
+// Never call Show or Focus from inside those notifications.
+func (a *app) restoreExternalTray() {
+	if !a.inTray || a.bossHidden || a.quitting || (a.win != nil && (!a.win.IsVisible() || a.win.IsMinimized())) {
+		return
+	}
+	a.inTray = false
+	if a.win != nil {
+		mygo.App.Dock.Show()
+	}
+	a.browserApplyAllBackgroundVolumes()
+	a.syncTray()
+	a.syncFollowAway()
+}
+
 // showFromTray brings the window back from the tray, restored if it went
 // there minimized, and tears down the tray icon unless 托盘图标常驻 is on.
 func (a *app) showFromTray() {
@@ -873,6 +1024,7 @@ func (a *app) showFromTray() {
 	}
 	a.awayMainOff = false
 	a.awayMainMin = a.win != nil && a.win.IsMinimized()
+	a.browserApplyAllBackgroundVolumes()
 	a.syncFollowAway()
 	a.syncTray()
 }

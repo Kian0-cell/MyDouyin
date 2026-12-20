@@ -398,14 +398,23 @@ func TestIssueTemplatesMatchTriageWorkflow(t *testing.T) {
 		"stale-version",
 		"platform:android",
 		"platform:android-tv",
+		"platform:ios",
 		"mode:live",
 		"mode:ximalaya",
 		"mode:plugin",
 		"area:window",
 		"lane:isolated-mode",
+		"lane:desktop-shell",
+		"lane:plugin",
 		"lane:media-win",
 		"lane:android-tv",
+		"lane:ios",
 		"lane:feature",
+		"wishlist",
+		"feature:tweak",
+		"approved",
+		"triage:deep-dive",
+		"P0:critical",
 	} {
 		if !strings.Contains(triage, `"`+wantLabel+`"`) {
 			t.Errorf("issue-triage.yml missing label definition %q", wantLabel)
@@ -661,6 +670,141 @@ async function execCase(tc) {
 			t.Errorf("manual_lane_preserved_on_edit added extra lane %q when lane:media-win already existed", lbl)
 		}
 	}
+
+	t.Run("ios_and_ops_labels", func(t *testing.T) {
+		opsCases := []triageCase{
+			{
+				Name:  "ios_platform_field",
+				Title: "抖音播放视频画面卡顿",
+				Body: "### 应用版本\n0.3.12\n### 系统\niOS\n### 系统版本和硬件\niPhone 16 Pro, iOS 18.2\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开抖音推荐页\n2. 连续滑 5 条视频\n### 实际发生了什么\n播放卡顿，截图如下 ![shot](https://example.com/ios.png)\n### 诊断信息\n```text\n\n```",
+			},
+			{
+				Name:  "ios_iphone_title_no_android_false_positive",
+				Title: "iPhone 手机端打开红果闪退",
+				Body: "### 应用版本\n0.3.12\n### 系统\n其他\n### 系统版本和硬件\niPhone 15, iOS 18.1\n### 出问题的模式\n红果短剧（MyHongguo）\n" +
+					"### 复现步骤\n1. 打开红果\n2. 点击播放\n### 实际发生了什么\n直接闪退 ![crash](https://example.com/iphone.png)\n### 诊断信息\n```text\n\n```",
+			},
+			{
+				Name:  "ios_ipad_keyword",
+				Title: "iPad 横屏切竖屏导航栏错位",
+				Body: "### 应用版本\n0.3.12\n### 系统\n其他\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开应用\n2. 旋转屏幕\n### 实际发生了什么\n导航栏重叠",
+			},
+			{
+				Name:   "ops_labels_preserved_on_edit",
+				Title:  "Windows 抖音评论加载失败",
+				Labels: []string{"bug", "bot:working", "fixed-in-main", "approved", "triage:deep-dive", "P0:critical", "needs-info", "stale-version", "platform:windows", "mode:douyin"},
+				Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开评论区\n2. 往下滑动\n### 实际发生了什么\n评论区加载失败\n### 诊断信息\n" + validDiag,
+			},
+			{
+				Name:  "desktop_shell_global_bug_routed",
+				Title: "多标签页模式下 Ctrl+Tab 无法切换顶部标签页",
+				Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n不分模式（窗口、设置、更新、快捷键等）\n" +
+					"### 复现步骤\n1. 打开两个标签页并展开右侧面板\n2. 按 Ctrl+Tab\n### 实际发生了什么\n顶部标签页没有切换",
+			},
+			{
+				Name:  "desktop_plugin_xhs_routed",
+				Title: "小红书扫码登录后提示授权失败",
+				Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n插件市场 / 扩展插件\n" +
+					"### 复现步骤\n1. 打开小红书插件\n2. 扫码登录\n### 实际发生了什么\n页面提示授权失败\n### 诊断信息\n" + validDiag,
+			},
+			{
+				Name:  "feature_wishlist_kind",
+				Title: "希望插件市场支持接入 Emby",
+				Body: "### 系统\nWindows 10 / 11\n### 需求类型\n接入新平台或新插件\n### 涉及的模式\n插件市场 / 扩展插件\n" +
+					"### 什么场景下需要它\n想直接连家里的 Emby 服务器看片\n### 希望它怎么工作\n在插件市场安装后填写服务器地址",
+			},
+			{
+				Name:  "win_ui_mentions_playing_not_media_win",
+				Title: "抖音「TA的作品」点击「正在播放」无法定位当前视频",
+				Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开任意视频右侧 TA 的作品\n2. 点击「正在播放」按钮\n### 实际发生了什么\n提示没找到正在播放的视频",
+			},
+			{
+				Name:  "feature_tweak_kind",
+				Title: "希望给老板键增加继续播放开关",
+				Body: "### 系统\nmacOS\n### 需求类型\n快捷键、界面微调或细粒度开关\n### 涉及的模式\n不分模式（窗口、设置、更新、快捷键等）\n" +
+					"### 什么场景下需要它\n听播客时想隐藏窗口但不断音\n### 希望它怎么工作\n设置里加一个开关控制老板键是否暂停",
+			},
+		}
+		opsCasesPath := filepath.Join(t.TempDir(), "ops_cases.json")
+		opsCasesJSON, err := json.Marshal(opsCases)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(opsCasesPath, opsCasesJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opsOut, err := exec.Command(nodeBin, runnerPath, scriptPath, opsCasesPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("node ops triage execution failed: %v\n%s", err, opsOut)
+		}
+		var opsGot map[string]triageResult
+		if err := json.Unmarshal(opsOut, &opsGot); err != nil {
+			t.Fatalf("parse ops triage output: %v\n%s", err, opsOut)
+		}
+
+		res := opsGot["ios_platform_field"]
+		if !slices.Contains(res.Added, "platform:ios") || !slices.Contains(res.Added, "lane:ios") {
+			t.Errorf("ios_platform_field added = %v, want platform:ios and lane:ios", res.Added)
+		}
+		if slices.Contains(res.Added, "platform:android") || slices.Contains(res.Added, "platform:macos") || slices.Contains(res.Added, "lane:android-tv") || slices.Contains(res.Added, "needs-info") {
+			t.Errorf("ios_platform_field unexpected labels in %v", res.Added)
+		}
+
+		res = opsGot["ios_iphone_title_no_android_false_positive"]
+		if !slices.Contains(res.Added, "platform:ios") || !slices.Contains(res.Added, "lane:ios") {
+			t.Errorf("ios_iphone_title_no_android_false_positive added = %v, want platform:ios and lane:ios", res.Added)
+		}
+		if slices.Contains(res.Added, "platform:android") || slices.Contains(res.Added, "needs-info") {
+			t.Errorf("ios_iphone_title_no_android_false_positive unexpected labels in %v", res.Added)
+		}
+
+		res = opsGot["ios_ipad_keyword"]
+		if !slices.Contains(res.Added, "platform:ios") || !slices.Contains(res.Added, "lane:ios") || slices.Contains(res.Added, "platform:android") {
+			t.Errorf("ios_ipad_keyword added = %v, want platform:ios and lane:ios without platform:android", res.Added)
+		}
+
+		res = opsGot["ops_labels_preserved_on_edit"]
+		for _, protected := range []string{"bot:working", "fixed-in-main", "approved", "triage:deep-dive", "P0:critical"} {
+			if slices.Contains(res.Removed, protected) {
+				t.Errorf("ops_labels_preserved_on_edit stripped protected label %q: removed=%v", protected, res.Removed)
+			}
+			if slices.Contains(res.Added, protected) {
+				t.Errorf("ops_labels_preserved_on_edit re-added existing protected label %q: added=%v", protected, res.Added)
+			}
+		}
+		if !slices.Contains(res.Removed, "needs-info") || !slices.Contains(res.Removed, "stale-version") {
+			t.Errorf("ops_labels_preserved_on_edit removed = %v, want needs-info and stale-version cleared", res.Removed)
+		}
+
+		res = opsGot["desktop_shell_global_bug_routed"]
+		if !slices.Contains(res.Added, "lane:desktop-shell") {
+			t.Errorf("desktop_shell_global_bug_routed added = %v, want lane:desktop-shell", res.Added)
+		}
+
+		res = opsGot["desktop_plugin_xhs_routed"]
+		if !slices.Contains(res.Added, "mode:plugin") || !slices.Contains(res.Added, "lane:plugin") {
+			t.Errorf("desktop_plugin_xhs_routed added = %v, want mode:plugin and lane:plugin", res.Added)
+		}
+
+		res = opsGot["feature_wishlist_kind"]
+		if !slices.Contains(res.Added, "lane:feature") || !slices.Contains(res.Added, "wishlist") || !slices.Contains(res.Added, "platform:windows") {
+			t.Errorf("feature_wishlist_kind added = %v, want lane:feature, wishlist, platform:windows", res.Added)
+		}
+
+		res = opsGot["win_ui_mentions_playing_not_media_win"]
+		if !slices.Contains(res.Added, "lane:isolated-mode") || slices.Contains(res.Added, "lane:media-win") {
+			t.Errorf("win_ui_mentions_playing_not_media_win added = %v, want lane:isolated-mode without lane:media-win", res.Added)
+		}
+
+		res = opsGot["feature_tweak_kind"]
+		if !slices.Contains(res.Added, "lane:feature") || !slices.Contains(res.Added, "feature:tweak") || !slices.Contains(res.Added, "platform:macos") {
+			t.Errorf("feature_tweak_kind added = %v, want lane:feature, feature:tweak, platform:macos", res.Added)
+		}
+	})
 }
 
 func extractWorkflowScript(t *testing.T, yamlText string) string {

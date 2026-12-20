@@ -49,7 +49,7 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 			*f = flexInt64(v)
 			return nil
 		}
-		*f = flexInt64(parseCNCount(s))
+		*f = flexInt64(ParseCount(s))
 		return nil
 	}
 	if n, err := strconv.ParseInt(string(b), 10, 64); err == nil {
@@ -276,7 +276,7 @@ type DislikeReason struct {
 // Video represents one Bilibili video card or archive metadata.
 type Video struct {
 	AID            int64
-	EPID           int64 // followed episode in the dynamic feed
+	EPID           int64 // PGC episode from a dynamic card or video detail redirect
 	BVID           string
 	CID            int64
 	Title          string
@@ -493,6 +493,7 @@ type CommentSegment struct {
 	Text string
 	URL  string
 	MID  int64
+	Size int // Bilibili emote meta.size: 1 = inline face, 2 = large sticker (0 = unspecified)
 }
 
 // CommentPicture is a picture attached to a comment.
@@ -538,6 +539,7 @@ type DynamicPost struct {
 	OrigBVID     string
 	OrigCover    string
 	OrigLink     string
+	TextSegments []CommentSegment
 }
 
 // DynamicQuery picks a page of 关注动态: from Offset on, every post that
@@ -695,6 +697,7 @@ const (
 	LiveEventDanmaku LiveEventKind = iota
 	LiveEventGift
 	LiveEventSuperChat
+	LiveEventSuperChatDelete
 	LiveEventInteract
 	LiveEventPopularity
 	LiveEventStatus
@@ -702,14 +705,20 @@ const (
 
 // LiveEvent is one decoded real-time event from the live danmaku WebSocket.
 type LiveEvent struct {
-	Kind       LiveEventKind
-	User       string
-	Text       string
-	GiftName   string
-	GiftNum    int
-	PriceCNY   float64
-	Color      uint32
-	Popularity uint32
+	Kind        LiveEventKind
+	ID          string
+	User        string
+	Text        string
+	GiftName    string
+	GiftNum     int
+	PriceCNY    float64
+	DurationSec int
+	StartAt     time.Time
+	ExpiresAt   time.Time
+	HeaderColor uint32
+	DeletedIDs  []string
+	Color       uint32
+	Popularity  uint32
 }
 
 type PGCIndexQuery struct {
@@ -869,9 +878,10 @@ type Service interface {
 	CheckAndRefreshCookie(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 
-	// Subtitles & chapters
+	// Subtitles, chapters & 正在看
 	PlayerInfo(ctx context.Context, bvid string, cid int64) (PlayerInfo, error)
 	FetchSubtitle(ctx context.Context, rawURL string) ([]SubtitleCue, error)
+	OnlineTotal(ctx context.Context, bvid string, cid int64) (string, error)
 
 	// Interactions & watch history
 	VideoRelation(ctx context.Context, bvid string) (VideoRelation, error)
@@ -888,6 +898,7 @@ type Service interface {
 	SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error
 	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (Comment, error)
 	LikeComment(ctx context.Context, aid, rpid int64, like bool) error
+	EmotePanel(ctx context.Context) ([]EmotePackage, error)
 	SendDanmaku(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error)
 	ReportProgress(ctx context.Context, w WatchProgress) error
 

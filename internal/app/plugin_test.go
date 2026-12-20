@@ -747,6 +747,7 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 			return players{vp: vp}, nil
 		},
 	})
+	stubOfflineServices(a)
 	env.dp = registerFakeDPPlugin(a)
 	a.openHubLog()
 	tt := newTester(a)
@@ -754,6 +755,16 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 	tt.Frame()
 	env.a = a
 	env.tt = tt
+	t.Cleanup(func() {
+		a.pluginsClose()
+		a.fqClose()
+		a.hgClose()
+		a.biliClose()
+		a.settingsSave.cancel()
+		if a.hub != nil {
+			_ = a.hub.Flush()
+		}
+	})
 	return env
 }
 
@@ -965,7 +976,7 @@ func TestPluginDongpianSkipIntroOutro(t *testing.T) {
 	if got := env.lastVideo().Position(); got != time.Minute {
 		t.Fatalf("reopened at %v, want 1m", got)
 	}
-	a.pluginSeek(p.player, 10*time.Second)
+	a.pluginSeek(p, p.player, 10*time.Second)
 	tt.Frame()
 	tt.Frame()
 	if got := env.lastVideo().Position(); got != 10*time.Second {
@@ -2440,7 +2451,7 @@ func TestPluginPlayerLiveAudioRadioStageAndTransportBar(t *testing.T) {
 
 	// Seeking is a no-op for live streams.
 	seekBefore := fakeAudio.Position()
-	a.pluginSeek(pl, 5*time.Minute)
+	a.pluginSeek(p, pl, 5*time.Minute)
 	if fakeAudio.Position() != seekBefore {
 		t.Fatalf("pluginSeek mutated live stream position: got %v, want %v", fakeAudio.Position(), seekBefore)
 	}

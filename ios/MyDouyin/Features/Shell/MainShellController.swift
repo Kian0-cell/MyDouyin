@@ -39,14 +39,29 @@ enum AppTab: Int, CaseIterable, Sendable {
 @MainActor
 final class MainShellController: UIViewController {
 
+    static let sidebarCollapsedKey = "MyDouyin.local.sidebarCollapsed"
+    static let sidebarWidth: CGFloat = 240
+
     private let store: AppStore
     private let router: AppRouting
+    private let defaults: UserDefaults
+
+    /// The user's last fold of the regular-width sidebar; nothing but the user changes it.
+    private(set) var isSidebarCollapsed: Bool
+
+    /// The regular layout with its sidebar folded away: the content needs its own way back.
+    var showsSidebarRevealButton: Bool {
+        isRegularLayout == true && isSidebarCollapsed
+    }
 
     private var selectedTab: AppTab = .discover
     private var isRegularLayout: Bool?
     private var discoverWantsImmersiveDarkChrome = false
+    private var cleanScreenChromeHidden = false
     private var lastAppliedImmersiveChrome: Bool?
     private var lastAppliedCompactTabBarHidden: Bool?
+    private var lastAppliedCleanScreenChromeHidden: Bool?
+    private var pendingSameDiscoverTabAtRoot = false
 
     private var isImmersiveDarkChromeActive: Bool {
         discoverWantsImmersiveDarkChrome && selectedTab == .discover
@@ -56,12 +71,18 @@ final class MainShellController: UIViewController {
         navControllers.first?.viewControllers.first as? BrowseViewController
     }
 
+    var searchController: SearchViewController? {
+        navControllers[AppTab.search.rawValue].viewControllers.first as? SearchViewController
+    }
+
     private lazy var navControllers: [UINavigationController] = [
         makeNav(root: BrowseViewController(store: store, router: router), tab: .discover),
         makeNav(root: SearchViewController(store: store, router: router), tab: .search),
         makeNav(root: LibraryViewController(store: store, router: router), tab: .library),
         makeNav(root: SettingsViewController(store: store, router: router), tab: .settings),
     ]
+    private var navPopDelegates: [ObjectIdentifier: NavInteractivePopDelegate] = [:]
+    private var installedPopDelegateNavIDs: Set<ObjectIdentifier> = []
 
     private let compactTabBarController = UITabBarController()
 
@@ -74,6 +95,23 @@ final class MainShellController: UIViewController {
     private let sidebarScrollView = UIScrollView()
     private let sidebarStack = UIStackView()
     private let sidebarBrandSubtitle = UILabel()
+    private var sidebarLeadingConstraint: NSLayoutConstraint!
+    private lazy var sidebarEdgePan: UIScreenEdgePanGestureRecognizer = {
+        let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleSidebarEdgePan(_:)))
+        pan.edges = .left
+        pan.delegate = self
+        return pan
+    }()
+    private lazy var sidebarRevealItem: UIBarButtonItem = {
+        let item = UIBarButtonItem(
+            image: UIImage(systemName: "sidebar.left"),
+            style: .plain,
+            target: self,
+            action: #selector(handleShowSidebar)
+        )
+        item.accessibilityLabel = "显示侧边栏"
+        return item
+    }()
     private var sidebarTabButtons: [AppTab: SidebarRowButton] = [:]
     private let sidebarGroupsStack = UIStackView()
     private var sidebarGroupButtons: [ModeGroup: SidebarModeRowButton] = [:]
@@ -92,9 +130,11 @@ final class MainShellController: UIViewController {
         navControllers[selectedTab.rawValue]
     }
 
-    init(store: AppStore, router: AppRouting) {
+    init(store: AppStore, router: AppRouting, defaults: UserDefaults = .standard) {
         self.store = store
         self.router = router
+        self.defaults = defaults
+        self.isSidebarCollapsed = defaults.bool(forKey: Self.sidebarCollapsedKey)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -110,8 +150,13 @@ final class MainShellController: UIViewController {
         isImmersiveDarkChromeActive ? .lightContent : .default
     }
 
+    /// On a phone the app stays upright; the long-video player, presented full screen, turns on its own.
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        traitCollection.userInterfaceIdiom == .phone ? .portrait : .all
+    }
+
     override var keyCommands: [UIKeyCommand]? {
-        let commands: [UIKeyCommand] = [
+        var commands: [UIKeyCommand] = [
             makeKeyCommand(title: "短视频", input: "1", action: #selector(handleModeGroup1)),
             makeKeyCommand(title: "红果短剧", input: "2", action: #selector(handleModeGroup2)),
             makeKeyCommand(title: "视频社区", input: "3", action: #selector(handleModeGroup3)),
@@ -121,6 +166,11 @@ final class MainShellController: UIViewController {
             makeKeyCommand(title: "搜索", input: "k", action: #selector(handleSearchShortcut)),
             makeKeyCommand(title: "设置", input: ",", action: #selector(handleSettingsShortcut)),
         ]
+        if isRegularLayout == true {
+            let title = isSidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
+            commands.append(UIKeyCommand(title: title, action: #selector(handleToggleSidebar), input: "s", modifierFlags: [.command, .control]))
+            commands.append(UIKeyCommand(title: title, action: #selector(handleToggleSidebar), input: "\\", modifierFlags: .command))
+        }
         for command in commands {
             command.wantsPriorityOverSystemBehavior = true
         }
@@ -137,6 +187,11 @@ final class MainShellController: UIViewController {
 
         configureTabBarAppearance()
         compactTabBarController.delegate = self
+
+        let tabLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleTabBarLongPress(_:)))
+        tabLongPress.minimumPressDuration = 0.35
+        tabLongPress.cancelsTouchesInView = true
+        compactTabBarController.tabBar.addGestureRecognizer(tabLongPress)
 
         setupRegularChrome()
         setupMiniAudioBar()
@@ -181,13 +236,19 @@ final class MainShellController: UIViewController {
 
     func selectTab(_ tab: AppTab) {
         if selectedTab == tab {
+            let wasAtRoot = activeNavigationController.viewControllers.count <= 1
             activeNavigationController.popToRootViewController(animated: true)
             if tab == .discover {
-                discoverBrowseController?.syncWithStoreIfNeeded()
+                if wasAtRoot {
+                    discoverBrowseController?.scrollToTopOrRefreshActiveFeed()
+                } else {
+                    discoverBrowseController?.syncWithStoreIfNeeded()
+                }
             }
             applyImmersiveChromeStyle()
             return
         }
+        cleanScreenChromeHidden = false
         selectedTab = tab
         if isRegularLayout == true {
             mountRegularNav(navControllers[tab.rawValue])
@@ -201,11 +262,76 @@ final class MainShellController: UIViewController {
         applyImmersiveChromeStyle()
     }
 
+    /// Folds the regular-width sidebar away so the content takes the whole width, or brings it back,
+    /// and remembers the choice across launches.
+    func setSidebarCollapsed(_ collapsed: Bool, animated: Bool) {
+        guard isSidebarCollapsed != collapsed else { return }
+        isSidebarCollapsed = collapsed
+        defaults.set(collapsed, forKey: Self.sidebarCollapsedKey)
+        applySidebarState(animated: animated)
+    }
+
+    private func applySidebarState(animated: Bool) {
+        let collapsed = isSidebarCollapsed
+        sidebarLeadingConstraint.constant = collapsed ? -Self.sidebarWidth : 0
+        sidebarEdgePan.isEnabled = showsSidebarRevealButton
+        if !collapsed {
+            sidebarView.isHidden = false
+        }
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.sidebarView.isHidden = self.isSidebarCollapsed
+        }
+        if animated, view.window != nil {
+            UIView.animate(
+                withDuration: 0.34,
+                delay: 0,
+                usingSpringWithDamping: 0.9,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.view.layoutIfNeeded()
+            } completion: { _ in
+                finish()
+            }
+        } else {
+            view.setNeedsLayout()
+            finish()
+        }
+        syncSidebarRevealButtons()
+    }
+
+    /// The tab roots carry the reveal button in their navigation bar; Discover, whose bar is hidden,
+    /// draws its own in the feed's top row.
+    private func syncSidebarRevealButtons() {
+        let show = showsSidebarRevealButton
+        for nav in navControllers {
+            guard let root = nav.viewControllers.first else { continue }
+            var items = (root.navigationItem.leftBarButtonItems ?? []).filter { $0 !== sidebarRevealItem }
+            if show {
+                items.insert(sidebarRevealItem, at: 0)
+            }
+            root.navigationItem.leftBarButtonItems = items.isEmpty ? nil : items
+        }
+        discoverBrowseController?.refreshSidebarRevealButton()
+    }
+
     /// Switches the root shell chrome (compact Tab Bar / regular left sidebar / status bar)
     /// into cinema-dark mode while `.discover` presents a full-screen immersive swipe stream.
     func setImmersiveDarkChrome(_ active: Bool) {
         discoverWantsImmersiveDarkChrome = active
+        if !active {
+            cleanScreenChromeHidden = false
+        }
         applyImmersiveChromeStyle()
+    }
+
+    /// Hides or reveals the dark translucent compact Tab Bar when Clean Screen toggles
+    /// inside an embedded immersive swipe feed.
+    func setCleanScreenChromeHidden(_ hidden: Bool, animated: Bool) {
+        guard cleanScreenChromeHidden != hidden else { return }
+        cleanScreenChromeHidden = hidden
+        applyImmersiveChromeStyle(animated: animated)
     }
 
     private var lastReportedClearance: CGFloat = -1
@@ -227,9 +353,13 @@ final class MainShellController: UIViewController {
         if tabBar.window != nil, tabBar.bounds.height > 0, let container = tabBar.superview {
             let converted = view.convert(tabBar.frame, from: container)
             let fromBottom = max(0, view.bounds.maxY - converted.minY)
-            tabBarHeight = fromBottom > 0 ? fromBottom : tabBar.bounds.height
+            if fromBottom > 0 && fromBottom <= max(view.bounds.height * 0.35, 120) {
+                tabBarHeight = fromBottom
+            } else {
+                tabBarHeight = max(tabBar.bounds.height, view.safeAreaInsets.bottom + 49)
+            }
         } else {
-            tabBarHeight = 84
+            tabBarHeight = max(view.safeAreaInsets.bottom + 49, 83)
         }
         return tabBarHeight
     }
@@ -243,22 +373,25 @@ final class MainShellController: UIViewController {
         }
     }
 
-    private func applyImmersiveChromeStyle(force: Bool = false) {
+    private func applyImmersiveChromeStyle(force: Bool = false, animated: Bool = false) {
         let immersive = isImmersiveDarkChromeActive
+        let cleanHidden = immersive && cleanScreenChromeHidden
         let pushedHidesTabBar = activeNavigationController.viewControllers.count > 1
             && activeNavigationController.topViewController?.hidesBottomBarWhenPushed == true
         let isCompact = isRegularLayout == false
         let showUnifiedDock = isCompact && !immersive && !pushedHidesTabBar && store.activeAudio != nil
-        let hideCompactTabBar = isCompact && (immersive || showUnifiedDock || pushedHidesTabBar)
+        let hideCompactTabBar = isCompact && (immersive || cleanHidden || showUnifiedDock || pushedHidesTabBar)
 
         if !force,
            immersive == lastAppliedImmersiveChrome,
            hideCompactTabBar == lastAppliedCompactTabBarHidden,
-           showUnifiedDock == unifiedDockVisible {
+           showUnifiedDock == unifiedDockVisible,
+           cleanHidden == lastAppliedCleanScreenChromeHidden {
             return
         }
         lastAppliedImmersiveChrome = immersive
         lastAppliedCompactTabBarHidden = hideCompactTabBar
+        lastAppliedCleanScreenChromeHidden = cleanHidden
         unifiedDockVisible = showUnifiedDock
 
         compactTabBarController.overrideUserInterfaceStyle = immersive ? .dark : .unspecified
@@ -270,16 +403,31 @@ final class MainShellController: UIViewController {
         if isCompact {
             if hideCompactTabBar {
                 if #available(iOS 18.0, *) {
-                    compactTabBarController.setTabBarHidden(true, animated: false)
+                    compactTabBarController.setTabBarHidden(true, animated: animated)
                 }
-                compactTabBarController.tabBar.isHidden = true
-                compactTabBarController.tabBar.alpha = 0
+                if animated {
+                    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
+                        self.compactTabBarController.tabBar.alpha = 0
+                    } completion: { [weak self] _ in
+                        guard let self, self.lastAppliedCompactTabBarHidden == true else { return }
+                        self.compactTabBarController.tabBar.isHidden = true
+                    }
+                } else {
+                    compactTabBarController.tabBar.isHidden = true
+                    compactTabBarController.tabBar.alpha = 0
+                }
             } else {
-                if #available(iOS 18.0, *) {
-                    compactTabBarController.setTabBarHidden(false, animated: false)
-                }
                 compactTabBarController.tabBar.isHidden = false
-                compactTabBarController.tabBar.alpha = 1
+                if #available(iOS 18.0, *) {
+                    compactTabBarController.setTabBarHidden(false, animated: animated)
+                }
+                if animated {
+                    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                        self.compactTabBarController.tabBar.alpha = 1
+                    }
+                } else {
+                    compactTabBarController.tabBar.alpha = 1
+                }
             }
 
             unifiedBottomDock.updateSelection(tab: selectedTab, accent: activeAccent)
@@ -315,6 +463,13 @@ final class MainShellController: UIViewController {
     private func makeNav(root: UIViewController, tab: AppTab) -> UINavigationController {
         let nav = UINavigationController(rootViewController: root)
         nav.delegate = self
+        let popDelegate = NavInteractivePopDelegate(navigationController: nav)
+        let navID = ObjectIdentifier(nav)
+        navPopDelegates[navID] = popDelegate
+        if let pop = nav.interactivePopGestureRecognizer {
+            pop.delegate = popDelegate
+            installedPopDelegateNavIDs.insert(navID)
+        }
         let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
         let selectedConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
         nav.tabBarItem = UITabBarItem(
@@ -324,6 +479,32 @@ final class MainShellController: UIViewController {
         )
         applyNavigationBarAppearance(to: nav)
         return nav
+    }
+
+    private func ensureInteractivePopDelegate(for nav: UINavigationController) {
+        guard let pop = nav.interactivePopGestureRecognizer else { return }
+        let navID = ObjectIdentifier(nav)
+        let expected: NavInteractivePopDelegate
+        if let existing = navPopDelegates[navID] {
+            expected = existing
+        } else {
+            let created = NavInteractivePopDelegate(navigationController: nav)
+            navPopDelegates[navID] = created
+            expected = created
+        }
+        if !installedPopDelegateNavIDs.contains(navID) {
+            let currentDelegate = pop.delegate as AnyObject?
+            let childOwnsDelegate = nav.viewControllers.contains { ($0 as AnyObject) === currentDelegate }
+            if !childOwnsDelegate {
+                pop.delegate = expected
+            }
+            installedPopDelegateNavIDs.insert(navID)
+        } else if pop.delegate == nil {
+            pop.delegate = expected
+        }
+        if !pop.isEnabled {
+            pop.isEnabled = true
+        }
     }
 
     private func applyNavigationBarAppearance(to nav: UINavigationController) {
@@ -350,12 +531,12 @@ final class MainShellController: UIViewController {
         let immersive = isImmersiveDarkChromeActive
         let appearance = UITabBarAppearance()
         appearance.configureWithDefaultBackground()
-        appearance.backgroundEffect = UIBlurEffect(style: immersive ? .systemThinMaterialDark : .systemChromeMaterial)
+        appearance.backgroundEffect = UIBlurEffect(style: immersive ? .systemUltraThinMaterialDark : .systemChromeMaterial)
         appearance.backgroundColor = immersive
-            ? UIColor(white: 0.04, alpha: 0.72)
+            ? UIColor.black.withAlphaComponent(0.72)
             : Theme.surface.withAlphaComponent(0.78)
         appearance.shadowColor = immersive
-            ? UIColor(white: 1.0, alpha: 0.08)
+            ? UIColor(white: 1.0, alpha: 0.10)
             : Theme.hairline
 
         let unselectedColor: UIColor = immersive ? UIColor(white: 1.0, alpha: 0.62) : Theme.textSecondary
@@ -394,6 +575,7 @@ final class MainShellController: UIViewController {
         sidebarView.backgroundColor = .clear
         sidebarView.translatesAutoresizingMaskIntoConstraints = false
         regularContainerView.addSubview(sidebarView)
+        regularContainerView.addGestureRecognizer(sidebarEdgePan)
 
         sidebarBlurView.translatesAutoresizingMaskIntoConstraints = false
         sidebarView.addSubview(sidebarBlurView)
@@ -481,6 +663,7 @@ final class MainShellController: UIViewController {
         regularContainerView.addSubview(regularContentHost)
 
         let scale = max(traitCollection.displayScale, 2.0)
+        sidebarLeadingConstraint = sidebarView.leadingAnchor.constraint(equalTo: regularContainerView.leadingAnchor)
 
         NSLayoutConstraint.activate([
             regularContainerView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -489,9 +672,9 @@ final class MainShellController: UIViewController {
             regularContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             sidebarView.topAnchor.constraint(equalTo: regularContainerView.topAnchor),
-            sidebarView.leadingAnchor.constraint(equalTo: regularContainerView.leadingAnchor),
+            sidebarLeadingConstraint,
             sidebarView.bottomAnchor.constraint(equalTo: regularContainerView.bottomAnchor),
-            sidebarView.widthAnchor.constraint(equalToConstant: 240),
+            sidebarView.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
 
             sidebarBlurView.topAnchor.constraint(equalTo: sidebarView.topAnchor),
             sidebarBlurView.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor),
@@ -550,8 +733,19 @@ final class MainShellController: UIViewController {
         titleStack.spacing = 1
         titleStack.translatesAutoresizingMaskIntoConstraints = false
 
+        let collapseButton = UIButton(type: .system)
+        collapseButton.setImage(
+            UIImage(systemName: "sidebar.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)),
+            for: .normal
+        )
+        collapseButton.tintColor = Theme.textSecondary
+        collapseButton.accessibilityLabel = "隐藏侧边栏"
+        collapseButton.addTarget(self, action: #selector(handleHideSidebar), for: .touchUpInside)
+        collapseButton.translatesAutoresizingMaskIntoConstraints = false
+
         container.addSubview(iconView)
         container.addSubview(titleStack)
+        container.addSubview(collapseButton)
 
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
@@ -562,7 +756,12 @@ final class MainShellController: UIViewController {
 
             titleStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
             titleStack.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
-            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -8),
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: collapseButton.leadingAnchor, constant: -4),
+
+            collapseButton.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            collapseButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            collapseButton.widthAnchor.constraint(equalToConstant: 40),
+            collapseButton.heightAnchor.constraint(equalToConstant: 40),
         ])
         return container
     }
@@ -607,7 +806,7 @@ final class MainShellController: UIViewController {
                 subtitle = store.modeStatuses[displayMode]?.statusLabel ?? displayMode.label
             }
             button.configure(
-                iconAssetName: displayMode.iconAssetName,
+                mode: displayMode,
                 title: group.title,
                 subtitle: subtitle,
                 shortcut: "⌘\(group.shortcutNumber)",
@@ -774,6 +973,7 @@ final class MainShellController: UIViewController {
             mountCompactTabBar()
             updateMiniBarConstraints(regular: false)
         }
+        applySidebarState(animated: false)
         applyImmersiveChromeStyle(force: true)
         syncAudioBar(animated: false)
         discoverBrowseController?.refreshBottomOverlayInset()
@@ -897,24 +1097,126 @@ final class MainShellController: UIViewController {
     @objc private func handleSettingsShortcut() {
         selectTab(.settings)
     }
+
+    @objc private func handleHideSidebar() {
+        setSidebarCollapsed(true, animated: true)
+    }
+
+    @objc private func handleShowSidebar() {
+        setSidebarCollapsed(false, animated: true)
+    }
+
+    @objc private func handleToggleSidebar() {
+        guard isRegularLayout == true else { return }
+        setSidebarCollapsed(!isSidebarCollapsed, animated: true)
+    }
+
+    @objc private func handleSidebarEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        setSidebarCollapsed(false, animated: true)
+    }
+
+    /// One-handed platform switcher: long-press on the leftmost "发现" tab opens the Mode Deck sheet.
+    @objc private func handleTabBarLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let tabBar = compactTabBarController.tabBar
+        guard !tabBar.isHidden, tabBar.alpha > 0.1 else { return }
+        let width = max(tabBar.bounds.width, 1)
+        let location = gesture.location(in: tabBar)
+        let tabCount = CGFloat(AppTab.allCases.count)
+        guard location.x >= 0, location.x <= width / tabCount else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        router.presentModeDeck(from: self)
+    }
+}
+
+extension MainShellController: UIGestureRecognizerDelegate {
+    /// The left-edge swipe brings a folded sidebar back only on a tab root: deeper pages keep it for going back.
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === sidebarEdgePan else { return true }
+        return showsSidebarRevealButton
+            && presentedViewController == nil
+            && activeNavigationController.viewControllers.count <= 1
+    }
 }
 
 extension MainShellController: UITabBarControllerDelegate, UINavigationControllerDelegate {
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+        if let idx = navControllers.firstIndex(where: { $0 === viewController }),
+           let tab = AppTab(rawValue: idx),
+           tab == .discover,
+           selectedTab == .discover,
+           let nav = viewController as? UINavigationController {
+            pendingSameDiscoverTabAtRoot = nav.viewControllers.count <= 1
+        } else {
+            pendingSameDiscoverTabAtRoot = false
+        }
+        return true
+    }
+
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if let idx = navControllers.firstIndex(where: { $0 === viewController }),
            let tab = AppTab(rawValue: idx) {
+            let reselectedDiscoverAtRoot = (tab == .discover && selectedTab == .discover && pendingSameDiscoverTabAtRoot)
+            pendingSameDiscoverTabAtRoot = false
+            if selectedTab != tab {
+                cleanScreenChromeHidden = false
+            }
             selectedTab = tab
             unifiedBottomDock.updateSelection(tab: tab, accent: Theme.accent(for: store.activeMode))
             applyImmersiveChromeStyle()
+            if reselectedDiscoverAtRoot {
+                discoverBrowseController?.scrollToTopOrRefreshActiveFeed()
+            }
         }
     }
 
     func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
+        ensureInteractivePopDelegate(for: navigationController)
         applyImmersiveChromeStyle(force: true)
     }
 
     func navigationController(_ navigationController: UINavigationController, didShow viewController: UIViewController, animated: Bool) {
+        ensureInteractivePopDelegate(for: navigationController)
         applyImmersiveChromeStyle(force: true)
+    }
+}
+
+// MARK: - Safe Interactive Pop Delegate
+
+@MainActor
+private final class NavInteractivePopDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var navigationController: UINavigationController?
+
+    init(navigationController: UINavigationController) {
+        self.navigationController = navigationController
+        super.init()
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigationController else { return false }
+        return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let nav = navigationController,
+              nav.viewControllers.count > 1,
+              let scrollView = otherGestureRecognizer.view as? UIScrollView,
+              otherGestureRecognizer === scrollView.panGestureRecognizer else {
+            return false
+        }
+        let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 1
+        return isHorizontallyScrollable && scrollView.contentOffset.x <= -scrollView.adjustedContentInset.left + 1
     }
 }
 
@@ -1087,14 +1389,14 @@ private final class SidebarModeRowButton: UIControl {
     }
 
     func configure(
-        iconAssetName: String,
+        mode: ModeID,
         title: String,
         subtitle: String,
         shortcut: String,
         selected: Bool,
         accent: UIColor
     ) {
-        iconView.image = UIImage(named: iconAssetName)
+        ModeIcon.apply(mode, to: iconView)
         titleLabel.text = title
         subtitleLabel.text = subtitle
         shortcutLabel.text = shortcut

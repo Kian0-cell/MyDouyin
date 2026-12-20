@@ -1,11 +1,14 @@
 package dev.margbug.mydouyin.tv.player
 
+import dev.margbug.mydouyin.tv.ui.awaitMain
+import dev.margbug.mydouyin.tv.ui.runMain
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -52,7 +55,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26], qualifiers = "w960dp-h540dp-land-mdpi")
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-mdpi")
 class DouyinRefreshAndDislikeTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val server = MockWebServer()
@@ -119,10 +122,7 @@ class DouyinRefreshAndDislikeTest {
         server.shutdown()
     }
 
-    private fun await(condition: () -> Boolean) = compose.waitUntil(5_000) {
-        ShadowLooper.idleMainLooper()
-        condition()
-    }
+    private fun await(condition: () -> Boolean) = compose.awaitMain(5_000) { condition() }
 
     private fun open(tv: Boolean, channel: String = "recommend", cards: List<MediaCard> = old) {
         vm.openCard(cards.first(), cards, "douyin/$channel")
@@ -135,8 +135,14 @@ class DouyinRefreshAndDislikeTest {
     private fun exerciseButtons(tv: Boolean) {
         open(tv)
         fun press(text: String) {
-            if (tv) compose.runOnIdle { vm.onKey(KeyInput(RemoteKey.MENU)) }
-            compose.onNodeWithText(text).assertIsDisplayed().performClick()
+            if (tv) {
+                compose.runMain { vm.onKey(KeyInput(RemoteKey.MENU)) }
+                compose.onNodeWithText(text).assertIsDisplayed().performClick()
+            } else {
+                // The phone feed keeps both in the share / more sheet, as on iOS.
+                compose.onNodeWithContentDescription("分享和更多").performClick()
+                compose.onNodeWithText(text.substringAfter(' ')).assertIsDisplayed().performClick()
+            }
         }
         press("✕ 不感兴趣")
         await { vm.playback.session?.id == "b" }
@@ -164,12 +170,10 @@ class DouyinRefreshAndDislikeTest {
     @Test fun touchButtons() = exerciseButtons(tv = false)
     @Test fun tvButtons() = exerciseButtons(tv = true)
 
-    @Test fun longPressOnLastPickReloadsItsCategory() {
+    @Test fun dislikeOnLastPickReloadsItsCategory() {
         open(tv = false, channel = "picks", cards = old.take(1))
-        compose.onRoot().performTouchInput { down(center) }
-        compose.mainClock.advanceTimeBy(800)
-        compose.onRoot().performTouchInput { up() }
-        compose.onNode(hasText("✕ 不感兴趣") and hasAnySibling(hasText("取消"))).assertIsDisplayed().performClick()
+        compose.onNodeWithContentDescription("分享和更多").performClick()
+        compose.onNodeWithText("不感兴趣").assertIsDisplayed().performClick()
         await { vm.playback.session?.id == "d" }
         assertEquals(listOf("picks||tab=300213"), feeds)
         assertEquals("douyin/picks", vm.playbackQueue?.feedKey)
@@ -190,7 +194,8 @@ class DouyinRefreshAndDislikeTest {
     @Test fun failedFirstStreamKeepsPlayingTheOldQueue() {
         open(tv = false)
         failPlayback = true
-        compose.onNodeWithText("↻ 刷新推荐").performClick()
+        compose.onNodeWithContentDescription("分享和更多").performClick()
+        compose.onNodeWithText("刷新推荐").performClick()
         await { vm.toast?.level == ToastLevel.ERROR }
         assertEquals("a", vm.playback.session?.id)
         assertEquals(old, vm.playbackQueue?.cards)

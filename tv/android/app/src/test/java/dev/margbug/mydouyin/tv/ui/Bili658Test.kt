@@ -2,7 +2,7 @@ package dev.margbug.mydouyin.tv.ui
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import dev.margbug.mydouyin.tv.core.FilterGroup
@@ -57,7 +57,7 @@ class Bili658Test {
 }
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class BiliCatalogUiTest {
     @get:Rule val compose = createComposeRule()
 

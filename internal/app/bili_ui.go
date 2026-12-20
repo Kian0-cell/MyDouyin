@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/bili"
+	"douyin/internal/hub"
 )
 
 const (
@@ -193,6 +194,7 @@ func (a *app) biliView(c *ui.Context) {
 					a.biliPlayerView(c, b, b.top())
 				}
 			})
+			a.biliDock(c, b, winH) // at the left edge (#890)
 			a.biliDownloadPickerDialog(c)
 			return
 		}
@@ -240,7 +242,8 @@ func (a *app) biliView(c *ui.Context) {
 			// full-width top bar floats above and auto-hides during playback.
 			ui.Column(c.Key("bili-main-body")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Children(renderMainBody)
 
-			wantTopBar := a.biliWantImmTopBar(c, root, b)
+			wantTopBar := b.revealSearch || a.biliWantImmTopBar(c, root, b)
+			b.revealSearch = false
 			topWrap := ui.Column(c.Key("bili-imm-topbar")).Absolute().Top(0).Left(0).Right(0).
 				Height(topBarHeight).ZIndex(30)
 			alpha := topWrap.AnimateTo("bili-imm-topbar-alpha", onOff(wantTopBar, float32(1), float32(0)), ui.Animation{Duration: 200 * time.Millisecond})
@@ -308,50 +311,89 @@ func (a *app) biliWantImmTopBar(c *ui.Context, root ui.Element, b *biliApp) bool
 	return false
 }
 
-// biliDock mirrors MyDouyin / MyHongguo's floating glass left dock for MyBili's
-// primary roots (首页 / 动态 / 热门 / 排行榜 / 番剧 / 直播 / 关注直播 / 我的).
-func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
-	type biliDockItem struct {
-		key   string
-		icon  *ui.SVG
-		label string
-		root  biliRootKind
+var biliDockCatalog = newDockCatalog([]dockSpec{
+	{id: "hist", icon: iconHistory, label: "历史"},
+	{id: "watchlater", icon: iconLater, label: "稍后再看"},
+	{id: "downloads", icon: iconDownload, label: "下载列表"},
+	{id: "home", icon: iconCompass, label: "首页", isPage: true, root: biliRootHome},
+	{id: "dynamic", icon: iconFollow, label: "动态", isPage: true, root: biliRootDynamic},
+	{id: "popular", icon: iconSpark, label: "热门", isPage: true, root: biliRootPopular},
+	{id: "rank", icon: iconTrend, label: "排行榜", isPage: true, root: biliRootRank},
+	{id: "pgc", icon: iconDrama, label: "番剧", isPage: true, root: biliRootPGC},
+	{id: "live", icon: iconLive, label: "直播", isPage: true, root: biliRootLive},
+	{id: "live-following", icon: iconHeart, label: "关注直播", isPage: true, root: biliRootLiveFollowing},
+	{id: "mine", icon: iconUser, label: "我的", isPage: true, root: biliRootMine},
+})
+
+func (a *app) biliLayout() *dockLayout {
+	a.biliSidebar.catalog = biliDockCatalog
+	return &a.biliSidebar
+}
+
+func (a *app) firstBiliRoot() biliRootKind {
+	for _, id := range a.biliLayout().ordered() {
+		if sp := biliDockCatalog.byID[id]; sp.isPage && !a.biliSidebar.hidden[id] {
+			return sp.root
+		}
 	}
-	items := []biliDockItem{
-		{key: "home", icon: iconCompass, label: "首页", root: biliRootHome},
-		{key: "dynamic", icon: iconFollow, label: "动态", root: biliRootDynamic},
-		{key: "popular", icon: iconSpark, label: "热门", root: biliRootPopular},
-		{key: "rank", icon: iconTrend, label: "排行榜", root: biliRootRank},
-		{key: "pgc", icon: iconDrama, label: "番剧", root: biliRootPGC},
-		{key: "live", icon: iconLive, label: "直播", root: biliRootLive},
-		{key: "live-following", icon: iconHeart, label: "关注直播", root: biliRootLiveFollowing},
-		{key: "mine", icon: iconUser, label: "我的", root: biliRootMine},
+	return biliRootHome
+}
+
+func (a *app) leaveHiddenBiliPage(id string) {
+	b := a.bili
+	if b == nil {
+		return
+	}
+	active := biliDockCatalog.byID[id].isPage && b.root == biliDockCatalog.byID[id].root
+	if b.root == biliRootMine && b.mine != nil && b.mine.tab == biliMineTabWatchLater {
+		active = id == "watchlater"
+	}
+	if active {
+		a.openBiliDockRoot(b, a.firstBiliRoot())
+	}
+}
+
+func (a *app) openBiliDockRoot(b *biliApp, root biliRootKind) {
+	if root == biliRootMine && b.mine != nil && b.mine.tab == biliMineTabWatchLater {
+		a.biliOpenMineTab(biliMineTabHistory)
+	} else {
+		a.biliSelectRoot(root)
+	}
+}
+
+func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
+	var items []dockSpec
+	divs := 0
+	for _, id := range a.biliLayout().ordered() {
+		if a.biliSidebar.hidden[id] {
+			continue
+		}
+		sp := biliDockCatalog.byID[id]
+		if len(items) > 0 && items[len(items)-1].isPage != sp.isPage {
+			divs++
+		}
+		items = append(items, sp)
 	}
 
 	watchLaterActive := len(b.stack) == 0 && b.root == biliRootMine && b.mine != nil && b.mine.tab == biliMineTabWatchLater
-	dock, look := a.dockFrame(c, "bili-dock", winH, len(items)+3, 1) // 历史, 稍后再看, 下载列表 and their divider
+	dock, look := a.dockFrame(c, "bili-dock", winH, len(items), divs)
 	dock.Children(func() {
-		if dockRow(c, "bili-dock:hist", iconHistory, "历史", a.hubUI.open, pal.accent, look, "") {
-			a.openHubHistory()
-		}
-		if dockRow(c, "bili-dock:watchlater", iconLater, "稍后再看", watchLaterActive, pal.accent, look, "") {
-			a.biliOpenMineTab(biliMineTabWatchLater)
-		}
-		if dockRow(c, "bili-dock:downloads", iconDownload, "下载列表", a.dl.open, pal.accent, look, "") {
-			a.dl.open = true
-		}
-		ui.Box(c.Key("bili-div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
-		for _, it := range items {
-			on := len(b.stack) == 0 && b.root == it.root
-			if it.root == biliRootMine {
-				on = on && !watchLaterActive
+		for i, it := range items {
+			if i > 0 && items[i-1].isPage != it.isPage {
+				ui.Box(c.Key("bili-div-"+it.id)).Height(1).Margin(2, 10).Background(pal.hairline)
 			}
-			if dockRow(c, "bili-dock:"+it.key, it.icon, it.label, on, pal.accent, look, "") {
-				if it.root == biliRootMine && b.mine != nil && b.mine.tab == biliMineTabWatchLater {
-					a.biliOpenMineTab(biliMineTabHistory)
-				} else {
-					a.biliSelectRoot(it.root)
-				}
+			on := len(b.stack) == 0 && b.root == it.root && !watchLaterActive
+			click := func() { a.openBiliDockRoot(b, it.root) }
+			switch it.id {
+			case "hist":
+				on, click = a.hubUI.open, a.openHubHistory
+			case "watchlater":
+				on, click = watchLaterActive, func() { a.biliOpenMineTab(biliMineTabWatchLater) }
+			case "downloads":
+				on, click = a.dl.open, func() { a.dl.open = true }
+			}
+			if dockRow(c, "bili-dock:"+it.id, it.icon, it.label, on, pal.accent, look, "") {
+				click()
 			}
 		}
 	})
@@ -514,13 +556,7 @@ func (a *app) biliSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	left, width := a.searchField(c)
-	top := float32(topBarHeight - 4)
-	if b.searchFieldEl.Valid() {
-		if r := b.searchFieldEl.Bounds(); r.W > 100 {
-			left, width, top = r.X, r.W, r.Y+r.H+4
-		}
-	}
+	left, width, top := a.searchDropdownPosition(c, b.searchFieldEl)
 
 	if q != "" {
 		var words []string
@@ -555,13 +591,14 @@ func (a *app) biliSearchList(c *ui.Context) {
 		return
 	}
 
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Bili)
+	hasRecent := len(history.Searches(1)) > 0
 	if len(b.hot) == 0 && !hasRecent {
 		return
 	}
 	ui.Column(c.Key("bili-hot-list")).Absolute().Top(top).Left(left).Width(width).Padding(10, 8).Gap(4).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
-		a.hubRecentRows(c, func(w string) {
+		a.hubRecentRows(c, history, func(w string) {
 			a.query = w
 			a.biliSearch(w)
 		})
@@ -871,16 +908,20 @@ func biliWideRow(c *ui.Context, inset float32, cols int, spec biliGridSpec, row,
 	})
 }
 
+func (b *biliApp) gridCover(url string) *ui.Bitmap {
+	return b.img.getSized(bili.ResizeImageURL(url, 672, 378), coverEdge)
+}
+
 // biliWideCard is a video in 排行榜, 观看历史, or 稍后再看: its 16:9 cover with
 // duration and optional overlay badges/progress, title, compact footer lines,
 // and an optional top-right cover action (such as 稍后再看's remove button).
 type biliWideCard struct {
-	key, title, cover string
-	dur               time.Duration
-	spec              biliGridSpec
-	mark              func() // over the cover
-	foot              func() // under the title
-	aside             func() // top-right cover action overlay
+	key   string
+	video bili.Video
+	spec  biliGridSpec
+	mark  func() // over the cover
+	foot  func() // under the title
+	aside func() // top-right cover action overlay
 }
 
 // biliWideCardView draws wc as a vertical 16:9 grid card matching the active
@@ -895,7 +936,15 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 		titleSize = 14
 	}
 	card := ui.Column(c.Key(wc.key)).Grow(1).Basis(0).MinWidth(0).Gap(8).AlignItems(ui.Stretch)
-	a.coverMenu(card, b.img, wc.cover, platformBili, wc.title, "")
+	var openInTab func(bool)
+	if a.browser.on && (wc.video.BVID != "" || wc.video.EPID > 0) {
+		v := wc.video
+		openInTab = func(bg bool) {
+			b.stopPreview()
+			a.browserOpenBiliVideoTab(v, bg)
+		}
+	}
+	a.browserCardWithCoverMenu(card, b.img, wc.video.Cover, platformBili, wc.video.Title, "", openInTab)
 	hov := card.Hovered()
 	open := false
 	card.Children(func() {
@@ -905,17 +954,18 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 		}
 		cover.Children(func() {
 			coverBtn := ui.ButtonBase(c.Key("open")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-				FocusRing(false).Label(tl(wc.title))
+				FocusRing(false).Label(tl(wc.video.Title))
+			a.browserCardInput(coverBtn, openInTab)
 			coverBtn.Children(func() {
-				if bmp := b.img.getSized(bili.ResizeImageURL(wc.cover, 480, 270), thumbEdge); bmp != nil {
+				if bmp := b.gridCover(wc.video.Cover); bmp != nil {
 					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 				}
 				if hov {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.05)).PassThrough()
 				}
-				if wc.dur > 0 {
+				if wc.video.Duration > 0 {
 					ui.Box(c).Absolute().Right(6).Bottom(6).Padding(2, 6).Radius(4).Background(ui.RGBA(0, 0, 0, 0.72)).PassThrough().Children(func() {
-						ui.Text(c, tl(biliClock(wc.dur))).FontSize(11).FontWeight(600).TextColor(white).SingleLine()
+						ui.Text(c, tl(biliClock(wc.video.Duration))).FontSize(11).FontWeight(600).TextColor(white).SingleLine()
 					})
 				}
 				if wc.mark != nil {
@@ -923,7 +973,11 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 				}
 			})
 			if coverBtn.Clicked() {
-				open = true
+				if !a.browserHandleCardClick(coverBtn, openInTab) {
+					open = true
+				}
+			} else {
+				a.biliCardPreview(c, b, cover, wc.video)
 			}
 			// Render aside as an overlay sibling after coverBtn so clicking it
 			// (e.g. 稍后再看's 移除 button) does not also open the video.
@@ -934,13 +988,14 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 		})
 
 		titleBtn := ui.ButtonBase(c.Key("title")).FillWidth().AlignItems(ui.Start).Justify(ui.Start).FocusRing(false)
+		a.browserCardInput(titleBtn, openInTab)
 		titleBtn.Children(func() {
 			ui.Box(c).MinHeight(38).Children(func() {
-				ui.Text(c, tl(wc.title)).FontSize(titleSize).FontWeight(500).LineHeight(1.4).
+				ui.Text(c, tl(wc.video.Title)).FontSize(titleSize).FontWeight(500).LineHeight(1.4).
 					TextColor(onOff(hov || titleBtn.Hovered(), pal.accent, pal.strong)).MaxLines(2)
 			})
 		})
-		if titleBtn.Clicked() {
+		if titleBtn.Clicked() && !a.browserHandleCardClick(titleBtn, openInTab) {
 			open = true
 		}
 
@@ -948,17 +1003,32 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 			ui.Column(c).Gap(3).Children(wc.foot)
 		}
 	})
+	if open {
+		b.stopPreview()
+	}
 	return open
 }
 
 // biliUPLine is who made a video, as the lists' cards name them, with what
-// follows them in a fainter tone.
-func biliUPLine(c *ui.Context, name, after string) {
+// follows them in a fainter tone. With open set, the badge and name are a
+// button to the uploader's space; it sits under the card's cover and title
+// buttons, not inside them, so a click there never also opens the video.
+func biliUPLine(c *ui.Context, name, after string, open func()) {
 	if name == "" && after == "" {
 		return
 	}
 	ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-		if name != "" {
+		if name != "" && open != nil {
+			up := ui.ButtonBase(c.Key("up")).Row().Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(0).Radius(3).
+				Cursor(ui.CursorPointer).Label(tl("查看 " + name + " 的主页"))
+			up.Children(func() {
+				biliUPBadge(c)
+				ui.Text(c, tl(name)).FontSize(12).TextColor(onOff(up.Hovered(), pal.accent, pal.muted)).SingleLine().Shrink(1).MinWidth(0)
+			})
+			if up.Clicked() {
+				open()
+			}
+		} else if name != "" {
 			biliUPBadge(c)
 			ui.Text(c, tl(name)).FontSize(12).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
 		}
@@ -1012,7 +1082,7 @@ func biliRankMedal(idx int) ui.Color {
 // corner.
 func (a *app) biliRankCard(c *ui.Context, b *biliApp, idx int, v bili.Video, spec biliGridSpec) {
 	if a.biliWideCardView(c, b, biliWideCard{
-		key: fmt.Sprintf("brank:%d:%s", idx, v.BVID), title: v.Title, cover: v.Cover, dur: v.Duration, spec: spec,
+		key: fmt.Sprintf("brank:%d:%s", idx, v.BVID), video: v, spec: spec,
 		mark: func() {
 			ui.Row(c).Absolute().Top(0).Left(0).MinWidth(26).Height(22).PaddingX(6).Radius(spec.coverRadius, 0, 8, 0).Center().
 				Background(biliRankMedal(idx)).PassThrough().Children(func() {
@@ -1023,7 +1093,7 @@ func (a *app) biliRankCard(c *ui.Context, b *biliApp, idx int, v bili.Video, spe
 			}
 		},
 		foot: func() {
-			biliUPLine(c, v.Owner.Name, v.TName)
+			a.biliUPLineWithTab(c, v.Owner, v.TName)
 			biliStatLine(c, v.Stat.View, v.Stat.Danmaku, v.Stat.Like)
 		},
 	}) {
@@ -1203,6 +1273,13 @@ func (a *app) biliSearchUsersList(c *ui.Context, b *biliApp, p *biliPage) {
 		ui.Box(c).Padding(4, inset+barGutter, 4, inset).Children(func() {
 			btn := ui.ButtonBase(c.Key(fmt.Sprintf("buser:%d", u.MID))).Row().FillWidth().Padding(12, 16).Gap(14).Radius(10).
 				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(u.Name))
+			var openSpaceInTab func(bool)
+			if a.browser.on && u.MID > 0 {
+				openSpaceInTab = func(bg bool) {
+					a.browserOpenBiliSpaceTabWithAvatar(u.MID, u.Name, u.Avatar, bg)
+				}
+				a.browserCardGesture(btn, openSpaceInTab)
+			}
 			if btn.Hovered() {
 				btn.Background(pal.hover).Border(1, pal.cardHoverBd)
 			} else {
@@ -1225,7 +1302,7 @@ func (a *app) biliSearchUsersList(c *ui.Context, b *biliApp, p *biliPage) {
 					ui.Text(c, tl(fmt.Sprintf("粉丝 %s · 投稿 %d", biliCount(u.Fans), u.Videos))).FontSize(12).TextColor(pal.faint).SingleLine()
 				})
 			})
-			if btn.Clicked() {
+			if btn.Clicked() && !a.browserHandleCardClick(btn, openSpaceInTab) {
 				a.biliOpenSpace(u.MID, u.Name, u.Avatar)
 			}
 		})
@@ -1323,12 +1400,20 @@ func (a *app) biliVideoCard(c *ui.Context, b *biliApp, v bili.Video, spec biliGr
 
 func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spec biliGridSpec, customOpen func()) ui.Element {
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(onOff(spec.wide, float32(10), 8))
-	a.coverMenu(wrap, b.img, v.Cover, platformBili, v.Title, v.BVID)
+	var openInTab func(bool)
+	if a.browser.on && !spec.batchMode && v.Link == "" && (v.BVID != "" || v.EPID > 0) {
+		openInTab = func(bg bool) {
+			b.stopPreview()
+			a.browserOpenBiliVideoTab(v, bg)
+		}
+	}
+	a.browserCardWithCoverMenu(wrap, b.img, v.Cover, platformBili, v.Title, v.BVID, openInTab)
 	cardHov := wrap.Hovered()
 	if spec.framed {
 		wrap.Padding(biliFramePadding).Radius(8).Background(pal.raised).Border(1, onOff(cardHov, pal.cardHoverBd, pal.cardBorder))
 	}
 	open := func() {
+		b.stopPreview()
 		if v.Dynamic != nil && v.BVID == "" && v.EPID == 0 {
 			a.biliOpenDynamicPost(v)
 		} else if v.Link != "" {
@@ -1350,14 +1435,19 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 		}
 		coverWrap.Children(func() {
 			coverBtn := ui.ButtonBase(c.Key("open")).Absolute().Top(0).Left(0).Right(0).Bottom(0).FocusRing(false).Label(tl(displayTitle))
+			a.browserCardInput(coverBtn, openInTab)
 			coverBtn.Children(func() {
 				if textPost {
 					ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Padding(biliPostPadding).Justify(ui.Center).Children(func() {
-						ui.Text(c, rawStr(biliFirstNonEmpty(v.Dynamic.ForwardText, v.Dynamic.Text, displayTitle))).FontSize(14).LineHeight(1.48).TextColor(pal.text).MaxLines(4)
+						if biliDynamicHasEmote(v.Dynamic.TextSegments) {
+							a.biliDynamicEmoteText(c, b, v.Dynamic.TextSegments, 14, 4).LineHeight(1.48).TextColor(pal.text)
+						} else {
+							ui.Text(c, rawStr(biliFirstNonEmpty(v.Dynamic.ForwardText, v.Dynamic.Text, displayTitle))).FontSize(14).LineHeight(1.48).TextColor(pal.text).MaxLines(4)
+						}
 					})
 					return
 				}
-				if bmp := b.img.getSized(bili.ResizeImageURL(v.Cover, 672, 378), coverEdge); bmp != nil {
+				if bmp := b.gridCover(v.Cover); bmp != nil {
 					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 				}
 				if v.Invalid {
@@ -1405,7 +1495,11 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 				})
 			})
 			if coverBtn.Clicked() {
-				open()
+				if !a.browserHandleCardClick(coverBtn, openInTab) {
+					open()
+				}
+			} else if !spec.batchMode {
+				a.biliCardPreview(c, b, coverWrap, v)
 			}
 			if spec.batchMode {
 				boxBg := onOff(spec.selected, pal.accent, ui.RGBA(0, 0, 0, 0.52))
@@ -1440,6 +1534,7 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 			displayTitle = onOff(v.Dynamic.Kind == "forward", "转发动态", "文字动态")
 		}
 		titleBtn := ui.ButtonBase(c.Key("title")).FillWidth().AlignItems(ui.Start).Justify(ui.Start).FocusRing(false)
+		a.browserCardInput(titleBtn, openInTab)
 		titleColor := pal.strong
 		if v.Invalid {
 			titleColor = pal.muted
@@ -1451,10 +1546,14 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 		}
 		titleBtn.Children(func() {
 			ui.Box(c).MinHeight(onOff(spec.wide, float32(44), 40)).Children(func() {
-				ui.Text(c, tl(displayTitle)).FontSize(spec.titleSize).FontWeight(600).LineHeight(1.42).TextColor(titleColor).MaxLines(2)
+				if !textPost && v.Dynamic != nil && v.Dynamic.Title == "" && biliDynamicHasEmote(v.Dynamic.TextSegments) {
+					a.biliDynamicEmoteText(c, b, v.Dynamic.TextSegments, spec.titleSize, 2).FontWeight(600).LineHeight(1.42).TextColor(titleColor)
+				} else {
+					ui.Text(c, tl(displayTitle)).FontSize(spec.titleSize).FontWeight(600).LineHeight(1.42).TextColor(titleColor).MaxLines(2)
+				}
 			})
 		})
-		if titleBtn.Clicked() {
+		if titleBtn.Clicked() && !a.browserHandleCardClick(titleBtn, openInTab) {
 			open()
 		}
 
@@ -1464,6 +1563,13 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 		menuOpen := spec.canDislike && b != nil && b.cardMenuKey != "" && b.cardMenuKey == cardKey
 		ui.Row(c.Key("foot")).Gap(4).AlignItems(ui.Center).Children(func() {
 			upRow := ui.ButtonBase(c.Key("up")).Row().Grow(1).Shrink(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(biliFirstNonEmpty(v.Owner.Name, "UP主")))
+			var openSpaceInTab func(bool)
+			if a.browser.on && !spec.batchMode && v.Owner.MID > 0 {
+				openSpaceInTab = func(bg bool) {
+					a.browserOpenBiliSpaceTabWithAvatar(v.Owner.MID, v.Owner.Name, v.Owner.Avatar, bg)
+				}
+				a.browserCardGesture(upRow, openSpaceInTab)
+			}
 			upNameColor := pal.text
 			if upRow.Hovered() && v.Owner.MID > 0 {
 				upNameColor = pal.accent
@@ -1496,7 +1602,7 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 					}
 				})
 			})
-			if upRow.Clicked() {
+			if upRow.Clicked() && !a.browserHandleCardClick(upRow, openSpaceInTab) {
 				if spec.batchMode {
 					open()
 				} else if v.Owner.MID > 0 {

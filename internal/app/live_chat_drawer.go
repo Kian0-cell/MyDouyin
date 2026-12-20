@@ -2,9 +2,12 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+
+	livepkg "douyin/internal/live"
 )
 
 type liveChatKind uint8
@@ -79,6 +82,9 @@ func (a *app) liveChatDrawer(c *ui.Context, spec liveChatDrawerSpec) {
 	key := spec.Key
 	if key == "" {
 		key = "live-chat-drawer"
+	}
+	if a.liveHideGifts { // 屏蔽直播礼物消息 (#1137)
+		spec.Items = slices.DeleteFunc(slices.Clone(spec.Items), func(m liveChatItem) bool { return m.Kind == liveChatGift })
 	}
 	width := spec.Width
 	if width <= 0 {
@@ -160,7 +166,7 @@ func (a *app) liveChatDrawer(c *ui.Context, spec liveChatDrawerSpec) {
 				placeholder = "发一条直播弹幕…"
 			}
 			ui.Box(c).Height(1).Background(pal.hairline)
-			ui.Row(c.Key(key + "-composer")).Padding(10, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(key+"-composer")).Padding(10, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Grow(1).MinWidth(0).Height(34).Radius(6).Clip().Background(pal.searchTint).Border(1, pal.searchBorder).AlignItems(ui.Center).Children(func() {
 					in := ui.TextInputBase(c.Key(key+"-input"), spec.Draft).Grow(1).MinWidth(0).
 						Padding(0, 8, 0, 10).Placeholder(tl(placeholder)).FontSize(12.5).Label(tl("直播弹幕输入框"))
@@ -217,7 +223,7 @@ func liveChatRow(c *ui.Context, m liveChatItem) {
 			tag := "[SC]"
 			switch {
 			case m.Price > 0:
-				tag = fmt.Sprintf("SC ¥%.0f", m.Price)
+				tag = "SC " + livepkg.FormatSuperChatPrice(m.Price)
 			case m.Badge != "":
 				tag = m.Badge
 			}

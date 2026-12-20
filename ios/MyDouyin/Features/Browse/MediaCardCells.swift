@@ -97,7 +97,10 @@ final class HeroSpotlightCell: UICollectionViewCell {
 
     private let cardFrame = UIView()
     private let artworkView = MediaArtworkView()
-    private let bottomScrim = CAGradientLayer()
+    private let bottomScrim = GradientView(
+        colors: [.clear, UIColor(white: 0, alpha: 0.36), UIColor(white: 0, alpha: 0.80)],
+        locations: [0.25, 0.62, 1.0]
+    )
     private let metaBadge = MediaOverlayPill()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -127,13 +130,8 @@ final class HeroSpotlightCell: UICollectionViewCell {
         artworkView.translatesAutoresizingMaskIntoConstraints = false
         cardFrame.addSubview(artworkView)
 
-        bottomScrim.colors = [
-            UIColor.clear.cgColor,
-            UIColor(white: 0, alpha: 0.36).cgColor,
-            UIColor(white: 0, alpha: 0.80).cgColor,
-        ]
-        bottomScrim.locations = [0.25, 0.62, 1.0]
-        artworkView.layer.addSublayer(bottomScrim)
+        artworkView.addSubview(bottomScrim)
+        bottomScrim.pin(to: artworkView)
 
         metaBadge.translatesAutoresizingMaskIntoConstraints = false
         artworkView.addSubview(metaBadge)
@@ -217,11 +215,6 @@ final class HeroSpotlightCell: UICollectionViewCell {
         cardFrame.applyCardChrome(cornerRadius: 18)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        bottomScrim.frame = artworkView.bounds
-    }
-
     override var isHighlighted: Bool {
         didSet {
             UIView.animate(withDuration: 0.14) {
@@ -265,11 +258,11 @@ final class HeroSpotlightCell: UICollectionViewCell {
             metaBadge.isHidden = true
         }
 
-        switch card.source {
-        case .fanqie:
+        switch card.source.content {
+        case .reader:
             ctaLabel.text = "立即阅读"
             ctaIcon.image = UIImage(systemName: "book.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
-        case .ximalaya:
+        case .audio:
             ctaLabel.text = "立即收听"
             ctaIcon.image = UIImage(systemName: "headphones", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
         default:
@@ -291,6 +284,7 @@ final class ShortVideoCardCell: UICollectionViewCell {
     private let authorLabel = UILabel()
     private let heartIcon = UIImageView()
     private let likesLabel = UILabel()
+    private var aspectConstraint: NSLayoutConstraint?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -339,14 +333,12 @@ final class ShortVideoCardCell: UICollectionViewCell {
         likesLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(likesLabel)
 
-        let aspectConstraint = artworkView.heightAnchor.constraint(equalTo: artworkView.widthAnchor, multiplier: 4.0 / 3.0)
-        aspectConstraint.priority = .defaultHigh
+        setCoverRatio(3.0 / 4.0)
 
         NSLayoutConstraint.activate([
             artworkView.topAnchor.constraint(equalTo: contentView.topAnchor),
             artworkView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             artworkView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            aspectConstraint,
 
             titleLabel.topAnchor.constraint(equalTo: artworkView.bottomAnchor, constant: Theme.Space.sm),
             titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 2),
@@ -378,7 +370,19 @@ final class ShortVideoCardCell: UICollectionViewCell {
         }
     }
 
-    func configure(with card: MediaCard) {
+    /// Width over height of the cover; a note keeps its own shape in a waterfall.
+    private func setCoverRatio(_ ratio: CGFloat) {
+        let multiplier = 1 / max(ratio, 0.01)
+        if let aspectConstraint, abs(aspectConstraint.multiplier - multiplier) < 0.001 { return }
+        aspectConstraint?.isActive = false
+        let constraint = artworkView.heightAnchor.constraint(equalTo: artworkView.widthAnchor, multiplier: multiplier)
+        constraint.priority = .defaultHigh
+        constraint.isActive = true
+        aspectConstraint = constraint
+    }
+
+    func configure(with card: MediaCard, coverRatio: CGFloat = 3.0 / 4.0) {
+        setCoverRatio(coverRatio)
         let accent = Theme.accent(for: card.source)
         artworkView.configure(
             mood: card.artworkMood,
@@ -503,7 +507,7 @@ final class DramaPosterCardCell: UICollectionViewCell {
             bottomRightText: bottomTag,
             progress: card.progressFraction,
             progressAccent: accent,
-            bookStyle: card.source == .fanqie,
+            bookStyle: card.source.isReaderMode,
             coverURL: card.coverURL
         )
 
@@ -511,9 +515,9 @@ final class DramaPosterCardCell: UICollectionViewCell {
 
         if card.source == .hongguo {
             metaLabel.text = card.likeCountText.isEmpty ? card.publishedText : card.likeCountText
-        } else if card.source == .fanqie {
+        } else if card.source.isReaderMode {
             metaLabel.text = card.episode > 1 ? "读至第 \(card.episode) 章" : card.author
-        } else if card.source == .ximalaya {
+        } else if card.source.isAudioMode {
             metaLabel.text = "\(card.author) · \(card.viewerCountText)"
         } else {
             metaLabel.text = [card.categoryTag, card.publishedText].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -678,7 +682,7 @@ final class LandscapeVideoCardCell: UICollectionViewCell {
 
         modeIconView.isHidden = !showModeBadge
         if showModeBadge {
-            modeIconView.image = UIImage(named: card.source.iconAssetName)
+            ModeIcon.apply(card.source, to: modeIconView)
         }
 
         titleLabel.text = card.title
@@ -1423,27 +1427,6 @@ private final class HeroPlayButton: UIControl {
 }
 
 @MainActor
-private final class HeroGradientView: UIView {
-    override class var layerClass: AnyClass { CAGradientLayer.self }
-
-    var gradientLayer: CAGradientLayer {
-        layer as! CAGradientLayer
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isUserInteractionEnabled = false
-        backgroundColor = .clear
-        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
-        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-}
-
-@MainActor
 final class CinematicHeroCell: UICollectionViewCell {
     static let reuseId = "CinematicHeroCell"
 
@@ -1459,12 +1442,12 @@ final class CinematicHeroCell: UICollectionViewCell {
     // top atmospheric scrim so actors' faces sit centered without fragile CALayer masks.
     private let artworkContainer = UIView()
     private let artworkView = MediaArtworkView()
-    private let topBlendScrimView = HeroGradientView()
+    private let topBlendScrimView = GradientView()
     private var artworkTopConstraint: NSLayoutConstraint!
     private var usesPortraitFocalOffset = false
 
-    private let darkVignetteView = HeroGradientView()
-    private let canvasMeltView = HeroGradientView()
+    private let darkVignetteView = GradientView()
+    private let canvasMeltView = GradientView()
 
     private let textBlockStack = UIStackView()
     private let eyebrowStack = UIStackView()
@@ -1740,14 +1723,14 @@ final class CinematicHeroCell: UICollectionViewCell {
         let symbolName: String
         let actionLabel: String
 
-        switch card.source {
-        case .fanqie:
+        switch card.source.content {
+        case .reader:
             symbolName = "book.fill"
             actionLabel = card.episode > 1 ? "续读 第 \(card.episode) 章" : "开始阅读"
-        case .ximalaya:
+        case .audio:
             symbolName = "headphones"
-            actionLabel = card.episode > 1 ? "续听 第 \(card.episode) 期" : "立即收听"
-        case .live:
+            actionLabel = card.isLive ? "立即收听" : (card.episode > 1 ? "续听 第 \(card.episode) 期" : "立即收听")
+        case _ where card.isLive:
             symbolName = "play.fill"
             actionLabel = "进入直播"
         default:
@@ -1781,11 +1764,11 @@ final class CinematicHeroCell: UICollectionViewCell {
         eyebrowDot.isHidden = true
         var prefixParts: [String] = []
         switch card.source {
-        case .bili, .youtube:
+        case _ where card.source.group == .videoCommunity:
             if !card.badge.isEmpty { prefixParts.append(card.badge) }
             if !card.author.isEmpty { prefixParts.append(card.author) }
             else { prefixParts.append(card.source.label) }
-        case .hongguo, .renren, .tvbox, .dongpian, .fanqie, .ximalaya:
+        case _ where card.source.group == .vodDrama || [.drama, .reader, .audio].contains(card.source.content):
             if !card.categoryTag.isEmpty {
                 prefixParts.append(card.categoryTag)
             } else if !card.badge.isEmpty {
@@ -2021,7 +2004,7 @@ final class RankedPosterCardCell: UICollectionViewCell {
             monogram: card.artworkMonogram,
             progress: card.progressFraction,
             progressAccent: accent,
-            bookStyle: card.source == .fanqie,
+            bookStyle: card.source.isReaderMode,
             showBottomScrim: card.progressFraction > 0.01,
             coverURL: card.coverURL
         )
@@ -2031,7 +2014,7 @@ final class RankedPosterCardCell: UICollectionViewCell {
         switch card.source {
         case .hongguo:
             metaLabel.text = card.likeCountText.isEmpty ? card.categoryTag : card.likeCountText
-        case .fanqie:
+        case _ where card.source.isReaderMode:
             metaLabel.text = card.viewerCountText.isEmpty ? card.author : card.viewerCountText
         case .bili, .youtube:
             metaLabel.text = card.viewerCountText.isEmpty ? card.author : card.viewerCountText

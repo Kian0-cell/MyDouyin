@@ -1178,6 +1178,10 @@ func (w *Window) SetFullScreen(v bool) {
 	w.do(func(n platform.Window) { n.SetFullScreen(v) })
 }
 
+// SetFullScreenMaximized records whether Windows fullscreen prefers a
+// maximized frameless style (kept compatible with upstream mygo v0.11.2).
+func (w *Window) SetFullScreenMaximized(bool) {}
+
 // ToggleFullScreen enters full screen or leaves it.
 func (w *Window) ToggleFullScreen() {
 	w.do(func(n platform.Window) { n.SetFullScreen(!n.IsFullScreen()) })

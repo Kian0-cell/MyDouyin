@@ -39,6 +39,8 @@ body:
         - Linux
         - Android（手机 / 平板）
         - Android TV
+        - iOS / iPadOS
+        - Docker Web / 伴侣
     validations:
       required: true
   - type: input
@@ -62,6 +64,7 @@ body:
         - 番茄小说（MyFanqie）
         - 聚合直播（MyLive）
         - 喜马拉雅（MyXimalaya）
+        - 微信读书（MyWXRead）
         - 插件市场 / 扩展插件
         - 不分模式（窗口、设置、更新、快捷键等）
     validations:

@@ -15,6 +15,7 @@ import (
 
 	"douyin/internal/fq"
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 )
 
 const (
@@ -299,21 +300,16 @@ func (a *app) fqSearchList(c *ui.Context) {
 	}
 	query := a.fqQuery()
 	q := strings.TrimSpace(*query)
-	hasRecent := len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Fanqie)
+	hasRecent := len(history.Searches(1)) > 0
 	if q == "" && !hasRecent {
 		return
 	}
-	left, width := a.searchField(c)
-	top := float32(topBarHeight - 4)
-	if f.searchFieldEl.Valid() {
-		if b := f.searchFieldEl.Bounds(); b.W > 100 {
-			left, width, top = b.X, b.W, b.Y+b.H+4
-		}
-	}
+	left, width, top := a.searchDropdownPosition(c, f.searchFieldEl)
 	ui.Column(c.Key("fq-sug-list")).Absolute().Top(top).Left(left).Width(width).Padding(8, 6).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 		if q == "" {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				*query = w
 				a.fqSearch(w)
 			})
@@ -423,6 +419,21 @@ func (a *app) fqShelfCard(c *ui.Context, f *fqApp, it fq.ShelfItem) ui.Element {
 	wrap.Children(func() {
 		open := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 			Gap(7).FocusRing(false).Label(rawStr(fqFirstNonEmpty(it.Title, it.BookID)))
+		var openInTab func(bool)
+		if a.browser.on && it.BookID != "" {
+			sum := fq.BookSummary{
+				BookID:       it.BookID,
+				SourceID:     it.SourceID,
+				Title:        it.Title,
+				Author:       it.Author,
+				CoverURL:     it.CoverURL,
+				Category:     it.Category,
+				Score:        it.Score,
+				ChapterCount: it.ChapterTotal,
+			}
+			openInTab = func(bg bool) { a.browserOpenFQBookTab(sum, bg) }
+			a.browserCardGesture(open, openInTab)
+		}
 		hovered := open.Hovered()
 		open.Children(func() {
 			cover := ui.Box(c).AspectRatio(2.0/3.0).Radius(10).Clip().Background(pal.well).
@@ -460,7 +471,7 @@ func (a *app) fqShelfCard(c *ui.Context, f *fqApp, it fq.ShelfItem) ui.Element {
 				}
 			})
 		})
-		if open.Clicked() {
+		if open.Clicked() && !a.browserHandleCardClick(open, openInTab) {
 			a.fqOpenBook(fq.BookSummary{
 				BookID:       it.BookID,
 				SourceID:     it.SourceID,
@@ -835,6 +846,7 @@ func (a *app) fqRankedBookList(
 		}
 		return fmt.Sprintf("rk:%s:%d:%d", key, cols, row)
 	}
+	loadOnListEnd(listState, len(items) > 0 && hasMore && !loading && errMsg == "", onMore)
 	ui.List(c.Key("fq-rank-list:"+key), listState, total, func(row int) {
 		if row == nRows {
 			a.fqListFooter(c, "rk:"+key, loading, loaded, len(items), hasMore, errMsg, "暂无榜单数据", onMore, onRetry)
@@ -1037,10 +1049,12 @@ func (a *app) fqSearchView(c *ui.Context, f *fqApp, st *fqSearchState) {
 		return fmt.Sprintf("sr:%d:%d", cols, row)
 	}
 	showSourceBadge := len(customs) > 0
+	onMore := func() { a.fqLoadSearch(st, false) }
+	loadOnListEnd(&l.list, len(l.items) > 0 && l.hasMore && !l.loading && l.err == "", onMore)
 	ui.List(c.Key("fq-search-list:"+st.sourceFilter), &l.list, total, func(row int) {
 		if row == nRows {
 			a.fqListFooter(c, "search", l.loading, l.loaded, len(l.items), l.hasMore, l.err, "没有找到相关小说",
-				func() { a.fqLoadSearch(st, false) },
+				onMore,
 				func() { a.fqLoadSearch(st, len(l.items) == 0) })
 			return
 		}
@@ -1411,6 +1425,7 @@ func (a *app) fqBookGrid(c *ui.Context, f *fqApp, key string, l *fqBookList, emp
 		}
 		return fmt.Sprintf("bg:%s:%d:%d", key, cols, row)
 	}
+	loadOnListEnd(&l.list, len(l.items) > 0 && l.hasMore && !l.loading && l.err == "", onMore)
 	ui.List(c.Key("fq-grid:"+key), &l.list, total, func(row int) {
 		if row == nCardRows {
 			a.fqListFooter(c, key, l.loading, l.loaded, len(l.items), l.hasMore, l.err, emptyText, onMore, onRetry)
@@ -1435,6 +1450,11 @@ func (a *app) fqBookGrid(c *ui.Context, f *fqApp, key string, l *fqBookList, emp
 func (a *app) fqPosterCard(c *ui.Context, f *fqApp, b fq.BookSummary) ui.Element {
 	btn := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 		Gap(7).FocusRing(false).Label(rawStr(fqFirstNonEmpty(b.Title, b.BookID)))
+	var openInTab func(bool)
+	if a.browser.on && b.BookID != "" {
+		openInTab = func(bg bool) { a.browserOpenFQBookTab(b, bg) }
+		a.browserCardGesture(btn, openInTab)
+	}
 	hovered := btn.Hovered()
 	btn.Children(func() {
 		cover := ui.Box(c).AspectRatio(2.0/3.0).Radius(10).Clip().Background(pal.well).
@@ -1479,7 +1499,7 @@ func (a *app) fqPosterCard(c *ui.Context, f *fqApp, b fq.BookSummary) ui.Element
 			}
 		})
 	})
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		a.fqOpenBook(b)
 	}
 	return btn
@@ -1488,6 +1508,11 @@ func (a *app) fqPosterCard(c *ui.Context, f *fqApp, b fq.BookSummary) ui.Element
 func (a *app) fqWideBookCard(c *ui.Context, f *fqApp, b fq.BookSummary, rankNum int, showSource bool) ui.Element {
 	card := ui.ButtonBase(c).Row().Padding(12).Gap(14).Radius(12).AlignItems(ui.Start).
 		FocusRing(false).Label(rawStr(fqFirstNonEmpty(b.Title, b.BookID)))
+	var openInTab func(bool)
+	if a.browser.on && b.BookID != "" {
+		openInTab = func(bg bool) { a.browserOpenFQBookTab(b, bg) }
+		a.browserCardGesture(card, openInTab)
+	}
 	hovered := card.Hovered()
 	card.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -1552,7 +1577,7 @@ func (a *app) fqWideBookCard(c *ui.Context, f *fqApp, b fq.BookSummary, rankNum 
 			}
 		})
 	})
-	if card.Clicked() {
+	if card.Clicked() && !a.browserHandleCardClick(card, openInTab) {
 		a.fqOpenBook(b)
 	}
 	return card
@@ -1577,8 +1602,16 @@ func fqCoverPlaceholder(c *ui.Context, title string) {
 	})
 }
 
+func loadOnListEnd(list *ui.ListState, enabled bool, more func()) {
+	list.NearEnd = 2
+	list.EndReached = nil
+	if enabled && more != nil {
+		list.EndReached = func(int) { more() }
+	}
+}
+
 func (a *app) fqListFooter(c *ui.Context, key string, loading, loaded bool, count int, hasMore bool, errMsg, emptyText string, onMore, onRetry func()) {
-	ui.Column(c.Key("fq-foot:"+key)).Padding(16, 16, 32, 16).AlignItems(ui.Center).Gap(8).Children(func() {
+	foot := ui.Column(c.Key("fq-foot:"+key)).Padding(16, 16, 32, 16).AlignItems(ui.Center).Gap(8).Children(func() {
 		if errMsg != "" {
 			a.fqErrorBanner(c, key, errMsg, onRetry)
 			return
@@ -1596,6 +1629,9 @@ func (a *app) fqListFooter(c *ui.Context, key string, loading, loaded bool, coun
 			ui.Text(c, tl("没有更多了")).FontSize(12).TextColor(pal.faint)
 		}
 	})
+	if onMore != nil {
+		a.footPager("fq:"+key).load(c, foot, count, hasMore && !loading && errMsg == "", onMore)
+	}
 }
 
 func (a *app) fqErrorBanner(c *ui.Context, key, msg string, onRetry func()) {

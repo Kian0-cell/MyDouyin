@@ -257,9 +257,15 @@ func (e apiEnvelope) errText() string {
 type apiError struct {
 	Code    int
 	Message string
+	// Voucher marks Bilibili's risk-control challenge: code 0 whose data is
+	// only {"v_voucher": "voucher_..."} instead of the requested payload.
+	Voucher bool
 }
 
 func (e *apiError) Error() string {
+	if e.Voucher {
+		return "触发B站风控验证（v_voucher），请稍后重试"
+	}
 	switch e.Code {
 	case riskCodeRateLimit:
 		return "当前网络请求过于频繁（B站限流 -412），请稍候再试"
@@ -371,6 +377,12 @@ func (c *Client) getAPIAtWithCookie(ctx context.Context, host, path string, para
 			}
 			return nil, -1, err
 		}
+		if env.Code == 0 && isVoucherChallenge(env.Data) {
+			if attempt < 2 {
+				continue
+			}
+			return nil, riskCodeBlocked, &apiError{Code: riskCodeBlocked, Voucher: true}
+		}
 		if env.Code == 0 {
 			return env.Data, 0, nil
 		}
@@ -387,6 +399,29 @@ func (c *Client) getAPIAtWithCookie(ctx context.Context, host, path string, para
 		return env.Data, env.Code, &apiError{Code: env.Code, Message: env.errText()}
 	}
 	return nil, riskCodeRateLimit, &apiError{Code: riskCodeRateLimit}
+}
+
+// isVoucherChallenge reports whether data is exactly {"v_voucher": "..."}.
+func isVoucherChallenge(data json.RawMessage) bool {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(data, &obj) != nil || len(obj) != 1 {
+		return false
+	}
+	var v string
+	return json.Unmarshal(obj["v_voucher"], &v) == nil && v != ""
+}
+
+// searchType calls /x/web-interface/wbi/search/type. When the device cookie
+// keeps drawing a v_voucher challenge, it retries once without cookies: search
+// is public, and anonymous requests are not challenged.
+func (c *Client) searchType(ctx context.Context, params map[string]string) (json.RawMessage, error) {
+	const path = "/x/web-interface/wbi/search/type"
+	data, _, err := c.getAPI(ctx, path, params, true, searchReferer)
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Voucher {
+		data, _, err = c.getAPIAtWithCookie(ctx, c.baseURL, path, params, true, searchReferer, "")
+	}
+	return data, err
 }
 
 // postAPI sends an authenticated x-www-form-urlencoded POST request to a
@@ -610,7 +645,7 @@ func (c *Client) SearchWithOrder(ctx context.Context, keyword string, page int, 
 		"keyword":     keyword,
 		"page":        itoa(page),
 	}
-	data, _, err := c.getAPI(ctx, "/x/web-interface/wbi/search/type", params, true, searchReferer)
+	data, err := c.searchType(ctx, params)
 	if err != nil {
 		return nil, false, err
 	}
@@ -769,6 +804,7 @@ func (c *Client) VideoDetail(ctx context.Context, bvid string) (VideoDetail, err
 	}
 	var payload struct {
 		rawVideo
+		rawEpisodeLink
 		Pages []struct {
 			CID       int64  `json:"cid"`
 			Page      int    `json:"page"`
@@ -804,6 +840,7 @@ func (c *Client) VideoDetail(ctx context.Context, bvid string) (VideoDetail, err
 		UpowerPreview: bool(payload.UpowerPreview),
 		UpowerPlay:    bool(payload.UpowerPlay),
 	}
+	detail.EPID = payload.episodeID()
 	for i, pg := range payload.Pages {
 		idx := pg.Page
 		if idx <= 0 {
@@ -2138,7 +2175,10 @@ type rawReply struct {
 	Content struct {
 		Message string `json:"message"`
 		Emote   map[string]struct {
-			URL string `json:"url"`
+			URL  string `json:"url"`
+			Meta struct {
+				Size int `json:"size"`
+			} `json:"meta"`
 		} `json:"emote"`
 		Members []struct {
 			MID   flexInt64 `json:"mid"`
@@ -2187,10 +2227,14 @@ func (r rawReply) toComment() Comment {
 			mentions[name] = int64(m.MID)
 		}
 	}
-	emotes := make(map[string]string, len(r.Content.Emote))
+	type parsedEmote struct {
+		url  string
+		size int
+	}
+	emotes := make(map[string]parsedEmote, len(r.Content.Emote))
 	for name, e := range r.Content.Emote {
 		if e.URL != "" {
-			emotes[name] = NormalizeImageURL(e.URL)
+			emotes[name] = parsedEmote{url: NormalizeImageURL(e.URL), size: e.Meta.Size}
 		}
 	}
 	jumps := make(map[string]CommentSegment, len(r.Content.JumpURL))
@@ -2206,7 +2250,15 @@ func (r rawReply) toComment() Comment {
 	msg := strings.TrimSpace(r.Content.Message)
 	c.ReplyTo, c.ReplyToMID, msg = cutReplyTo(msg, mentions)
 	c.Content = msg
-	c.Segments = commentSegments(msg, emotes, mentions, jumps)
+	emoteURLs := make(map[string]string, len(emotes))
+	emoteSizes := make(map[string]int, len(emotes))
+	for name, pe := range emotes {
+		emoteURLs[name] = pe.url
+		if pe.size > 0 {
+			emoteSizes[name] = pe.size
+		}
+	}
+	c.Segments = commentSegments(msg, emoteURLs, emoteSizes, mentions, jumps)
 	for _, p := range r.Content.Pictures {
 		if p.Src != "" {
 			c.Pictures = append(c.Pictures, CommentPicture{URL: NormalizeImageURL(p.Src), Width: int(p.Width), Height: int(p.Height)})
@@ -2247,7 +2299,7 @@ func cutReplyTo(msg string, mentions map[string]int64) (string, int64, string) {
 // commentSegments splits msg into its text, the emotes it names, the
 // users it mentions and the words Bilibili links (jumps: to its search, a
 // video or a page), or returns nil when it has none.
-func commentSegments(msg string, emotes map[string]string, mentions map[string]int64, jumps map[string]CommentSegment) []CommentSegment {
+func commentSegments(msg string, emotes map[string]string, emoteSizes map[string]int, mentions map[string]int64, jumps map[string]CommentSegment) []CommentSegment {
 	var segs []CommentSegment
 	text := 0
 	for i := 0; i < len(msg); {
@@ -2262,8 +2314,9 @@ func commentSegments(msg string, emotes map[string]string, mentions map[string]i
 		case n > 0:
 		case msg[i] == '[':
 			if j := strings.IndexByte(msg[i:], ']'); j > 0 {
-				if u := emotes[msg[i:i+j+1]]; u != "" {
-					seg, n = CommentSegment{Kind: SegmentEmote, Text: msg[i : i+j+1], URL: u}, j+1
+				token := msg[i : i+j+1]
+				if u := emotes[token]; u != "" {
+					seg, n = CommentSegment{Kind: SegmentEmote, Text: token, URL: u, Size: emoteSizes[token]}, j+1
 				}
 			}
 		case msg[i] == '@':

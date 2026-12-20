@@ -10,6 +10,9 @@ final class SettingsViewController: UIViewController {
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private var suppressNextReload = false
     private var coreHealth: CoreHealth?
+    private var imageCacheBytes: Int?
+    private var isRecoveringCore = false
+    private var isClearingCache = false
 
     private enum Section: Int, CaseIterable {
         case companion
@@ -32,6 +35,7 @@ final class SettingsViewController: UIViewController {
     private enum AppearanceRow: Int, CaseIterable {
         case theme
         case defaultMode
+        case launchPage
         case ambientGlow
         case shortVideoScale
     }
@@ -48,11 +52,14 @@ final class SettingsViewController: UIViewController {
     private enum PlatformRow: Int, CaseIterable {
         case visibilityAndGroups
         case accountsAndProxy
+        case pluginMarket
     }
 
     private enum AboutRow: Int, CaseIterable {
         case version
         case coreBridge
+        case resetCoreConnection
+        case clearImageCache
         case copyDiagnostics
     }
 
@@ -81,6 +88,43 @@ final class SettingsViewController: UIViewController {
         navigationController?.navigationBar.prefersLargeTitles = false
         tableView.reloadData()
         refreshCoreHealth()
+        refreshImageCacheSize()
+        refreshLaunchPageTitles()
+    }
+
+    /// The launch page row names its tab, so the launch mode's tabs must be loaded once.
+    private func refreshLaunchPageTitles() {
+        let mode = store.launchMode
+        guard store.channels(for: mode).isEmpty else { return }
+        Task { [weak self] in
+            _ = try? await self?.store.loadChannels(for: mode)
+            self?.tableView.reloadData()
+        }
+    }
+
+    /// The tab `mode` opens on, by its title.
+    private func launchPageTitle(for mode: ModeID) -> String {
+        let tabs = store.channels(for: mode)
+        let id = store.launchChannels[mode] ?? tabs.first?.id
+        return tabs.first(where: { $0.id == id })?.title ?? id ?? "首个页签"
+    }
+
+    private func refreshImageCacheSize() {
+        Task { [weak self] in
+            let bytes = await ImagePipeline.shared.diskCacheSizeBytes()
+            guard let self else { return }
+            self.imageCacheBytes = bytes
+            if self.isViewLoaded {
+                self.tableView.reloadSections(IndexSet(integer: Section.about.rawValue), with: .none)
+            }
+        }
+    }
+
+    private var formattedImageCacheSize: String {
+        if isClearingCache { return "清理中…" }
+        guard let bytes = imageCacheBytes else { return "计算中…" }
+        if bytes <= 0 { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 
     /// GET /api/v1/health, for the 内核桥接 row and the diagnostics report.
@@ -103,14 +147,15 @@ final class SettingsViewController: UIViewController {
 
     /// The Go core's state in one line: running with its address and version, not linked, or why it failed.
     private var coreBridgeSummary: String {
+        let bypassSuffix = store.loopbackProxyIntercepted ? " · 环回绕过已启" : ""
         switch store.coreState {
         case .running(let endpoint):
             let host = URL(string: endpoint.apiBaseUrl).map { "\($0.host ?? ""):\($0.port ?? 0)" } ?? endpoint.apiBaseUrl
-            guard let coreHealth else { return "运行中 · \(host)" }
+            guard let coreHealth else { return "运行中 · \(host)\(bypassSuffix)" }
             let version = coreHealth.version.isEmpty ? "" : " · v\(coreHealth.version)"
-            return (coreHealth.ok ? "运行中 · " : "无响应 · ") + host + version
+            return (coreHealth.ok ? "运行中 · " : "无响应 · ") + host + version + bypassSuffix
         default:
-            return store.coreStateDescription
+            return store.coreStateDescription + bypassSuffix
         }
     }
 
@@ -165,6 +210,12 @@ final class SettingsViewController: UIViewController {
             name: .myDouyinCoreStateDidChange,
             object: store
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCoreStateDidChange),
+            name: .myDouyinCoreDidRecover,
+            object: store
+        )
     }
 
     @objc private func handleCoreStateDidChange() {
@@ -214,13 +265,14 @@ final class SettingsViewController: UIViewController {
     }
 
     private func visibleModesCountText() -> String {
-        let total = ModeID.allCases.count
-        let visible = total - store.settings.hiddenModes.count
+        let all = ModeRegistry.shared.allModes
+        let total = all.count
+        let visible = all.filter { !store.settings.hiddenModes.contains($0) }.count
         return "\(visible)/\(total)"
     }
 
     private func signedInCountText() -> String {
-        let accountModes = ModeID.allCases.filter(\.supportsAccount)
+        let accountModes = ModeRegistry.shared.allModes.filter(\.supportsAccount)
         let count = accountModes.filter { store.modeStatuses[$0]?.signedIn == true }.count
         return "\(count) 已登录"
     }
@@ -246,23 +298,68 @@ final class SettingsViewController: UIViewController {
     }
 
     private func presentDefaultModePicker(from indexPath: IndexPath) {
-        let visibleModes = ModeID.allCases.filter { !store.settings.hiddenModes.contains($0) }
+        let visibleModes = ModeRegistry.shared.allModes.filter { !store.settings.hiddenModes.contains($0) }
         let sheet = UIAlertController(
             title: "默认启动平台",
             message: "选择打开 MyDouyin 时默认进入的内容平台",
             preferredStyle: .actionSheet
         )
         for mode in visibleModes {
-            let isSelected = store.settings.defaultMode == mode
+            let isSelected = store.launchMode == mode
             let title = isSelected ? "\(mode.label) ✓" : mode.label
             sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                self?.store.settings.defaultMode = mode
+                self?.store.setLaunchMode(mode)
                 ToastPresenter.show("默认启动平台已设为 \(mode.label)", in: self)
             })
         }
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
         anchorPopover(sheet, to: indexPath)
         present(sheet, animated: true)
+    }
+
+    /// Picks a mode, then the tab it opens on (#1112): a browse tab instead of one that plays on open.
+    private func presentLaunchPageModePicker(from indexPath: IndexPath) {
+        let visibleModes = ModeRegistry.shared.allModes.filter { !store.settings.hiddenModes.contains($0) }
+        let sheet = UIAlertController(
+            title: "默认打开页面",
+            message: "选择进入各平台时先落在哪个页签，选「精选」「推荐」这类列表页就不会一进来就播放",
+            preferredStyle: .actionSheet
+        )
+        for mode in visibleModes {
+            sheet.addAction(UIAlertAction(title: "\(mode.label)：\(launchPageTitle(for: mode))", style: .default) { [weak self] _ in
+                self?.presentLaunchPageChannelPicker(for: mode, from: indexPath)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        anchorPopover(sheet, to: indexPath)
+        present(sheet, animated: true)
+    }
+
+    private func presentLaunchPageChannelPicker(for mode: ModeID, from indexPath: IndexPath) {
+        Task { [weak self] in
+            guard let self else { return }
+            var tabs = self.store.channels(for: mode)
+            if tabs.isEmpty {
+                tabs = (try? await self.store.loadChannels(for: mode)) ?? []
+            }
+            guard !tabs.isEmpty else {
+                ToastPresenter.show("\(mode.label) 的页签还没加载出来，稍后再试", in: self)
+                return
+            }
+            let current = self.store.launchChannels[mode] ?? tabs[0].id
+            let sheet = UIAlertController(title: "\(mode.label) 默认打开页面", message: nil, preferredStyle: .actionSheet)
+            for tab in tabs {
+                var title = tab.kind.isImmersiveSwipe ? "\(tab.title)（进入即播放）" : tab.title
+                if tab.id == current { title += " ✓" }
+                sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                    self?.store.setLaunchChannel(tab.id == tabs[0].id ? nil : tab.id, for: mode)
+                    ToastPresenter.show("\(mode.label) 默认打开「\(tab.title)」", in: self)
+                })
+            }
+            sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+            self.anchorPopover(sheet, to: indexPath)
+            self.present(sheet, animated: true)
+        }
     }
 
     private func presentVideoScalePicker(from indexPath: IndexPath) {
@@ -337,8 +434,9 @@ final class SettingsViewController: UIViewController {
     private func copyDiagnosticsToPasteboard() {
         let s = store.settings
         let activePeer = store.companions.first(where: \.active) ?? store.companions.first
-        let visibleCount = ModeID.allCases.count - s.hiddenModes.count
-        let signedInModes = ModeID.allCases
+        let allModes = ModeRegistry.shared.allModes
+        let visibleCount = allModes.filter { !s.hiddenModes.contains($0) }.count
+        let signedInModes = allModes
             .filter { $0.supportsAccount && store.modeStatuses[$0]?.signedIn == true }
             .map(\.rawValue)
             .joined(separator: ", ")
@@ -354,10 +452,12 @@ final class SettingsViewController: UIViewController {
         版本: v\(appVersion)
         内核桥接: \(coreBridgeSummary)
         内核接口: \(store.coreClient?.apiBaseURL.absoluteString ?? "无") | 伴侣在线: \(coreHealth?.companionOnline == true ? "是" : "否")
+        环回代理绕过: \(store.loopbackProxyIntercepted ? "已启用（检测到代理拦截 127.0.0.1）" : "未触发（直连环回）")
+        图片缓存: \(formattedImageCacheSize)
         运行环境: \(platformName) \(UIDevice.current.systemVersion) (\(UIDevice.current.model))
         外观主题: \(s.appearance.label) | 竖屏氛围光: \(s.oledAmbientGlow ? "开" : "关")
-        当前平台: \(store.activeMode.label) (\(store.activeMode.rawValue)) | 默认启动: \(s.defaultMode.label)
-        平台可见: \(visibleCount)/\(ModeID.allCases.count) | 新增默认隐藏: \(s.newModesDisabled ? "是" : "否")
+        当前平台: \(store.activeMode.label) (\(store.activeMode.rawValue)) | 默认启动: \(store.launchMode.label) · \(launchPageTitle(for: store.launchMode))
+        平台可见: \(visibleCount)/\(allModes.count) | 新增默认隐藏: \(s.newModesDisabled ? "是" : "否")
         播放偏好: \(formattedSpeed(s.defaultSpeed)) | 连播:\(s.autoplayNext ? "开" : "关") | 跳片头:\(s.skipIntroOutro ? "开" : "关") | 响度均衡:\(s.loudnessNorm ? "开" : "关") | 定时:\(formattedSleepTimer(s.sleepTimerMinutes))
         弹幕字幕: 弹幕\(s.danmakuEnabled ? "开" : "关")(密度\(Int(s.danmakuDensity * 100))%/字号\(Int(s.danmakuFontScale * 100))%/透明\(Int(s.danmakuOpacity * 100))%/区域\(Int(s.danmakuArea * 100))%) | 字幕\(s.subtitlesEnabled ? "开" : "关")(双语:\(s.subtitlesBilingual ? "开" : "关"))
         网络代理: \(s.overseasProxyURL.isEmpty ? "未配置" : s.overseasProxyURL) | TVBox代理:\(s.tvboxUseProxy ? "开" : "关") | TikTok地区:\(s.tiktokRegion)
@@ -368,6 +468,39 @@ final class SettingsViewController: UIViewController {
         UIPasteboard.general.string = report
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         ToastPresenter.show("已复制诊断信息到剪贴板", in: self)
+    }
+
+    private func resetCoreConnection() {
+        guard !isRecoveringCore else { return }
+        isRecoveringCore = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        tableView.reloadSections(IndexSet(integer: Section.about.rawValue), with: .none)
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.store.recoverCoreIfNeeded(force: true)
+            self.isRecoveringCore = false
+            self.refreshCoreHealth()
+            self.tableView.reloadSections(IndexSet(integer: Section.about.rawValue), with: .none)
+            UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .warning)
+            ToastPresenter.show(ok ? "内核连接已重置并恢复正常" : "内核重置未就绪，请稍后重试", in: self)
+        }
+    }
+
+    private func clearImageCache() {
+        guard !isClearingCache else { return }
+        isClearingCache = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        tableView.reloadSections(IndexSet(integer: Section.about.rawValue), with: .none)
+        Task { [weak self] in
+            guard let self else { return }
+            await ImagePipeline.shared.clearCache()
+            let remaining = await ImagePipeline.shared.diskCacheSizeBytes()
+            self.imageCacheBytes = remaining
+            self.isClearingCache = false
+            self.tableView.reloadSections(IndexSet(integer: Section.about.rawValue), with: .none)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            ToastPresenter.show("已清理图片缓存", in: self)
+        }
     }
 
     private func anchorPopover(_ alert: UIAlertController, to indexPath: IndexPath) {
@@ -397,7 +530,7 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         guard let sec = Section(rawValue: section) else { return 0 }
         switch sec {
-        case .companion: return 1
+        case .companion: return 1 + BackupFile.allCases.count
         case .appearance: return AppearanceRow.allCases.count
         case .playback: return PlaybackRow.allCases.count
         case .platforms: return PlatformRow.allCases.count
@@ -409,6 +542,21 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
         guard let section = Section(rawValue: indexPath.section) else { return UITableViewCell() }
 
         switch section {
+        case .companion where indexPath.row > 0:
+            let file = BackupFile.allCases[indexPath.row - 1]
+            let cell = tableView.dequeueReusableCell(
+                withIdentifier: SettingsValueCell.reuseId,
+                for: indexPath
+            ) as! SettingsValueCell
+            cell.configure(
+                symbol: file == .liveFollows ? "dot.radiowaves.left.and.right" : "play.square.stack",
+                badgeColor: Theme.accent(for: file == .liveFollows ? .live : .hongguo),
+                title: "\(file.title)导入导出",
+                value: "与桌面端互通",
+                showsDisclosure: true
+            )
+            return cell
+
         case .companion:
             let cell = tableView.dequeueReusableCell(
                 withIdentifier: SettingsCompanionSummaryCell.reuseId,
@@ -442,7 +590,21 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     symbol: "sparkles",
                     badgeColor: Theme.accent(for: store.settings.defaultMode),
                     title: "默认启动平台",
-                    value: store.settings.defaultMode.label,
+                    value: store.launchMode.label,
+                    showsDisclosure: true
+                )
+                return cell
+
+            case .launchPage:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: SettingsValueCell.reuseId,
+                    for: indexPath
+                ) as! SettingsValueCell
+                cell.configure(
+                    symbol: "rectangle.stack",
+                    badgeColor: Theme.accent(for: store.launchMode),
+                    title: "默认打开页面",
+                    value: launchPageTitle(for: store.launchMode),
                     showsDisclosure: true
                 )
                 return cell
@@ -607,6 +769,15 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     showsDisclosure: true,
                     tabularValue: true
                 )
+            case .pluginMarket:
+                cell.configure(
+                    symbol: "puzzlepiece.extension",
+                    badgeColor: SettingsPalette.cobalt,
+                    title: "插件市场",
+                    value: ModeRegistry.shared.installedPlugins.map { "\($0.count) 已安装" },
+                    showsDisclosure: true,
+                    tabularValue: true
+                )
             }
             return cell
 
@@ -631,9 +802,30 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     symbol: "cpu",
                     badgeColor: SettingsPalette.graphite,
                     title: "内核桥接状态",
+                    subtitle: store.loopbackProxyIntercepted ? "已检测到系统代理拦截环回，自动启用原生绕过" : nil,
                     value: coreBridgeSummary,
                     showsDisclosure: false,
                     selectable: false
+                )
+            case .resetCoreConnection:
+                cell.configure(
+                    symbol: "arrow.triangle.2.circlepath",
+                    badgeColor: SettingsPalette.cobalt,
+                    title: "重置内核连接",
+                    subtitle: "切后台断流或无法加载时手动重建连接",
+                    value: isRecoveringCore ? "重置中…" : nil,
+                    showsDisclosure: false,
+                    selectable: !isRecoveringCore
+                )
+            case .clearImageCache:
+                cell.configure(
+                    symbol: "trash",
+                    badgeColor: SettingsPalette.amber,
+                    title: "清理图片缓存",
+                    value: formattedImageCacheSize,
+                    showsDisclosure: false,
+                    selectable: !isClearingCache,
+                    tabularValue: true
                 )
             case .copyDiagnostics:
                 cell.configure(
@@ -655,6 +847,10 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
         guard let section = Section(rawValue: indexPath.section) else { return }
 
         switch section {
+        case .companion where indexPath.row > 0:
+            let anchor = tableView.cellForRow(at: indexPath) ?? view!
+            BackupTransfer.present(BackupFile.allCases[indexPath.row - 1], store: store, from: self, sourceView: anchor)
+
         case .companion:
             router.openCompanion(from: self)
 
@@ -665,6 +861,8 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                 presentAppearancePicker(from: indexPath)
             case .defaultMode:
                 presentDefaultModePicker(from: indexPath)
+            case .launchPage:
+                presentLaunchPageModePicker(from: indexPath)
             case .shortVideoScale:
                 presentVideoScalePicker(from: indexPath)
             case .ambientGlow:
@@ -693,12 +891,21 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                 navigationController?.pushViewController(vc, animated: true)
             case .accountsAndProxy:
                 router.openAccounts(highlighting: nil, from: self)
+            case .pluginMarket:
+                navigationController?.pushViewController(PluginMarketViewController(store: store, router: router), animated: true)
             }
 
         case .about:
             guard let row = AboutRow(rawValue: indexPath.row) else { return }
-            if row == .copyDiagnostics {
+            switch row {
+            case .resetCoreConnection:
+                resetCoreConnection()
+            case .clearImageCache:
+                clearImageCache()
+            case .copyDiagnostics:
                 copyDiagnosticsToPasteboard()
+            case .version, .coreBridge:
+                break
             }
         }
     }
@@ -796,7 +1003,7 @@ final class SettingsModeIconView: UIView {
     }
 
     func configure(mode: ModeID) {
-        imageView.image = UIImage(named: mode.iconAssetName)
+        ModeIcon.apply(mode, to: imageView)
     }
 }
 

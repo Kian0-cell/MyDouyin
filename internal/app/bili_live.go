@@ -585,6 +585,9 @@ func (a *app) biliHandleLiveEvent(lp *biliLivePlayer, ev bili.LiveEvent) {
 		}
 		return
 	}
+	if ev.Kind == bili.LiveEventSuperChatDelete {
+		return
+	}
 	lp.msgSeq++
 	at := time.Since(lp.startedAt)
 	chatKind := liveChatMessage
@@ -646,6 +649,9 @@ func (a *app) biliSendLiveChat(lp *biliLivePlayer) {
 				return
 			}
 			lp.chatDraft = ""
+			if lp.wsOnline {
+				return // B 站回执没有消息 ID，在线时只显示房间推送。
+			}
 			a.biliHandleLiveEvent(lp, bili.LiveEvent{
 				Kind:  bili.LiveEventDanmaku,
 				User:  biliFirstNonEmpty(b.account.Name, "我"),
@@ -828,16 +834,23 @@ func (a *app) biliLiveCard(c *ui.Context, b *biliApp, r bili.LiveRoom) ui.Elemen
 					TextColor(onOff(mainBtn.Hovered(), pal.accent, pal.strong)).MaxLines(2)
 			})
 		})
-		if mainBtn.Clicked() {
+		openLiveTab := func(bg bool) { a.browserOpenBiliLiveTab(r, bg) }
+		a.browserCardGesture(mainBtn, openLiveTab)
+		if mainBtn.Clicked() && !a.browserHandleCardClick(mainBtn, openLiveTab) {
 			a.biliOpenLive(r)
 		}
 
 		upBtn := ui.ButtonBase(c.Key("blive-up")).Row().Gap(6).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(r.UName))
+		openUpTab := openLiveTab
+		if r.UID > 0 {
+			openUpTab = func(bg bool) { a.browserOpenBiliSpaceTab(r.UID, r.UName, bg) }
+		}
+		a.browserCardGesture(upBtn, openUpTab)
 		upBtn.Children(func() {
 			a.biliAvatar(c, b, r.Face, r.UName, 18)
 			ui.Text(c, tl(r.UName)).FontSize(12).TextColor(onOff(upBtn.Hovered(), pal.accent, pal.faint)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 		})
-		if upBtn.Clicked() {
+		if upBtn.Clicked() && !a.browserHandleCardClick(upBtn, openUpTab) {
 			if r.UID > 0 {
 				a.biliOpenSpace(r.UID, r.UName, r.Face)
 			} else {
@@ -1069,7 +1082,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 		})
 
 		// Real-time GPU flying danmaku overlay from live WebSocket; 小窗 flies them meanwhile.
-		if !a.clear && !a.pipOn {
+		if !a.clear && !a.pipOn && !a.dmHidden(modeBili) {
 			a.danmakuLayer(c, "bili-live-dm-layer", !lp.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 				if overBar {
 					pt = dmPointer{}
@@ -1148,8 +1161,8 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 				if show[biliLiveBarReload] && refreshIconButton(c.Key("blive-reload"), 15, white, "刷新直播流").Clicked() {
 					a.biliLoadLiveStream(lp)
 				}
-				if show[biliLiveBarDanmaku] && chip(c.Key("blive-dm"), "弹", !a.dmOff).Clicked() {
-					a.dmOff = !a.dmOff
+				if show[biliLiveBarDanmaku] && chip(c.Key("blive-dm"), "弹", !a.dmHidden(modeBili)).Clicked() {
+					a.toggleDanmaku(modeBili)
 				}
 				if show[biliLiveBarDanmakuSet] {
 					a.danmakuSettingsButton(c, "blive-dm-set", &lp.dmSettingsOpen, func() {
@@ -1216,6 +1229,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 			})
 		}
 		a.stageIndicator(c)
+		a.drawStageClock(c, a.fullScreen(), alpha)
 		subBottom := onOff(wantControls, float32(64), 24)
 		subAt := time.Since(lp.startedAt)
 		if lp.pl.live != nil {
@@ -1295,26 +1309,18 @@ func (a *app) biliLiveVolumeButton(c *ui.Context, lp *biliLivePlayer) {
 	if a.muted || a.volume == 0 {
 		icon = iconMuted
 	}
-	btn := iconButton(c.Key("blive-volume"), icon, 17, white, "音量").HandleInput(volumeWheel(a.nudgeVolume))
+	btn := iconButton(c.Key("blive-volume"), icon, 17, white, "音量").HandleInput(a.volumeWheel(a.nudgeVolume))
 	if btn.Clicked() {
 		lp.volumeOpen = !lp.volumeOpen
 		if lp.volumeOpen {
 			lp.qualityOpen, lp.dmSettingsOpen = false, false
 		}
 	}
-	barMenu(c, "blive-volume-menu", btn, &lp.volumeOpen, 48, func() {
-		ui.Text(c, tl(fmt.Sprint(int(math.Round(a.loudness()*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		v := a.volume
-		if a.muted {
-			v = 0
-		}
-		sl := ui.SliderBase(c.Key("blive-volume-slider"), &v, 0, 1).Vertical().Size(28, 112).PaddingY(7).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("音量大小"))
-		if sl.Changed() {
+	a.volumeMenu(c, "blive-volume-menu", btn, &lp.volumeOpen, a.nudgeVolume, func() {
+		if v, ok := a.volumeControl(c, "blive-volume", "音量大小", a.loudness(), new(bool)); ok {
 			a.setVolume(v, false)
 			lp.applyVolume(a.sound(modeBili))
 		}
-		attachLiquidSliderV(sl, float32(v), pal.accent)
 		m := iconButton(c.Key("blive-mute"), onOff(a.muted, iconMuted, iconVolume), 15, vid.text, onOff(a.muted, "取消静音", "静音")).AlignSelf(ui.Center)
 		if m.Clicked() {
 			if a.volume == 0 {
@@ -1323,7 +1329,7 @@ func (a *app) biliLiveVolumeButton(c *ui.Context, lp *biliLivePlayer) {
 			a.setVolume(a.volume, !a.muted)
 			lp.applyVolume(a.sound(modeBili))
 		}
-	})
+	}, nil)
 }
 
 func (a *app) biliLiveDrawer(c *ui.Context, b *biliApp, lp *biliLivePlayer, showAnchor bool) {

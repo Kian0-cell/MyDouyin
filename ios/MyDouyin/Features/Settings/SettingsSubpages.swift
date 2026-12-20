@@ -691,7 +691,7 @@ extension PlatformManagementViewController: UITableViewDataSource, UITableViewDe
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         if section == 0 { return 1 }
-        return groups[section - 1].modes.count
+        return groups[section - 1].modes.filter(store.isInstalled).count
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -710,7 +710,7 @@ extension PlatformManagementViewController: UITableViewDataSource, UITableViewDe
         }
 
         let group = groups[indexPath.section - 1]
-        let mode = group.modes[indexPath.row]
+        let mode = group.modes.filter(store.isInstalled)[indexPath.row]
         let isVisible = !store.settings.hiddenModes.contains(mode)
         let cell = tableView.dequeueReusableCell(withIdentifier: PlatformToggleCell.reuseId, for: indexPath) as! PlatformToggleCell
         cell.configure(mode: mode, isVisible: isVisible) { [weak self] toggleControl in
@@ -816,16 +816,19 @@ final class AccountAndProxyViewController: UIViewController {
 
     private let store: AppStore
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
-    private let accountModes = ModeID.allCases.filter(\.supportsAccount)
+    /// Every installed mode that signs in, built-ins and plugins alike.
+    private var accountModes: [ModeID] { ModeRegistry.shared.allModes.filter(\.supportsAccount) }
     private var suppressNextReload = false
 
     private enum Section: Int, CaseIterable {
         case network
+        case douyin
         case accounts
 
         var title: String {
             switch self {
             case .network: return "海外代理与网络"
+            case .douyin: return "抖音"
             case .accounts: return "平台账号状态"
             }
         }
@@ -834,6 +837,7 @@ final class AccountAndProxyViewController: UIViewController {
     private enum NetworkRow: Int, CaseIterable {
         case proxyURL
         case tvboxProxy
+        case tvboxDisk
         case tiktokRegion
         case preferredQuality
         case biliAudioTier
@@ -892,6 +896,18 @@ final class AccountAndProxyViewController: UIViewController {
             self,
             selector: #selector(handleSettingsDidChange),
             name: .myDouyinSettingsDidChange,
+            object: store
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSettingsDidChange),
+            name: .myDouyinCoreStateDidChange,
+            object: store
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSettingsDidChange),
+            name: .myDouyinCoreDidRecover,
             object: store
         )
     }
@@ -1033,7 +1049,12 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
         guard let sec = Section(rawValue: section) else { return nil }
         switch sec {
         case .network:
+            if store.loopbackProxyIntercepted {
+                return "代理配置仅作用于海外平台，国内平台始终直连。已检测到系统代理（如 Shadowrocket）拦截本机环回，自动启用原生环回绕过。"
+            }
             return "代理配置仅作用于海外平台，国内平台始终直连以保证低延迟。"
+        case .douyin:
+            return nil
         case .accounts:
             return "账号凭证仅保存在本机钥匙串或通过局域网客厅伴侣加密同步。"
         }
@@ -1043,6 +1064,7 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
         guard let sec = Section(rawValue: section) else { return 0 }
         switch sec {
         case .network: return NetworkRow.allCases.count
+        case .douyin: return 1
         case .accounts: return accountModes.count
         }
     }
@@ -1083,6 +1105,20 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
                 }
                 return cell
 
+            case .tvboxDisk:
+                let cell = tableView.dequeueReusableCell(withIdentifier: SettingsSwitchCell.reuseId, for: indexPath) as! SettingsSwitchCell
+                cell.configure(
+                    symbol: "externaldrive",
+                    badgeColor: SettingsPalette.violet,
+                    title: "MyTV（影视）显示网盘页",
+                    subtitle: s.hideTVBoxDisk ? "已隐藏 · 网盘仍可在「片源」里添加和管理" : "影视频道栏显示「网盘」页",
+                    isOn: !s.hideTVBoxDisk
+                ) { [weak self] isOn in
+                    guard let self else { return }
+                    self.store.settings.hideTVBoxDisk = !isOn
+                }
+                return cell
+
             case .tiktokRegion:
                 let cell = tableView.dequeueReusableCell(withIdentifier: SettingsValueCell.reuseId, for: indexPath) as! SettingsValueCell
                 cell.configure(
@@ -1118,6 +1154,22 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
                 return cell
             }
 
+        case .douyin:
+            let cell = tableView.dequeueReusableCell(withIdentifier: SettingsSwitchCell.reuseId, for: indexPath) as! SettingsSwitchCell
+            cell.configure(
+                symbol: "eye.slash",
+                badgeColor: Theme.accent(for: .douyin),
+                title: "隐藏「精选」栏目",
+                subtitle: "抖音顶部频道不再显示精选",
+                isOn: store.settings.hideDouyinPicks
+            ) { [weak self] isOn in
+                guard let self else { return }
+                self.suppressNextReload = true
+                self.store.settings.hideDouyinPicks = isOn
+                self.suppressNextReload = false
+            }
+            return cell
+
         case .accounts:
             let mode = accountModes[indexPath.row]
             let status = store.modeStatuses[mode] ?? ModeStatusInfo(mode: mode, signedIn: false, accountName: "", proxyReady: true)
@@ -1143,9 +1195,12 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
                 presentQualityPicker(from: indexPath)
             case .biliAudioTier:
                 presentBiliAudioTierPicker(from: indexPath)
-            case .tvboxProxy:
+            case .tvboxProxy, .tvboxDisk:
                 break
             }
+
+        case .douyin:
+            break
 
         case .accounts:
             AuthLoginFlow.presentAccountActions(

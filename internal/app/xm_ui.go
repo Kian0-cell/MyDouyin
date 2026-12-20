@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/hub"
@@ -69,6 +68,17 @@ type xmAudioPlayer interface {
 	SetLoudnessNorm(bool)
 	Err() error
 	Close()
+}
+
+// openXMAudioStream opens rawURL as a Ximalaya track's player. A failed
+// open is a nil player: a nil *media.Music in the interface would pass the
+// callers' nil checks and panic in Close (#940).
+func openXMAudioStream(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
+	m, err := media.OpenAudio(ctx, rawURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 type xmRootKind uint8
@@ -283,9 +293,7 @@ type xmPlayerState struct {
 	queueAscending bool
 	advanceGen     int
 
-	nowPlayingOwned bool
-	nowPlayingOff   func()
-	bgStop          chan struct{}
+	bgStop chan struct{}
 }
 
 func (pl *xmPlayerState) position() time.Duration {
@@ -648,28 +656,32 @@ func (a *app) xmPop() bool {
 	return true
 }
 
-func (a *app) xmEscape() {
+func (a *app) xmEscape() bool {
 	x := a.xm
 	if x == nil {
-		return
+		return false
 	}
 	if x.auth.open {
 		a.xmCloseLogin()
-		return
+		return true
 	}
 	if x.accountOpen {
 		x.accountOpen = false
-		return
+		return true
 	}
 	if x.manuscriptOpen {
 		x.manuscriptOpen = false
-		return
+		return true
 	}
 	if x.commentsOpen {
 		x.commentsOpen = false
-		return
+		return true
 	}
-	a.xmPop()
+	if len(x.stack) > 0 {
+		a.xmPop()
+		return true
+	}
+	return false
 }
 
 func (a *app) xmEnsureHotWords() {
@@ -1593,7 +1605,7 @@ func (a *app) xmStopAudio() {
 	a.xmSuspendAudio()
 	a.xm.player.active = false
 	a.xm.player.paused = true
-	a.xmClearNowPlaying(a.xm)
+	a.syncNowPlaying()
 	a.syncAwake()
 	a.syncFollowAway()
 }
@@ -1770,7 +1782,7 @@ func (a *app) xmHydrateQueueForTrack(al xm.Album, trackID string, orderNo int) {
 					pl.queueAscending = true
 					if pl.track.Title == "" {
 						pl.track = item
-						a.xmSyncNowPlaying(x)
+						a.syncNowPlaying()
 					}
 					break
 				}
@@ -1862,9 +1874,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 	svc := x.svc
 	openFn := a.openXMAudio
 	if openFn == nil {
-		openFn = func(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
-			return media.OpenAudio(ctx, rawURL, opts)
-		}
+		openFn = openXMAudioStream
 	}
 	normOn := a.loudnessNorm
 
@@ -1914,7 +1924,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 				}
 				pl.loading = false
 				pl.errMsg = xmFriendlyPlayErr(err)
-				a.xmSyncNowPlaying(x)
+				a.syncNowPlaying()
 				a.xmSyncBgLoop()
 			})
 			return
@@ -1967,7 +1977,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 			}
 			if aerr != nil {
 				pl.errMsg = aerr.Error()
-				a.xmSyncNowPlaying(x)
+				a.syncNowPlaying()
 				a.xmSyncBgLoop()
 				return
 			}
@@ -1999,7 +2009,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 			}
 			pl.lastReportAt = time.Now()
 			a.xmCheckpoint(false)
-			a.xmSyncNowPlaying(x)
+			a.syncNowPlaying()
 			a.xmSyncBgLoop()
 			a.syncAwake()
 			a.syncFollowAway()
@@ -2046,7 +2056,7 @@ func (a *app) xmSetPaused(paused bool) {
 			}
 			a.xmOpenTrackStream(pl.album, pl.track, resume, false)
 		}
-		a.xmSyncNowPlaying(x)
+		a.syncNowPlaying()
 		a.xmSyncBgLoop()
 		a.syncFollowAway()
 		return
@@ -2068,7 +2078,7 @@ func (a *app) xmSetPaused(paused bool) {
 		pl.audio.SetSpeed(a.rateOf(modeXimalaya))
 		pl.audio.Play()
 	}
-	a.xmSyncNowPlaying(x)
+	a.syncNowPlaying()
 	a.xmSyncBgLoop()
 	a.syncAwake()
 	a.syncFollowAway()
@@ -2090,7 +2100,7 @@ func (a *app) xmSeek(target time.Duration) {
 	if pl.audio != nil {
 		pl.audio.Seek(target)
 	}
-	a.xmSyncNowPlaying(x)
+	a.syncNowPlaying()
 }
 
 func (a *app) xmSeekRelative(delta time.Duration) {
@@ -2117,9 +2127,7 @@ func (a *app) xmApplySpeed(rate float64) {
 	if a.xm.player.audio != nil {
 		a.xm.player.audio.SetSpeed(rate)
 	}
-	if a.xm.player.nowPlayingOwned {
-		a.xmSyncNowPlaying(a.xm)
-	}
+	a.syncNowPlaying()
 }
 
 func (a *app) xmSetSpeed(rate float64) {
@@ -2235,7 +2243,7 @@ func (a *app) xmTick() {
 	aud := pl.audio
 	if err := aud.Err(); err != nil && pl.errMsg == "" {
 		pl.errMsg = err.Error()
-		a.xmSyncNowPlaying(x)
+		a.syncNowPlaying()
 	}
 	_ = pl.position()
 	_ = pl.duration()
@@ -2269,7 +2277,7 @@ func (a *app) xmTick() {
 			pl.lastPos = dur
 		}
 		a.xmCheckpoint(true)
-		a.xmSyncNowPlaying(x)
+		a.syncNowPlaying()
 		a.xmStepTrack(1)
 		a.xmSyncBgLoop()
 		return
@@ -2367,67 +2375,35 @@ func (a *app) xmCheckpoint(forceCloud bool) {
 	}
 }
 
-func (a *app) xmSyncNowPlaying(x *xmApp) {
+// xmMediaSession is Ximalaya as the system's media controls show it: in
+// modeXimalaya, and from other modes it plays on in, unless their own video
+// or sound plays or they auto-play their own (modeAutoPlaysOnEnter).
+func (a *app) xmMediaSession() (mediaSession, bool) {
+	x := a.xm
 	if x == nil {
-		return
+		return mediaSession{}, false
 	}
 	pl := &x.player
 	if !pl.active || pl.track.ID == "" ||
 		(a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying() || (pl.audio == nil && !pl.loading && !pl.advancing))) {
-		a.xmClearNowPlaying(x)
-		return
+		return mediaSession{}, false
 	}
-	if !pl.nowPlayingOwned {
-		pl.nowPlayingOff = mygo.NowPlaying.OnCommand(func(cmd mygo.MediaCommand, pos time.Duration) {
-			a.post(func() {
-				if a.xm != x || !x.player.active ||
-					(a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying())) {
-					return
-				}
-				switch cmd {
-				case mygo.MediaPlay:
-					a.xmSetPaused(false)
-				case mygo.MediaPause:
-					a.xmSetPaused(true)
-				case mygo.MediaStop:
-					a.xmStopAudio()
-				case mygo.MediaNext:
-					a.xmStepTrack(1)
-				case mygo.MediaPrevious:
-					a.xmStepTrack(-1)
-				case mygo.MediaSeek:
-					a.xmSeek(pos)
-				}
-			})
-		})
-		pl.nowPlayingOwned = true
-	}
-	state := mygo.PlaybackPlaying
-	if pl.paused || pl.loading || pl.ended || pl.audio == nil {
-		state = mygo.PlaybackPaused
-	}
-	mygo.NowPlaying.Set(mygo.NowPlayingInfo{
-		Title:    rawStr(xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅"))),
-		Artist:   xmFirstNonEmpty(pl.track.Author, pl.album.Author, tl("喜马拉雅")),
-		Album:    xmFirstNonEmpty(pl.album.Title, pl.track.AlbumTitle),
-		Duration: pl.duration(),
-		Position: pl.position(),
-		Rate:     a.rateOf(modeXimalaya),
-		State:    state,
-		Commands: mygo.MediaPlay | mygo.MediaPause | mygo.MediaStop | mygo.MediaNext | mygo.MediaPrevious | mygo.MediaSeek,
-	})
-}
-
-func (a *app) xmClearNowPlaying(x *xmApp) {
-	if x == nil || !x.player.nowPlayingOwned {
-		return
-	}
-	if x.player.nowPlayingOff != nil {
-		x.player.nowPlayingOff()
-		x.player.nowPlayingOff = nil
-	}
-	x.player.nowPlayingOwned = false
-	mygo.NowPlaying.Clear()
+	playing := !(pl.paused || pl.loading || pl.ended || pl.audio == nil)
+	return mediaSession{
+		title:   xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅")),
+		artist:  xmFirstNonEmpty(pl.track.Author, pl.album.Author, tl("喜马拉雅")),
+		album:   xmFirstNonEmpty(pl.album.Title, pl.track.AlbumTitle),
+		at:      pl.position(),
+		dur:     pl.duration(),
+		rate:    a.rateOf(modeXimalaya),
+		playing: playing,
+		toggle:  func() { a.xmSetPaused(playing) },
+		stop:    a.xmStopAudio,
+		step:    a.xmStepTrack,
+		canPrev: pl.canStep(-1),
+		canNext: pl.canStep(1),
+		seek:    a.xmSeek,
+	}, true
 }
 
 func (a *app) xmToggleManuscript() {
@@ -2704,18 +2680,13 @@ func (a *app) xmSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Ximalaya)
+	hasRecent := len(history.Searches(1)) > 0
 	hasHot := len(x.hotWords) > 0
 	if q == "" && !hasRecent && !hasHot {
 		return
 	}
-	left, width := a.searchField(c)
-	top := float32(topBarHeight - 4)
-	if x.searchFieldEl.Valid() {
-		if b := x.searchFieldEl.Bounds(); b.W > 100 {
-			left, width, top = b.X, b.W, b.Y+b.H+4
-		}
-	}
+	left, width, top := a.searchDropdownPosition(c, x.searchFieldEl)
 	ui.Column(c.Key("xm-sug-list")).Absolute().Top(top).Left(left).Width(width).Padding(8, 6).Gap(4).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 		if q == "" && hasHot {
@@ -2745,7 +2716,7 @@ func (a *app) xmSearchList(c *ui.Context) {
 			})
 		}
 		if q == "" && hasRecent {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
 				a.xmSearch(w)
 			})
@@ -3156,6 +3127,11 @@ func (a *app) xmHistoryRow(c *ui.Context, x *xmApp, h xm.HistoryEntry, inset flo
 	ui.Box(c.Key("xm-hist-wrap:"+h.AlbumID)).Padding(3, inset+barGutter, 3, inset).Children(func() {
 		b := ui.ButtonBase(c.Key("xm-hist:"+h.AlbumID)).Row().Padding(10, 12).Gap(14).Radius(12).
 			AlignItems(ui.Center).FocusRing(false).Label(rawStr(xmFirstNonEmpty(h.AlbumTitle, h.TrackTitle, h.AlbumID)))
+		var openInTab func(bool)
+		if strings.TrimSpace(al.ID) != "" {
+			openInTab = func(bg bool) { a.browserOpenXMAlbumTab(al, bg) }
+			a.browserCardGesture(b, openInTab)
+		}
 		hovered := b.Hovered()
 		b.Background(onOff(hovered, pal.hover, pal.raised)).Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
 		b.Children(func() {
@@ -3190,7 +3166,7 @@ func (a *app) xmHistoryRow(c *ui.Context, x *xmApp, h xm.HistoryEntry, inset flo
 				ui.Text(c, tl("继续收听")).FontSize(12).FontWeight(600).TextColor(pal.accent).SingleLine()
 			})
 		})
-		if b.Clicked() {
+		if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 			a.xmOpenAlbum(al)
 			if h.TrackID != "" {
 				a.xmPlayAlbumTrackByID(al, h.TrackID, h.TrackTitle, h.OrderNo, time.Duration(h.PositionSec)*time.Second)
@@ -3251,6 +3227,17 @@ func (a *app) xmSearchView(c *ui.Context, x *xmApp, st *xmSearchState) {
 		ui.Box(c.Key("xm-str:"+tr.ID)).Padding(2, inset+barGutter, 2, inset).Children(func() {
 			b := ui.ButtonBase(c.Key("play")).Row().Height(54).Padding(0, 12).Gap(12).Radius(10).
 				AlignItems(ui.Center).FocusRing(false).Label(rawStr(xmFirstNonEmpty(tr.Title, tr.ID)))
+			var openInTab func(bool)
+			if strings.TrimSpace(tr.AlbumID) != "" {
+				al := xm.Album{
+					ID:       tr.AlbumID,
+					Title:    xmFirstNonEmpty(tr.AlbumTitle, tr.Title),
+					Author:   tr.Author,
+					CoverURL: tr.CoverURL,
+				}
+				openInTab = func(bg bool) { a.browserOpenXMAlbumTab(al, bg) }
+				a.browserCardGesture(b, openInTab)
+			}
 			switch {
 			case isPlaying:
 				b.Background(pal.accent.Alpha(onOff[float32](b.Hovered(), 0.18, 0.11)))
@@ -3277,7 +3264,7 @@ func (a *app) xmSearchView(c *ui.Context, x *xmApp, st *xmSearchState) {
 					ui.Text(c, rawStr(xmDurationClock(tr.DurationSec))).FontSize(12).FontFeatures("tnum").TextColor(pal.faint).SingleLine()
 				}
 			})
-			if b.Clicked() {
+			if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 				a.xmPlayStandaloneTrack(tr, 0)
 			}
 		})
@@ -3752,7 +3739,7 @@ func (a *app) xmPlayerBar(c *ui.Context, x *xmApp) {
 					}
 				}
 				vol := a.loudness()
-				if ui.Slider(c.Key("xm-vol"), &vol, 0, 1).Step(0.02).Width(76).Label(tl("音量")).Changed() {
+				if ui.Slider(c.Key("xm-vol"), &vol, 0, a.maxVolume()).Step(0.02).Width(76).Label(tl("音量")).Changed() {
 					a.setVolume(vol, vol <= 0.001)
 				}
 			}
@@ -3833,12 +3820,11 @@ func (a *app) xmCommentsPanel(c *ui.Context, x *xmApp) {
 		}
 		return fmt.Sprintf("cm:%d:%s", row, cm.items[row].ID)
 	}
+	more := func() { a.xmLoadComments(cm.trackID, false) }
+	loadOnListEnd(&cm.list, len(cm.items) > 0 && cm.hasMore && !cm.loading && cm.err == "", more)
 	ui.List(c.Key("xm-cm-list:"+cm.trackID), &cm.list, total, func(row int) {
 		if row == len(cm.items) {
-			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论",
-				func() { a.xmLoadComments(cm.trackID, false) },
-				func() { a.xmLoadComments(cm.trackID, false) },
-			)
+			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论", more, more)
 			return
 		}
 		item := cm.items[row]
@@ -3903,6 +3889,11 @@ func (a *app) xmAlbumGrid(c *ui.Context, x *xmApp, key string, l *xmAlbumList, e
 func (a *app) xmAlbumCard(c *ui.Context, x *xmApp, al xm.Album, rankNum int) ui.Element {
 	btn := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 		Gap(7).FocusRing(false).Label(rawStr(xmFirstNonEmpty(al.Title, al.ID)))
+	var openInTab func(bool)
+	if strings.TrimSpace(al.ID) != "" {
+		openInTab = func(bg bool) { a.browserOpenXMAlbumTab(al, bg) }
+		a.browserCardGesture(btn, openInTab)
+	}
 	hovered := btn.Hovered()
 	btn.Children(func() {
 		cover := ui.Box(c).AspectRatio(1.0).Radius(12).Clip().Background(pal.well).
@@ -3956,7 +3947,7 @@ func (a *app) xmAlbumCard(c *ui.Context, x *xmApp, al xm.Album, rankNum int) ui.
 			}
 		})
 	})
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		a.xmOpenAlbum(al)
 	}
 	return btn

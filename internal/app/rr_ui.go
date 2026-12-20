@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/hub"
 	"douyin/internal/rr"
 )
 
@@ -50,6 +51,7 @@ func (a *app) rrView(c *ui.Context) {
 			ui.Row(c.Key("rr-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.rrPlayerView(c, r, r.top())
 			})
+			a.rrDock(c, r, winH) // at the left edge (#890)
 			return
 		}
 		a.rrDock(c, r, winH)
@@ -174,13 +176,7 @@ func (a *app) rrSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	left, width := a.searchField(c)
-	top := float32(topBarHeight - 4)
-	if r.searchFieldEl.Valid() {
-		if b := r.searchFieldEl.Bounds(); b.W > 100 {
-			left, width, top = b.X, b.W, b.Y+b.H+4
-		}
-	}
+	left, width, top := a.searchDropdownPosition(c, r.searchFieldEl)
 
 	if q != "" {
 		var words []string
@@ -216,13 +212,14 @@ func (a *app) rrSearchList(c *ui.Context) {
 		return
 	}
 
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Renren)
+	hasRecent := len(history.Searches(1)) > 0
 	if len(r.hotSearch) == 0 && !hasRecent {
 		return
 	}
 	ui.Column(c.Key("rr-hot-list")).Absolute().Top(top).Left(left).Width(width).Padding(10, 8).Gap(4).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
-		a.hubRecentRows(c, func(w string) {
+		a.hubRecentRows(c, history, func(w string) {
 			a.query = w
 			a.rrSearch(w)
 		})
@@ -516,7 +513,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 			return
 		}
 		// Feed footer: error / loading / load more / empty
-		ui.Column(c.Key("rr-home-foot:"+feedKey)).FillWidth().Padding(8, 0, 16, 0).AlignItems(ui.Center).Gap(10).Children(func() {
+		foot := ui.Column(c.Key("rr-home-foot:"+feedKey)).FillWidth().Padding(8, 0, 16, 0).AlignItems(ui.Center).Gap(10).Children(func() {
 			if feed.err != "" {
 				a.rrErrorBanner(c, "home:"+feedKey, feed.err, func() {
 					a.rrLoadHome(ch, len(shelves) == 0 && len(feed.banners) == 0)
@@ -536,6 +533,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 				ui.Text(c, tl("已展示全部推荐内容")).FontSize(12.5).TextColor(pal.faint)
 			}
 		})
+		feed.auto.load(c, foot, len(rows), len(shelves) > 0 && feed.hasMore && !feed.loading && feed.err == "", func() { a.rrLoadHome(ch, false) })
 	}).Grow(1)
 }
 
@@ -545,7 +543,20 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 		for i, bn := range banners {
 			card := ui.ButtonBase(c.Key(fmt.Sprintf("rr-bn:%d:%s:%s", i, bn.ID, bn.DramaID))).
 				Width(348).Height(192).Radius(12).Clip().FocusRing(false).Label(tl(rrFirstNonEmpty(bn.Title, "精选推荐")))
-			a.coverMenu(card, r.img, bn.CoverURL, "人人视频", bn.Title, bn.DramaID)
+			var openInTab func(bool)
+			if bn.DramaID != "" {
+				d := rr.Drama{
+					ID:       bn.DramaID,
+					Title:    bn.Title,
+					Subtitle: bn.Subtitle,
+					CoverURL: bn.CoverURL,
+				}
+				openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+			} else if bn.Title != "" {
+				q := bn.Title
+				openInTab = func(bg bool) { a.browserOpenSearchTab(modeRenren, q, bg) }
+			}
+			a.browserCardWithCoverMenu(card, r.img, bn.CoverURL, "人人视频", bn.Title, bn.DramaID, openInTab)
 			hovered := card.Hovered()
 			card.Background(pal.well).
 				Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder)).
@@ -579,7 +590,7 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 					})
 				})
 			})
-			if card.Clicked() {
+			if card.Clicked() && !a.browserHandleCardClick(card, openInTab) {
 				if bn.DramaID != "" {
 					a.rrOpenDrama(rr.Drama{
 						ID:       bn.DramaID,
@@ -799,7 +810,11 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-rank-card:%d:%s", idx, d.ID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12).Gap(14).Radius(14).
 		AlignItems(ui.Stretch).Justify(ui.Start).FocusRing(false).Label(tl(d.Title))
-	a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
+	var openInTab func(bool)
+	if strings.TrimSpace(d.ID) != "" {
+		openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+	}
+	a.browserCardWithCoverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID, openInTab)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -862,7 +877,7 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 			})
 		})
 	})
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		a.rrOpenDrama(d)
 	}
 }
@@ -1028,7 +1043,22 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-hist:%d:%s:%s", idx, it.DramaID, it.EpisodeSID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12, 14).Gap(14).Radius(14).
 		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(it.Title))
-	a.coverMenu(btn, r.img, it.CoverURL, "人人视频", it.Title, it.DramaID)
+	var openInTab func(bool)
+	if strings.TrimSpace(it.DramaID) != "" {
+		openInTab = func(bg bool) {
+			resume := it.Position
+			if it.Finished {
+				resume = 0
+			}
+			a.browserOpenRRDramaAtTab(rr.Drama{
+				ID:        it.DramaID,
+				Title:     it.Title,
+				CoverURL:  it.CoverURL,
+				DramaType: it.DramaType,
+			}, it.EpisodeSID, it.EpisodeNo, resume, bg)
+		}
+	}
+	a.browserCardWithCoverMenu(btn, r.img, it.CoverURL, "人人视频", it.Title, it.DramaID, openInTab)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -1086,7 +1116,7 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 		})
 	})
 
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		openDrama()
 	}
 }
@@ -1190,7 +1220,11 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 	wrap.Children(func() {
 		btn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 			Gap(8).FocusRing(false).Label(tl(d.Title))
-		a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
+		var openInTab func(bool)
+		if strings.TrimSpace(d.ID) != "" {
+			openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+		}
+		a.browserCardWithCoverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID, openInTab)
 		hovered := btn.Hovered()
 		btn.Children(func() {
 			// 2:3 vertical movie/drama poster with hover elevation & border highlight
@@ -1247,7 +1281,7 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 				ui.Text(c, tl(meta)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 			}
 		})
-		if btn.Clicked() {
+		if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 			a.rrOpenDrama(d)
 		}
 

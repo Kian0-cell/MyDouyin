@@ -5,7 +5,7 @@ import UIKit
 @MainActor
 final class LibraryViewController: UIViewController {
 
-    private enum LibraryTab: Int, CaseIterable {
+    enum LibraryTab: Int, CaseIterable {
         case history = 0
         case collections = 1
         case bookshelf = 2
@@ -58,6 +58,9 @@ final class LibraryViewController: UIViewController {
     private var sections: [LibrarySection] = []
     private var shelfResults: [ModeID: ShelfResult] = [:]
     private var loadingTabs: Set<LibraryTab> = []
+    /// Typed in the search bar: the library shows what matches across its tabs instead of one tab.
+    private var libraryQuery = ""
+    private let searchController = UISearchController(searchResultsController: nil)
 
     private let segmentContainer = UIView()
     private let segmentControl = UISegmentedControl(items: LibraryTab.allCases.map(\.title))
@@ -84,6 +87,7 @@ final class LibraryViewController: UIViewController {
         setupSegmentHeader()
         setupCollectionView()
         setupEmptyState()
+        setupSearch()
         updateNavBarItems()
         rebuildSections()
 
@@ -109,6 +113,12 @@ final class LibraryViewController: UIViewController {
             self,
             selector: #selector(handleAuthDidChange),
             name: .myDouyinAuthDidChange,
+            object: store
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleHongguoDidSync),
+            name: .myDouyinHongguoDidSync,
             object: store
         )
     }
@@ -163,9 +173,11 @@ final class LibraryViewController: UIViewController {
 
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = Theme.canvas
+        collectionView.keyboardDismissMode = .interactive
         collectionView.alwaysBounceVertical = true
         collectionView.dataSource = self
         collectionView.delegate = self
+        collectionView.prefetchDataSource = self
 
         collectionView.register(ContinueWatchingCell.self, forCellWithReuseIdentifier: ContinueWatchingCell.reuseId)
         collectionView.register(DramaPosterCardCell.self, forCellWithReuseIdentifier: DramaPosterCardCell.reuseId)
@@ -194,6 +206,15 @@ final class LibraryViewController: UIViewController {
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+    }
+
+    private func setupSearch() {
+        searchController.searchResultsUpdater = self
+        searchController.obscuresBackgroundDuringPresentation = false
+        searchController.searchBar.placeholder = "搜索片库：片名、作者、主播"
+        navigationItem.searchController = searchController
+        navigationItem.hidesSearchBarWhenScrolling = false
+        definesPresentationContext = true
     }
 
     private func setupEmptyState() {
@@ -383,7 +404,7 @@ final class LibraryViewController: UIViewController {
     // MARK: - Section Data
 
     /// One platform shelf a library tab gathers from the core's `mine`-style channels.
-    private struct RemoteShelf {
+    struct RemoteShelf: Equatable {
         enum Style { case poster, landscape, books, audio }
         let mode: ModeID
         let channelId: String
@@ -391,7 +412,30 @@ final class LibraryViewController: UIViewController {
         let style: Style
     }
 
-    private static let remoteShelves: [LibraryTab: [RemoteShelf]] = [
+    /// A plugin's own shelf: the first of these channels it has.
+    static let pluginShelfChannels = ["shelf", "mine", "track"]
+
+    /// The tab's built-in shelves, then each installed plugin's own shelf channel: a reader or audio
+    /// plugin's under 书架订阅, any other's under 收藏追剧.
+    static func remoteShelves(for tab: LibraryTab, plugins: [ModeID], channels: (ModeID) -> [ChannelTab]) -> [RemoteShelf] {
+        var shelves = builtinShelves[tab] ?? []
+        for mode in plugins {
+            let wantsBookshelf = mode.isReaderMode || mode.isAudioMode
+            let tabs = channels(mode)
+            guard tab == (wantsBookshelf ? .bookshelf : .collections),
+                  let channel = pluginShelfChannels.compactMap({ id in tabs.first { $0.id == id } }).first
+            else { continue }
+            let style: RemoteShelf.Style = mode.isReaderMode ? .books : mode.isAudioMode ? .audio : .poster
+            shelves.append(RemoteShelf(mode: mode, channelId: channel.id, title: "\(mode.label) · \(channel.title)", style: style))
+        }
+        return shelves
+    }
+
+    private func remoteShelves(for tab: LibraryTab) -> [RemoteShelf] {
+        Self.remoteShelves(for: tab, plugins: ModeRegistry.shared.installedPlugins ?? [], channels: store.channels(for:))
+    }
+
+    private static let builtinShelves: [LibraryTab: [RemoteShelf]] = [
         .collections: [
             RemoteShelf(mode: .hongguo, channelId: "track", title: "红果 · 我的追剧", style: .poster),
             RemoteShelf(mode: .bili, channelId: "mine", title: "B 站 · 我的收藏", style: .landscape),
@@ -409,6 +453,13 @@ final class LibraryViewController: UIViewController {
     }
 
     private func rebuildSections() {
+        segmentControl.isEnabled = libraryQuery.isEmpty
+        guard libraryQuery.isEmpty else {
+            sections = searchSections(matching: libraryQuery)
+            collectionView.reloadData()
+            updateEmptyState()
+            return
+        }
         var built: [LibrarySection] = []
 
         switch selectedTab {
@@ -419,7 +470,7 @@ final class LibraryViewController: UIViewController {
 
         case .collections, .bookshelf:
             var hints: [LibraryHint] = []
-            for shelf in Self.remoteShelves[selectedTab] ?? [] {
+            for shelf in remoteShelves(for: selectedTab) {
                 guard let result = shelfResults[shelf.mode] else { continue }
                 if let hint = result.hint {
                     hints.append(hint)
@@ -461,13 +512,51 @@ final class LibraryViewController: UIViewController {
         updateEmptyState()
     }
 
+    /// What matches `query` in history, every platform shelf and the downloads, each under its own heading.
+    private func searchSections(matching query: String) -> [LibrarySection] {
+        func matches(_ fields: String...) -> Bool {
+            fields.contains { $0.localizedStandardContains(query) }
+        }
+        func matching(_ cards: [MediaCard]) -> [MediaCard] {
+            cards.filter { matches($0.title, $0.subtitle, $0.author) }
+        }
+        var built: [LibrarySection] = []
+        let history = matching(store.watchHistory)
+        if !history.isEmpty { built.append(.history(history)) }
+        for tab in [LibraryTab.collections, .bookshelf] {
+            for shelf in remoteShelves(for: tab) {
+                let items = matching(shelfResults[shelf.mode]?.items ?? [])
+                guard !items.isEmpty else { continue }
+                switch shelf.style {
+                case .poster: built.append(.posterCollection(title: shelf.title, items: items))
+                case .landscape: built.append(.landscapeCollection(title: shelf.title, items: items))
+                case .books: built.append(.books(title: shelf.title, items: items))
+                case .audio: built.append(.audio(title: shelf.title, items: items))
+                }
+            }
+        }
+        let downloads = store.downloads.filter { matches($0.title, $0.subtitle, $0.author) }
+        if !downloads.isEmpty {
+            built.append(.downloads(title: "离线下载", subtitle: "\(downloads.count) 个", items: downloads))
+        }
+        if !loadingTabs.isEmpty {
+            built.append(.hints([LibraryHint(mode: nil, message: "正在同步各平台的收藏，结果还会增加…", action: .none)]))
+        }
+        return built
+    }
+
     /// Fetches the tab's platform shelves in parallel; a signed-out or failing platform leaves a hint instead.
     private func loadRemoteShelves(for tab: LibraryTab) {
-        guard let shelves = Self.remoteShelves[tab], !loadingTabs.contains(tab) else { return }
+        guard !loadingTabs.contains(tab) else { return }
         loadingTabs.insert(tab)
         rebuildSections()
         Task { [weak self] in
             guard let self else { return }
+            // A plugin's shelf channel is only known once its channels are.
+            for mode in ModeRegistry.shared.installedPlugins ?? [] where self.store.channels(for: mode).isEmpty {
+                _ = try? await self.store.loadChannels(for: mode)
+            }
+            let shelves = self.remoteShelves(for: tab)
             let results = await withTaskGroup(of: (ModeID, ShelfResult).self) { group in
                 for shelf in shelves {
                     group.addTask { [store] in
@@ -506,6 +595,15 @@ final class LibraryViewController: UIViewController {
         emptyStateView.isHidden = !isEmpty
         guard isEmpty else { return }
 
+        guard libraryQuery.isEmpty else {
+            emptyStateView.configure(
+                symbol: "magnifyingglass",
+                title: "片库里没有「\(libraryQuery)」",
+                subtitle: "搜的是继续观看、收藏追剧、书架订阅和离线下载；想找新内容请用「搜索」页"
+            )
+            return
+        }
+
         switch selectedTab {
         case .history:
             emptyStateView.configure(
@@ -523,7 +621,7 @@ final class LibraryViewController: UIViewController {
             emptyStateView.configure(
                 symbol: "books.vertical",
                 title: "书架与订阅为空",
-                subtitle: "在番茄小说加入书架、在喜马拉雅订阅节目后，会显示在这里"
+                subtitle: "在番茄小说、微信读书等阅读插件加入书架，或在喜马拉雅订阅节目后，会显示在这里"
             )
         case .sources:
             emptyStateView.configure(
@@ -778,6 +876,10 @@ final class LibraryViewController: UIViewController {
         rebuildSections()
     }
 
+    @objc private func handleHongguoDidSync() {
+        if selectedTab == .collections { loadRemoteShelves(for: .collections) }
+    }
+
     @objc private func handleAudioDidChange() {
         if selectedTab == .bookshelf || selectedTab == .collections {
             collectionView.reloadData()
@@ -1028,7 +1130,7 @@ extension LibraryViewController: UICollectionViewDataSource, UICollectionViewDel
              .audio(_, let items):
             guard items.indices.contains(indexPath.item) else { return nil }
             let card = items[indexPath.item]
-            let isInCollectionsTab = selectedTab == .collections || selectedTab == .bookshelf
+            let isInCollectionsTab = !libraryQuery.isEmpty || selectedTab == .collections || selectedTab == .bookshelf
 
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
                 guard let self else { return nil }
@@ -1038,7 +1140,7 @@ extension LibraryViewController: UICollectionViewDataSource, UICollectionViewDel
                         self.router.openDetail(for: card, from: self)
                     }
                 ]
-                if card.source == .fanqie {
+                if card.source.isReaderMode {
                     actions.append(UIAction(title: "继续阅读", image: UIImage(systemName: "book")) { [weak self] _ in
                         guard let self else { return }
                         self.router.openNovelReader(book: card, chapterIndex: max(0, card.episode - 1), from: self)
@@ -1085,6 +1187,56 @@ extension LibraryViewController: UICollectionViewDataSource, UICollectionViewDel
 
         case .addSourceAction, .hints:
             return nil
+        }
+    }
+}
+
+// MARK: - UICollectionViewDataSourcePrefetching
+
+extension LibraryViewController: UICollectionViewDataSourcePrefetching {
+    private func prefetchURLs(for indexPaths: [IndexPath]) -> [URL] {
+        var urls: [URL] = []
+        urls.reserveCapacity(indexPaths.count)
+        for indexPath in indexPaths {
+            guard sections.indices.contains(indexPath.section) else { continue }
+            switch sections[indexPath.section] {
+            case .history(let items),
+                 .posterCollection(_, let items),
+                 .landscapeCollection(_, let items),
+                 .books(_, let items),
+                 .audio(_, let items):
+                guard items.indices.contains(indexPath.item) else { continue }
+                let card = items[indexPath.item]
+                if let cover = card.coverURL { urls.append(cover) }
+                if let avatar = card.authorAvatarURL { urls.append(avatar) }
+
+            case .downloads(_, _, let items):
+                guard items.indices.contains(indexPath.item),
+                      let cover = store.coreRepository?.offlineCard(items[indexPath.item]).coverURL else { continue }
+                urls.append(cover)
+
+            case .sources, .addSourceAction, .hints:
+                break
+            }
+        }
+        return urls
+    }
+
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        let urls = prefetchURLs(for: indexPaths)
+        guard !urls.isEmpty else { return }
+        let scale = max(traitCollection.displayScale, 2.0)
+        let targetPixelSize = CGSize(width: 240 * scale, height: 320 * scale)
+        Task {
+            await ImagePipeline.shared.prefetch(urls: urls, targetPixelSize: targetPixelSize)
+        }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        let urls = prefetchURLs(for: indexPaths)
+        guard !urls.isEmpty else { return }
+        Task {
+            await ImagePipeline.shared.cancelPrefetch(urls: urls)
         }
     }
 }
@@ -1211,7 +1363,7 @@ private final class DownloadRowCell: UICollectionViewCell {
         case .active:
             let fraction = Float(min(max(item.progress, 0), 1))
             progressView.progress = fraction
-            progressView.progressTintColor = Theme.accent(for: CoreMediaRepository.mode(item.source))
+            progressView.progressTintColor = Theme.accent(for: item.source)
             let done = item.bytesTotal > 0 ? "\(size(item.bytesDone)) / \(size(item.bytesTotal))" : size(item.bytesDone)
             let state = item.status == "queued" ? "等待中" : "\(Int(fraction * 100))%"
             metaLabel.text = [state, done].joined(separator: " · ")
@@ -1375,7 +1527,7 @@ private final class ContinueWatchingCell: UICollectionViewCell {
         let frac = card.progressFraction
 
         let bottomBadge: String?
-        if card.source == .fanqie {
+        if card.source.isReaderMode {
             bottomBadge = "第\(max(1, card.episode))章"
         } else {
             bottomBadge = card.formattedDuration.isEmpty ? nil : card.formattedDuration
@@ -1387,17 +1539,17 @@ private final class ContinueWatchingCell: UICollectionViewCell {
             bottomRightText: bottomBadge,
             progress: frac,
             progressAccent: accent,
-            bookStyle: card.source == .fanqie,
+            bookStyle: card.source.isReaderMode,
             coverURL: card.coverURL
         )
-        modeIconView.image = UIImage(named: card.source.iconAssetName)
+        ModeIcon.apply(card.source, to: modeIconView)
         titleLabel.text = card.title
         authorLabel.text = "\(card.source.label) · \(card.author)"
 
         let percent = Int((frac > 0 ? frac : 0.12) * 100)
-        if card.source == .fanqie {
+        if card.source.isReaderMode {
             progressMetaLabel.text = "读至第 \(card.episode) 章 · \(percent)%"
-        } else if card.source == .ximalaya {
+        } else if card.source.isAudioMode {
             progressMetaLabel.text = "听到第 \(card.episode) 期 · \(percent)%"
         } else if card.totalEpisodes > 1 {
             progressMetaLabel.text = "看到第 \(card.episode)/\(card.totalEpisodes) 集 · \(percent)%"
@@ -1733,7 +1885,11 @@ private final class LibraryHintCell: UICollectionViewCell {
     }
 
     func configure(hint: LibraryHint, accent: UIColor) {
-        iconView.image = hint.mode.map { UIImage(named: $0.iconAssetName) } ?? UIImage(systemName: "arrow.triangle.2.circlepath")
+        if let mode = hint.mode {
+            ModeIcon.apply(mode, to: iconView)
+        } else {
+            iconView.image = UIImage(systemName: "arrow.triangle.2.circlepath")
+        }
         iconView.tintColor = Theme.textSecondary
         messageLabel.text = hint.message
         actionLabel.textColor = accent
@@ -1743,5 +1899,28 @@ private final class LibraryHintCell: UICollectionViewCell {
         default: actionLabel.text = nil
         }
         actionLabel.isHidden = actionLabel.text == nil
+    }
+}
+
+// MARK: - UISearchResultsUpdating
+
+extension LibraryViewController: UISearchResultsUpdating {
+    /// The first letter typed loads what the search reads from: every platform shelf, the history and the downloads.
+    func updateSearchResults(for searchController: UISearchController) {
+        let query = (searchController.searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query != libraryQuery else { return }
+        let starting = libraryQuery.isEmpty && !query.isEmpty
+        libraryQuery = query
+        if starting {
+            for tab in [LibraryTab.collections, .bookshelf]
+            where remoteShelves(for: tab).contains(where: { shelfResults[$0.mode] == nil }) {
+                loadRemoteShelves(for: tab)
+            }
+            Task { [weak self] in
+                await self?.store.refreshHistory()
+                await self?.store.refreshDownloads()
+            }
+        }
+        rebuildSections()
     }
 }

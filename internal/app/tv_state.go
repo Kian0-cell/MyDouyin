@@ -303,6 +303,10 @@ type tvApp struct {
 	probing  bool
 	probeGen int
 
+	dmSourceDraft  string
+	dmSourceBox    ui.Handle
+	dmSourceEdited bool
+
 	// 高级设置
 	tmdbDraft  string
 	tmdbBox    ui.Handle
@@ -514,6 +518,9 @@ func (t *tvApp) top() *tvPage {
 }
 
 func (t *tvApp) inputFocused(c *ui.Context) bool {
+	if c.Focused(t.dmSourceBox) || t.player != nil && c.Focused(t.player.dm.input) {
+		return true
+	}
 	for _, h := range []ui.Handle{t.searchBox, t.onboardBoxes.name, t.onboardBoxes.url, t.dialogBoxes.name, t.dialogBoxes.url, t.liveFilterBx, t.remoteSearchBox, t.tmdbBox,
 		t.compDirBox, t.compJavaBox, t.compURLBox, t.compPkgBox, t.remNameBox, t.remURLBox, t.remUserBox, t.remPassBox, t.remTokenBox, t.remRootBox} {
 		if c.Focused(h) {
@@ -598,23 +605,31 @@ func (a *app) tvModalOpen() bool {
 }
 
 // tvEscape closes the topmost MyTV layer: a dialog, a menu, 网页全屏, then a page.
-func (a *app) tvEscape() {
+func (a *app) tvEscape() bool {
 	t := a.tv
 	if t == nil {
-		return
+		return false
 	}
 	switch {
 	case t.remoteDialogOpen:
 		t.remoteDialogOpen = false
+		return true
 	case t.subDialogOpen:
 		t.subDialogOpen = false
+		return true
 	case t.siteMenuOpen:
 		t.siteMenuOpen = false
+		return true
 	case a.theater || a.fullScreen():
 		a.setFullScreen(false)
+		return true
 	case a.tvPlayerEscape():
-	default:
+		return true
+	case len(t.stack) > 0:
 		a.tvPop()
+		return true
+	default:
+		return false
 	}
 }
 

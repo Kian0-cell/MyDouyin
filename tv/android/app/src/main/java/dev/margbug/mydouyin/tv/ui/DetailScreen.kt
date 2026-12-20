@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -54,6 +55,11 @@ import dev.margbug.mydouyin.tv.image.downloadCover
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.ui.phone.CommentScope
+import dev.margbug.mydouyin.tv.ui.phone.CommentTarget
+import dev.margbug.mydouyin.tv.ui.phone.CommentsController
+import dev.margbug.mydouyin.tv.ui.phone.PhoneCommentsSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneDetailScreen
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
@@ -95,11 +101,82 @@ internal fun buildDetailEpisodeGroups(
 @Composable
 fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
     val ui = vm.detail ?: return
+    val isTv = LocalIsTv.current
+    var episodesReversed by rememberSaveable(ui.card.source.id, ui.card.id, ui.routeId) { mutableStateOf(false) }
+    if (!isTv) {
+        // A phone keeps the phone page in landscape too; only a tablet gets the wide layout.
+        if (LocalTouchLayout.current == TouchLayout.Phone) {
+            PhoneDetailScreen(
+                vm = vm,
+                ui = ui,
+                blocked = blocked,
+                episodesReversed = episodesReversed,
+                onToggleEpisodeOrder = {
+                    episodesReversed = !episodesReversed
+                    vm.selectEpisodeGroup(0)
+                },
+                commentsSheet = { card, epId, onDismiss ->
+                    val core = vm.client
+                    if (core == null) {
+                        LaunchedEffect(Unit) {
+                            vm.showToast("评论暂不可用")
+                            onDismiss()
+                        }
+                    } else {
+                        val scope = rememberCoroutineScope()
+                        val epNum = remember(ui.load.valueOrNull, epId) {
+                            val eps = ui.load.valueOrNull?.routes?.flatMap { it.episodes }.orEmpty()
+                            val idx = epId?.let { id -> eps.indexOfFirst { it.id == id } } ?: -1
+                            if (idx >= 0) idx + 1 else 0
+                        }
+                        val target = remember(card.source, card.id, epId, epNum) {
+                            CommentTarget(
+                                mode = card.source,
+                                itemId = card.id,
+                                episodeId = epId.orEmpty(),
+                                episodeNumber = epNum,
+                            )
+                        }
+                        val controller = remember(target, core) {
+                            CommentsController(
+                                core = core,
+                                scope = scope,
+                                target = target,
+                                initialScope = CommentScope.SERIES,
+                                onMessage = { vm.showToast(it) },
+                            )
+                        }
+                        PhoneCommentsSheet(controller, core, vm::startVerification, onDismiss = onDismiss)
+                    }
+                },
+            )
+            return
+        }
+        WideDetailScreen(vm, ui, blocked, isTv = false, episodesReversed) {
+            episodesReversed = !episodesReversed
+            vm.selectEpisodeGroup(0)
+        }
+        return
+    }
+    WideDetailScreen(vm, ui, blocked, isTv = true, episodesReversed) {
+        episodesReversed = !episodesReversed
+        vm.selectEpisodeGroup(0)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WideDetailScreen(
+    vm: AppViewModel,
+    ui: DetailUi,
+    blocked: Boolean,
+    isTv: Boolean,
+    episodesReversed: Boolean,
+    onToggleEpisodeOrder: () -> Unit,
+) {
     val det = ui.load.valueOrNull
     val card = det?.card ?: ui.card
-    val isTv = LocalIsTv.current
     val play = remember { FocusRequester() }
-    var episodesReversed by rememberSaveable(ui.card.source.id, ui.card.id, ui.routeId) { mutableStateOf(false) }
     val ground = TvColors.ground
     Box(
         Modifier
@@ -151,10 +228,7 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
                         play = play,
                         isTv = isTv,
                         episodesReversed = episodesReversed,
-                        onToggleEpisodeOrder = {
-                            episodesReversed = !episodesReversed
-                            vm.selectEpisodeGroup(0)
-                        },
+                        onToggleEpisodeOrder = onToggleEpisodeOrder,
                     )
                 }
             }
@@ -297,8 +371,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                             val here = canResume && ep.index == det.resumeEpisodeIndex
                             PillButton(
                                 ep.title.ifEmpty { "第${ep.index + 1}集" },
-                                { vm.playFromDetail(ep.index, resume = here) },
+                                { vm.playFromDetail(ep.index, resume = source == Mode.HONGGUO || here) },
                                 selected = here,
+                                watched = ep.watched,
                             )
                         }
                     }

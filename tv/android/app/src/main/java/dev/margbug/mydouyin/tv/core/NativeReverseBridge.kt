@@ -47,9 +47,6 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
-internal const val DESKTOP_CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
 internal enum class WebLoginSite(
     val mode: Mode,
     val domain: String,
@@ -78,6 +75,15 @@ internal enum class WebLoginSite(
     ),
     XIMALAYA(Mode.XIMALAYA, "ximalaya.com", "https://passport.ximalaya.com/page/web/login", setOf("1&_token", "1%26_token", "_token"));
 
+    // Douyin normally requires desktop Chrome 70+ for its volume-balancing AudioWorklet.
+    // Advertising 131 on WebView 66 bypasses that check even without media playback (#846).
+    fun desktopUserAgent(systemUserAgent: String, blank: Boolean = false): String {
+        val chrome = if (this == DOUYIN && !blank) NativeReverseBridge.chromeMajor(systemUserAgent) else null
+        val major = chrome?.takeIf { it in NativeReverseBridge.MIN_WEBVIEW_CHROME until 70 } ?: 131
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+    }
+
     fun allowsNavigation(url: String): Boolean {
         val target = url.toHttpUrlOrNull() ?: return false
         return target.isHttps && target.port == 443 && target.username.isEmpty() && target.password.isEmpty() &&
@@ -95,6 +101,13 @@ internal enum class WebLoginSite(
         }
         return cookies.takeIf { it.any { cookie -> cookie.name in sessionCookies } }
     }
+
+    /**
+     * The signed-in session [header] carries, or null without one: only the session cookies, since the
+     * page rotates the others (msToken, ttwid, s_v_web_id…) on every load and they say nothing about a login.
+     */
+    fun sessionKey(header: String?): String? =
+        cookiesForImport(header)?.filter { it.name in sessionCookies }?.sortedBy { it.name }?.joinToString("; ") { "${it.name}=${it.value}" }
 
     companion object {
         fun forMode(mode: Mode): WebLoginSite? = entries.firstOrNull { it.mode == mode }
@@ -219,6 +232,10 @@ class NativeReverseBridge(
     private val evalLock = Mutex()
     private var seq = 0L
 
+    private val systemUserAgent by lazy {
+        runCatching { WebSettings.getDefaultUserAgent(context) }.getOrDefault("")
+    }
+
     /**
      * Why this WebView cannot run the core's scripts, or null. They are async functions using `catch {}`
      * (internal/core/web.go bridgeEval, mode_youtube_sign.go): an engine before Chrome 66, such as
@@ -226,13 +243,7 @@ class NativeReverseBridge(
      * YouTube play waited out the 45s signing timeout with nothing to tell (#221).
      */
     private val oldWebView: String? by lazy {
-        val chrome = chromeMajor(runCatching { WebSettings.getDefaultUserAgent(context) }.getOrDefault(""))
-        if (chrome == null || chrome >= MIN_WEBVIEW_CHROME) {
-            null
-        } else {
-            "这台电视的 WebView 是 Chrome $chrome，太旧，跑不了网页签名：请在电脑上打开 MyDouyin 的「客厅伴侣服务」并配对，" +
-                "或把 Android System WebView 升级到 Chrome $MIN_WEBVIEW_CHROME 以上"
-        }
+        oldWebViewMessage(chromeMajor(systemUserAgent) ?: webViewPackageChromeMajor(context))
     }
 
     private class PageReloadedException : IllegalStateException("页面正在跳转刷新")
@@ -266,6 +277,28 @@ class NativeReverseBridge(
                 true
             }
         }
+    }
+
+    /**
+     * Forgets the Douyin login the app's WebViews hold, so the next web or QR login signs another account in
+     * rather than showing the one in use (#787). The core keeps that one, and seeds it again on the next call.
+     */
+    internal fun forgetDouyinWebLogin() {
+        discardDouyinLogin()
+        if (pageUrl != null && WebLoginSite.DOUYIN.allowsNavigation(pageUrl.orEmpty().removePrefix("blank:"))) pageUrl = null
+        if (pageUrl == VERIFIED_DOUYIN) pageUrl = null
+        runCatching { clearDouyinCookies(CookieManager.getInstance()) }
+    }
+
+    /**
+     * Loads the Douyin page the core reads through afresh on its next call, in the same view. A read Douyin held
+     * back for its verification leaves its captcha in that page, at the hidden view's size, and every read asked
+     * there later answers held back again (internal/dy pageGet sees the captcha, or waits it out), however the
+     * user passed the verification in the app's visible page (#761).
+     */
+    internal fun reloadDouyinPage() {
+        val current = pageUrl ?: return
+        if (current == VERIFIED_DOUYIN || WebLoginSite.DOUYIN.allowsNavigation(current)) pageUrl = null
     }
 
     internal fun discardDouyinLogin() {
@@ -395,13 +428,10 @@ class NativeReverseBridge(
             throw IllegalStateException("此电视系统没有可用的 WebView：${t.message}")
         }
         if (pageUrl != key) {
-            val userAgent = if (WebLoginSite.entries.any { it.allowsNavigation(url) }) {
-                DESKTOP_CHROME_USER_AGENT
-            } else {
-                WebSettings.getDefaultUserAgent(context)
-            }
+            val site = WebLoginSite.entries.firstOrNull { it.allowsNavigation(url) }
+            val userAgent = site?.desktopUserAgent(systemUserAgent, blank) ?: systemUserAgent
             if (view.settings.userAgentString != userAgent) view.settings.userAgentString = userAgent
-            if (!blank && WebLoginSite.DOUYIN.allowsNavigation(url)) {
+            if (!blank && site == WebLoginSite.DOUYIN) {
                 // A detached WebView otherwise has a 0px viewport, hiding the centered login prompt.
                 view.measure(
                     View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
@@ -458,6 +488,28 @@ class NativeReverseBridge(
         fun chromeMajor(userAgent: String): Int? = Regex("""\bChrome/(\d+)\.""").find(userAgent)?.groupValues?.get(1)?.toIntOrNull()
 
         /**
+         * The Chrome major version of the WebView provider package, for a ROM whose user agent names no
+         * Chrome (#221). Before Android 8 there is no getCurrentWebViewPackage, so it is the first
+         * provider installed: the Google or AOSP WebView, or Chrome, which provides it on Android 7.
+         */
+        internal fun webViewPackageChromeMajor(context: Context): Int? {
+            val version = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull()
+            } else {
+                val providers = listOf("com.google.android.webview", "com.android.webview") +
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) listOf("com.android.chrome") else emptyList()
+                providers.firstNotNullOfOrNull { runCatching { context.packageManager.getPackageInfo(it, 0).versionName }.getOrNull() }
+            }
+            return version?.substringBefore('.')?.toIntOrNull()
+        }
+
+        /** What to tell a user whose WebView is Chrome [chrome]; null when it is new enough or unknown. */
+        internal fun oldWebViewMessage(chrome: Int?): String? =
+            if (chrome == null || chrome >= MIN_WEBVIEW_CHROME) null
+            else "当前设备系统 WebView 版本过低（Chrome $chrome，需要 $MIN_WEBVIEW_CHROME 以上），无法播放 YouTube 等需要网页签名的内容：" +
+                "建议升级 Android System WebView，或在电脑上打开 MyDouyin 的「客厅伴侣服务」并配对后播放"
+
+        /**
          * Settles [js], an expression whose value may be a Promise, and reports it to [JS_CALLBACK] under
          * [id]. The expression is inlined rather than passed to `eval`, which a page's CSP may forbid.
          */
@@ -484,6 +536,26 @@ internal class SeedCookie(
 
 private val douyinWriteCookies = setOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "passport_csrf_token", "passport_csrf_token_default")
 
+/** Douyin's origins whose cookies hold its login: the site, its write host, the live rooms, and the login and creator pages. */
+private val douyinCookieOrigins = listOf(
+    "https://www.douyin.com/", "https://douyin.com/", "https://www-hj.douyin.com/", "https://live.douyin.com/",
+    "https://sso.douyin.com/", "https://creator.douyin.com/", "https://passport.douyin.com/",
+)
+
+/** Expires every douyin.com cookie [manager] holds, leaving other sites' logins alone. */
+internal fun clearDouyinCookies(manager: CookieManager) {
+    for (origin in douyinCookieOrigins) {
+        val host = origin.toHttpUrlOrNull()?.host ?: continue
+        val names = manager.getCookie(origin).orEmpty().split(';').map { it.substringBefore('=').trim() }.filter { it.isNotEmpty() }
+        for (name in names.distinct()) {
+            manager.setCookie(origin, "$name=; Max-Age=0; Path=/")
+            manager.setCookie(origin, "$name=; Max-Age=0; Domain=.douyin.com; Path=/")
+            manager.setCookie(origin, "$name=; Max-Age=0; Domain=$host; Path=/")
+        }
+    }
+    manager.flush()
+}
+
 /** Returns true when the page must reload under a different login. Called under evalLock, before page(). */
 internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<SeedCookie>): Boolean {
     val site = WebLoginSite.entries.firstOrNull { it.allowsNavigation(url) } ?: return false
@@ -507,8 +579,13 @@ internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<See
         }
     }
     val changedLogin = current(site.cookieUrl)[session.name] != session.value
-    val writeOrigin = "https://www-hj.douyin.com/"
-    val writeLoginChanged = site == WebLoginSite.DOUYIN && current(writeOrigin)[session.name] != session.value
+    // Besides www, Douyin's login has to reach the write host and the page being seeded: a live room's chat
+    // reads it on live.douyin.com (#864).
+    val loginHosts = if (site != WebLoginSite.DOUYIN) emptyList() else {
+        val page = url.toHttpUrlOrNull()?.host?.let { "https://$it/" }
+        listOfNotNull("https://www-hj.douyin.com/", page?.takeIf { it != site.cookieUrl }).distinct()
+    }
+    val writeLoginChanged = loginHosts.any { current(it)[session.name] != session.value }
     var wrote = false
     for (cookie in valid) {
         val domain = cookie.domain.trimStart('.').lowercase().ifEmpty { site.domain }
@@ -517,8 +594,7 @@ internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<See
         val existing = current(origin)[cookie.name]
         val sharedLogin = site == WebLoginSite.DOUYIN && path == "/" && cookie.name in douyinWriteCookies &&
             (domain == site.domain || domain == "www.douyin.com")
-        val writeValue = if (sharedLogin) current(writeOrigin)[cookie.name] else null
-        val repair = sharedLogin && (changedLogin || writeLoginChanged || writeValue.isNullOrEmpty())
+        val repair = sharedLogin && (changedLogin || writeLoginChanged || loginHosts.any { current(it)[cookie.name].isNullOrEmpty() })
         if (!changedLogin && !repair && !existing.isNullOrEmpty()) continue
         val value = if (!changedLogin && !existing.isNullOrEmpty()) existing else cookie.value
         fun header(scoped: Boolean) = buildString {
@@ -530,8 +606,8 @@ internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<See
         if (changedLogin || existing.isNullOrEmpty() || domain == site.domain) {
             manager.setCookie(origin, header(scoped = true))
         }
-        // An explicitly www-scoped export stays scoped. Only the write host needs a second copy.
-        if (repair && domain != site.domain) manager.setCookie(writeOrigin, header(scoped = false))
+        // An explicitly www-scoped export stays scoped. Only the login hosts need a second copy.
+        if (repair && domain != site.domain) loginHosts.forEach { manager.setCookie(it, header(scoped = false)) }
         wrote = true
     }
     if (wrote) manager.flush()

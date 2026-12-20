@@ -41,7 +41,7 @@ import org.robolectric.shadows.ShadowLooper
 
 /** Unit and Robolectric Compose tests for Android dark/light/system appearance mode (#561). */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class ThemeModeTest {
 
     @get:Rule
@@ -56,7 +56,7 @@ class ThemeModeTest {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
-                MockResponse().setResponseCode(200).setBody("{}")
+                MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("{}")
         }
         server.start()
     }
@@ -71,7 +71,7 @@ class ThemeModeTest {
         if (app.applicationInfo.nativeLibraryDir == null) {
             app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
         }
-        val vm = AppViewModel(app)
+        val vm = AppViewModel(app, startRuntime = { _, _ -> dev.margbug.mydouyin.tv.core.CoreStart.LibraryMissing("test") })
         val deadline = System.currentTimeMillis() + 5_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
@@ -109,10 +109,14 @@ class ThemeModeTest {
 
         val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("theme_test", Context.MODE_PRIVATE)
         assertEquals(AppThemeMode.DARK, loadThemeMode(prefs))
+        assertEquals(AppThemeMode.DARK, loadThemeMode(prefs, isTv = true))
+        assertEquals(AppThemeMode.SYSTEM, loadThemeMode(prefs, isTv = false))
         saveThemeMode(prefs, AppThemeMode.LIGHT)
         assertEquals(AppThemeMode.LIGHT, loadThemeMode(prefs))
+        assertEquals(AppThemeMode.LIGHT, loadThemeMode(prefs, isTv = false))
         saveThemeMode(prefs, AppThemeMode.SYSTEM)
         assertEquals(AppThemeMode.SYSTEM, loadThemeMode(prefs))
+        assertEquals(AppThemeMode.SYSTEM, loadThemeMode(prefs, isTv = true))
     }
 
     @Test
@@ -153,12 +157,13 @@ class ThemeModeTest {
     @Test
     fun settingsThemeRowCyclesModesAndPersistsAcrossViewModels() {
         val vm = createReadyVm()
-        assertEquals(AppThemeMode.DARK, vm.themeMode)
+        // Touch/phone devices default to SYSTEM (跟随系统) when unset.
+        assertEquals(AppThemeMode.SYSTEM, vm.themeMode)
 
-        var renderedDark = true
+        var renderedDark = false
         composeRule.setContent {
             val isDark = vm.themeMode.isDark(systemDark = false)
-            MyDouyinTvTheme(accentOf(Mode.TVBOX, null), darkTheme = isDark) {
+            MyDouyinTvTheme(accentOf(Mode.TVBOX, null, isDark), darkTheme = isDark) {
                 renderedDark = TvColors.isDark
                 CompositionLocalProvider(LocalIsTv provides false) {
                     Box(Modifier.size(960.dp, 540.dp)) {
@@ -169,12 +174,19 @@ class ThemeModeTest {
         }
 
         composeRule.waitForIdle()
-        assertTrue(renderedDark)
+        assertFalse(renderedDark)
         composeRule.onNodeWithText("外观主题").assertExists()
+        composeRule.onNodeWithText("跟随系统").assertExists()
+
+        // The touch theme row is a segmented control: 跟随系统 -> 深色
+        composeRule.onNodeWithText("深色").performClick()
+        composeRule.waitForIdle()
+        assertEquals(AppThemeMode.DARK, vm.themeMode)
+        assertTrue(renderedDark)
         composeRule.onNodeWithText("深色").assertExists()
 
-        // Click once: 深色 -> 浅色
-        composeRule.onNodeWithText("外观主题").performClick()
+        // 深色 -> 浅色
+        composeRule.onNodeWithText("浅色").performClick()
         composeRule.waitForIdle()
         assertEquals(AppThemeMode.LIGHT, vm.themeMode)
         assertFalse(renderedDark)
@@ -184,16 +196,10 @@ class ThemeModeTest {
         val reloaded = createReadyVm()
         assertEquals(AppThemeMode.LIGHT, reloaded.themeMode)
 
-        // Click again: 浅色 -> 跟随系统
-        composeRule.onNodeWithText("外观主题").performClick()
+        // 浅色 -> 跟随系统
+        composeRule.onNodeWithText("跟随系统").performClick()
         composeRule.waitForIdle()
         assertEquals(AppThemeMode.SYSTEM, vm.themeMode)
         composeRule.onNodeWithText("跟随系统").assertExists()
-
-        // Click third time: 跟随系统 -> 深色
-        composeRule.onNodeWithText("外观主题").performClick()
-        composeRule.waitForIdle()
-        assertEquals(AppThemeMode.DARK, vm.themeMode)
-        assertTrue(renderedDark)
     }
 }

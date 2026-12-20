@@ -114,16 +114,21 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 			t.Fatal("not persisted")
 		}
 	}
-	requireDesktop := func() {
+	// need_local_t3 is need_companion plus: this device could run them (#747).
+	requireEngine := func(code string) {
 		t.Helper()
-		_, err := a.Search(ctx, "电影", "")
-		var e *Error
-		if !errors.As(err, &e) || e.Code != "need_companion" {
-			t.Fatalf("expected companion: %v", err)
+		_, libraryErr := a.Feed(ctx, FeedQuery{Channel: "library"})
+		_, searchErr := a.Search(ctx, "电影", "")
+		for _, err := range []error{libraryErr, searchErr} {
+			var e *Error
+			if !errors.As(err, &e) || e.Code != code || e.Action != ActionCompanion {
+				t.Fatalf("expected %s: %v", code, err)
+			}
 		}
 	}
+	requireDesktop := func() { t.Helper(); requireEngine("need_companion") }
 	add("/mixed")
-	requireDesktop()
+	requireEngine("need_local_t3")
 	if bad.Load()+good.Load()+resets.Load() != 0 {
 		t.Fatal("native RPC while off")
 	}
@@ -151,12 +156,14 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 		t.Fatalf("sources %+v", sources)
 	}
 	toggle(false)
-	requireDesktop()
+	requireEngine("need_local_t3")
 	if resets.Load() != 1 || good.Load() != 2 || bad.Load() != 1 {
 		t.Fatal("off did not reset and disable native engine")
 	}
-	toggle(true)
+	// Scripts only: turning the local engine on would not help.
 	add("/python")
+	requireDesktop()
+	toggle(true)
 	_, libraryErr := a.Feed(ctx, FeedQuery{Channel: "library"})
 	_, searchErr := a.Search(ctx, "电影", "")
 	_, titleErr := a.(*tvboxMode).find(ctx, "电影")
@@ -184,7 +191,7 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 	add("/slow")
 	limited, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	section = c.searchMode(limited, ModeTVBox, "电影", "")
+	section = c.searchMode(limited, ModeTVBox, "电影", "", nil)
 	if len(section.Items) != 1 || section.Items[0].ID != "good::1" || strings.Join(section.SkippedType3, ",") != "坏站,慢站" {
 		t.Fatalf("slow site suppressed good hits: %+v", section)
 	}
@@ -213,5 +220,125 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 	section, err = a.Search(ctx, "电影", "")
 	if err != nil || len(section.Items) != 1 || section.Items[0].ID != "bad::desktop" || bad.Load() != 2 {
 		t.Fatalf("desktop recovery %v %v, local calls %d", section, err, bad.Load())
+	}
+}
+
+// A paired desktop that is switched off leaves the TV on its own: with the
+// local engine on, type-3 sites run on the device without waiting on the
+// desktop; with it off, the error says the desktop is offline and still
+// offers the local engine (#812).
+func TestTVBoxPairedDesktopOfflineFallsBackToLocalT3(t *testing.T) {
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+	conn := dialWS(t, c, "/api/v1/native/bridge")
+	ctx := context.Background()
+	var local atomic.Int32
+	go func() {
+		for {
+			var req bridgeRequest
+			if wsjson.Read(ctx, conn, &req) != nil {
+				return
+			}
+			result := map[string]any{"code": 0}
+			if req.Method == "/spider/call" {
+				local.Add(1)
+				result["data"] = `{"list":[{"vod_id":"1","vod_name":"电影"}]}`
+			}
+			if wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": result}) != nil {
+				return
+			}
+		}
+	}()
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"spider":"./lib.jar","sites":[{"key":"good","name":"好站","api":"csp_Good","type":3,"searchable":1}]}`)
+	}))
+	defer sub.Close()
+	var desktopHits atomic.Int32
+	desktop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		desktopHits.Add(1)
+		http.Error(w, "switched off", http.StatusBadGateway)
+	}))
+	defer desktop.Close()
+
+	a, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Paired earlier: the desktop's engine URL is still set, but its event
+	// stream is down, so the companion is not online.
+	c.env.paired = func() bool { return true }
+	c.env.setOffload(nil)
+	if err := a.(*tvboxMode).SetExternalEngine(desktop.URL); err != nil {
+		t.Fatal(err)
+	}
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", URL: strings.Replace(sub.URL, "127.0.0.1", "localhost.", 1)}, nil); st != 200 {
+		t.Fatal(st)
+	}
+
+	_, err = a.Feed(ctx, FeedQuery{Channel: "library"})
+	if e := asError(err); e == nil || e.Code != codeNeedLocalT3 || !strings.Contains(e.Message, "不在线") {
+		t.Fatalf("local engine off: %v, want need_local_t3 saying the desktop is offline", err)
+	}
+
+	if call(t, c, "PUT", "/api/v1/settings", map[string]bool{"tvboxLocalT3": true}, nil) != 200 {
+		t.Fatal("toggle")
+	}
+	before := desktopHits.Load()
+	page, err := a.Feed(ctx, FeedQuery{Channel: "library"})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "good::1" {
+		t.Fatalf("library with the desktop off: %+v %v", page, err)
+	}
+	section, err := a.Search(ctx, "电影", "")
+	if err != nil || len(section.Items) != 1 {
+		t.Fatalf("search with the desktop off: %+v %v", section, err)
+	}
+	if desktopHits.Load() != before || local.Load() < 2 {
+		t.Fatalf("desktop calls %d, local calls %d; want every call on the device", desktopHits.Load()-before, local.Load())
+	}
+}
+
+// A shelled spider the paired NAS's JVM engine cannot load (it needs
+// Android's DexClassLoader) answers need_local_t3 on a TV with 本机解析 T3
+// off, so the app offers it in one press; the message keeps the reason and
+// the original exception (#1058).
+func TestTVBoxPairedDexLoaderFailureOffersLocalT3(t *testing.T) {
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"spider":"./lib.jar","sites":[{"key":"db","name":"豆瓣","api":"csp_Douban","type":3}]}`)
+	}))
+	defer sub.Close()
+	nas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"com.github.catvod.spider.Init: java.lang.NoClassDefFoundError: dalvik/system/DexClassLoader"}`)
+	}))
+	defer nas.Close()
+
+	a, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired := true
+	c.env.paired = func() bool { return paired }
+	if err := a.(*tvboxMode).SetExternalEngine(nas.URL); err != nil {
+		t.Fatal(err)
+	}
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", URL: strings.Replace(sub.URL, "127.0.0.1", "localhost.", 1)}, nil); st != 200 {
+		t.Fatal(st)
+	}
+
+	_, err = a.Feed(context.Background(), FeedQuery{Channel: "library"})
+	e := asError(err)
+	if e == nil || e.Code != codeNeedLocalT3 || e.Action != ActionCompanion ||
+		!strings.Contains(e.Message, "dalvik.system.DexClassLoader") || !strings.Contains(e.Message, "NoClassDefFoundError: dalvik/system/DexClassLoader") {
+		t.Fatalf("paired TV: %+v", e)
+	}
+
+	// Not a paired TV: the same reason, without the TV's switch.
+	paired = false
+	_, err = a.Feed(context.Background(), FeedQuery{Channel: "library"})
+	if e := asError(err); e == nil || e.Code != "upstream" || !strings.Contains(e.Message, "dalvik.system.DexClassLoader") {
+		t.Fatalf("unpaired: %+v", e)
 	}
 }

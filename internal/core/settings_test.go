@@ -42,7 +42,7 @@ func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
 		}
 	}
 	store := openSettings(path)
-	for _, speed := range []float64{0.5, 0.75, 1, 1.25, 1.5, 2} {
+	for _, speed := range []float64{0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3} {
 		patch, err := json.Marshal(map[string]float64{"defaultSpeed": speed})
 		if err != nil {
 			t.Fatal(err)
@@ -57,7 +57,7 @@ func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
 	if _, _, err := store.Patch([]byte(`{"defaultSpeed":1.75}`)); err == nil || asError(err).Code != "bad_request" {
 		t.Errorf("unsupported speed error = %v", err)
 	}
-	if got := openSettings(path).Get().DefaultSpeed; got != 2 {
+	if got := openSettings(path).Get().DefaultSpeed; got != 3 {
 		t.Errorf("invalid patch changed saved speed to %v", got)
 	}
 	if _, _, err := store.Patch([]byte(`{"defaultSpeed":0}`)); err != nil || openSettings(path).Get().DefaultSpeed != 1 {
@@ -65,9 +65,40 @@ func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
 	}
 }
 
+func TestYouTubeQualityPersistsAndRejectsUnknownHeights(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	store := openSettings(path)
+	if got := store.Get().YouTubeQuality; got != 0 {
+		t.Fatalf("new install YouTube quality = %d, want 自动", got)
+	}
+	if _, _, err := store.Patch([]byte(`{"youtubeQuality":1440}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().YouTubeQuality; got != 1440 {
+		t.Fatalf("saved YouTube quality = %d", got)
+	}
+	if _, _, err := store.Patch([]byte(`{"youtubeQuality":1000}`)); err == nil || asError(err).Code != "bad_request" {
+		t.Errorf("unknown height error = %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"youtubeQuality":999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().YouTubeQuality; got != 0 {
+		t.Errorf("damaged YouTube quality loaded as %d, want 自动", got)
+	}
+}
+
+// startupSettings is the file at path as the core starts with it: read, then
+// reconciled once every mode is known.
+func startupSettings(path string) Settings {
+	st := openSettings(path)
+	st.updateAllModes(AllModes)
+	return st.Get()
+}
+
 func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T) {
 	// Fresh install (no file on disk).
-	fresh := openSettings(filepath.Join(t.TempDir(), "tv-settings.json")).Get()
+	fresh := startupSettings(filepath.Join(t.TempDir(), "tv-settings.json"))
 	if len(fresh.HiddenModes) != 0 {
 		t.Fatalf("fresh HiddenModes = %v, want empty", fresh.HiddenModes)
 	}
@@ -86,7 +117,7 @@ func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T)
 	if err := os.WriteFile(legacyPath, []byte(`{"theme":"dark","defaultMode":"bili","tiktokRegion":"JP"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	legacy := openSettings(legacyPath).Get()
+	legacy := startupSettings(legacyPath)
 	if legacy.DefaultMode != ModeBili || legacy.TikTokRegion != "JP" {
 		t.Fatalf("legacy fields lost: %+v", legacy)
 	}
@@ -121,7 +152,7 @@ func TestOpenSettingsNewModesDisabledReconcilesUnseenModes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := openSettings(path).Get()
+	got := startupSettings(path)
 	for _, m := range unseen {
 		if !slices.Contains(got.HiddenModes, m) {
 			t.Errorf("unseen mode %s should be auto-hidden when NewModesDisabled=true, got %v", m, got.HiddenModes)
@@ -151,7 +182,7 @@ func TestOpenSettingsNewModesDisabledReconcilesUnseenModes(t *testing.T) {
 	if err := os.WriteFile(pathEnabled, rawEnabled, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gotEnabled := openSettings(pathEnabled).Get()
+	gotEnabled := startupSettings(pathEnabled)
 	for _, m := range unseen {
 		if slices.Contains(gotEnabled.HiddenModes, m) {
 			t.Errorf("unseen mode %s should stay enabled when NewModesDisabled=false, got %v", m, gotEnabled.HiddenModes)
@@ -177,7 +208,7 @@ func TestOpenSettingsNewModesDisabledReconcilesUnseenModes(t *testing.T) {
 	if err := os.WriteFile(pathGuard, rawAllPrev, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gotGuard := openSettings(pathGuard).Get()
+	gotGuard := startupSettings(pathGuard)
 	if len(gotGuard.HiddenModes) >= len(AllModes) {
 		t.Fatalf("all modes hidden after reconciliation: %v", gotGuard.HiddenModes)
 	}
@@ -212,12 +243,25 @@ func TestSettingsPatchHiddenModesValidationAndDefaultFallback(t *testing.T) {
 		t.Fatalf("DefaultMode = %s, want bili", s.DefaultMode)
 	}
 
-	// Rejects unknown mode in hiddenModes.
+	// A mode no longer there (a removed plugin, still in a client's whole
+	// settings) is dropped from hiddenModes, and the rest still saves (#879).
+	var stale Settings
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{
+		"hiddenModes":  []string{"tvbox", "bogus", "tiktok"},
+		"defaultSpeed": 1.5,
+	}, &stale); st != 200 {
+		t.Fatalf("stale hidden mode: status=%d", st)
+	}
+	if !slices.Equal(stale.HiddenModes, wantHidden) || stale.DefaultSpeed != 1.5 {
+		t.Fatalf("stale hidden mode: hidden=%v speed=%v", stale.HiddenModes, stale.DefaultSpeed)
+	}
+
+	// A default mode that is not there is still refused.
 	var env struct{ Error Error }
 	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{
-		"hiddenModes": []string{"bogus"},
+		"defaultMode": "bogus",
 	}, &env); st != 400 || env.Error.Code != "bad_request" {
-		t.Fatalf("unknown hidden mode: status=%d err=%+v", st, env.Error)
+		t.Fatalf("unknown default mode: status=%d err=%+v", st, env.Error)
 	}
 
 	// Rejects hiding all 10 modes.
@@ -326,5 +370,56 @@ func TestShortVideoScaleDefaultsPersistenceAndValidation(t *testing.T) {
 	call(t, c, "GET", "/api/v1/settings", nil, &after)
 	if after.ShortVideoScale != VideoScaleStretchFill {
 		t.Fatalf("ShortVideoScale mutated after rejected patch: got %q, want %q", after.ShortVideoScale, VideoScaleStretchFill)
+	}
+}
+
+func TestPhonePlaybackSettingsDefaultsPersistenceAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if err := os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.TapToPause != TapToPauseDouble || got.BackgroundPlayback {
+		t.Fatalf("legacy file: tapToPause=%q backgroundPlayback=%v, want double/false", got.TapToPause, got.BackgroundPlayback)
+	}
+	st := openSettings(path)
+	if _, _, err := st.Patch([]byte(`{"tapToPause":"single","backgroundPlayback":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.TapToPause != TapToPauseSingle || !got.BackgroundPlayback {
+		t.Fatalf("reloaded: tapToPause=%q backgroundPlayback=%v, want single/true", got.TapToPause, got.BackgroundPlayback)
+	}
+	if _, cur, err := st.Patch([]byte(`{"tapToPause":"triple"}`)); err == nil || cur.TapToPause != TapToPauseSingle {
+		t.Fatalf("unknown tapToPause: err=%v kept=%q", err, cur.TapToPause)
+	}
+	if _, cur, err := st.Patch([]byte(`{"tapToPause":""}`)); err != nil || cur.TapToPause != TapToPauseDouble {
+		t.Fatalf("empty tapToPause: err=%v got=%q, want double", err, cur.TapToPause)
+	}
+	if err := os.WriteFile(path, []byte(`{"tapToPause":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get().TapToPause; got != TapToPauseDouble {
+		t.Fatalf("unknown persisted tapToPause = %q, want double", got)
+	}
+}
+
+// #1095: 双击点赞 is on unless turned off, survives a reload, and a client
+// that saves settings without it keeps the saved choice.
+func TestDoubleTapLikeDefaultsOnAndPersistsOff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if err := os.WriteFile(path, []byte(`{"tapToPause":"double"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := openSettings(path)
+	if !st.Get().DoubleTapLike {
+		t.Fatal("a file from before #1095 should keep the double-tap like on")
+	}
+	if _, _, err := st.Patch([]byte(`{"doubleTapLike":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Patch([]byte(`{"tapToPause":"double"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.DoubleTapLike || got.TapToPause != TapToPauseDouble {
+		t.Fatalf("reloaded: doubleTapLike=%v tapToPause=%q, want false/double", got.DoubleTapLike, got.TapToPause)
 	}
 }
