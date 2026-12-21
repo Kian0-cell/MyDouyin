@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -326,6 +328,23 @@ func parseGitHubReleaseAsset(rawURL string) (tag, file string) {
 	return tDec, fDec
 }
 
+func cloneHTTP1DownloadClient(base *http.Client) *http.Client {
+	if base == nil {
+		return nil
+	}
+	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+		c := tr.Clone()
+		c.ForceAttemptHTTP2 = false
+		c.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		c.MaxIdleConns = max(c.MaxIdleConns, 32)
+		c.MaxIdleConnsPerHost = max(c.MaxIdleConnsPerHost, 16)
+		c.MaxConnsPerHost = max(c.MaxConnsPerHost, 16)
+		c.ReadBufferSize = max(c.ReadBufferSize, 256<<10)
+		return &http.Client{Transport: c}
+	}
+	return &http.Client{Transport: base.Transport}
+}
+
 func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, directURL string) []releaseDownloadSource {
 	if tag == "" || assetName == "" {
 		t, f := parseGitHubReleaseAsset(directURL)
@@ -336,6 +355,7 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 			assetName = f
 		}
 	}
+	dlDirect := cloneHTTP1DownloadClient(directClient)
 	var sources []releaseDownloadSource
 	if tag != "" && assetName != "" {
 		if enabled, _, edgeDL := media.EdgeReleaseEndpoints(tag, assetName); enabled && edgeDL != "" {
@@ -344,12 +364,12 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 				client: media.EdgeDownloadClient(),
 				isEdge: true,
 			})
-			// Also add Edge via directClient (system proxy aware) so users behind a
-			// global proxy whose direct CF route is throttled still get Edge speed.
-			if directClient != nil && directClient != media.EdgeDownloadClient() {
+			// Also add Edge via dlDirect (system proxy aware, HTTP/1.1 multi-conn) so users
+			// behind a global proxy whose direct CF route is throttled still get Edge speed.
+			if dlDirect != nil && directClient != media.EdgeDownloadClient() {
 				sources = append(sources, releaseDownloadSource{
 					url:    edgeDL,
-					client: directClient,
+					client: dlDirect,
 					isEdge: true,
 				})
 			}
@@ -358,7 +378,7 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 	if directURL != "" {
 		sources = append(sources, releaseDownloadSource{
 			url:    directURL,
-			client: directClient,
+			client: dlDirect,
 			isEdge: false,
 		})
 	}
@@ -367,14 +387,33 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 
 const (
 	updateParallelMinBytes  = 2 << 20 // 2 MiB threshold for parallel Range download
-	updateParallelChunkSize = 2 << 20 // 2 MiB per Range request (fewer round-trips)
-	updateParallelWorkers   = 6       // 6 concurrent streams
+	updateParallelChunkSize = 1 << 20 // 1 MiB per Range request for finer load balancing & smoother progress
+	updateParallelWorkers   = 12      // 12 independent HTTP/1.1 TCP streams to saturate cross-ocean links
 	updateReadStallTimeout  = 8 * time.Second
+	updateSlowCheckAfter    = 5 * time.Second
+	updateSlowMinBytesSec   = 48 << 10 // 48 KiB/s floor before aborting a throttled route when backups exist
+	updateProbeBytes        = 128 << 10
 )
 
-// probeReleaseDownload races all candidate download sources concurrently so
-// whichever route (Edge direct, Edge via system proxy, or GitHub direct)
-// responds fastest with a valid Content-Length wins immediately.
+var errSlowDownloadRoute = errors.New("download route severely throttled")
+
+func parseContentRangeTotal(hdr string) int64 {
+	// Format: "bytes 0-131071/54086144"
+	idx := strings.LastIndexByte(hdr, '/')
+	if idx < 0 || idx+1 >= len(hdr) {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(hdr[idx+1:]), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// probeReleaseDownload races all candidate download sources with a real 128 KiB
+// Range GET (falling back to HEAD semantics when a server ignores Range) so the
+// route with the highest actual sustained throughput wins — not a throttled proxy
+// that happens to reply fast to a 0-byte HEAD.
 func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, bestSrc int) {
 	if len(sources) == 0 {
 		return 0, false, 0
@@ -385,17 +424,18 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 		acceptRanges bool
 		ok           bool
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	ch := make(chan probeRes, len(sources))
 	for idx, src := range sources {
 		go func(i int, s releaseDownloadSource) {
-			req, err := http.NewRequestWithContext(pCtx, http.MethodHead, s.url, nil)
+			req, err := http.NewRequestWithContext(pCtx, http.MethodGet, s.url, nil)
 			if err != nil {
 				ch <- probeRes{idx: i}
 				return
 			}
 			req.Header.Set("User-Agent", "XoDouyin-Updater")
+			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", updateProbeBytes-1))
 			if s.isEdge {
 				media.AttachEdgeToken(req)
 			}
@@ -404,10 +444,26 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 				ch <- probeRes{idx: i}
 				return
 			}
-			_ = resp.Body.Close()
-			if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) && resp.ContentLength > 0 {
-				ar := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
-				ch <- probeRes{idx: i, total: resp.ContentLength, acceptRanges: ar, ok: true}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+				ch <- probeRes{idx: i}
+				return
+			}
+			var size int64
+			ar := false
+			if resp.StatusCode == http.StatusPartialContent {
+				ar = true
+				size = parseContentRangeTotal(resp.Header.Get("Content-Range"))
+			}
+			if size <= 0 && resp.ContentLength > 0 && resp.StatusCode == http.StatusOK {
+				size = resp.ContentLength
+				ar = strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
+			}
+			// Drain up to updateProbeBytes to measure real data-plane speed;
+			// the first route to finish transferring the probe window wins!
+			n, rerr := io.CopyN(io.Discard, resp.Body, updateProbeBytes)
+			if n > 0 && (rerr == nil || rerr == io.EOF) && size > 0 {
+				ch <- probeRes{idx: i, total: size, acceptRanges: ar, ok: true}
 				return
 			}
 			ch <- probeRes{idx: i}
@@ -423,16 +479,28 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 	return 0, false, 0
 }
 
-// readChunkWithWatchdog reads from body while cancelling the request if no bytes
-// arrive for updateReadStallTimeout, preventing indefinite 1% hangs on stalled TCP.
-func readWithStallWatchdog(reqCancel context.CancelFunc, body io.Reader, buf []byte, onBytes func([]byte) error) error {
+// readWithStallWatchdog reads from body while cancelling the request if no bytes
+// arrive for updateReadStallTimeout, or if sustained throughput stays below
+// updateSlowMinBytesSec after updateSlowCheckAfter when allowSlowAbort is set.
+func readWithStallWatchdog(reqCancel context.CancelFunc, body io.Reader, buf []byte, allowSlowAbort bool, onBytes func([]byte) error) error {
+	started := time.Now()
+	var readBytes int64
 	for {
 		timer := time.AfterFunc(updateReadStallTimeout, reqCancel)
 		n, err := body.Read(buf)
 		timer.Stop()
 		if n > 0 {
+			readBytes += int64(n)
 			if werr := onBytes(buf[:n]); werr != nil {
 				return werr
+			}
+			if allowSlowAbort {
+				if elapsed := time.Since(started); elapsed >= updateSlowCheckAfter {
+					if float64(readBytes)/elapsed.Seconds() < updateSlowMinBytesSec {
+						reqCancel()
+						return errSlowDownloadRoute
+					}
+				}
 			}
 		}
 		if err == io.EOF {
@@ -522,7 +590,7 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 						}
 						continue
 					}
-					segErr = readWithStallWatchdog(reqCancel, resp.Body, buf, func(p []byte) error {
+					segErr = readWithStallWatchdog(reqCancel, resp.Body, buf, len(sources) > 1 && attempt < 3, func(p []byte) error {
 						need := s.end - curOff + 1
 						if int64(len(p)) > need {
 							p = p[:need]
@@ -659,7 +727,7 @@ func downloadAssetToPath(ctx context.Context, directClient *http.Client, tag, as
 			if total <= 0 && resp.ContentLength > 0 {
 				total = done + resp.ContentLength
 			}
-			rerr = readWithStallWatchdog(reqCancel, resp.Body, buf, func(p []byte) error {
+			rerr = readWithStallWatchdog(reqCancel, resp.Body, buf, idx+1 < len(sources), func(p []byte) error {
 				if _, werr := f.Write(p); werr != nil {
 					return werr
 				}

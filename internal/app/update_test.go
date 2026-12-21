@@ -402,8 +402,8 @@ func TestEdgeTurboReleaseParallelRangeAndFailover(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("downloadAndReplaceRelease: %v", err)
 	}
-	if headCalls == 0 || rangeCalls < 2 {
-		t.Fatalf("expected parallel Range downloads via Edge: headCalls=%d rangeCalls=%d", headCalls, rangeCalls)
+	if rangeCalls < 3 {
+		t.Fatalf("expected Range bandwidth probe + parallel Range downloads via Edge: headCalls=%d rangeCalls=%d", headCalls, rangeCalls)
 	}
 	if lastDone != payloadSize || lastTotal != payloadSize {
 		t.Fatalf("progress = (%d, %d), want %d", lastDone, lastTotal, payloadSize)
