@@ -606,11 +606,11 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		bindShaderResource  = 0x8
 		bindRenderTarget    = 0x20
 	)
-	// Pad Media Foundation TransferVideoFrame target to 16-pixel macroblock
-	// boundaries so DXVA HEVC / H.264 hardware decoders never hit row-pitch
-	// shearing on non-16-aligned mobile screen recordings (e.g. 2340x1080, 2412x1080).
-	srcTexW := (inW + 15) &^ 15
-	srcTexH := (inH + 15) &^ 15
+	// Keep srcTex exact (inW x inH) to match Media Foundation's TransferVideoFrame
+	// target rectangle identically, avoiding stride/padding mismatches on cropped
+	// ultrawide videos (e.g. 1920x818, 2340x1080).
+	srcTexW := inW
+	srcTexH := inH
 	tdesc := texture2DDesc{
 		Width: uint32(srcTexW), Height: uint32(srcTexH), MipLevels: 1, ArraySize: 1,
 		Format: formatB8G8R8A8Unorm, SampleCount: 1,
@@ -622,8 +622,16 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	}
 	_ = call(dev, devCreateShaderResourceView, v.srcTex, 0, uintptr(unsafe.Pointer(&v.srcSRV)))
 
+	// NVIDIA / Intel D3D11 ID3D11VideoProcessorBlt (both VSR and EdgeEnhancement)
+	// can produce diagonal row-stride shear corruption on non-8-aligned cropped
+	// ultrawide inputs/outputs (e.g. 1920x818, 2340x1080, 2412x1080). Only use
+	// ID3D11VideoProcessor when both input and output are 8-pixel aligned; for
+	// odd/cropped dimensions, our 3D D3D11 pixel shader (Edge-Directed Thinning
+	// + FidelityFX CAS) upscales directly from srcSRV -> f.rtv with zero shear.
+	vpAligned := inW%8 == 0 && inH%8 == 0 && outW%8 == 0 && outH%8 == 0
+
 	vendor := ""
-	if wantUpscale && v.vdev != 0 && v.vctx != 0 {
+	if wantUpscale && vpAligned && v.vdev != 0 && v.vctx != 0 {
 		fpsNum := uint32(math.Round(e.currentFPS()))
 		if fpsNum < 15 || fpsNum > 240 {
 			fpsNum = 60
@@ -649,15 +657,7 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 				call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
 				call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
 
-				// Vendor VSR tensor kernels can produce diagonal row-stride
-				// corruption on non-8-aligned cropped ultrawide inputs (e.g. 2340x1080,
-				// 2412x1080, 2532x1170). On those inputs, use standard D3D11 Optimal
-				// Quality + our 4-stage GPU shader cleanly instead.
-				vendorVSRSafe := inW%8 == 0 && inH%8 == 0
 				tryNVIDIA := func() bool {
-					if !vendorVSRSafe {
-						return false
-					}
 					param := nvidiaVSRParam{Version: 1, Method: 2, Enable: 1}
 					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidNVIDIAVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
 					if !failed(hr) {
@@ -667,9 +667,6 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 					return false
 				}
 				tryIntel := func() bool {
-					if !vendorVSRSafe {
-						return false
-					}
 					param := uint32(1)
 					hr := call(v.vctx, vctxSetStreamExtension, v.proc, 0, uintptr(unsafe.Pointer(&guidIntelVSR)), unsafe.Sizeof(param), uintptr(unsafe.Pointer(&param)))
 					if !failed(hr) {
@@ -767,6 +764,16 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		} else {
 			backend = fmt.Sprintf("%s 硬件升频 (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
 		}
+	} else if wantUpscale && casOK {
+		// Pure 3D D3D11 shader upscale path for non-8-aligned cropped ultrawide
+		// videos: full 2x output resolution with Edge-Directed Thinning + CAS,
+		// bypassing VideoProcessorBlt completely so row-stride shear never happens.
+		if inTag != outTag {
+			badge = fmt.Sprintf("着色器超分 %s→%s", inTag, outTag)
+		} else {
+			badge = fmt.Sprintf("着色器超分 %s", outTag)
+		}
+		backend = fmt.Sprintf("GPU 边缘收细·CAS 升频 [%s] (%dx%d → %dx%d)", strengthLabel(strength), inW, inH, outW, outH)
 	} else {
 		badge = fmt.Sprintf("边缘超分 %s", outTag)
 		backend = fmt.Sprintf("边缘收细 + FidelityFX CAS [%s] (原片 %dx%d)", strengthLabel(strength), inW, inH)
@@ -872,7 +879,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		return false
 	}
 	targetW, targetH := inW, inH
-	if v.upscaled {
+	if v.upscaled || (outW > inW || outH > inH) {
 		targetW, targetH = outW, outH
 	}
 	if f.tex == 0 || f.w != targetW || f.h != targetH {
@@ -915,7 +922,8 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 	}
 
 	if !v.upscaled && useCAS {
-		// Native 2K/4K path: lightweight 1x edge-thinning + FidelityFX CAS directly on GPU.
+		// Pure 3D shader path: either 1x native 2K/4K CAS OR 2x shader upscale
+		// for non-8-aligned cropped ultrawide inputs (zero VideoProcessorBlt).
 		if f.rtv == 0 {
 			if failed(call(e.vdev.dev, devCreateRenderTargetView, f.tex, 0, uintptr(unsafe.Pointer(&f.rtv)))) {
 				v.failed = true
