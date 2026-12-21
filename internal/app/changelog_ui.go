@@ -411,7 +411,7 @@ func (a *app) changelogSettingsView(c *ui.Context) {
 		ui.Row(c.Key("changelog-split")).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 			// Left version selector column
 			ui.Column(c.Key("changelog-ver-nav")).Width(164).Padding(12, 10, 12, 10).Gap(4).
-				Background(onOff(pal.dark, pal.raised, pal.bg)).Children(func() {
+				Background(onOff(pal.dark, ui.RGBA(12, 15, 24, 0.42), ui.RGBA(240, 244, 252, 0.48))).Children(func() {
 				allOn := a.upd.changelogVersion == ""
 				allBtn := ui.ButtonBase(c.Key("cl-ver-all")).Row().Height(32).Padding(0, 10, 0, 8).Gap(6).Radius(8).
 					AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl("全部版本"))
@@ -501,8 +501,7 @@ func (a *app) changelogSettingsView(c *ui.Context) {
 }
 
 func (a *app) changelogReleaseCard(c *ui.Context, rel changelogRelease, isCurrent bool) {
-	ui.Column(c.Key("cl-card:"+rel.Version)).Radius(12).Background(pal.hover).Border(1, pal.hairline).
-		Padding(14, 16, 14, 16).Gap(10).Children(func() {
+	applyLiquidGlassCard(ui.Column(c.Key("cl-card:"+rel.Version)).Radius(14).Padding(15, 17, 15, 17).Gap(10), pal.accent, isCurrent).Children(func() {
 		// Card header: version badge + optional date + current tag
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Height(24).PaddingX(9).Radius(7).AlignItems(ui.Center).Background(pal.accent.Alpha(0.14)).Children(func() {

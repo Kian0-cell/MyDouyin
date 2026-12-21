@@ -1106,8 +1106,7 @@ func (a *app) updateDialog(c *ui.Context) {
 	r := u.found
 	ui.DialogBase(c.Key("update-dialog"), &u.dialogOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.45))
-		panel.Width(400).Padding(18, 20, 20, 20).Gap(12).Radius(14).Background(pal.popover).
-			Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).Label(tl("发现新版本"))
+		applyLiquidGlassPanel(panel.Width(420).Padding(18, 20, 20, 20).Gap(12).Radius(18).Clip()).Label(tl("发现新版本"))
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(9, 9).Radius(5).Background(pal.accent)

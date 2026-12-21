@@ -620,7 +620,7 @@ func (a *app) downloadsDialog(c *ui.Context) {
 	w, h := c.Size()
 	ui.DialogBase(c.Key("dy-downloads"), &d.open, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
-		panel.Width(min(660, w-32)).Height(min(540, h-32)).Radius(16).Padding(20).Gap(10).Background(pal.popover).Label(tl("下载列表"))
+		applyLiquidGlassPanel(panel.Width(min(660, w-32)).Height(min(540, h-32)).Radius(18).Padding(20).Gap(10).Clip()).Label(tl("下载列表"))
 		ui.Row(c.Key("dy-downloads-head")).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, tl("下载列表")).FontSize(17).FontWeight(700).TextColor(pal.strong).Grow(1)
 			active := func(j *dyDownloadJob) bool { return j.cancel != nil || j.queued }

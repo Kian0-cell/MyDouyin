@@ -1907,9 +1907,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		panel.Width(panelW).Height(panelH).Radius(22).Clip().Background(pal.popover).
-			Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.searchInset).
-			Shadow(0, 32, 84, -12, pal.cardShadow).Label(tl("设置"))
+		applyLiquidGlassPanel(panel.Width(panelW).Height(panelH).Radius(22).Clip()).Label(tl("设置"))
 		// Window theme leaves Background transparent for the native video hole;
 		// restore an opaque background inside the dialog so ui.Select popups do
 		// not render transparent over the rows behind them.

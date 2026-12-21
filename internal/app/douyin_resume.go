@@ -91,8 +91,7 @@ func (a *app) drawDouyinResumeNotice(c *ui.Context, p *page) {
 	}
 	c.After(left)
 	ui.Box(c.Key("dy-resume-banner")).Absolute().Left(18).Bottom(108).ZIndex(23).Children(func() {
-		ui.Row(c).Height(34).Padding(0, 6, 0, 12).Gap(8).Radius(17).AlignItems(ui.Center).
-			Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 6, 20, -6, pal.cardShadow).Children(func() {
+		applyLiquidGlassChrome(ui.Row(c).Height(34).Padding(0, 6, 0, 12).Gap(8).Radius(17).AlignItems(ui.Center)).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
 			ui.Text(c, tl("已从 "+formatResumeClock(n.at)+" 续播")).FontSize(12).FontWeight(600).TextColor(pal.text).SingleLine()
 			restartBtn := ui.ButtonBase(c.Key("dy-resume-restart")).Height(24).PaddingX(9).Radius(12).Center().

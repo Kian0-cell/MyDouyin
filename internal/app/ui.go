@@ -4868,10 +4868,7 @@ func barMenu(c *ui.Context, key string, anchor ui.Element, open *bool, width flo
 // one target.
 func barMenuRect(c *ui.Context, key string, anchor ui.Element, open *bool, width float32, items func(), rect *ui.Rect) ui.Element {
 	return ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
-		panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).
-			Radius(14).Background(ui.RGBA(24, 26, 34, 0.90)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
-			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.16)).
-			Shadow(0, 12, 32, -4, ui.RGBA(0, 0, 0, 0.52)).
+		applyLiquidGlassChrome(panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).Radius(16)).
 			Role(ui.RoleMenu).FocusGroup(ui.Vertical).
 			Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
 		if rect != nil && panel.Bounds().W > 0 {

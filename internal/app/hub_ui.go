@@ -973,9 +973,7 @@ func (a *app) hubOverlay(c *ui.Context) {
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		panel.Width(panelW).Height(panelH).Radius(20).Clip().Background(pal.popover).
-			Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.searchInset).
-			Shadow(0, 28, 72, -12, pal.cardShadow).Label(tl(title))
+		applyLiquidGlassPanel(panel.Width(panelW).Height(panelH).Radius(22).Clip()).Label(tl(title))
 		dlgTheme := *c.Theme()
 		dlgTheme.Background = pal.popover
 		ui.Themed(c, &dlgTheme).Fill().Background(ui.Transparent).Children(func() {
@@ -1572,10 +1570,7 @@ func (a *app) hubResumeHero(c *ui.Context, it hub.Item) {
 	title := hubItemTitle(it)
 	prog := hubProgressText(it)
 	ui.Box(c.Key("hub-resume-hero-wrap")).Padding(12, 16, 2, 16).Children(func() {
-		bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.048), ui.Hex("#ffffff")).Mix(srcColor, onOff(pal.dark, float32(0.09), 0.05))
-		ui.Row(c.Key("hub-resume-hero")).Padding(10, 14).Gap(14).Radius(14).AlignItems(ui.Center).
-			Background(bg).Border(1, srcColor.Alpha(onOff(pal.dark, float32(0.36), 0.30))).
-			InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		applyLiquidGlassCard(ui.Row(c.Key("hub-resume-hero")).Padding(10, 14).Gap(14).Radius(15).AlignItems(ui.Center), srcColor, true).Children(func() {
 			ui.Box(c).Size(96, 54).Radius(8).Clip().Background(pal.well).Shrink(0).Children(func() {
 				if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
 					ui.Image(c, bmp).Fill().Fit(ui.Cover)
@@ -1869,11 +1864,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		}
 		a.browserCardGesture(b, openInTab)
 		activeHover := hovered || b.Hovered()
-		cardBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.032), ui.RGBA(255, 255, 255, 0.85))
-		cardHoverBg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.068), ui.Hex("#ffffff"))
-		cardBd := onOff(activeHover, srcColor.Alpha(onOff(pal.dark, float32(0.52), 0.45)), pal.hairline)
-		b.Background(onOff(activeHover, cardHoverBg, cardBg)).Border(1, cardBd).
-			InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(255, 255, 255, 0.06), ui.RGBA(255, 255, 255, 0.92)))
+		applyLiquidGlassCard(b, srcColor, activeHover)
 		b.Children(func() {
 			a.hubThumb(c, it, activeHover)
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Stretch).Children(func() {

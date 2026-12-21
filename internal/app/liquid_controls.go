@@ -143,3 +143,132 @@ func attachLiquidSliderV(sl ui.Element, frac float32, accent ui.Color) {
 		paintLiquidGlassKnob(p, cx, y, knobW, knobH, held, hov)
 	})
 }
+
+// applyLiquidGlassPanel styles large modal containers (Settings, Watch History,
+// Changelog, Update, Downloads) with Apple Liquid Glass 145° translucent tint,
+// 135° specular refraction gradient border, top specular inset rim, and deep
+// ambient elevation shadow.
+func applyLiquidGlassPanel(el ui.Element) ui.Element {
+	if pal.dark {
+		return el.LinearGradient(ui.LinearGradient{
+			Angle: 145,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(32, 37, 56, 0.84), At: 0},
+				{Color: ui.RGBA(18, 21, 34, 0.88), At: 0.48},
+				{Color: ui.RGBA(14, 16, 26, 0.90), At: 1},
+			},
+		}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+			Angle: 135,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(255, 255, 255, 0.42), At: 0},
+				{Color: ui.RGBA(255, 255, 255, 0.11), At: 0.42},
+				{Color: ui.RGBA(160, 195, 255, 0.24), At: 1},
+			},
+		}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.28)).
+			Shadow(0, 32, 84, -12, ui.RGBA(0, 0, 0, 0.86))
+	}
+	return el.LinearGradient(ui.LinearGradient{
+		Angle: 145,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.92), At: 0},
+			{Color: ui.RGBA(244, 248, 255, 0.88), At: 0.52},
+			{Color: ui.RGBA(236, 242, 252, 0.90), At: 1},
+		},
+	}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+		Angle: 135,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.98), At: 0},
+			{Color: ui.RGBA(15, 23, 42, 0.12), At: 0.5},
+			{Color: ui.RGBA(120, 155, 220, 0.28), At: 1},
+		},
+	}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.98)).
+		Shadow(0, 28, 72, -12, ui.RGBA(15, 23, 42, 0.22))
+}
+
+// applyLiquidGlassCard styles content cards (Changelog versions, Watch History
+// cards, Settings cards) with subtle specular glass depth and refractive border.
+func applyLiquidGlassCard(el ui.Element, accent ui.Color, active bool) ui.Element {
+	if pal.dark {
+		topA := float32(0.075)
+		botA := float32(0.032)
+		if active {
+			topA, botA = 0.13, 0.055
+		}
+		topCol := ui.RGBA(255, 255, 255, topA)
+		if active && accent.A > 0 {
+			topCol = topCol.Mix(accent, 0.18)
+		}
+		el.LinearGradient(ui.LinearGradient{
+			Angle: 145,
+			Stops: []ui.GradientStop{
+				{Color: topCol, At: 0},
+				{Color: ui.RGBA(255, 255, 255, botA), At: 1},
+			},
+		}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+			Angle: 135,
+			Stops: []ui.GradientStop{
+				{Color: onOff(active && accent.A > 0, accent.Alpha(0.55), ui.RGBA(255, 255, 255, 0.28)), At: 0},
+				{Color: ui.RGBA(255, 255, 255, 0.08), At: 0.5},
+				{Color: ui.RGBA(170, 200, 255, 0.18), At: 1},
+			},
+		}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.16))
+		return el
+	}
+	topCol := ui.RGBA(255, 255, 255, 0.90)
+	if active && accent.A > 0 {
+		topCol = topCol.Mix(accent, 0.07)
+	}
+	el.LinearGradient(ui.LinearGradient{
+		Angle: 145,
+		Stops: []ui.GradientStop{
+			{Color: topCol, At: 0},
+			{Color: ui.RGBA(244, 247, 253, 0.78), At: 1},
+		},
+	}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+		Angle: 135,
+		Stops: []ui.GradientStop{
+			{Color: onOff(active && accent.A > 0, accent.Alpha(0.45), ui.RGBA(255, 255, 255, 0.95)), At: 0},
+			{Color: ui.RGBA(15, 23, 42, 0.10), At: 0.55},
+			{Color: ui.RGBA(120, 155, 220, 0.22), At: 1},
+		},
+	}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.96))
+	return el
+}
+
+// applyLiquidGlassChrome styles floating chrome shells (Side Dock, Resume Pill,
+// Feedback Toast, Danmaku Popover, Floating Control Capsules) with luminous
+// refractive glass edges.
+func applyLiquidGlassChrome(el ui.Element) ui.Element {
+	if pal.dark {
+		return el.LinearGradient(ui.LinearGradient{
+			Angle: 150,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(34, 40, 62, 0.78), At: 0},
+				{Color: ui.RGBA(16, 19, 30, 0.84), At: 1},
+			},
+		}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+			Angle: 135,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(255, 255, 255, 0.40), At: 0},
+				{Color: ui.RGBA(255, 255, 255, 0.10), At: 0.48},
+				{Color: ui.RGBA(160, 195, 255, 0.24), At: 1},
+			},
+		}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.26)).
+			Shadow(0, 12, 32, -6, ui.RGBA(0, 0, 0, 0.78))
+	}
+	return el.LinearGradient(ui.LinearGradient{
+		Angle: 150,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.88), At: 0},
+			{Color: ui.RGBA(240, 245, 254, 0.82), At: 1},
+		},
+	}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+		Angle: 135,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.98), At: 0},
+			{Color: ui.RGBA(15, 23, 42, 0.11), At: 0.5},
+			{Color: ui.RGBA(120, 155, 220, 0.26), At: 1},
+		},
+	}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.98)).
+		Shadow(0, 10, 28, -6, ui.RGBA(15, 23, 42, 0.16))
+}

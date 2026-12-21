@@ -1422,10 +1422,8 @@ func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int)
 	} else {
 		dock = ui.Column(c.Key(key))
 	}
-	dock.Absolute().Left(dockLeft).Top(top).
-		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch).
-		Background(pal.dockTint).Border(1, pal.dockBorder).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
+	applyLiquidGlassChrome(dock.Absolute().Left(dockLeft).Top(top).
+		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch)).ZIndex(35)
 	if a.dockFrameRect.atEdge {
 		// Away, it waits past the window's left edge: the pointer at that edge
 		// brings it out over the page, until it leaves the dock.
@@ -1474,10 +1472,8 @@ func (a *app) edgeModes(c *ui.Context, key string, dockBottom, winH float32) (ho
 		return false, func(float32, bool, bool, bool) {}
 	}
 	entryTop := max(dockMinTop, min(dockBottom+dockBackToTopGap, winH-dockBottomClear-edgeModesH))
-	entry := ui.Column(c.Key(key+"-modes")).Absolute().Left(dockLeft).Top(entryTop).Width(dockCollapsedW).
-		Padding(8, 3).Radius(22).Clip().AlignItems(ui.Stretch).
-		Background(pal.dockTint).Border(1, pal.dockBorder).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
+	entry := applyLiquidGlassChrome(ui.Column(c.Key(key+"-modes")).Absolute().Left(dockLeft).Top(entryTop).Width(dockCollapsedW).
+		Padding(8, 3).Radius(22).Clip().AlignItems(ui.Stretch)).ZIndex(35)
 	var modes []appMode
 	for _, g := range a.visibleModeGroups() {
 		modes = append(modes, g.modes...)
@@ -1487,9 +1483,8 @@ func (a *app) edgeModes(c *ui.Context, key string, dockBottom, winH float32) (ho
 	if listed {
 		listH := float32(len(modes))*38 + 10
 		listTop := max(dockMinTop, min(entryTop+edgeModesH-listH, winH-dockBottomClear-listH))
-		list = ui.Scroll(c.Key(key+"-mode-list")).Absolute().Left(dockLeft+dockCollapsedW+6).Top(listTop).
-			MaxHeight(winH-listTop-dockBottomClear).Padding(5).Gap(4).Radius(14).
-			Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 28, -8, pal.cardShadow).
+		list = applyLiquidGlassChrome(ui.Scroll(c.Key(key+"-mode-list")).Absolute().Left(dockLeft+dockCollapsedW+6).Top(listTop).
+			MaxHeight(winH-listTop-dockBottomClear).Padding(5).Gap(4).Radius(16)).
 			ZIndex(66).Transition(dockMotion).Label(tl("切换到其他模式"))
 		onList = list.Hovered()
 	}
