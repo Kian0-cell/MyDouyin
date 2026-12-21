@@ -535,6 +535,7 @@ type d3d11VSR struct {
 	cas               *casShaderPipeline
 	inW, inH          int
 	srcTexW, srcTexH  int
+	upTexW, upTexH    int
 	outW, outH        int
 	mode              SuperResMode
 	strength          SuperResStrength
@@ -606,11 +607,27 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		bindShaderResource  = 0x8
 		bindRenderTarget    = 0x20
 	)
-	// Keep srcTex exact (inW x inH) to match Media Foundation's TransferVideoFrame
-	// target rectangle identically, avoiding stride/padding mismatches on cropped
-	// ultrawide videos (e.g. 1920x818, 2340x1080).
-	srcTexW := inW
-	srcTexH := inH
+	// Pad non-8-aligned cropped ultrawide inputs (e.g. 1920x818 -> 1920x832,
+	// 2340x1080 -> 2352x1088) to 16-pixel macroblock boundaries so BOTH
+	// TransferVideoFrame AND NVIDIA RTX VSR / Intel VSR / D3D11 VideoProcessor
+	// operate exclusively on full 16-aligned surfaces (zero row-stride shear),
+	// then crop the padded border away cleanly via exact UV scaling in runCASPass.
+	srcTexW, srcTexH := inW, inH
+	upTexW, upTexH := outW, outH
+	if wantUpscale && (inW%8 != 0 || inH%8 != 0) {
+		srcTexW = (inW + 15) &^ 15
+		srcTexH = (inH + 15) &^ 15
+		scaleX := float64(outW) / float64(inW)
+		scaleY := float64(outH) / float64(inH)
+		upTexW = (int(math.Ceil(float64(srcTexW)*scaleX)) + 15) &^ 15
+		upTexH = (int(math.Ceil(float64(srcTexH)*scaleY)) + 15) &^ 15
+		if upTexW > 4096 {
+			upTexW = 4096
+		}
+		if upTexH > 4096 {
+			upTexH = 4096
+		}
+	}
 	tdesc := texture2DDesc{
 		Width: uint32(srcTexW), Height: uint32(srcTexH), MipLevels: 1, ArraySize: 1,
 		Format: formatB8G8R8A8Unorm, SampleCount: 1,
@@ -622,16 +639,11 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	}
 	_ = call(dev, devCreateShaderResourceView, v.srcTex, 0, uintptr(unsafe.Pointer(&v.srcSRV)))
 
-	// NVIDIA / Intel D3D11 ID3D11VideoProcessorBlt (both VSR and EdgeEnhancement)
-	// can produce diagonal row-stride shear corruption on non-8-aligned cropped
-	// ultrawide inputs/outputs (e.g. 1920x818, 2340x1080, 2412x1080). Only use
-	// ID3D11VideoProcessor when both input and output are 8-pixel aligned; for
-	// odd/cropped dimensions, our 3D D3D11 pixel shader (Edge-Directed Thinning
-	// + FidelityFX CAS) upscales directly from srcSRV -> f.rtv with zero shear.
-	vpAligned := inW%8 == 0 && inH%8 == 0 && outW%8 == 0 && outH%8 == 0
+	// When input is padded, CAS shader is required to UV-crop out the padded border.
+	canRunVP := wantUpscale && v.vdev != 0 && v.vctx != 0 && (srcTexW == inW && srcTexH == inH || (v.cas != nil && !v.cas.failed))
 
 	vendor := ""
-	if wantUpscale && vpAligned && v.vdev != 0 && v.vctx != 0 {
+	if canRunVP {
 		fpsNum := uint32(math.Round(e.currentFPS()))
 		if fpsNum < 15 || fpsNum > 240 {
 			fpsNum = 60
@@ -642,8 +654,8 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 			InputWidth:       uint32(srcTexW),
 			InputHeight:      uint32(srcTexH),
 			OutputFrameRate:  [2]uint32{fpsNum, 1},
-			OutputWidth:      uint32(outW),
-			OutputHeight:     uint32(outH),
+			OutputWidth:      uint32(upTexW),
+			OutputHeight:     uint32(upTexH),
 			Usage:            vpUsageOptimalQuality,
 		}
 		if !failed(call(v.vdev, vdevCreateVideoProcessorEnumerator, uintptr(unsafe.Pointer(&cdesc)), uintptr(unsafe.Pointer(&v.enum)))) &&
@@ -651,8 +663,10 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 			ivDesc := vpInputViewDesc{ViewDimension: vpViewDimTexture2D}
 			if !failed(call(v.vdev, vdevCreateVideoProcessorInputView, v.srcTex, v.enum, uintptr(unsafe.Pointer(&ivDesc)), uintptr(unsafe.Pointer(&v.srcIV)))) {
 				call(v.vctx, vctxSetStreamFrameFormat, v.proc, 0, 0)
-				srcRect := [4]int32{0, 0, int32(inW), int32(inH)}
-				dstRect := [4]int32{0, 0, int32(outW), int32(outH)}
+				// Feed the full 16-aligned surface to VideoProcessor / RTX VSR so
+				// NVIDIA Tensor Core kernels never see a non-8-aligned srcRect/dstRect.
+				srcRect := [4]int32{0, 0, int32(srcTexW), int32(srcTexH)}
+				dstRect := [4]int32{0, 0, int32(upTexW), int32(upTexH)}
 				call(v.vctx, vctxSetStreamSourceRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&srcRect)))
 				call(v.vctx, vctxSetStreamDestRect, v.proc, 0, 1, uintptr(unsafe.Pointer(&dstRect)))
 				call(v.vctx, vctxSetOutputTargetRect, v.proc, 1, uintptr(unsafe.Pointer(&dstRect)))
@@ -715,7 +729,7 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 				// If GPU CAS pixel shader is ready, allocate intermediate upscaled texture.
 				if v.cas != nil && !v.cas.failed {
 					udesc := texture2DDesc{
-						Width: uint32(outW), Height: uint32(outH), MipLevels: 1, ArraySize: 1,
+						Width: uint32(upTexW), Height: uint32(upTexH), MipLevels: 1, ArraySize: 1,
 						Format: formatB8G8R8A8Unorm, SampleCount: 1,
 						Usage: usageDefault, BindFlags: bindShaderResource | bindRenderTarget,
 					}
@@ -746,7 +760,7 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 		return nil
 	}
 
-	v.inW, v.inH, v.srcTexW, v.srcTexH, v.outW, v.outH = inW, inH, srcTexW, srcTexH, outW, outH
+	v.inW, v.inH, v.srcTexW, v.srcTexH, v.upTexW, v.upTexH, v.outW, v.outH = inW, inH, srcTexW, srcTexH, upTexW, upTexH, outW, outH
 	v.mode, v.strength = mode, strength
 	v.vendorName = vendor
 
@@ -807,23 +821,25 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 		splitVal = 1.0
 	}
 	uvScaleX, uvScaleY := float32(1.0), float32(1.0)
-	if srvW > 0 && outW < srvW {
-		uvScaleX = float32(outW) / float32(srvW)
+	if rawTexW > 0 && inW > 0 && inW < rawTexW {
+		// Map [0..1] onto the real content region [0..inW/srcTexW], pulling back
+		// half a source texel so CAS/bilinear never bleeds the black padding edge.
+		uvScaleX = (float32(inW) - 0.5) / float32(rawTexW)
+		if uvScaleX <= 0 {
+			uvScaleX = float32(inW) / float32(rawTexW)
+		}
 	}
-	if srvH > 0 && outH < srvH {
-		uvScaleY = float32(outH) / float32(srvH)
+	if rawTexH > 0 && inH > 0 && inH < rawTexH {
+		uvScaleY = (float32(inH) - 0.5) / float32(rawTexH)
+		if uvScaleY <= 0 {
+			uvScaleY = float32(inH) / float32(rawTexH)
+		}
 	}
 	if rawSRV == 0 {
 		rawSRV = srv
 		rawTexW, rawTexH = srvW, srvH
 	}
-	rawUVScaleX, rawUVScaleY := float32(1.0), float32(1.0)
-	if rawTexW > 0 && inW > 0 && inW < rawTexW {
-		rawUVScaleX = float32(inW) / float32(rawTexW)
-	}
-	if rawTexH > 0 && inH > 0 && inH < rawTexH {
-		rawUVScaleY = float32(inH) / float32(rawTexH)
-	}
+	rawUVScaleX, rawUVScaleY := uvScaleX, uvScaleY
 	texW, texH := srvW, srvH
 	if texW <= 0 {
 		texW = outW
@@ -916,7 +932,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 			return false
 		}
-		v.runCASPass(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, inW, inH, targetW, targetH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
+		v.runCASPass(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, inW, inH, v.upTexW, v.upTexH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
 		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
