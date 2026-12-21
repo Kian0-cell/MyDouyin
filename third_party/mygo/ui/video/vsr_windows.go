@@ -905,10 +905,9 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 		}
 	}
 
-	// 1. Decode native frame into private input texture via Media Foundation.
-	srcRect := [4]int32{0, 0, int32(inW), int32(inH)}
-	border := uint32(0xff000000)
-	if failed(call(e.engine, engineTransferVideoFrame, v.srcTex, 0, uintptr(unsafe.Pointer(&srcRect)), uintptr(unsafe.Pointer(&border)))) {
+	// 1. Decode native frame into private input texture via Media Foundation
+	// (or WIC software MFT upload when swDecode is active for non-8-aligned streams).
+	if !e.transferToD3DTexture(v.srcTex, inW, inH, v.srcTexW, v.srcTexH) {
 		return false
 	}
 

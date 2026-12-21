@@ -539,11 +539,15 @@ func (d *videoDevice) freeNative() {
 // mfEngine plays a video with an IMFMediaEngine.
 type mfEngine struct {
 	id                 uint64
+	src                source
 	engine, ex         uintptr // IMFMediaEngine, IMFMediaEngineEx
 	notify             uintptr // the IMFMediaEngineNotify, CoTaskMemAlloc'd
 	vdev               *videoDevice
 	vsr                *d3d11VSR
 	lastSRGen          uint64
+	swDecode, swTried  bool    // software MFT decode (WIC) for non-8-aligned videos to avoid DXVA NV12 stride shear
+	wicFactory, wicBmp uintptr // IWICImagingFactory, IWICBitmap for swDecode TransferVideoFrame
+	wicW, wicH         int
 	lastPTS            int64         // last OnVideoStreamTick PTS (100ns units) for live FPS detection
 	lastPresentedPTS   int64         // last presented PTS when target FPS throttling is active
 	fpsEMA             float64       // smoothed frame duration in 100ns units
@@ -596,7 +600,8 @@ type mfEngine struct {
 	tickMu          sync.Mutex
 	dormantPaused   bool
 	playing, unseen bool
-	rate            float64
+	rate, vol       float64
+	muted           bool
 	player          *ui.VideoPlayer
 	onDormant       func()
 }
@@ -626,7 +631,7 @@ func newEngine(s source) (media.Engine, error) {
 	// have it already, in its own mode, which serves.
 	procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
 
-	e := &mfEngine{id: lastEngine.Add(1), shown: -1, rate: 1}
+	e := &mfEngine{id: lastEngine.Add(1), src: s, shown: -1, rate: 1, vol: 1}
 	ok := false
 	defer func() {
 		if !ok {
@@ -642,56 +647,8 @@ func newEngine(s source) (media.Engine, error) {
 	}
 	engines.Store(e.id, e)
 
-	var attrs, factory uintptr
-	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 4); failed(hr) {
-		return nil, fmt.Errorf("video: MFCreateAttributes: %#x", uint32(hr))
-	}
-	defer free(&attrs)
-	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineCallback)), e.notify)
-	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.vdev.manager)
-	const formatB8G8R8A8Unorm = 87
-	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineVideoOutputFormat)), formatB8G8R8A8Unorm)
-	// A server on this computer, such as an app's own that relays the
-	// video, is never reached through a proxy.
-	if s.data == nil && s.path == "" && isLoopback(s.url) {
-		if store := directResolverStore(); store != 0 {
-			call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineSourceResolverConfigStore)), store)
-			free(&store)
-		}
-	}
-	const clsctxInprocServer = 1
-	if hr, _, _ := procCoCreateInstance.Call(uintptr(unsafe.Pointer(&clsidMFMediaEngineClassFactory)), 0, clsctxInprocServer,
-		uintptr(unsafe.Pointer(&iidIMFMediaEngineClassFactory)), uintptr(unsafe.Pointer(&factory))); failed(hr) {
-		return nil, fmt.Errorf("%w: no media engine: %#x", ErrUnsupported, uint32(hr))
-	}
-	defer free(&factory)
-	if hr := call(factory, factoryCreateInstance, 0, attrs, uintptr(unsafe.Pointer(&e.engine))); failed(hr) {
-		return nil, fmt.Errorf("video: IMFMediaEngineClassFactory.CreateInstance: %#x", uint32(hr))
-	}
-	call(e.engine, comQueryInterface, uintptr(unsafe.Pointer(&iidIMFMediaEngineEx)), uintptr(unsafe.Pointer(&e.ex)))
-
-	if s.data != nil {
-		if err := e.setData(s.data); err != nil {
-			return nil, err
-		}
-	} else if rs := openRangeStream(s.url); rs != nil {
-		if err := e.setStream(rs, s.url); err != nil {
-			return nil, err
-		}
-	} else {
-		// Media Foundation reads the percent-escapes of a file: URL as
-		// bytes of the system's code page, not UTF-8, so a file whose path
-		// is not ASCII goes by its path, which SetSource takes as well.
-		src := s.url
-		if s.path != "" {
-			src = s.path
-		}
-		url := bstr(src)
-		hr := call(e.engine, engineSetSource, url)
-		procSysFreeString.Call(url)
-		if failed(hr) {
-			return nil, fmt.Errorf("video: cannot open %s: %#x", s.url, uint32(hr))
-		}
+	if e.engine, e.ex, err = e.buildEngineInstance(s, false); err != nil {
+		return nil, err
 	}
 	if e.start = startOf(s); e.start > 0 {
 		// Set before the video loads, the time is where it begins.
@@ -920,6 +877,16 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 			w, h = uint32(e.w), uint32(e.h)
 		}
 		if w > 0 && h > 0 {
+			// Non-8-aligned video dimensions (e.g. 1918x1080, 1920x818, 2340x1080)
+			// trigger NVIDIA/Intel DXVA NV12 Y-plane diagonal stride shear inside
+			// Media Foundation's TransferVideoFrame even with SuperRes OFF.
+			// Seamlessly switch this video to software MFT decode (WIC) once.
+			if !e.swDecode && !e.swTried && (w%8 != 0 || h%8 != 0) {
+				if e.switchToSWDecode(int(w), int(h)) {
+					e.pollFirst()
+					return media.Picture{}, false, false
+				}
+			}
 			i := (e.shown + 1) % ringSize
 			if e.transfer(i, int(w), int(h)) {
 				e.shown, changed = i, true
@@ -999,11 +966,16 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 		return false
 	}
-	rect := [4]int32{0, 0, int32(w), int32(h)}
-	border := uint32(0xff000000) // opaque black, MFARGB
-	hr := call(e.engine, engineTransferVideoFrame, f.tex, 0, uintptr(unsafe.Pointer(&rect)), uintptr(unsafe.Pointer(&border)))
+	var ok bool
+	if e.swDecode && e.vdev != nil {
+		e.vdev.ctxMu.Lock()
+		ok = e.transferToD3DTexture(f.tex, w, h, w, h)
+		e.vdev.ctxMu.Unlock()
+	} else {
+		ok = e.transferToD3DTexture(f.tex, w, h, w, h)
+	}
 	call(f.mutex, keyedReleaseSync, 0)
-	return !failed(hr)
+	return ok
 }
 
 // newShared makes f a w×h texture in BGRA that the engine converts into
@@ -1068,7 +1040,7 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 		e.vsr.close()
 		e.vsr = nil
 	}
-	free(&e.staging)
+		free(&e.staging)
 		const usageStaging, cpuAccessRead = 3, 0x20000
 		desc := texture2DDesc{Width: uint32(w), Height: uint32(h), MipLevels: 1, ArraySize: 1, Format: 87, SampleCount: 1,
 			Usage: usageStaging, CPUAccessFlags: cpuAccessRead}
@@ -1372,9 +1344,19 @@ func (e *mfEngine) SetRate(r float64) {
 	callSetDouble(e.engine, engineSetPlaybackRate, r)
 }
 
-func (e *mfEngine) SetVolume(v float64) { callSetDouble(e.engine, engineSetVolume, v) }
+func (e *mfEngine) SetVolume(v float64) {
+	e.mu.Lock()
+	e.vol = v
+	e.mu.Unlock()
+	callSetDouble(e.engine, engineSetVolume, v)
+}
 
-func (e *mfEngine) SetMuted(m bool) { call(e.engine, engineSetMuted, boolArg(m)) }
+func (e *mfEngine) SetMuted(m bool) {
+	e.mu.Lock()
+	e.muted = m
+	e.mu.Unlock()
+	call(e.engine, engineSetMuted, boolArg(m))
+}
 
 func boolArg(b bool) uintptr {
 	if b {
@@ -1428,6 +1410,8 @@ func (e *mfEngine) release() {
 		e.vsr.close()
 		e.vsr = nil
 	}
+	free(&e.wicBmp)
+	free(&e.wicFactory)
 	free(&e.staging)
 	if e.vdev != nil {
 		if hadFrames {

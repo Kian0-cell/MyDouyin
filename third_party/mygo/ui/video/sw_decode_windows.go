@@ -1,0 +1,241 @@
+//go:build windows && (amd64 || arm64)
+
+package video
+
+import (
+	"fmt"
+	"log"
+	"runtime"
+	"unsafe"
+
+	"github.com/egoist/mygo/internal/media"
+)
+
+// Windows Imaging Component (WIC) COM GUIDs & vtable indices (wincodec.h).
+var (
+	clsidWICImagingFactory    = guid{0xcacaf262, 0x9370, 0x4615, [8]byte{0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}}
+	iidIWICImagingFactory     = guid{0xec5ec8a9, 0xc395, 0x4314, [8]byte{0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}}
+	guidWICPixelFormat32BGRA  = guid{0x6fddc324, 0x4e03, 0x4bfe, [8]byte{0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}}
+)
+
+const (
+	wicFactoryCreateBitmap = 17
+	wicBitmapLock          = 8
+	wicLockGetStride       = 4
+	wicLockGetDataPointer  = 5
+
+	wicBitmapCacheOnDemand = 1
+	wicBitmapLockRead      = 1
+)
+
+type wicRect struct {
+	X, Y, Width, Height int32
+}
+
+type d3dBox struct {
+	Left, Top, Front, Right, Bottom, Back uint32
+}
+
+func (e *mfEngine) ensureWICBitmap(w, h int) bool {
+	if e.wicBmp != 0 && e.wicW == w && e.wicH == h {
+		return true
+	}
+	free(&e.wicBmp)
+	e.wicW, e.wicH = 0, 0
+	if e.wicFactory == 0 {
+		const clsctxInprocServer = 1
+		hr, _, _ := procCoCreateInstance.Call(
+			uintptr(unsafe.Pointer(&clsidWICImagingFactory)),
+			0,
+			clsctxInprocServer,
+			uintptr(unsafe.Pointer(&iidIWICImagingFactory)),
+			uintptr(unsafe.Pointer(&e.wicFactory)),
+		)
+		if failed(hr) || e.wicFactory == 0 {
+			return false
+		}
+	}
+	hr := call(
+		e.wicFactory,
+		wicFactoryCreateBitmap,
+		uintptr(uint32(w)),
+		uintptr(uint32(h)),
+		uintptr(unsafe.Pointer(&guidWICPixelFormat32BGRA)),
+		wicBitmapCacheOnDemand,
+		uintptr(unsafe.Pointer(&e.wicBmp)),
+	)
+	if failed(hr) || e.wicBmp == 0 {
+		e.wicBmp = 0
+		return false
+	}
+	e.wicW, e.wicH = w, h
+	return true
+}
+
+// transferToD3DTexture transfers the current video frame from Media Foundation
+// into dstTex (at [0..w, 0..h]). In normal DXVA mode it calls TransferVideoFrame
+// directly on dstTex; in software-decode mode (automatically used for non-8-aligned
+// videos whose DXVA NV12 Y-plane stride shears on Windows) it transfers into an
+// IWICBitmap and uploads the clean BGRA pixels to dstTex via UpdateSubresource.
+func (e *mfEngine) transferToD3DTexture(dstTex uintptr, w, h, texW, texH int) bool {
+	rect := [4]int32{0, 0, int32(w), int32(h)}
+	border := uint32(0xff000000)
+	if !e.swDecode {
+		return !failed(call(e.engine, engineTransferVideoFrame, dstTex, 0, uintptr(unsafe.Pointer(&rect)), uintptr(unsafe.Pointer(&border))))
+	}
+	if !e.ensureWICBitmap(w, h) {
+		return false
+	}
+	if failed(call(e.engine, engineTransferVideoFrame, e.wicBmp, 0, uintptr(unsafe.Pointer(&rect)), uintptr(unsafe.Pointer(&border)))) {
+		return false
+	}
+	var lock uintptr
+	lr := wicRect{X: 0, Y: 0, Width: int32(w), Height: int32(h)}
+	if failed(call(e.wicBmp, wicBitmapLock, uintptr(unsafe.Pointer(&lr)), wicBitmapLockRead, uintptr(unsafe.Pointer(&lock)))) || lock == 0 {
+		return false
+	}
+	defer free(&lock)
+	var stride, bufSize uint32
+	var ptr uintptr
+	if failed(call(lock, wicLockGetStride, uintptr(unsafe.Pointer(&stride)))) ||
+		failed(call(lock, wicLockGetDataPointer, uintptr(unsafe.Pointer(&bufSize)), uintptr(unsafe.Pointer(&ptr)))) ||
+		ptr == 0 || stride == 0 {
+		return false
+	}
+	if texW == w && texH == h {
+		call(e.vdev.ctx, ctxUpdateSubresource, dstTex, 0, 0, ptr, uintptr(stride), 0)
+	} else {
+		box := d3dBox{Left: 0, Top: 0, Front: 0, Right: uint32(w), Bottom: uint32(h), Back: 1}
+		call(e.vdev.ctx, ctxUpdateSubresource, dstTex, 0, uintptr(unsafe.Pointer(&box)), ptr, uintptr(stride), 0)
+	}
+	return true
+}
+
+// switchToSWDecode recreates the IMFMediaEngine WITHOUT MF_MEDIA_ENGINE_DXGI_MANAGER
+// so Media Foundation uses its built-in CPU H.264/HEVC MFT decoder instead of DXVA.
+// This eliminates the Windows/NVIDIA DXVA NV12 Y-plane diagonal stride shear bug on
+// non-8-aligned video dimensions (e.g. 1918x1080, 1920x818, 2340x1080).
+func (e *mfEngine) switchToSWDecode(w, h int) bool {
+	if e.swDecode || e.swTried || e.src.empty() {
+		return false
+	}
+	e.swTried = true
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	procCoInitializeEx.Call(0, 2)
+
+	curTime := callGetDouble(e.engine, engineGetCurrentTime)
+
+	e.mu.Lock()
+	playing, rate, vol, muted, closed := e.playing, e.rate, e.vol, e.muted, e.closed
+	e.mu.Unlock()
+	if closed {
+		return false
+	}
+
+	newEng, newEx, err := e.buildEngineInstance(e.src, true)
+	if err != nil {
+		log.Printf("mygo: software decode fallback failed for %dx%d: %v", w, h, err)
+		return false
+	}
+
+	e.life.Lock()
+	e.tickMu.Lock()
+	oldEng, oldEx := e.engine, e.ex
+	e.engine, e.ex = newEng, newEx
+	e.swDecode = true
+	e.pictured = false
+	e.lastPTS = 0
+	e.lastPresentedPTS = 0
+	e.tickMu.Unlock()
+	e.life.Unlock()
+
+	if oldEng != 0 {
+		call(oldEng, engineShutdown)
+	}
+	free(&oldEx)
+	free(&oldEng)
+
+	callSetDouble(e.engine, engineSetVolume, vol)
+	call(e.engine, engineSetMuted, boolArg(muted))
+	if rate > 0 {
+		callSetDouble(e.engine, engineSetDefaultRate, rate)
+		callSetDouble(e.engine, engineSetPlaybackRate, rate)
+	}
+	if curTime > 0.05 {
+		callSetDouble(e.engine, engineSetCurrentTime, curTime)
+	}
+	e.mu.Lock()
+	e.state = media.Loading
+	e.loaded = false
+	e.mu.Unlock()
+	if playing {
+		call(e.engine, enginePlay)
+	}
+	log.Printf("mygo: non-8-aligned video %dx%d detected; switched to software MFT decode (WIC) to avoid DXVA NV12 stride shear", w, h)
+	return true
+}
+
+func (s source) empty() bool {
+	return s.url == "" && s.path == "" && len(s.data) == 0
+}
+
+func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uintptr, err error) {
+	var attrs, factory uintptr
+	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 4); failed(hr) {
+		return 0, 0, fmt.Errorf("video: MFCreateAttributes: %#x", uint32(hr))
+	}
+	defer free(&attrs)
+	call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineCallback)), e.notify)
+	if !swDecode {
+		call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.vdev.manager)
+	}
+	const formatB8G8R8A8Unorm = 87
+	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineVideoOutputFormat)), formatB8G8R8A8Unorm)
+	if s.data == nil && s.path == "" && isLoopback(s.url) {
+		if store := directResolverStore(); store != 0 {
+			call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineSourceResolverConfigStore)), store)
+			free(&store)
+		}
+	}
+	const clsctxInprocServer = 1
+	if hr, _, _ := procCoCreateInstance.Call(uintptr(unsafe.Pointer(&clsidMFMediaEngineClassFactory)), 0, clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidIMFMediaEngineClassFactory)), uintptr(unsafe.Pointer(&factory))); failed(hr) {
+		return 0, 0, fmt.Errorf("%w: no media engine: %#x", ErrUnsupported, uint32(hr))
+	}
+	defer free(&factory)
+	if hr := call(factory, factoryCreateInstance, 0, attrs, uintptr(unsafe.Pointer(&engine))); failed(hr) {
+		return 0, 0, fmt.Errorf("video: IMFMediaEngineClassFactory.CreateInstance: %#x", uint32(hr))
+	}
+	call(engine, comQueryInterface, uintptr(unsafe.Pointer(&iidIMFMediaEngineEx)), uintptr(unsafe.Pointer(&ex)))
+
+	// Temporarily bind to bind source via existing helpers.
+	prevEng, prevEx := e.engine, e.ex
+	e.engine, e.ex = engine, ex
+	var srcErr error
+	if s.data != nil {
+		srcErr = e.setData(s.data)
+	} else if rs := openRangeStream(s.url); rs != nil {
+		srcErr = e.setStream(rs, s.url)
+	} else {
+		src := s.url
+		if s.path != "" {
+			src = s.path
+		}
+		u := bstr(src)
+		hr := call(e.engine, engineSetSource, u)
+		procSysFreeString.Call(u)
+		if failed(hr) {
+			srcErr = fmt.Errorf("video: cannot open %s: %#x", s.url, uint32(hr))
+		}
+	}
+	e.engine, e.ex = prevEng, prevEx
+	if srcErr != nil {
+		call(engine, engineShutdown)
+		free(&ex)
+		free(&engine)
+		return 0, 0, srcErr
+	}
+	return engine, ex, nil
+}
