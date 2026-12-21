@@ -57,6 +57,8 @@ type slot struct {
 	liveFreshAt time.Time // when LiveRoom last refreshed this live slot's streams
 	liveFrom    int       // the first of liveCandidates to open: those before showed no picture
 	saved       string    // what saving to Downloads came to: "" before the click
+	tasteDone   bool      // whether exit/completion taste signal was already recorded
+	lastHubPos  time.Duration // last progress flushed to hub.Log
 
 	liking, saving bool // a like or a save of it on its way to Douyin
 
@@ -786,6 +788,7 @@ type app struct {
 	setRecommended    func(id string, on bool) error
 	videoFeedback     map[string]*videoFeedbackState
 	feedbackNotice    *videoFeedbackNotice
+	resumeNotice      *douyinResumeNotice
 
 	// setLiked, setSaved, and setFollowed write to Douyin; a test puts its own.
 	// setSaved takes the whole item: Douyin wants its AwemeType (68 for a 图文
@@ -1040,6 +1043,7 @@ type app struct {
 	acctGen  int     // counts the accounts used: what one before asked for lands nowhere
 
 	feedSeen   map[string][]string        // per account session, the IDs 推荐 showed (feed_seen.go); nil until read
+	taste      *tasteStore                // per account personalized taste profile (recommend_engine.go); nil until read
 	noticeSeen map[string]noticeSeenEntry // per account sec_uid, last viewed notice watermark (notice_seen.go); nil until read
 	hiddenRail map[string]bool // right-rail buttons hidden by user in 设置 → 播放
 
@@ -1532,6 +1536,9 @@ func (a *app) like(s *slot) {
 		a.toggleLocal(s, false)
 		return
 	}
+	if !s.v.Liked {
+		a.recordTasteSignal(s.v, signalLike)
+	}
 	a.write(s, &s.liking, &s.v.Liked, &s.v.Likes, a.setLiked, "点赞")
 }
 
@@ -1552,6 +1559,9 @@ func (a *app) collect(s *slot) {
 	}
 	if a.setSaved == nil {
 		return
+	}
+	if !s.v.Saved {
+		a.recordTasteSignal(s.v, signalCollect)
 	}
 	save, v := a.setSaved, s.v
 	a.write(s, &s.saving, &s.v.Saved, &s.v.Collects, func(_ string, on bool) error { return save(v, on) }, "收藏")
@@ -3098,6 +3108,7 @@ func (a *app) toggleVideoSheet(s *slot, tab sheetTab) {
 		a.notes, a.dms = nil, nil
 		a.sheet = a.videoSheet(s)
 		a.showSheetTab(a.sheet, tab)
+		a.recordTasteSignal(s.v, signalEngage)
 	case tab == sheetTabAuthor && a.sheet.author != nil && a.sheet.worksOf().AuthorID != s.v.AuthorID:
 		// TA的作品 kept the works of the author they were stepped through,
 		// a 共创 of another's playing from among them: asked for, it is the
@@ -4354,6 +4365,7 @@ func (a *app) more(p *page) {
 			}
 			isFeed := p == a.feed
 			if isFeed {
+				vs = a.rerankDouyinFeed(vs)
 				for _, id := range a.shownInFeed() {
 					existing[id] = true
 				}
@@ -4965,6 +4977,9 @@ func (a *app) prepare(s *slot) {
 		return
 	}
 	gen, v, quality, resume, from, cached := s.loadGen, s.v, a.quality, s.resume, s.liveFrom, s.cached
+	if resume >= 3*time.Second && v.Live == nil && !v.IsAlbum() {
+		a.triggerDouyinResumeNotice(s, resume)
+	}
 	var fetchLive func(context.Context, string) (dy.Video, error)
 	var liveFallbackFetch func(context.Context, string) (dy.Video, error)
 	if v.Live != nil {
@@ -5872,8 +5887,11 @@ func (a *app) moveVideo(p *page, i, d int, now time.Time) {
 	}
 	p.sheetAway = nil
 	if p.idx < len(p.list) {
-		p.list[p.idx].descOpen = false
-		p.list[p.idx].descScroll = ui.ScrollState{}
+		oldSlot := p.list[p.idx]
+		a.recordSlotExitSignal(oldSlot)
+		a.checkpointDouyinSlot(oldSlot, true)
+		oldSlot.descOpen = false
+		oldSlot.descScroll = ui.ScrollState{}
 	}
 	if p.idx < len(p.list) && i < len(p.list) {
 		a.slides++
@@ -6194,8 +6212,15 @@ func (a *app) watch(s *slot, at time.Duration) bool {
 		s.reported = true
 		a.markWatched(s.v)
 	}
+	if aweme && at >= watchedAfter {
+		a.checkpointDouyinSlot(s, false)
+	}
 	looped = looped || at+time.Second < s.lastAt
 	if looped {
+		if aweme {
+			a.recordSlotExitSignal(s)
+			a.checkpointDouyinSlot(s, true)
+		}
 		s.clearDanmaku()
 		s.dmFrom, s.dmTo, s.dmLoading = 0, 0, false
 		s.dmGen++
@@ -6212,6 +6237,9 @@ func (a *app) toggle() {
 	a.pictureTap.pending = false // a click's pause waiting for a second press: this one is it
 	a.spaceTap.slot = nil
 	a.paused = !a.paused
+	if a.paused {
+		a.checkpointActiveDouyin(true)
+	}
 	a.sync()
 	a.preloadNextVideo(a.cur())
 }
@@ -6719,6 +6747,7 @@ func (a *app) shutdownBeforeDestroy() {
 		return
 	}
 	a.quitting = true
+	a.checkpointActiveDouyin(true)
 	a.stopDMWatch()
 	a.web.closed, a.ttWeb.closed, a.ytWeb.closed, a.guestSigner.closed = true, true, true, true
 	a.browserPrepareShutdown()

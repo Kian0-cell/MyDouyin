@@ -365,6 +365,7 @@ type hubUIState struct {
 	mode       hubPanelMode
 	filter           hub.Source // "" lists every source
 	unfinished       bool       // true shows only items with resumable progress
+	longOnly         bool       // true shows only long videos (>= 3 minutes)
 	timeRange        string     // "", "today", "week", "older"
 	sortUnfinished   bool       // true floats unfinished items to the top
 	historyQuery     string     // instant in-history filter query
@@ -400,6 +401,10 @@ type hubUIState struct {
 // the user just deleted from history while paused.
 func (a *app) hubCheckpointActive() {
 	switch a.mode {
+	case modeDouyin, modeTikTok:
+		if !a.paused {
+			a.checkpointActiveDouyin(true)
+		}
 	case modeHongguo:
 		if a.hg != nil && a.hg.player != nil && !a.hg.player.paused {
 			a.hgCheckpoint(true)
@@ -1148,6 +1153,21 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 			u.sortUnfinished = !u.sortUnfinished
 		}
 
+		longBtn := ui.ButtonBase(c.Key("hub-long-toggle")).Height(26).PaddingX(10).Radius(13).Row().Gap(4).Center().
+			FocusRing(false).Label(tl("仅看长视频（≥3分钟）"))
+		if u.longOnly {
+			longBtn.Background(pal.accent.Alpha(onOff(pal.dark, float32(0.16), 0.10))).Border(1, pal.accent.Alpha(0.42))
+		} else {
+			longBtn.Background(onOff(longBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+		}
+		longBtn.Children(func() {
+			ui.Text(c, tl("长视频 ≥3m")).FontSize(11.5).FontWeight(onOff(u.longOnly, 600, 500)).
+				TextColor(onOff(u.longOnly, pal.accent, pal.muted)).SingleLine()
+		})
+		if longBtn.Clicked() {
+			u.longOnly = !u.longOnly
+		}
+
 		if panelW < 720 {
 			qFocused := c.Focused(u.historySearchBox)
 			ui.Row(c.Key("hub-history-search-narrow")).Width(170).Height(26).PaddingX(8).Gap(5).Radius(13).AlignItems(ui.Center).
@@ -1160,6 +1180,15 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 		}
 
 		ui.Box(c).Grow(1)
+		expBtn := ui.ButtonBase(c.Key("hub-export-md")).Height(26).PaddingX(10).Radius(13).Center().
+			FocusRing(false).Label(tl("导出观看记录为 Markdown"))
+		expBtn.Background(onOff(expBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline).Children(func() {
+			ui.Text(c, tl("导出记录")).FontSize(11.5).FontWeight(500).
+				TextColor(onOff(expBtn.Hovered(), pal.text, pal.muted)).SingleLine()
+		})
+		if expBtn.Clicked() {
+			a.exportHubHistoryMarkdown()
+		}
 		if finishedCount > 0 && !u.unfinished {
 			cf := ui.ButtonBase(c.Key("hub-clear-finished")).Height(26).PaddingX(10).Radius(13).Center().
 				FocusRing(false).Label(tl("清理已看完"))
@@ -1367,7 +1396,7 @@ type hubLine struct {
 // line, keeping only filter's source when one is chosen and only unfinished
 // items when unfinished is true.
 func hubTimeline(items []hub.Item, filter hub.Source, unfinished bool, now time.Time, cols int) []hubLine {
-	return hubTimelineFiltered(items, filter, unfinished, "", false, "", now, cols)
+	return hubTimelineFiltered(items, filter, unfinished, false, "", false, "", now, cols)
 }
 
 func hubMatchesTimeRange(watchedAt, now time.Time, timeRange string) bool {
@@ -1390,8 +1419,8 @@ func hubMatchesTimeRange(watchedAt, now time.Time, timeRange string) bool {
 	}
 }
 
-func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
-	q := strings.ToLower(strings.TrimSpace(query))
+func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, longOnly bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
+	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
 	filtered := make([]hub.Item, 0, len(items))
 	for _, it := range items {
 		if filter != "" && it.Source != filter {
@@ -1400,13 +1429,24 @@ func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, t
 		if unfinished && !it.Unfinished() {
 			continue
 		}
+		if longOnly && it.Duration < 3*time.Minute {
+			continue
+		}
 		if !hubMatchesTimeRange(it.WatchedAt, now, timeRange) {
 			continue
 		}
-		if q != "" {
-			if !strings.Contains(strings.ToLower(it.Title), q) &&
-				!strings.Contains(strings.ToLower(it.Author), q) &&
-				!strings.Contains(strings.ToLower(it.Source.Label()), q) {
+		if len(words) > 0 {
+			titleL := strings.ToLower(it.Title)
+			authorL := strings.ToLower(it.Author)
+			srcL := strings.ToLower(it.Source.Label())
+			matched := true
+			for _, w := range words {
+				if !strings.Contains(titleL, w) && !strings.Contains(authorL, w) && !strings.Contains(srcL, w) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
 				continue
 			}
 		}
@@ -1514,6 +1554,7 @@ type hubTimelineKey struct {
 	rev            uint64
 	filter         hub.Source
 	unfinished     bool
+	longOnly       bool
 	timeRange      string
 	sortUnfinished bool
 	query          string
@@ -1580,12 +1621,12 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	u := &a.hubUI
 	y, m, d := now.Date()
 	qNorm := strings.ToLower(strings.TrimSpace(u.historyQuery))
-	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
+	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
 	if prev := u.timeline.key; prev != key {
-		if prev.query != key.query || prev.filter != key.filter || prev.unfinished != key.unfinished || prev.timeRange != key.timeRange || prev.sortUnfinished != key.sortUnfinished {
+		if prev.query != key.query || prev.filter != key.filter || prev.unfinished != key.unfinished || prev.longOnly != key.longOnly || prev.timeRange != key.timeRange || prev.sortUnfinished != key.sortUnfinished {
 			u.list = ui.ListState{}
 		}
-		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
+		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
 	}
 	lines := u.timeline.lines
 	colW := hubColW(panelW, cols)
@@ -1599,12 +1640,13 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			case a.incognito:
 				ui.Text(c, tl("无痕模式已开启")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
 				ui.Text(c, tl("不再记录观看进度，已有记录暂时隐藏，在设置 → 观看记录里关闭后恢复显示。")).FontSize(12.5).TextColor(pal.faint)
-			case qNorm != "" || u.timeRange != "":
+			case qNorm != "" || u.timeRange != "" || u.longOnly:
 				ui.Text(c, tl("没有匹配的观看记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
 				ui.Text(c, tl("试试更换关键词或切换时间范围。")).FontSize(12.5).TextColor(pal.faint)
 				if ui.Button(c.Key("hub-clear-q"), tl("重置筛选")).Clicked() {
 					u.historyQuery = ""
 					u.timeRange = ""
+					u.longOnly = false
 				}
 			case a.hubUI.unfinished:
 				ui.Text(c, tl("没有未看完的记录")).FontSize(14.5).FontWeight(600).TextColor(pal.text)
@@ -1615,6 +1657,25 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			}
 		})
 		return
+	}
+	// Compact watch statistics overview strip.
+	if stats := computeHubWatchStats(u.items, u.filter, now); stats.TotalCount > 0 {
+		ui.Row(c.Key("hub-stats-strip")).Padding(8, 18, 2, 18).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
+			statPill := func(k, label, val string, accent bool) {
+				ui.Row(c.Key("hub-stat:"+k)).Height(24).PaddingX(9).Gap(5).Radius(12).AlignItems(ui.Center).
+					Background(onOff(accent, pal.accent.Alpha(onOff(pal.dark, float32(0.14), 0.09)), pal.pillBg)).
+					Border(1, onOff(accent, pal.accent.Alpha(0.35), pal.hairline)).Children(func() {
+					ui.Text(c, tl(label)).FontSize(11).TextColor(pal.muted).SingleLine()
+					ui.Text(c, tl(val)).FontSize(11.5).FontWeight(700).TextColor(onOff(accent, pal.accent, pal.strong)).SingleLine()
+				})
+			}
+			statPill("today", "今日观看", fmt.Sprintf("%d 条", stats.TodayCount), stats.TodayCount > 0)
+			statPill("unfin", "待续播", fmt.Sprintf("%d 条", stats.UnfinishedCount), stats.UnfinishedCount > 0)
+			statPill("total", "累计记录", fmt.Sprintf("%d 条", stats.TotalCount), false)
+			if stats.TotalWatchedDur >= time.Minute {
+				statPill("dur", "累计时长", formatTotalWatchDur(stats.TotalWatchedDur), false)
+			}
+		})
 	}
 	// Show a quick one-click "最近正在看" Resume Hero bar when browsing full history with >= 3 records.
 	if len(u.items) >= 3 && !u.unfinished && u.filter == "" && qNorm == "" && u.timeRange == "" {

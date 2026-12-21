@@ -2396,6 +2396,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 	})
 	box.Children(func() {
 		a.drawVideoFeedback(c, p)
+		a.drawDouyinResumeNotice(c, p)
 		picture := ui.Box(c.Key("picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
 		if !a.pipOn {
 			picture.HandleInput(func(ev ui.InputEvent) bool {

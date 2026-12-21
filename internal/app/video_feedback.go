@@ -128,6 +128,9 @@ func (a *app) sendVideoFeedback(s *slot, action videoFeedbackAction) {
 			a.videoFeedback[id], a.feedbackNotice = state, notice
 			done(nil)
 		})
+		if err == nil && action == feedbackNotInterested {
+			a.recordTasteSignal(s.v, signalNotInterested)
+		}
 		if err == nil && action == feedbackNotInterested && a.shownVideo() == s && a.cur() == p && a.lastNav == nav {
 			a.moveVideo(p, p.idx+1, 1, time.Now())
 		}

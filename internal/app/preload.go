@@ -24,7 +24,7 @@ const (
 	prewarmMaxConcurrent = 3
 	prewarmTTL           = 5 * time.Minute
 	prewarmMaxEntries    = 256
-	prewarmListCount     = 3
+	prewarmListCount     = 4
 )
 
 type nextVideo struct {
@@ -141,7 +141,9 @@ func (a *app) preloadPosters(p *page, step int) {
 	if a.img == nil || a.img.fetch == nil || p == nil || !p.plays() {
 		return
 	}
-	for _, idx := range []int{p.idx, p.idx + step, p.idx + 2*step} {
+	// Bidirectionally warm previous, current, and next two posters so scrolling
+	// back up or swiping forward shows crisp frames immediately without flash.
+	for _, idx := range []int{p.idx - step, p.idx, p.idx + step, p.idx + 2*step} {
 		if idx < 0 || idx >= len(p.list) {
 			continue
 		}
