@@ -389,10 +389,14 @@ type hubUIState struct {
 	recentExpanded bool
 	isolationOpen  bool
 
-	query     string
-	sections  []hub.Section       // one per source searched, in hub.Sources order
-	pending   map[hub.Source]bool // sources whose answer has not come yet
-	searchGen int
+	query            string
+	searchDraft      string
+	searchInputBox   ui.Handle
+	searchFilter     hub.Source
+	focusSearchInput bool
+	sections         []hub.Section       // one per source searched, in hub.Sources order
+	pending          map[hub.Source]bool // sources whose answer has not come yet
+	searchGen        int
 }
 
 // hubCheckpointActive flushes the active mode's current playback progress into
@@ -590,13 +594,27 @@ func (a *app) hubEnsureWatched() {
 	}
 }
 
+// openHubSearchPalette opens the cross-platform search palette (Ctrl+K / Cmd+K)
+// with the search input focused so the user can search any platform immediately.
+func (a *app) openHubSearchPalette() {
+	a.hubUI.open = true
+	a.hubUI.mode = hubPanelSearch
+	a.hubUI.clearAsk = false
+	a.hubUI.focusSearchInput = true
+	if a.hubUI.searchDraft == "" && a.hubUI.query != "" {
+		a.hubUI.searchDraft = a.hubUI.query
+	}
+}
+
 // openHubSearch searches every source at once for q, in the panel.
 func (a *app) openHubSearch(q string) {
 	q = strings.TrimSpace(q)
 	if q == "" {
+		a.openHubSearchPalette()
 		return
 	}
-	a.hubUI.open, a.hubUI.mode, a.hubUI.query = true, hubPanelSearch, q
+	a.hubUI.open, a.hubUI.mode, a.hubUI.query, a.hubUI.searchDraft = true, hubPanelSearch, q, q
+	a.hubUI.searchFilter = ""
 	if a.hub != nil {
 		a.hub.RecordSearch(q, a.currentHubSource())
 	}
@@ -611,16 +629,32 @@ func (a *app) openHubSearch(q string) {
 // runHubSearch asks ps for the panel's query; each section shows as its
 // source answers. A retry runs again the one source that failed.
 func (a *app) runHubSearch(ps []hub.Provider) {
-	gen, q := a.hubUI.searchGen, a.hubUI.query
+	gen, rawQ := a.hubUI.searchGen, a.hubUI.query
+	pq := parseSmartQuery(rawQ)
+	if pq.SourceFilter != "" {
+		filtered := make([]hub.Provider, 0, 1)
+		for _, p := range ps {
+			if p.Source() == pq.SourceFilter {
+				filtered = append(filtered, p)
+			}
+		}
+		if len(filtered) > 0 {
+			ps = filtered
+		}
+	}
 	for _, p := range ps {
 		src := p.Source()
 		a.hubUI.pending[src] = true
 		a.hubSetSection(hub.Section{Source: src})
 	}
+	hlog := a.hub
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		hub.SearchAll(ctx, ps, q, hubSearchPerSource, func(sec hub.Section) {
+		hub.SearchAll(ctx, ps, pq.PlainQuery, hubSearchPerSource, func(sec hub.Section) {
+			if sec.Err == "" && len(sec.Items) > 0 {
+				sec.Items = filterAndRankSearchItems(sec.Items, pq, hlog)
+			}
 			a.post(func() {
 				if gen != a.hubUI.searchGen {
 					return
@@ -966,7 +1000,11 @@ func (a *app) hubOverlay(c *ui.Context) {
 	}
 	title := "观看历史"
 	if a.hubUI.mode == hubPanelSearch {
-		title = "在全部来源中搜索「" + a.hubUI.query + "」"
+		if a.hubUI.query != "" {
+			title = "在全部来源中搜索「" + a.hubUI.query + "」"
+		} else {
+			title = "全站聚合搜索"
+		}
 	}
 	ui.DialogBase(c.Key("hub"), &a.hubUI.open, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.56))
@@ -1418,7 +1456,7 @@ func hubMatchesTimeRange(watchedAt, now time.Time, timeRange string) bool {
 }
 
 func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, longOnly bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
-	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	pq := parseSmartQuery(query)
 	filtered := make([]hub.Item, 0, len(items))
 	for _, it := range items {
 		if filter != "" && it.Source != filter {
@@ -1433,20 +1471,8 @@ func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, l
 		if !hubMatchesTimeRange(it.WatchedAt, now, timeRange) {
 			continue
 		}
-		if len(words) > 0 {
-			titleL := strings.ToLower(it.Title)
-			authorL := strings.ToLower(it.Author)
-			srcL := strings.ToLower(it.Source.Label())
-			matched := true
-			for _, w := range words {
-				if !strings.Contains(titleL, w) && !strings.Contains(authorL, w) && !strings.Contains(srcL, w) {
-					matched = false
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
+		if !pq.Empty() && !pq.MatchesItem(it) {
+			continue
 		}
 		filtered = append(filtered, it)
 	}
@@ -1594,6 +1620,16 @@ func (a *app) hubResumeHero(c *ui.Context, it hub.Item) {
 				})
 				ui.Text(c, tl(title)).FontSize(13.5).FontWeight(700).TextColor(pal.strong).SingleLine()
 			})
+			restartHero := ui.ButtonBase(c.Key("hub-resume-hero-restart")).Height(32).PaddingX(11).Radius(16).Center().
+				FocusRing(false).Background(pal.pillBg).Border(1, pal.hairline).Label(tl("从头播放最近记录"))
+			restartHero.Children(func() {
+				ui.Text(c, tl("从头看")).FontSize(12).FontWeight(600).TextColor(pal.muted).SingleLine()
+			})
+			if restartHero.Clicked() {
+				fresh := it
+				fresh.Progress = 0
+				a.hubOpenItem(fresh)
+			}
 			playBtn := ui.ButtonBase(c.Key("hub-resume-hero-play")).Height(32).PaddingX(14).Radius(16).Row().Gap(6).Center().
 				FocusRing(false).Background(srcColor).Label(tl("继续播放最近记录"))
 			playBtn.Children(func() {
@@ -1717,9 +1753,125 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 	colW := hubColW(panelW, cols)
 	noWhen := func(hub.Item) string { return "" }
+	u := &a.hubUI
+	// Embedded Liquid Glass omnibox for instant re-search & advanced syntax.
+	ui.Row(c.Key("hub-search-omni-wrap")).Padding(10, 20, 8, 20).Gap(8).AlignItems(ui.Center).Children(func() {
+		qFocused := c.Focused(u.searchInputBox)
+		ui.Row(c.Key("hub-search-omni")).Grow(1).MinWidth(0).Height(36).PaddingX(12).Gap(8).Radius(18).AlignItems(ui.Center).
+			Background(onOff(qFocused, pal.searchFocus, pal.searchTint)).
+			Border(1, onOff(qFocused, pal.accent.Alpha(0.58), pal.searchBorder)).
+			InsetShadow(0, 1, 0, 0, pal.searchInset).Children(func() {
+			ui.Icon(c, iconSearch).Size(13.5, 13.5).TextColor(onOff(qFocused, pal.accent, pal.muted))
+			in := ui.TextInputBase(c.Key("hub-omni-input"), &u.searchDraft).Bind(&u.searchInputBox).
+				Grow(1).MinWidth(0).FontSize(13).Placeholder(tl("全站搜索（支持 @作者  -排除词  >3m  site:bili）")).Label(tl("全站搜索输入框"))
+			if u.focusSearchInput {
+				u.focusSearchInput = false
+				in.Focus()
+			}
+			if in.Submitted() {
+				a.openHubSearch(u.searchDraft)
+			}
+			if u.searchDraft != "" {
+				if iconButton(c.Key("hub-omni-clear"), iconClose, 11, pal.muted, "清空全站搜索").Clicked() {
+					u.searchDraft = ""
+				}
+			}
+		})
+		goBtn := ui.ButtonBase(c.Key("hub-omni-go")).Height(36).PaddingX(16).Radius(18).Center().
+			FocusRing(false).Background(pal.accent).Label(tl("立即搜索"))
+		goBtn.Children(func() {
+			ui.Text(c, tl("搜索")).FontSize(12.5).FontWeight(700).TextColor(white).SingleLine()
+		})
+		if goBtn.Clicked() {
+			a.openHubSearch(u.searchDraft)
+		}
+	})
+	// Quick source filter chips across search results.
+	if len(u.sections) > 0 {
+		totalHits := 0
+		for _, sec := range u.sections {
+			totalHits += len(sec.Items)
+		}
+		ui.Row(c.Key("hub-search-chips")).Padding(0, 20, 8, 20).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+			allOn := u.searchFilter == ""
+			allChip := ui.ButtonBase(c.Key("hub-sf:all")).Height(26).PaddingX(10).Radius(13).Center().FocusRing(false).Label(tl("全部来源"))
+			if allOn {
+				allChip.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
+			} else {
+				allChip.Background(onOff(allChip.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+			}
+			allChip.Children(func() {
+				ui.Text(c, tl(fmt.Sprintf("全部 (%d)", totalHits))).FontSize(11.5).FontWeight(onOff(allOn, 700, 500)).
+					TextColor(onOff(allOn, pal.accent, pal.muted)).SingleLine()
+			})
+			if allChip.Clicked() {
+				u.searchFilter = ""
+			}
+			for _, sec := range u.sections {
+				if len(sec.Items) == 0 && !u.pending[sec.Source] {
+					continue
+				}
+				src := sec.Source
+				on := u.searchFilter == src
+				lbl := a.hubSourceLabel(src)
+				if u.pending[src] {
+					lbl += " …"
+				} else {
+					lbl += fmt.Sprintf(" %d", len(sec.Items))
+				}
+				sc := a.hubSourceColor(src)
+				ch := ui.ButtonBase(c.Key("hub-sf:"+string(src))).Height(26).PaddingX(10).Radius(13).Row().Gap(5).Center().
+					FocusRing(false).Label(tl("筛选来源：" + a.hubSourceLabel(src)))
+				if on {
+					ch.Background(sc.Alpha(0.18)).Border(1, sc.Alpha(0.48))
+				} else {
+					ch.Background(onOff(ch.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+				}
+				ch.Children(func() {
+					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(sc)
+					ui.Text(c, tl(lbl)).FontSize(11.5).FontWeight(onOff(on, 700, 500)).
+						TextColor(onOff(on, sc, pal.muted)).SingleLine()
+				})
+				if ch.Clicked() {
+					u.searchFilter = src
+				}
+			}
+		})
+	}
+	ui.Box(c).Height(1).Background(pal.hairline)
+	if u.query == "" && len(u.sections) == 0 {
+		ui.Scroll(c.Key("hub-search-empty")).Grow(1).Padding(16, 22).Children(func() {
+			ui.Column(c).Gap(10).Children(func() {
+				ui.Text(c, tl("输入关键词，一键并发搜索所有平台")).FontSize(13.5).FontWeight(600).TextColor(pal.strong)
+				ui.Text(c, tl("高级语法：@作者名   -排除词   >3m / <60s   site:bili / site:dy / site:yt")).FontSize(12).TextColor(pal.muted)
+				if a.hub != nil {
+					if recent := a.searchHistory(a.currentHubSource()).Searches(12); len(recent) > 0 {
+						ui.Text(c, tl("最近搜索")).FontSize(12).FontWeight(600).TextColor(pal.muted).Padding(8, 0, 0, 0)
+						ui.Row(c).Gap(6).Wrap().Children(func() {
+							for i, q := range recent {
+								txt := q.Text
+								b := ui.ButtonBase(c.Key(fmt.Sprintf("hub-omni-rec:%d", i))).Height(28).PaddingX(11).Radius(14).Center().
+									FocusRing(false).Background(pal.pillBg).Border(1, pal.hairline).Label(tl("搜索 " + txt))
+								b.Children(func() {
+									ui.Text(c, tl(txt)).FontSize(12).TextColor(pal.text).SingleLine()
+								})
+								if b.Clicked() {
+									a.openHubSearch(txt)
+								}
+							}
+						})
+					}
+				}
+			})
+		})
+		return
+	}
 	ui.Scroll(c.Key("hub-search")).Grow(1).Padding(0, 0, 14, 0).Children(func() {
 		found := false
 		for _, sec := range a.hubUI.sections {
+			if u.searchFilter != "" && sec.Source != u.searchFilter {
+				continue
+			}
 			pending := a.hubUI.pending[sec.Source]
 			found = found || len(sec.Items) > 0
 			ui.Row(c.Key("hub-sec:"+string(sec.Source))).Height(40).Padding(8, 22, 0, 22).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1917,6 +2069,28 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 			a.hubOpenItem(it)
 		}
 		if onForget != nil {
+			qTerm := strings.TrimSpace(it.Author)
+			if qTerm == "" {
+				qTerm = strings.TrimSpace(it.Title)
+			}
+			if qTerm != "" {
+				sBtn := ui.Box(c.Key("hub-find-similar:" + it.Key())).Absolute().Top(8).Right(36).
+					Width(24).Height(24).Radius(12).Center().Cursor(ui.CursorPointer).
+					Label(tl("全站搜索 " + qTerm)).Opacity(onOff(hovered, float32(1), 0))
+				if sBtn.Hovered() {
+					sBtn.Background(pal.accent.Alpha(0.18))
+				}
+				sBtn.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						a.openHubSearch(qTerm)
+						return true
+					}
+					return false
+				})
+				sBtn.Children(func() {
+					ui.Icon(c, iconSearch).Size(11, 11).TextColor(onOff(sBtn.Hovered(), pal.accent, pal.muted))
+				})
+			}
 			x := ui.Box(c.Key("hub-forget-item:" + it.Key())).Absolute().Top(8).Right(8).
 				Width(24).Height(24).Radius(12).Center().Cursor(ui.CursorPointer).
 				Label(tl("删除 " + title)).Opacity(onOff(hovered, float32(1), 0))

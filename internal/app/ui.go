@@ -628,6 +628,11 @@ func (a *app) view(c *ui.Context) {
 		a.liveKeys(c)
 	}
 	a.browserWindowKeys(c, modalOpen, textFocused)
+	c.OnWindowShortcut(ui.Cmd, ui.KeyK, func() {
+		if !c.ShortcutRepeated() {
+			a.openHubSearchPalette()
+		}
+	})
 	if !a.browser.on {
 		c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyT, func() {
 			if !c.ShortcutRepeated() {

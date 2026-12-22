@@ -2141,6 +2141,10 @@ func (a *app) seek(s *slot, t time.Duration) {
 	} else {
 		s.dec.seek(t)
 	}
+	if a.isShortVideo() && s.v.Live == nil && !s.v.IsAlbum() {
+		s.lastAt = t
+		a.checkpointDouyinSlot(s, true)
+	}
 	if s.ap != nil {
 		s.ap.Seek(t)
 	}
