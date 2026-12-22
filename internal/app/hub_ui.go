@@ -390,10 +390,11 @@ type hubUIState struct {
 	isolationOpen  bool
 
 	query            string
-	searchDraft      string
-	searchInputBox   ui.Handle
-	searchFilter     hub.Source
-	focusSearchInput bool
+	searchDraft       string
+	searchInputBox    ui.Handle
+	searchFilter      hub.Source
+	searchHideWatched bool
+	focusSearchInput  bool
 	sections         []hub.Section       // one per source searched, in hub.Sources order
 	pending          map[hub.Source]bool // sources whose answer has not come yet
 	searchGen        int
@@ -1706,6 +1707,28 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			if stats.TotalWatchedDur >= time.Minute {
 				statPill("dur", "累计时长", formatTotalWatchDur(stats.TotalWatchedDur), false)
 			}
+			for _, au := range topWatchedAuthors(u.items, u.filter, 4) {
+				tag := "@" + au.Name
+				on := strings.EqualFold(strings.TrimSpace(u.historyQuery), tag)
+				ab := ui.ButtonBase(c.Key("hub-top-au:"+au.Name)).Height(24).PaddingX(9).Gap(4).Radius(12).Row().Center().
+					FocusRing(false).Label(tl("筛选作者：" + au.Name))
+				if on {
+					ab.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
+				} else {
+					ab.Background(onOff(ab.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+				}
+				ab.Children(func() {
+					ui.Text(c, tl(fmt.Sprintf("@%s (%d)", au.Name, au.Count))).FontSize(11).
+						FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
+				})
+				if ab.Clicked() {
+					if on {
+						u.historyQuery = ""
+					} else {
+						u.historyQuery = tag
+					}
+				}
+			}
 		})
 	}
 	// Show a quick one-click "最近正在看" Resume Hero bar when browsing full history with >= 3 records.
@@ -1784,6 +1807,59 @@ func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 		})
 		if goBtn.Clicked() {
 			a.openHubSearch(u.searchDraft)
+		}
+	})
+	// Quick one-click smart syntax pills & "只看未看过" filter.
+	ui.Row(c.Key("hub-search-syntax")).Padding(0, 20, 8, 20).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		syntaxPills := []struct{ label, token string }{
+			{"长视频 >3m", ">3m"},
+			{"短片 <1m", "<1m"},
+			{"仅抖音", "site:dy"},
+			{"仅B站", "site:bili"},
+			{"仅YouTube", "site:yt"},
+		}
+		for _, sp := range syntaxPills {
+			tok := sp.token
+			active := strings.Contains(strings.ToLower(u.searchDraft), strings.ToLower(tok))
+			sb := ui.ButtonBase(c.Key("hub-syn:"+tok)).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).Label(tl("快捷语法：" + sp.label))
+			if active {
+				sb.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
+			} else {
+				sb.Background(onOff(sb.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+			}
+			sb.Children(func() {
+				ui.Text(c, tl(sp.label)).FontSize(11).FontWeight(onOff(active, 700, 500)).
+					TextColor(onOff(active, pal.accent, pal.muted)).SingleLine()
+			})
+			if sb.Clicked() {
+				if active {
+					var kept []string
+					for _, f := range strings.Fields(u.searchDraft) {
+						if !strings.EqualFold(f, tok) {
+							kept = append(kept, f)
+						}
+					}
+					u.searchDraft = strings.Join(kept, " ")
+				} else {
+					u.searchDraft = strings.TrimSpace(u.searchDraft + " " + tok)
+				}
+				if strings.TrimSpace(u.searchDraft) != "" && u.query != "" {
+					a.openHubSearch(u.searchDraft)
+				}
+			}
+		}
+		hwBtn := ui.ButtonBase(c.Key("hub-syn:unwatched")).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).Label(tl("只看未看过的结果"))
+		if u.searchHideWatched {
+			hwBtn.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
+		} else {
+			hwBtn.Background(onOff(hwBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+		}
+		hwBtn.Children(func() {
+			ui.Text(c, tl("只看未看过")).FontSize(11).FontWeight(onOff(u.searchHideWatched, 700, 500)).
+				TextColor(onOff(u.searchHideWatched, pal.accent, pal.muted)).SingleLine()
+		})
+		if hwBtn.Clicked() {
+			u.searchHideWatched = !u.searchHideWatched
 		}
 	})
 	// Quick source filter chips across search results.
@@ -1906,8 +1982,18 @@ func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 					}
 				}
 			})
-			for i := 0; i < len(sec.Items); i += cols {
-				line := sec.Items[i:min(i+cols, len(sec.Items))]
+			items := sec.Items
+			if u.searchHideWatched && len(items) > 0 {
+				var unwatched []hub.Item
+				for _, it := range items {
+					if it.Progress == 0 && it.WatchedAt.IsZero() {
+						unwatched = append(unwatched, it)
+					}
+				}
+				items = unwatched
+			}
+			for i := 0; i < len(items); i += cols {
+				line := items[i:min(i+cols, len(items))]
 				a.hubEntries(c, "hub-hits:"+line[0].Key(), line, colW, noWhen, nil)
 			}
 		}

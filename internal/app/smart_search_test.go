@@ -71,3 +71,21 @@ func TestFilterAndRankSearchItemsEnrichesHistory(t *testing.T) {
 		t.Fatalf("enriched progress = %v, want 9m", got[0].Progress)
 	}
 }
+
+func TestTopWatchedAuthors(t *testing.T) {
+	items := []hub.Item{
+		{Source: hub.Douyin, ID: "1", Author: "古卷残灯"},
+		{Source: hub.Douyin, ID: "2", Author: "古卷残灯"},
+		{Source: hub.Douyin, ID: "3", Author: "古卷残灯"},
+		{Source: hub.Bili, ID: "4", Author: "影视飓风"},
+		{Source: hub.Bili, ID: "5", Author: "影视飓风"},
+		{Source: hub.Douyin, ID: "6", Author: "路人甲"},
+	}
+	top := topWatchedAuthors(items, "", 4)
+	if len(top) != 2 {
+		t.Fatalf("got %d top authors, want 2: %+v", len(top), top)
+	}
+	if top[0].Name != "古卷残灯" || top[0].Count != 3 || top[1].Name != "影视飓风" || top[1].Count != 2 {
+		t.Fatalf("unexpected top authors: %+v", top)
+	}
+}

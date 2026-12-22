@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -619,14 +620,9 @@ func (a *app) orbitView(c *ui.Context) {
 
 func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
 	ringNo := (a.orbit.offset / orbitRing) + 1
-	b := ui.ButtonBase(c.Key("orbit-batch-pill")).Absolute().Bottom(14).Left((w - 196) / 2).Width(196).Height(26).
-		Radius(13).Row().Center().Gap(6).ZIndex(18).FocusRing(false).Label(tl("切换下一批画面"))
-	bg := onOff(pal.dark, ui.RGBA(18, 20, 28, 0.66), ui.RGBA(255, 255, 255, 0.76))
-	if b.Hovered() {
-		bg = pal.pillHoverBg
-	}
-	b.Background(bg).Border(1, onOff(b.Hovered(), pal.focusBorder, pal.pillBorder)).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+	b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Absolute().Bottom(14).Left((w - 208) / 2).Width(208).Height(28).
+		Radius(14).Row().Center().Gap(6).ZIndex(18).FocusRing(false)).Label(tl("切换下一批画面"))
+	b.Children(func() {
 		ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
 		ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或点击换一批", ringNo))).
 			FontSize(11).FontWeight(500).TextColor(onOff(b.Hovered(), pal.text, pal.muted)).SingleLine()
@@ -1725,11 +1721,29 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 				a.suggest()
 			}
 			if a.query != "" {
+				allBtn := ui.ButtonBase(c.Key("orbit-global-q")).Height(26).PaddingX(9).Radius(13).Row().Gap(4).Center().
+					FocusRing(false).Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.38)).Label(tl("全站聚合搜索"))
+				allBtn.Children(func() {
+					ui.Icon(c, iconGlobe).Size(11, 11).TextColor(pal.accent)
+					ui.Text(c, tl("全站搜")).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
+				})
+				if allBtn.Clicked() {
+					a.openHubSearch(a.query)
+				}
 				if iconButton(c.Key("orbit-clear"), iconClose, 13, pal.muted, "清空搜索").Clicked() {
 					a.cancelSuggestions()
 					a.query, a.sugFor, a.sugs = "", "", nil
 				}
 				return
+			}
+			omniHint := ui.ButtonBase(c.Key("orbit-ctrlk-btn")).Height(24).PaddingX(8).Radius(12).Row().Gap(4).Center().
+				FocusRing(false).Background(pal.pillBg).Border(1, pal.hairline).Label(tl("全站超级搜索"))
+			omniHint.Children(func() {
+				ui.Icon(c, iconGlobe).Size(10.5, 10.5).TextColor(onOff(omniHint.Hovered(), pal.accent, pal.muted))
+				ui.Text(c, tl("Ctrl+K")).FontSize(10.5).FontWeight(600).TextColor(onOff(omniHint.Hovered(), pal.accent, pal.muted)).SingleLine()
+			})
+			if omniHint.Clicked() {
+				a.openHubSearchPalette()
 			}
 			ui.Box(c.Key("orbit-bar-div")).Size(1, 18).Background(pal.hairline)
 			if srcPage != nil && len(srcPage.list) > 0 && !a.orbit.hidden {
@@ -1752,11 +1766,8 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 		})
 
-		dockBg := onOff(pal.dark, ui.RGBA(16, 18, 26, 0.78), ui.RGBA(255, 255, 255, 0.80))
-		ui.Row(c.Key("orbit-sources")).Gap(3).Margin(14, 0, 0, 0).Height(36).Padding(4, 4).Radius(18).
-			AlignItems(ui.Center).Justify(ui.Center).
-			Background(dockBg).Border(1, pal.pillBorder).InsetShadow(0, 1, 0, 0, pal.dockInset).
-			Shadow(0, 10, 28, -10, pal.cardShadow).Children(func() {
+		applyLiquidGlassChrome(ui.Row(c.Key("orbit-sources")).Gap(3).Margin(14, 0, 0, 0).Height(36).Padding(4, 4).Radius(18).
+			AlignItems(ui.Center).Justify(ui.Center)).Children(func() {
 			for _, s := range orbitSources {
 				on := a.orbit.source == s.id
 				b := ui.ButtonBase(c.Key("src:" + s.label)).Height(28).PaddingX(13).Radius(14).Gap(5).
@@ -1794,6 +1805,37 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 		}
 
+		// Quick Resume Pill in Gravity Field when user has an unfinished watch item
+		// and is not actively typing/viewing the suggestion popover.
+		if !focused && !a.orbit.hotOpen && a.hub != nil && !a.hub.Paused() {
+			if recent := a.hub.Recent(6); len(recent) > 0 {
+				for _, it := range recent {
+					if !it.Unfinished() {
+						continue
+					}
+					sc := a.hubSourceColor(it.Source)
+					label := hubItemTitle(it)
+					prog := hubProgressText(it)
+					rp := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-resume-pill")).Margin(10, 0, 0, 0).
+						MaxWidth(min(hw, 420)).Height(32).Padding(0, 12, 0, 10).Gap(7).Radius(16).
+						Row().AlignItems(ui.Center).FocusRing(false)).Label(tl("继续观看 " + label))
+					rp.Children(func() {
+						ui.Box(c).Size(6, 6).Radius(3).Background(sc).Shrink(0)
+						ui.Text(c, tl("继续看")).FontSize(11).FontWeight(700).TextColor(sc).SingleLine().Shrink(0)
+						ui.Text(c, tl(label)).FontSize(11.5).FontWeight(500).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0)
+						if prog != "" {
+							ui.Text(c, tl("· "+prog)).FontSize(10.5).TextColor(pal.muted).SingleLine().Shrink(0)
+						}
+						ui.Icon(c, iconPlay).Size(9.5, 9.5).TextColor(onOff(rp.Hovered(), pal.accent, pal.muted)).Shrink(0)
+					})
+					if rp.Clicked() {
+						a.hubOpenItem(it)
+					}
+					break
+				}
+			}
+		}
+
 		a.orbitPopover(c, hw, q, focused)
 	})
 }
@@ -1819,10 +1861,8 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		return
 	}
 
-	ui.Column(c.Key("orbit-popover")).Width(min(hw, 440)).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18).
-		Background(pal.popover).Border(1, pal.popoverBd).InsetShadow(0, 1, 0, 0, pal.dockInset).
-		Label(tl("搜索建议")).
-		Shadow(0, 24, 56, -10, pal.searchShadow).Children(func() {
+	applyLiquidGlassChrome(ui.Column(c.Key("orbit-popover")).Width(min(hw, 440)).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18)).
+		Label(tl("搜索建议")).Children(func() {
 		if showHub && q == "" {
 			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
@@ -1919,6 +1959,7 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 		return
 	}
 	q := strings.ToLower(strings.TrimSpace(a.query))
+	pq := parseSmartQuery(a.query)
 	n := len(src.list)
 	start := a.orbit.offset % n
 
@@ -1928,15 +1969,20 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 		}
 		slotIdx := (start + i) % n
 		v := src.list[slotIdx].v
-		matched := q == "" ||
-			strings.Contains(strings.ToLower(v.Desc), q) ||
-			strings.Contains(strings.ToLower(v.Author), q)
+		matched := pq.Empty() || pq.MatchesItem(hub.Item{
+			Source:   a.shortVideoSource(),
+			ID:       v.ID,
+			Title:    v.Desc,
+			Author:   v.Author,
+			Duration: v.Duration,
+		})
 
 		b := ui.ButtonBase(c.Key(fmt.Sprintf("orbit-card:%d:%s", slotIdx, v.ID))).Absolute().Left(r.x).Top(r.y).Size(r.w, r.h).
 			Radius(20).Clip().Background(pal.well).FocusRing(false).Label(tl(v.Desc)).Transition(orbitCardMotion(i))
 		hovered := b.Hovered()
 		if hovered {
 			a.img.get(v.Poster) // what the stage shows until the video does, there as it is clicked
+			a.prewarmSlot(src.list[slotIdx])
 		}
 		bd, z, pose := pal.cardBorder, 10, ui.Pose{}
 		shadow := pal.cardShadow
@@ -2017,6 +2063,17 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 						}
 					})
 				})
+			if a.hub != nil && !a.hub.Paused() && v.ID != "" {
+				if rec, ok := a.hub.Get(a.shortVideoSource(), v.ID); ok && rec.Progress > 0 {
+					frac := float32(1)
+					if rec.Duration > 0 {
+						frac = min(1, max(0.06, float32(rec.Progress)/float32(rec.Duration)))
+					}
+					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
+						ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(r.w * frac).Background(pal.accent)
+					})
+				}
+			}
 		})
 		if b.Clicked() {
 			a.playFromOrbit(src, slotIdx)

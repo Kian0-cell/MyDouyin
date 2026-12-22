@@ -173,6 +173,51 @@ func formatTotalWatchDur(d time.Duration) string {
 	return fmt.Sprintf("%d 小时 %d 分", h, rm)
 }
 
+type watchedAuthorStat struct {
+	Name  string
+	Count int
+}
+
+// topWatchedAuthors returns up to limit most frequently watched creators in items
+// (respecting the active source filter) for one-click history filtering.
+func topWatchedAuthors(items []hub.Item, filter hub.Source, limit int) []watchedAuthorStat {
+	if limit <= 0 || len(items) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, 16)
+	order := make([]string, 0, 16)
+	for _, it := range items {
+		if filter != "" && it.Source != filter {
+			continue
+		}
+		name := strings.TrimSpace(it.Author)
+		if name == "" {
+			continue
+		}
+		if _, ok := counts[name]; !ok {
+			order = append(order, name)
+		}
+		counts[name]++
+	}
+	out := make([]watchedAuthorStat, 0, len(order))
+	for _, name := range order {
+		if counts[name] >= 2 {
+			out = append(out, watchedAuthorStat{Name: name, Count: counts[name]})
+		}
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Count > out[i].Count {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
 // exportHubHistoryMarkdown writes the currently filtered watch history to a
 // Markdown file alongside the user's downloads/settings folder and shows a toast.
 func (a *app) exportHubHistoryMarkdown() {
