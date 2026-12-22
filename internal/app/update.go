@@ -76,6 +76,7 @@ type updates struct {
 	busy             bool // downloading and installing found
 	ready            bool // found is installed, and runs once the app relaunches
 	progress         float64
+	speedBps         float64 // live download speed in bytes/sec for UI display
 	err              string // why installing failed
 	changelogOpen    bool   // historical changelog viewer open inside Settings (#474)
 	changelogQuery   string
@@ -328,12 +329,53 @@ func parseGitHubReleaseAsset(rawURL string) (tag, file string) {
 	return tDec, fDec
 }
 
+// directMirrorHTTP1Client is a dedicated HTTP/1.1-only direct client (bypassing
+// slow overseas system proxies) with 16 independent TCP connections per host for
+// mainland GitHub Release accelerators.
+var directMirrorHTTP1Client = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		ReadBufferSize:        256 << 10,
+		WriteBufferSize:       64 << 10,
+	},
+}
+
+// mainlandReleaseAccelerators are verified high-bandwidth HTTP/1.1 Range-capable
+// GitHub Release mirrors that participate alongside Edge Turbo in real-bandwidth
+// racing (only used when directURL points to github.com).
+var mainlandReleaseAccelerators = []string{
+	"https://ghfile.geekertao.top/",
+	"https://gh.dpik.top/",
+	"https://gh-proxy.org/",
+}
+
 func cloneHTTP1DownloadClient(base *http.Client) *http.Client {
 	if base == nil {
 		return nil
 	}
 	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
 		c := tr.Clone()
+		c.ForceAttemptHTTP2 = false
+		c.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		c.MaxIdleConns = max(c.MaxIdleConns, 32)
+		c.MaxIdleConnsPerHost = max(c.MaxIdleConnsPerHost, 16)
+		c.MaxConnsPerHost = max(c.MaxConnsPerHost, 16)
+		c.ReadBufferSize = max(c.ReadBufferSize, 256<<10)
+		return &http.Client{Transport: c}
+	}
+	// When base.Transport is wrapped (e.g. netproxy.WithReleaseMirror around
+	// mygonetproxy.Transport()), build a fresh proxy-aware HTTP/1.1 multi-TCP
+	// transport so system-proxy routes also avoid HTTP/2 HOL blocking.
+	if base.Transport != nil {
+		c := mygonetproxy.Transport().Clone()
 		c.ForceAttemptHTTP2 = false
 		c.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 		c.MaxIdleConns = max(c.MaxIdleConns, 32)
@@ -375,7 +417,18 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 			}
 		}
 	}
+	// Add direct mainland GitHub Release accelerators ONLY for real github.com URLs
+	// (keeps local httptest unit tests completely isolated).
 	if directURL != "" {
+		if u, err := url.Parse(directURL); err == nil && strings.EqualFold(u.Hostname(), "github.com") {
+			for _, prefix := range mainlandReleaseAccelerators {
+				sources = append(sources, releaseDownloadSource{
+					url:    prefix + directURL,
+					client: directMirrorHTTP1Client,
+					isEdge: false,
+				})
+			}
+		}
 		sources = append(sources, releaseDownloadSource{
 			url:    directURL,
 			client: dlDirect,
@@ -391,14 +444,14 @@ const (
 	updateParallelWorkers   = 12      // 12 independent HTTP/1.1 TCP streams to saturate cross-ocean links
 	updateReadStallTimeout  = 8 * time.Second
 	updateSlowCheckAfter    = 5 * time.Second
-	updateSlowMinBytesSec   = 48 << 10 // 48 KiB/s floor before aborting a throttled route when backups exist
-	updateProbeBytes        = 128 << 10
+	updateSlowMinBytesSec   = 48 << 10  // 48 KiB/s floor before aborting a throttled route when backups exist
+	updateProbeBytes        = 512 << 10 // 512 KiB real data-plane bandwidth race window
 )
 
 var errSlowDownloadRoute = errors.New("download route severely throttled")
 
 func parseContentRangeTotal(hdr string) int64 {
-	// Format: "bytes 0-131071/54086144"
+	// Format: "bytes 0-524287/54086144"
 	idx := strings.LastIndexByte(hdr, '/')
 	if idx < 0 || idx+1 >= len(hdr) {
 		return 0
@@ -410,18 +463,19 @@ func parseContentRangeTotal(hdr string) int64 {
 	return n
 }
 
-// probeReleaseDownload races all candidate download sources with a real 128 KiB
-// Range GET (falling back to HEAD semantics when a server ignores Range) so the
-// route with the highest actual sustained throughput wins — not a throttled proxy
-// that happens to reply fast to a 0-byte HEAD.
-func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, bestSrc int) {
+// probeReleaseDownload races all candidate download sources with a real 512 KiB
+// Range GET so routes are ranked by true sustained throughput. Once the fastest
+// route finishes, it waits up to 700ms to collect a second fast healthy route so
+// downloadParallelRanges can swarm across multiple high-speed origins at once.
+func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, ranked []int) {
 	if len(sources) == 0 {
-		return 0, false, 0
+		return 0, false, nil
 	}
 	type probeRes struct {
 		idx          int
 		total        int64
 		acceptRanges bool
+		bps          float64
 		ok           bool
 	}
 	pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
@@ -429,6 +483,7 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 	ch := make(chan probeRes, len(sources))
 	for idx, src := range sources {
 		go func(i int, s releaseDownloadSource) {
+			started := time.Now()
 			req, err := http.NewRequestWithContext(pCtx, http.MethodGet, s.url, nil)
 			if err != nil {
 				ch <- probeRes{idx: i}
@@ -459,24 +514,61 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 				size = resp.ContentLength
 				ar = strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
 			}
-			// Drain up to updateProbeBytes to measure real data-plane speed;
-			// the first route to finish transferring the probe window wins!
 			n, rerr := io.CopyN(io.Discard, resp.Body, updateProbeBytes)
+			elapsed := time.Since(started).Seconds()
+			if elapsed < 0.001 {
+				elapsed = 0.001
+			}
 			if n > 0 && (rerr == nil || rerr == io.EOF) && size > 0 {
-				ch <- probeRes{idx: i, total: size, acceptRanges: ar, ok: true}
+				ch <- probeRes{idx: i, total: size, acceptRanges: ar, bps: float64(n) / elapsed, ok: true}
 				return
 			}
 			ch <- probeRes{idx: i}
 		}(idx, src)
 	}
-	for range sources {
-		res := <-ch
-		if res.ok {
+
+	var winners []probeRes
+	var grace <-chan time.Time
+	received := 0
+	for received < len(sources) {
+		select {
+		case res := <-ch:
+			received++
+			if res.ok {
+				winners = append(winners, res)
+				if len(winners) == 1 {
+					// Give fast peer mirrors up to 700ms to join the swarm.
+					t := time.NewTimer(700 * time.Millisecond)
+					defer t.Stop()
+					grace = t.C
+				}
+				if len(winners) >= 3 {
+					cancel()
+					received = len(sources)
+				}
+			}
+		case <-grace:
 			cancel()
-			return res.total, res.acceptRanges, res.idx
+			received = len(sources)
 		}
 	}
-	return 0, false, 0
+	if len(winners) == 0 {
+		return 0, false, nil
+	}
+	slices.SortFunc(winners, func(a, b probeRes) int {
+		if a.bps > b.bps {
+			return -1
+		}
+		if a.bps < b.bps {
+			return 1
+		}
+		return 0
+	})
+	ranked = make([]int, 0, len(winners))
+	for _, w := range winners {
+		ranked = append(ranked, w.idx)
+	}
+	return winners[0].total, winners[0].acceptRanges, ranked
 }
 
 // readWithStallWatchdog reads from body while cancelling the request if no bytes
@@ -512,7 +604,7 @@ func readWithStallWatchdog(reqCancel context.CancelFunc, body io.Reader, buf []b
 	}
 }
 
-func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource, total int64, f *os.File, progress func(done, total int64)) error {
+func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource, swarmCount int, total int64, f *os.File, progress func(done, total int64)) error {
 	if err := f.Truncate(total); err != nil {
 		return err
 	}
@@ -556,7 +648,13 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 				curOff := s.start
 				for attempt := 0; attempt < 4 && curOff <= s.end; attempt++ {
 					pIdx := int(primaryIdx.Load())
-					srcIdx := (pIdx + attempt) % len(sources)
+					baseIdx := pIdx
+					// Swarm across top-2 verified fast origins (70% primary, 30% peer)
+					// on first attempt so aggregate bandwidth exceeds any single CDN cap.
+					if attempt == 0 && swarmCount >= 2 && workerID%3 == 2 && failCounts[1].Load() < 2 {
+						baseIdx = (pIdx + 1) % len(sources)
+					}
+					srcIdx := (baseIdx + attempt) % len(sources)
 					src := sources[srcIdx]
 					reqCtx, reqCancel := context.WithCancel(runCtx)
 					req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, src.url, nil)
@@ -658,12 +756,20 @@ func downloadAssetToPath(ctx context.Context, directClient *http.Client, tag, as
 		}
 	}()
 
-	probedTotal, acceptRanges, bestIdx := probeReleaseDownload(ctx, sources)
-	if bestIdx > 0 && bestIdx < len(sources) {
+	probedTotal, acceptRanges, ranked := probeReleaseDownload(ctx, sources)
+	swarmCount := 1
+	if len(ranked) > 0 {
 		ordered := make([]releaseDownloadSource, 0, len(sources))
-		ordered = append(ordered, sources[bestIdx])
+		seen := make([]bool, len(sources))
+		for _, idx := range ranked {
+			if idx >= 0 && idx < len(sources) && !seen[idx] {
+				ordered = append(ordered, sources[idx])
+				seen[idx] = true
+			}
+		}
+		swarmCount = min(2, len(ordered))
 		for i, s := range sources {
-			if i != bestIdx {
+			if !seen[i] {
 				ordered = append(ordered, s)
 			}
 		}
@@ -675,7 +781,7 @@ func downloadAssetToPath(ctx context.Context, directClient *http.Client, tag, as
 
 	downloadedOK := false
 	if probedTotal >= updateParallelMinBytes && acceptRanges {
-		if err := downloadParallelRanges(ctx, sources, probedTotal, f, progress); err == nil {
+		if err := downloadParallelRanges(ctx, sources, swarmCount, probedTotal, f, progress); err == nil {
 			downloadedOK = true
 		} else if _, rerr := f.Seek(0, io.SeekStart); rerr == nil {
 			_ = f.Truncate(0)
@@ -936,7 +1042,7 @@ func (a *app) downloadUpdate(silent bool) {
 		return
 	}
 	check := u.check
-	u.busy, u.progress, u.err, u.dismissed = true, 0, "", false
+	u.busy, u.progress, u.speedBps, u.err, u.dismissed = true, 0, 0, "", false
 	go func() {
 		if check != nil {
 			checkCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -971,13 +1077,33 @@ func (a *app) downloadUpdate(silent bool) {
 		// that keeps arriving may take longer than any fixed one (#286).
 		// mygo gives up on headers that do not come and on a body that stops.
 		shown := -1
+		dlStarted := time.Now()
+		lastSpeedTick := dlStarted
+		var lastSpeedBytes int64
 		err := r.install(context.Background(), func(done, total int64) {
 			if total <= 0 {
 				return
 			}
-			if pct := int(done * 100 / total); pct != shown { // a frame a percent, not a chunk
+			now := time.Now()
+			pct := int(done * 100 / total)
+			var bps float64
+			if dt := now.Sub(lastSpeedTick).Seconds(); dt >= 0.45 && done > lastSpeedBytes {
+				bps = float64(done-lastSpeedBytes) / dt
+				lastSpeedTick = now
+				lastSpeedBytes = done
+			} else if dt := now.Sub(dlStarted).Seconds(); dt >= 0.25 && done > 0 && bps == 0 && pct != shown {
+				bps = float64(done) / dt
+			}
+			if pct != shown || bps > 0 {
 				shown = pct
-				a.post(func() { u.progress = float64(pct) / 100 })
+				pVal := float64(pct) / 100
+				sVal := bps
+				a.post(func() {
+					u.progress = pVal
+					if sVal > 0 {
+						u.speedBps = sVal
+					}
+				})
 			}
 		})
 		a.post(func() {
@@ -1151,6 +1277,13 @@ func (a *app) updateDialog(c *ui.Context) {
 			ui.Column(c).Gap(6).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Children(func() {
 					status := "正在下载更新，可以放到后台继续看视频"
+					if u.speedBps >= 1024 {
+						if u.speedBps >= 1<<20 {
+							status = fmt.Sprintf("正在下载更新 · 多路加速 %.1f MB/s", u.speedBps/(1<<20))
+						} else {
+							status = fmt.Sprintf("正在下载更新 · 多路加速 %.0f KB/s", u.speedBps/1024)
+						}
+					}
 					right := percent(u.progress)
 					if u.progress >= 1 {
 						status = "正在安装更新"

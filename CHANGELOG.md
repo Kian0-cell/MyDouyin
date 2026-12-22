@@ -1,5 +1,12 @@
 # XoDouyin 更新日志
 
+## v0.3.31 (2026-12-22)
+
+- **彻底根治热更新下载慢的问题（多源 Swarm 协同加速 + 实时网速显示）**：
+  - 修复 `netproxy.WithReleaseMirror` 包装层导致 `cloneHTTP1DownloadClient` 未能禁用 HTTP/2 的隐藏 Bug；
+  - 将自建 `edge.661299.xyz` 与多条国内直连高速 GitHub Release 加速镜像（`ghfile.geekertao.top`、`gh.dpik.top`、`gh-proxy.org`）纳入 512 KiB 真实带宽竞速排序；
+  - 升级为多源 Swarm 协同 12 路并行分片下载（同时叠加前 2 快健康源出口带宽），并在更新弹窗实时显示当前 MB/s 下载速率。
+
 ## v0.3.30 (2026-12-22)
 
 - **全站超级搜索与高级语法全面升级（`Ctrl+K` / `Cmd+K` 全局秒开）**：
