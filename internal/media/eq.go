@@ -39,75 +39,124 @@ type EQConfig struct {
 type EQPreset struct {
 	ID       string
 	Name     string
+	Tag      string // short highlight badge (e.g. "旗舰", "推荐", "")
 	Desc     string
 	PreampDB float64
 	Bands    [EQBandCount]float64
 }
 
-// EQPresets are the built-in curated equalizer presets.
+// EQPresets are the 15 curated audiophile & scene equalizer presets.
 var EQPresets = []EQPreset{
 	{
-		ID:       "flat",
-		Name:     "平直",
-		Desc:     "原始原声，不做频段修饰",
-		PreampDB: 0,
-		Bands:    [EQBandCount]float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		ID:       "harman",
+		Name:     "哈曼曲线",
+		Tag:      "旗舰",
+		Desc:     "国际公认高保真黄金听感曲线，低频饱满有弹性、中频自然顺滑、高频细腻不刺耳（全场景首选）",
+		PreampDB: -1.5,
+		Bands:    [EQBandCount]float64{3.5, 4.0, 2.5, 0.5, -0.5, 0.5, 2.0, 3.0, 2.0, 1.0},
+	},
+	{
+		ID:       "spatial",
+		Name:     "空间全景",
+		Tag:      "旗舰",
+		Desc:     "模拟空间音频与全景声厅堂感，拉开乐器与人声纵深层次，沉浸感拉满",
+		PreampDB: -2.0,
+		Bands:    [EQBandCount]float64{4.5, 3.5, 1.5, -1.0, -1.0, 1.5, 3.0, 4.5, 4.0, 3.5},
+	},
+	{
+		ID:       "hifi",
+		Name:     "纯净 Hi-Fi",
+		Tag:      "推荐",
+		Desc:     "母带级轻微笑曲线，保留原声高解析细节同时提升通透度与空气感，久听不累",
+		PreampDB: -1.0,
+		Bands:    [EQBandCount]float64{2.0, 2.0, 1.0, 0, -0.5, 0, 1.0, 2.0, 2.5, 2.0},
 	},
 	{
 		ID:       "bass",
-		Name:     "低音增强",
-		Desc:     "饱满深沉低频，鼓点与节奏更有冲击力",
-		PreampDB: -2.0,
-		Bands:    [EQBandCount]float64{6.5, 5.5, 4.0, 1.5, 0, -0.5, 0, 1.0, 1.5, 1.0},
+		Name:     "重低音炮",
+		Tag:      "推荐",
+		Desc:     "深潜超低音与强劲鼓点冲击力，说唱、卡点、燃向短视频低频震撼直击耳膜",
+		PreampDB: -2.5,
+		Bands:    [EQBandCount]float64{7.0, 6.0, 4.5, 1.5, 0, -0.5, 0, 1.0, 1.5, 1.0},
 	},
 	{
 		ID:       "vocal",
-		Name:     "人声清晰",
-		Desc:     "突出中高频对白与解说，抑制低频轰鸣",
+		Name:     "人声通透",
+		Tag:      "推荐",
+		Desc:     "突出中高频对白、解说、播客与直播人声清晰度，智能削减环境低频嗡嗡底噪",
 		PreampDB: -1.0,
-		Bands:    [EQBandCount]float64{-2.5, -1.5, -0.5, 1.5, 3.5, 4.5, 4.0, 2.5, 0.5, -1.0},
-	},
-	{
-		ID:       "pop",
-		Name:     "流行",
-		Desc:     "均衡温暖，中低频饱满且高频通透",
-		PreampDB: -1.5,
-		Bands:    [EQBandCount]float64{-1.0, 1.5, 3.5, 4.0, 2.0, 0, -1.0, 1.5, 3.0, 3.5},
+		Bands:    [EQBandCount]float64{-3.0, -2.0, -0.5, 1.5, 3.5, 4.5, 4.0, 2.5, 0.5, -1.0},
 	},
 	{
 		ID:       "cinema",
-		Name:     "影院环绕",
-		Desc:     "强化低频震撼与高频空间感，适合电影剧集",
+		Name:     "影院大片",
+		Tag:      "推荐",
+		Desc:     "强化电影低频氛围与高频环绕细节，短剧、长片与影视解说沉浸感飙升",
 		PreampDB: -2.0,
 		Bands:    [EQBandCount]float64{5.0, 4.0, 2.0, -1.0, -1.5, 1.0, 3.0, 4.0, 3.5, 2.5},
 	},
 	{
+		ID:       "pop",
+		Name:     "流行金曲",
+		Desc:     "温暖耐听、人声靠前、乐器清晰，适配绝大多数华语/欧美流行音乐",
+		PreampDB: -1.5,
+		Bands:    [EQBandCount]float64{-1.0, 1.5, 3.5, 4.0, 2.0, 0, -1.0, 1.5, 3.0, 3.5},
+	},
+	{
 		ID:       "acg",
 		Name:     "ACG / 动漫",
-		Desc:     "明亮清脆的人声与乐器细节，提升空气感",
+		Desc:     "明亮清脆的女声与乐器细节，提升高频空气感，动漫 OP/ED 与二次元神曲绝配",
 		PreampDB: -1.5,
 		Bands:    [EQBandCount]float64{3.0, 2.0, 0.5, -0.5, 1.0, 2.5, 3.5, 4.0, 4.5, 3.0},
 	},
 	{
 		ID:       "electronic",
-		Name:     "电子 / DJ",
-		Desc:     "强劲超低音搭配明亮高频，电音燃感拉满",
+		Name:     "电音 / DJ",
+		Desc:     "强劲下潜超低音搭配闪耀高频泛音，EDM / 舞曲节奏感瞬间拉满",
 		PreampDB: -2.0,
 		Bands:    [EQBandCount]float64{5.5, 4.5, 2.0, 0, -2.0, 1.0, 2.5, 3.5, 4.5, 5.0},
 	},
 	{
 		ID:       "live",
 		Name:     "现场 Live",
-		Desc:     "模拟演出厅声场，增强临场感与人声厚度",
+		Desc:     "模拟演唱会与 Livehouse 真实声场，增强临场厚度与观众氛围感",
 		PreampDB: -1.5,
 		Bands:    [EQBandCount]float64{3.0, 2.0, 1.0, 0.5, 2.0, 3.0, 3.5, 3.0, 2.5, 1.5},
 	},
 	{
+		ID:       "rock",
+		Name:     "摇滚 / 燃向",
+		Desc:     "强化电吉他中高频张力与军鼓冲击力，节奏凌厉充满力量感",
+		PreampDB: -2.0,
+		Bands:    [EQBandCount]float64{4.5, 3.5, 1.5, -1.0, -1.5, 1.5, 3.5, 4.5, 4.0, 2.5},
+	},
+	{
+		ID:       "acoustic",
+		Name:     "古风 / 民谣",
+		Desc:     "温润木吉他、古筝弦乐与细腻人声气息感，舒缓自然富有质感",
+		PreampDB: -1.0,
+		Bands:    [EQBandCount]float64{1.5, 2.0, 2.5, 1.5, 1.0, 1.5, 2.5, 3.0, 2.0, 1.5},
+	},
+	{
+		ID:       "classical",
+		Name:     "古典交响",
+		Desc:     "宽广自然动态与弦乐光泽，精准还原音乐厅空间比例",
+		PreampDB: -1.0,
+		Bands:    [EQBandCount]float64{2.5, 2.0, 1.0, 0, -0.5, -0.5, 0.5, 2.0, 3.0, 3.5},
+	},
+	{
 		ID:       "soft",
-		Name:     "柔和护耳",
-		Desc:     "平滑削减刺耳高频，长时间观看更舒适",
+		Name:     "深夜护耳",
+		Desc:     "平滑柔化刺耳高频与炸耳突响，深夜小音量刷视频也能清晰舒适护耳",
 		PreampDB: 0,
 		Bands:    [EQBandCount]float64{1.0, 1.5, 1.0, 0.5, 0, -1.0, -2.5, -3.5, -4.5, -5.0},
+	},
+	{
+		ID:       "flat",
+		Name:     "平直原声",
+		Desc:     "零频段修饰，原汁原味直通输出",
+		PreampDB: 0,
+		Bands:    [EQBandCount]float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 	},
 }
 

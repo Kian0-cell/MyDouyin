@@ -12,11 +12,18 @@ func TestEQPresetsAndPersistence(t *testing.T) {
 		media.SetGlobalEQ(media.EQConfig{Preset: "flat"})
 	})
 
+	a.applyEQPreset("harman")
+	if !a.eq.Enabled || a.eq.Preset != "harman" {
+		t.Fatalf("expected harman preset enabled, got %+v", a.eq)
+	}
+	if a.eqPresetName() != "哈曼曲线" {
+		t.Fatalf("unexpected preset name: %q", a.eqPresetName())
+	}
 	a.applyEQPreset("bass")
 	if !a.eq.Enabled || a.eq.Preset != "bass" {
 		t.Fatalf("expected bass preset enabled, got %+v", a.eq)
 	}
-	if a.eqPresetName() != "低音增强" {
+	if a.eqPresetName() != "重低音炮" {
 		t.Fatalf("unexpected preset name: %q", a.eqPresetName())
 	}
 	if got := media.GlobalEQ(); got != a.eq {

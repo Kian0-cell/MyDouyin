@@ -212,13 +212,13 @@ func (a *app) eqDialog(c *ui.Context) {
 	if !a.eqOpen {
 		return
 	}
-	panelW, _, topPad := dialogSafeSize(c, 740, 620, 28, 40)
+	panelW, _, topPad := dialogSafeSize(c, 760, 660, 24, 36)
 	ui.DialogBase(c.Key("eq-studio"), &a.eqOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, onOff[float32](pal.dark, 0.58, 0.28)))
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		applyLiquidGlassPanel(panel.Width(panelW).Radius(22).Padding(22, 24).Gap(14).Clip()).Label(tl("音频均衡器"))
+		applyLiquidGlassPanel(panel.Width(panelW).Radius(22).Padding(20, 24).Gap(12).Clip()).Label(tl("音频均衡器"))
 		panel.Children(func() {
 			// Header
 			ui.Row(c).WidthPercent(100).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(12).Children(func() {
@@ -258,42 +258,65 @@ func (a *app) eqDialog(c *ui.Context) {
 				})
 			})
 
-			// Live Frequency Response Curve
-			a.drawEQCurve(c)
-
-			// Preset Pills
-			ui.Column(c).WidthPercent(100).Gap(6).Children(func() {
+			// Top One-Click Flagship Presets Showcase (for effortless 1-click tuning)
+			presetCard := ui.Column(c.Key("eq-presets-card")).WidthPercent(100).Radius(16).Padding(12, 14).Gap(8)
+			applyLiquidGlassCard(presetCard, pal.accent, a.eq.Enabled)
+			presetCard.Children(func() {
+				ui.Row(c).WidthPercent(100).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, "顶级大师调音预设").FontSize(12.5).FontWeight(700).TextColor(pal.strong).SingleLine()
+						ui.Text(c, "· 不会调直接点选，一键切换即时生效").FontSize(11).TextColor(pal.faint).SingleLine()
+					})
+					if a.eq.Enabled && a.eq.Preset == "custom" {
+						ui.Box(c).Height(22).PaddingX(9).Radius(99).AlignItems(ui.Center).Justify(ui.Center).
+							Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.55)).Children(func() {
+							ui.Text(c, "当前：自定义微调").FontSize(10.5).FontWeight(600).TextColor(pal.strong).SingleLine()
+						})
+					}
+				})
 				ui.Row(c).WidthPercent(100).Gap(6).Wrap().Children(func() {
 					for _, preset := range media.EQPresets {
 						active := a.eq.Enabled && a.eq.Preset == preset.ID
-						btn := ui.ButtonBase(c.Key("eq-preset:"+preset.ID)).Height(28).PaddingX(11).Radius(99).
-							AlignItems(ui.Center).FocusRing(false).Label(tl("均衡器预设：" + preset.Name))
+						featured := preset.Tag != ""
+						btn := ui.ButtonBase(c.Key("eq-preset:"+preset.ID)).Height(28).PaddingX(10).Radius(99).
+							AlignItems(ui.Center).Gap(5).FocusRing(false).Label(tl("均衡器预设：" + preset.Name))
 						if active {
-							btn.Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.62))
+							btn.Background(pal.accent.Alpha(0.24)).Border(1, pal.accent.Alpha(0.70))
 						} else if btn.Hovered() {
-							btn.Background(pal.raised).Border(1, pal.hairline)
+							btn.Background(pal.raised).Border(1, onOff(featured, pal.accent.Alpha(0.38), pal.hairline))
+						} else if featured {
+							btn.Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.26))
 						} else {
 							btn.Background(pal.pillBg).Border(1, pal.hairline)
 						}
 						btn.Children(func() {
-							ui.Text(c, preset.Name).FontSize(12).FontWeight(onOff(active, 600, 500)).
+							ui.Text(c, preset.Name).FontSize(12).FontWeight(onOff(active || featured, 600, 500)).
 								TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
+							if featured {
+								tagCol := onOff(preset.Tag == "旗舰", pal.accent, pal.muted)
+								if active {
+									tagCol = pal.accent
+								}
+								ui.Box(c).Padding(1, 5).Radius(99).Background(tagCol.Alpha(0.18)).Children(func() {
+									ui.Text(c, preset.Tag).FontSize(9.5).FontWeight(700).TextColor(tagCol).SingleLine()
+								})
+							}
 						})
 						if btn.Clicked() {
 							a.applyEQPreset(preset.ID)
+							a.toast = "已切换音效：" + preset.Name
 						}
-					}
-					if a.eq.Enabled && a.eq.Preset == "custom" {
-						ui.Box(c).Height(28).PaddingX(11).Radius(99).AlignItems(ui.Center).Justify(ui.Center).
-							Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.55)).Children(func() {
-							ui.Text(c, "自定义").FontSize(12).FontWeight(600).TextColor(pal.strong).SingleLine()
-						})
 					}
 				})
 				if p, ok := media.FindEQPreset(a.eq.Preset); ok {
-					ui.Text(c, p.Desc).FontSize(11.5).TextColor(pal.faint)
+					ui.Text(c, "✨ "+p.Name+"："+p.Desc).FontSize(11.5).TextColor(pal.muted)
+				} else if a.eq.Preset == "custom" {
+					ui.Text(c, "🎛 自定义曲线：可自由拖动下方 10 段推子微调，或点击上方任意大师预设一键切换").FontSize(11.5).TextColor(pal.muted)
 				}
 			})
+
+			// Live Frequency Response Curve
+			a.drawEQCurve(c)
 
 			// 10-Band Vertical Liquid Glass Sliders
 			bandCard := ui.Row(c.Key("eq-bands-card")).WidthPercent(100).Radius(16).Padding(14, 12).Justify(ui.SpaceBetween).AlignItems(ui.Center)
