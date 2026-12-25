@@ -3331,7 +3331,6 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 				if s.v.Mix.ID != "" {
 					mix()
 				}
-				ui.Box(c).Grow(1)
 				a.musicChip(c, s, &hovered)
 			})
 		case s.v.Mix.ID != "":

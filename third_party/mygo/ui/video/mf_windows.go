@@ -178,6 +178,7 @@ const (
 	engineGetError            = 3
 	engineSetSource           = 6
 	engineGetNetworkState     = 8
+	engineSetPreload          = 10
 	engineGetReadyState       = 14
 	engineIsSeeking           = 15
 	engineGetCurrentTime      = 16
@@ -490,6 +491,10 @@ func acquireVideoDevice() (*videoDevice, error) {
 		if !failed(call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D10Multithread)), uintptr(unsafe.Pointer(&d.mt)))) {
 			call(d.mt, multithreadSetProtected, 1)
 		}
+		// Elevate WDDM GPU scheduling priority & bound frame queue latency so
+		// 2K/4K 60fps DXVA hardware decode + VSR stays silky smooth even when
+		// background apps use the GPU.
+		boostDXGIVideoDevice(dev)
 		var token uint32
 		if hr, _, _ := procMFCreateDXGIDeviceManager.Call(uintptr(unsafe.Pointer(&token)), uintptr(unsafe.Pointer(&d.manager))); failed(hr) {
 			d.freeNative()
@@ -910,6 +915,17 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 			}
 			i := (e.shown + 1) % ringSize
 			transferred := e.transfer(i, int(w), int(h))
+			if !transferred && ringSize > 2 {
+				// If the next ring slot's keyed mutex is momentarily held by the
+				// compositor (e.g. 4K 60fps VSR), advance to the following free slot
+				// instead of stalling or dropping the frame.
+				alt := (i + 1) % ringSize
+				if alt != e.shown {
+					if e.transfer(alt, int(w), int(h)) {
+						i, transferred = alt, true
+					}
+				}
+			}
 			if !transferred && e.vdev != nil && videoDeviceRemoved(e.vdev.dev) {
 				// Auto-recover from GPU TDR / sleep-wake / hybrid-GPU switch.
 				if ndev, err := acquireVideoDevice(); err == nil {
@@ -1006,7 +1022,7 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 			return false
 		}
 	}
-	const acquireTimeout = 100 // ms: the renderer reads the texture meanwhile
+	const acquireTimeout = 8 // ms: avoid stalling UI thread; caller falls back to next ring slot
 	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 		return false
 	}
@@ -1080,10 +1096,6 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 	defer e.vdev.ctxMu.Unlock()
 	w, h := f.w, f.h
 	if e.staging == 0 || e.stagingW != w || e.stagingH != h {
-		if e.vsr != nil {
-		e.vsr.close()
-		e.vsr = nil
-	}
 		free(&e.staging)
 		const usageStaging, cpuAccessRead = 3, 0x20000
 		desc := texture2DDesc{Width: uint32(w), Height: uint32(h), MipLevels: 1, ArraySize: 1, Format: 87, SampleCount: 1,

@@ -3,6 +3,7 @@
 package video
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -32,7 +33,8 @@ import (
 // no known length (a live stream) or an HLS or DASH manifest goes to the
 // network source as before.
 
-// rangeStream reads a video at a URL by Range requests.
+// rangeStream reads a video at a URL by Range requests with a 256 KiB
+// read-ahead buffer to minimize loopback HTTP syscalls during 2K/4K 60fps decode.
 type rangeStream struct {
 	url  string
 	size int64
@@ -42,14 +44,18 @@ type rangeStream struct {
 	mu   sync.Mutex
 	pos  int64         // where the next Read reads
 	body io.ReadCloser // the response being read, at at
+	br   *bufio.Reader // 256 KiB buffered reader over body
 	at   int64
 }
 
 // rangeClient reaches servers on this computer, so never through a proxy.
+// Large read/write buffers cut loopback syscalls ~64x on high-bitrate 4K streams.
 var rangeClient = &http.Client{Transport: &http.Transport{
 	Proxy:                 nil,
 	DisableCompression:    true,
-	MaxIdleConnsPerHost:   4,
+	MaxIdleConnsPerHost:   8,
+	ReadBufferSize:        256 << 10,
+	WriteBufferSize:       64 << 10,
 	IdleConnTimeout:       30 * time.Second,
 	ResponseHeaderTimeout: 30 * time.Second,
 }}
@@ -89,7 +95,7 @@ func openRangeStream(rawURL string) *rangeStream {
 		stop()
 		return nil
 	}
-	s.size, s.body = size, resp.Body
+	s.size, s.body, s.br = size, resp.Body, bufio.NewReaderSize(resp.Body, 256<<10)
 	return s
 }
 
@@ -132,16 +138,15 @@ func (s *rangeStream) read(p []byte) (int, error) {
 	}
 	p = p[:min(int64(len(p)), s.size-s.pos)]
 	if s.body != nil && s.pos != s.at {
-		// A little way ahead, as the MP4 reader skips a box it does not
-		// read, reads on; a seek asks again from there.
-		if skip := s.pos - s.at; skip > 0 && skip <= 256<<10 {
-			if _, err := io.CopyN(io.Discard, s.body, skip); err == nil {
+		// A little way ahead (e.g. skipping an interleaved audio chunk in split-audio
+		// MP4 or an unused box) drains from the 256 KiB RAM buffer without reopening HTTP.
+		if skip := s.pos - s.at; skip > 0 && skip <= 512<<10 {
+			if _, err := s.br.Discard(int(skip)); err == nil {
 				s.at = s.pos
 			}
 		}
 		if s.pos != s.at {
-			s.body.Close()
-			s.body = nil
+			s.closeBody()
 		}
 	}
 	n := 0
@@ -153,8 +158,13 @@ func (s *rangeStream) read(p []byte) (int, error) {
 				return n, err
 			}
 			s.body, s.at = resp.Body, s.pos
+			if s.br == nil {
+				s.br = bufio.NewReaderSize(resp.Body, 256<<10)
+			} else {
+				s.br.Reset(resp.Body)
+			}
 		}
-		m, err := io.ReadFull(s.body, p[n:])
+		m, err := io.ReadFull(s.br, p[n:])
 		n += m
 		s.pos += int64(m)
 		s.at += int64(m)

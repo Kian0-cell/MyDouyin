@@ -20,7 +20,34 @@ var (
 	mfMediaEngineAudioCategory        = guid{0xc8d4c51d, 0x350e, 0x41f2, [8]byte{0xba, 0x46, 0xfa, 0xeb, 0xbb, 0x08, 0x57, 0xf6}}
 	mfMediaEngineAudioEndpointRole    = guid{0xd2cb93d1, 0x116a, 0x44f2, [8]byte{0x93, 0x85, 0xf7, 0xd0, 0xfd, 0xa2, 0xfb, 0x46}}
 	mfMediaEngineStreamContainsAlpha  = guid{0x5cbfaf44, 0xd2b2, 0x4cfb, [8]byte{0x80, 0xa7, 0xd4, 0x29, 0xc7, 0x4c, 0x78, 0x9d}}
+	mfMediaEngineContinueOnCodecError = guid{0xdbcdb7f9, 0x48e4, 0x4295, [8]byte{0xb7, 0x0d, 0xd5, 0x18, 0x23, 0x4e, 0xeb, 0x38}}
+	iidIDXGIDevice                    = guid{0x54ec77fa, 0x1377, 0x44e6, [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
+	iidIDXGIDevice1                   = guid{0x77db970f, 0x6276, 0x48ba, [8]byte{0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}}
 )
+
+const (
+	dxgiDeviceSetGPUThreadPriority = 10
+	dxgiDevice1SetMaxFrameLatency  = 12
+)
+
+// boostDXGIVideoDevice raises the WDDM GPU scheduling priority for video
+// decode/VSR (+2) and caps DXGI frame latency to 2 frames so high-fps 2K/4K
+// playback maintains tight frame pacing under load.
+func boostDXGIVideoDevice(dev uintptr) {
+	if dev == 0 {
+		return
+	}
+	var dxgiDev uintptr
+	if !failed(call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))) && dxgiDev != 0 {
+		call(dxgiDev, dxgiDeviceSetGPUThreadPriority, 2)
+		free(&dxgiDev)
+	}
+	var dxgiDev1 uintptr
+	if !failed(call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidIDXGIDevice1)), uintptr(unsafe.Pointer(&dxgiDev1)))) && dxgiDev1 != 0 {
+		call(dxgiDev1, dxgiDevice1SetMaxFrameLatency, 2)
+		free(&dxgiDev1)
+	}
+}
 
 const (
 	wicFactoryCreateBitmap = 17
@@ -187,7 +214,7 @@ func (s source) empty() bool {
 
 func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uintptr, err error) {
 	var attrs, factory uintptr
-	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 7); failed(hr) {
+	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 8); failed(hr) {
 		return 0, 0, fmt.Errorf("video: MFCreateAttributes: %#x", uint32(hr))
 	}
 	defer free(&attrs)
@@ -196,14 +223,16 @@ func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uint
 		call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.vdev.manager)
 	}
 	const (
-		formatB8G8R8A8Unorm = 87
-		audioCategoryMedia  = 11 // AudioCategory_Media -> MMCSS high-precision multimedia scheduling
-		eMultimediaRole     = 1  // ERole::eMultimedia
+		formatB8G8R8A8Unorm    = 87
+		audioCategoryMedia     = 11 // AudioCategory_Media -> MMCSS high-precision multimedia scheduling
+		eMultimediaRole        = 1  // ERole::eMultimedia
+		mfMediaEnginePreloadAuto = 3 // MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC -> pre-buffer & pre-decode opening GOP
 	)
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineVideoOutputFormat)), formatB8G8R8A8Unorm)
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineAudioCategory)), audioCategoryMedia)
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineAudioEndpointRole)), eMultimediaRole)
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineStreamContainsAlpha)), 0)
+	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineContinueOnCodecError)), 1)
 	if s.data == nil && s.path == "" && isLoopback(s.url) {
 		if store := directResolverStore(); store != 0 {
 			call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineSourceResolverConfigStore)), store)
@@ -219,6 +248,7 @@ func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uint
 	if hr := call(factory, factoryCreateInstance, 0, attrs, uintptr(unsafe.Pointer(&engine))); failed(hr) {
 		return 0, 0, fmt.Errorf("video: IMFMediaEngineClassFactory.CreateInstance: %#x", uint32(hr))
 	}
+	call(engine, engineSetPreload, mfMediaEnginePreloadAuto)
 	call(engine, comQueryInterface, uintptr(unsafe.Pointer(&iidIMFMediaEngineEx)), uintptr(unsafe.Pointer(&ex)))
 
 	// Temporarily bind to bind source via existing helpers.

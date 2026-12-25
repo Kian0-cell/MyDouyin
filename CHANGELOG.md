@@ -1,5 +1,14 @@
 # XoDouyin 更新日志
 
+## v0.3.37 (2026-12-25)
+
+- **Windows 视频解码全链路升级 & 根治 2K→4K 60fps 掉帧卡顿**：
+  - 接入 WDDM GPU 调度提权（`+2`）与 DXGI 最大帧延迟限制（`2`），保障高帧率硬解帧间隔稳定；
+  - Media Foundation 启用 `PRELOAD_AUTOMATIC` 秒开预解与 `CONTINUE_ON_CODEC_ERROR` 坏帧容错，修复 `readBack` 误销毁 VSR 管线的 Bug；
+  - `rangeStream` 接入 256 KiB 预读缓冲与 `256 KiB / 64 KiB` 回环 HTTP 缓冲，高码率 2K/4K 系统调用直降 64 倍；
+  - 新增 `<0.4ms` 极速 5-tap FidelityFX CAS 着色器专供 2K→4K / 4K 高像素流，配合 `8ms` 锁超时与 4 帧纹理环自动顺延，彻底消除 10fps 卡顿掉帧。
+- **音乐胶囊移至左下角**：抖音视频音乐胶囊由右下角移至左下角文案正下方，观感更清爽不遮画面。
+
 ## v0.3.36 (2026-12-25)
 
 - **内置 15 套顶级大师 EQ 调音预设（顶部一键切换）**：

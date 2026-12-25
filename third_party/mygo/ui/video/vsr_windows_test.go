@@ -18,6 +18,10 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 	if err != nil || len(ps) == 0 {
 		t.Fatalf("compileHLSL ps_5_0 failed: %v (len=%d)", err, len(ps))
 	}
+	psFast, err := compileHLSL(casFastPixelShaderHLSL, "main", "ps_5_0")
+	if err != nil || len(psFast) == 0 {
+		t.Fatalf("compileHLSL fast ps_5_0 failed: %v (len=%d)", err, len(psFast))
+	}
 
 	dev, ctx, _, err := device.NewForVideo()
 	if err != nil {
