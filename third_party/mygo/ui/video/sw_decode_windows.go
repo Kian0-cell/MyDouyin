@@ -11,11 +11,15 @@ import (
 	"github.com/egoist/mygo/internal/media"
 )
 
-// Windows Imaging Component (WIC) COM GUIDs & vtable indices (wincodec.h).
+// Windows Imaging Component (WIC) COM GUIDs & vtable indices (wincodec.h)
+// plus Media Foundation high-performance playback attributes (mfmediaengine.h).
 var (
-	clsidWICImagingFactory    = guid{0xcacaf262, 0x9370, 0x4615, [8]byte{0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}}
-	iidIWICImagingFactory     = guid{0xec5ec8a9, 0xc395, 0x4314, [8]byte{0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}}
-	guidWICPixelFormat32BGRA  = guid{0x6fddc324, 0x4e03, 0x4bfe, [8]byte{0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}}
+	clsidWICImagingFactory            = guid{0xcacaf262, 0x9370, 0x4615, [8]byte{0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}}
+	iidIWICImagingFactory             = guid{0xec5ec8a9, 0xc395, 0x4314, [8]byte{0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}}
+	guidWICPixelFormat32BGRA          = guid{0x6fddc324, 0x4e03, 0x4bfe, [8]byte{0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}}
+	mfMediaEngineAudioCategory        = guid{0xc8d4c51d, 0x350e, 0x41f2, [8]byte{0xba, 0x46, 0xfa, 0xeb, 0xbb, 0x08, 0x57, 0xf6}}
+	mfMediaEngineAudioEndpointRole    = guid{0xd2cb93d1, 0x116a, 0x44f2, [8]byte{0x93, 0x85, 0xf7, 0xd0, 0xfd, 0xa2, 0xfb, 0x46}}
+	mfMediaEngineStreamContainsAlpha  = guid{0x5cbfaf44, 0xd2b2, 0x4cfb, [8]byte{0x80, 0xa7, 0xd4, 0x29, 0xc7, 0x4c, 0x78, 0x9d}}
 )
 
 const (
@@ -183,7 +187,7 @@ func (s source) empty() bool {
 
 func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uintptr, err error) {
 	var attrs, factory uintptr
-	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 4); failed(hr) {
+	if hr, _, _ := procMFCreateAttributes.Call(uintptr(unsafe.Pointer(&attrs)), 7); failed(hr) {
 		return 0, 0, fmt.Errorf("video: MFCreateAttributes: %#x", uint32(hr))
 	}
 	defer free(&attrs)
@@ -191,8 +195,15 @@ func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uint
 	if !swDecode {
 		call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineDXGIManager)), e.vdev.manager)
 	}
-	const formatB8G8R8A8Unorm = 87
+	const (
+		formatB8G8R8A8Unorm = 87
+		audioCategoryMedia  = 11 // AudioCategory_Media -> MMCSS high-precision multimedia scheduling
+		eMultimediaRole     = 1  // ERole::eMultimedia
+	)
 	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineVideoOutputFormat)), formatB8G8R8A8Unorm)
+	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineAudioCategory)), audioCategoryMedia)
+	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineAudioEndpointRole)), eMultimediaRole)
+	call(attrs, attrSetUINT32, uintptr(unsafe.Pointer(&mfMediaEngineStreamContainsAlpha)), 0)
 	if s.data == nil && s.path == "" && isLoopback(s.url) {
 		if store := directResolverStore(); store != 0 {
 			call(attrs, attrSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineSourceResolverConfigStore)), store)

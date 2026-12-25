@@ -1,5 +1,13 @@
 # XoDouyin 更新日志
 
+## v0.3.34 (2026-12-25)
+
+- **Windows 视频解码与播放管线全面升级**：
+  - Media Foundation 注入 `AudioCategory_Media` / `eMultimedia` 高精度 MMCSS 调度属性并关闭无效 Alpha 通道合成；
+  - 新增 DXVA 硬解失败（如 10-bit Hi10P / 异常封装）自动无缝降级软件 MFT 解码自愈，以及 GPU 休眠唤醒/TDR 自动重建恢复；
+  - 升级 4 帧无锁纹理环（适配 60/120fps + RTX 超分）、8ms 极速首帧轮询与 6 MiB 4K VOD 预读窗口。
+- **恢复 96 张 / 56 MiB 封面缓存**：保持大容量封面内存缓存，回看与列表加载更快。
+
 ## v0.3.33 (2026-12-25)
 
 - **无损同步上游 554 笔最新提交（完整保留全部 XoDouyin 自有功能）**：

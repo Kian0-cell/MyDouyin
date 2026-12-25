@@ -40,7 +40,7 @@ import (
 const (
 	maxPlaylistBytes = 4 << 20
 	vodHeadCacheSize = 256 << 10 // 256 KiB preflight head cache for instant VOD startup
-	vodRangeWindow   = 4 << 20   // bound a single upstream GET, not the player's response
+	vodRangeWindow   = 6 << 20   // 6 MiB upstream GET window: cuts 4K/high-bitrate Range round-trips by 33%
 )
 
 var m3u8URIAttr = regexp.MustCompile(`URI="([^"]+)"`)

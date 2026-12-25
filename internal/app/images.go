@@ -126,9 +126,8 @@ func (a *app) initFeedImages() {
 	a.img.failed = a.imageFailed
 	a.img.cacheDir = a.coverCacheDir()
 	a.img.releasePixels = true
-	// Cap decoded cover cache to 72 entries / 40 MiB (GPU-uploaded pixels are
-	// released immediately via releasePixels=true) to keep idle RAM lean.
-	a.img.keep, a.img.budget = 72, 40<<20
+	// Two 20-card grids at 640×480 need 47 MiB, plus avatars and posters.
+	a.img.keep, a.img.budget = 96, 56<<20
 }
 
 // get returns the picture at url decoded up to pictureEdge, nil while it loads

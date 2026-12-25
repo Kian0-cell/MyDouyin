@@ -33,7 +33,7 @@ import (
 // window's device by an NT handle and ordered by a keyed mutex (key 0),
 // which the renderer opens once and reads where it is.
 
-const ringSize = 3
+const ringSize = 4
 
 // mp4Start is where the engine has Media Foundation begin an MP4, in
 // place of 0. Played from 0 (as it opens, sought to 0, or looping by
@@ -721,6 +721,27 @@ func (e *mfEngine) event(event uint32, param1 uintptr, param2 uint32) {
 	e.mu.Lock()
 	switch event {
 	case eventError:
+		// Auto-recover from DXVA hardware decode failure (e.g. 10-bit H.264 Hi10P
+		// or unsupported codec profile: MF_MEDIA_ENGINE_ERR_DECODE=3 / SRC_NOT_SUPPORTED=4)
+		// by seamlessly falling back to Windows CPU software MFT decode once.
+		if (param1 == 3 || param1 == 4) && !e.swDecode && !e.swTried && !e.src.empty() {
+			e.state = media.Loading
+			e.err = nil
+			e.mu.Unlock()
+			go func(code uintptr, hr uint32) {
+				if !e.switchToSWDecode(max(e.w, 1280), max(e.h, 720)) {
+					e.mu.Lock()
+					e.state = media.Failed
+					e.err = fmt.Errorf("video: Media Foundation could not play the video (error %d, %#x)", code, hr)
+					wake := e.wake
+					e.mu.Unlock()
+					if wake != nil {
+						wake()
+					}
+				}
+			}(param1, param2)
+			return
+		}
 		e.state = media.Failed
 		e.err = fmt.Errorf("video: Media Foundation could not play the video (error %d, %#x)", param1, param2)
 	case eventEnded:
@@ -888,7 +909,27 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 				}
 			}
 			i := (e.shown + 1) % ringSize
-			if e.transfer(i, int(w), int(h)) {
+			transferred := e.transfer(i, int(w), int(h))
+			if !transferred && e.vdev != nil && videoDeviceRemoved(e.vdev.dev) {
+				// Auto-recover from GPU TDR / sleep-wake / hybrid-GPU switch.
+				if ndev, err := acquireVideoDevice(); err == nil {
+					oldDev := e.vdev
+					for k := range e.ring {
+						e.freeFrame(&e.ring[k])
+					}
+					if e.vsr != nil {
+						e.vsr.close()
+						e.vsr = nil
+					}
+					e.vdev = ndev
+					oldDev.put()
+					if !e.swDecode && e.vdev.manager != 0 {
+						e.swTried = false
+					}
+					transferred = e.transfer(i, int(w), int(h))
+				}
+			}
+			if transferred {
 				e.shown, changed = i, true
 				e.w, e.h = int(w), int(h)
 				e.lastSRGen = curSRGen
@@ -935,7 +976,10 @@ func (e *mfEngine) pollFirst() {
 		return
 	}
 	e.polling = true
-	time.AfterFunc(e.Interval(), func() {
+	// Cap first-frame poll interval to 8ms so the opening frame renders with
+	// minimal startup latency even on 24/25fps streams.
+	pollWait := min(e.Interval(), 8*time.Millisecond)
+	time.AfterFunc(pollWait, func() {
 		e.mu.Lock()
 		e.polling = false
 		wake := e.wake
