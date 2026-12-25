@@ -532,7 +532,7 @@ func (a *app) view(c *ui.Context) {
 	xmInputFocused := a.mode == modeXimalaya && a.xm != nil && a.xm.inputFocused(c)
 	pluginInputFocused := a.mode.isPlugin() && a.activePlugin() != nil && a.activePlugin().inputFocused(c)
 	collectFolderInput := a.collectFolders != nil && a.collectFolders.open && a.collectFolders.newOpen
-	modalOpen := a.quitConfirmOpen || a.settingsOpen || a.upd.dialogOpen || a.loginOpen || a.webview2ModalOpen() || a.group.open || a.cmShare != nil && a.isShortVideo() || a.relations.open || a.picViewer.open || a.dyPreview.open || giftOpen || a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.liveModalOpen() || a.xmModalOpen() || a.pluginModalOpen() || a.hubUI.open || a.bookmarkPick.open || a.dl.open || a.lv.modalOpen() && a.isShortVideo() || a.browser.switcherOpen || a.browser.quick.open
+	modalOpen := a.quitConfirmOpen || a.settingsOpen || a.eqOpen || a.upd.dialogOpen || a.loginOpen || a.webview2ModalOpen() || a.group.open || a.cmShare != nil && a.isShortVideo() || a.relations.open || a.picViewer.open || a.dyPreview.open || giftOpen || a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.liveModalOpen() || a.xmModalOpen() || a.pluginModalOpen() || a.hubUI.open || a.bookmarkPick.open || a.dl.open || a.lv.modalOpen() && a.isShortVideo() || a.browser.switcherOpen || a.browser.quick.open
 	a.hoverBlocked = modalOpen || a.split.on || a.hgPlaying() || a.rrPlaying() || a.tvPlaying() || a.tvLivePlaying() || a.pluginPlaying()
 	if a.hoverBlocked {
 		a.stopHoverPreview()
@@ -573,6 +573,11 @@ func (a *app) view(c *ui.Context) {
 		}
 		a.appMuteKeys(c) // #981
 		a.tabMuteKeys(c) // #1173
+		c.OnShortcut(ui.Alt, ui.KeyE, func() {
+			if !c.ShortcutRepeated() {
+				a.eqOpen = !a.eqOpen
+			}
+		})
 		if a.hgPlaying() && a.hg.player != nil {
 			a.hgPickerKeys(c) // before ↑/↓, the seek keys and Escape, which it takes while 选集 picks
 		}
@@ -953,6 +958,7 @@ func (a *app) view(c *ui.Context) {
 		c.Invalidate()
 	}
 	a.settingsOver(c)
+	a.eqDialog(c)
 	a.sessionVaultDialog(c)
 	a.webview2RuntimeDialog(c)
 	a.updateDialog(c)
@@ -5340,6 +5346,22 @@ func (a *app) volumeControl(c *ui.Context, key, label string, loud float64, held
 		if reset.Clicked() {
 			return 1, true
 		}
+	}
+	eqBtn := ui.ButtonBase(c.Key(key+"-eq")).AlignSelf(ui.Center).PaddingX(6).Height(22).Radius(7).Margin(5, 0, 1, 0).
+		Justify(ui.Center).AlignItems(ui.Center).FocusRing(false).Label(tl("音频均衡器"))
+	if a.eq.Enabled {
+		eqBtn.Background(vid.accent.Alpha(0.28)).Border(1, vid.accent.Alpha(0.65))
+	} else if eqBtn.Hovered() {
+		eqBtn.Background(ui.RGBA(255, 255, 255, 0.14)).Border(1, ui.RGBA(255, 255, 255, 0.22))
+	} else {
+		eqBtn.Background(ui.RGBA(255, 255, 255, 0.06)).Border(1, ui.RGBA(255, 255, 255, 0.12))
+	}
+	eqBtn.Children(func() {
+		ui.Text(c, "EQ").FontSize(10.5).FontWeight(700).TextColor(onOff(a.eq.Enabled, white, vid.text)).SingleLine()
+	})
+	if eqBtn.Clicked() {
+		a.menus.dismiss()
+		a.eqOpen = true
 	}
 	return v, set
 }

@@ -3,7 +3,23 @@ package audio
 import (
 	"math"
 	"slices"
+	"sync/atomic"
 )
+
+// masterDSP is an optional post-mix stereo float32 processor (e.g., 10-band EQ)
+// invoked on the audio output thread right before final clamping.
+var masterDSP atomic.Pointer[func([]float32, int)]
+
+// SetMasterDSP installs a post-mix stereo float32 processor called with
+// interleaved stereo samples and sampleRate on the audio output thread.
+// Passing nil removes the processor.
+func SetMasterDSP(fn func(samples []float32, sampleRate int)) {
+	if fn == nil {
+		masterDSP.Store(nil)
+		return
+	}
+	masterDSP.Store(&fn)
+}
 
 // voices are the voices playing, or fading out, under mu.
 var voices []*voice
@@ -491,6 +507,11 @@ func mixLocked(out []float32, rate int) bool {
 	f := int64(len(out) / channels)
 	mixed += f
 	unheard = min(unheard+f, held)
+	if n > 0 {
+		if fn := masterDSP.Load(); fn != nil {
+			(*fn)(out, rate)
+		}
+	}
 	for i, s := range out {
 		out[i] = min(max(s, -1), 1)
 	}

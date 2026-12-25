@@ -1056,6 +1056,7 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 	if a.pinButton(c).Clicked() {
 		a.toggleAlwaysOnTop()
 	}
+	a.eqTopButton(c)
 	ui.Box(c.Key("settings-wrap")).Children(func() {
 		if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 			a.settingsOpen = true
@@ -1287,6 +1288,7 @@ func (a *app) topRight(c *ui.Context) {
 			a.pluginTopRight(c, nameW)
 		}
 		if !horizSplit {
+			a.eqTopButton(c)
 			ui.Box(c.Key("settings-wrap")).Children(func() {
 				if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 					a.settingsOpen = true

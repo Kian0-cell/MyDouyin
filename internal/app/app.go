@@ -601,6 +601,8 @@ type app struct {
 	hideGuess      bool               // 隐藏抖音猜你想搜: no 猜你想搜 under it, and none asked for (#1188)
 	guess          dyGuess            // 猜你想搜 under the empty search box (#1188)
 	loudnessNorm   bool               // 音量均衡: level every stream's loudness
+	eq             media.EQConfig     // 10-band real-time audio equalizer
+	eqOpen         bool               // Liquid Glass EQ Studio modal open
 	comp           companionSvc       // 客厅伴侣服务 (companion.go)
 	dmOff          bool               // bullet comments hidden in a mode whose 弹 was never toggled: the one 弹 of before #771
 	dmOffBy        map[string]bool    // each mode's own 弹, by appMode.String (#771)
@@ -4006,6 +4008,10 @@ func (a *app) moreComments(sh *sheet) {
 func (a *app) escape() {
 	// A bar's menu first, before full screen and the page (#1296).
 	if a.menus.dismiss() {
+		return
+	}
+	if a.eqOpen {
+		a.eqOpen = false
 		return
 	}
 	if a.bookmarkPick.open {

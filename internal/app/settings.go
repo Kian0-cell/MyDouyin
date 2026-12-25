@@ -25,6 +25,7 @@ import (
 	"douyin/internal/fq"
 	"douyin/internal/hub"
 	livepkg "douyin/internal/live"
+	"douyin/internal/media"
 	"douyin/internal/netproxy"
 	"douyin/internal/plugin"
 	"douyin/internal/yt"
@@ -66,7 +67,8 @@ type settings struct {
 	SkipAds               bool          `json:"skipAds,omitempty"`         // 推荐 skips what Douyin marks an ad, 带货 among them (#183)
 	DouyinFilter          dyFilter      `json:"douyinFilter,omitzero"`     // how far SkipAds goes, and 推荐流过滤与屏蔽 (#908, #909)
 	QuietLikes            bool          `json:"quietLikes,omitempty"`      // 点赞不计入通知红点 (#766)
-	LoudnessNorm          bool          `json:"loudnessNorm,omitempty"`    // 音量均衡
+	LoudnessNorm          bool           `json:"loudnessNorm,omitempty"`    // 音量均衡
+	EQ                    media.EQConfig `json:"eq,omitzero"`               // 10 段实时音频均衡器
 	Danmaku               bool          `json:"danmaku"`
 	DanmakuSpeed          float64       `json:"danmakuSpeed,omitempty"`
 	DanmakuSize           float32       `json:"danmakuSize,omitempty"`
@@ -399,6 +401,7 @@ func (s settings) equal(other settings) bool {
 		s.HideDouyinHot == other.HideDouyinHot &&
 		s.HideDouyinGuess == other.HideDouyinGuess &&
 		s.LoudnessNorm == other.LoudnessNorm &&
+		s.EQ == other.EQ &&
 		s.Danmaku == other.Danmaku &&
 		maps.Equal(s.DanmakuByMode, other.DanmakuByMode) &&
 		s.DanmakuSpeed == other.DanmakuSpeed &&
@@ -1023,6 +1026,8 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.applyThemeSource()
 	a.loudnessNorm = s.LoudnessNorm
 	loudnessNormNow.Store(a.loudnessNorm)
+	a.eq = media.SanitizeEQConfig(s.EQ)
+	media.SetGlobalEQ(a.eq)
 	a.volumeBoost, a.volumeMaxPct = s.VolumeBoost, normalizeVolumeMax(s.VolumeMax)
 	a.muteOnStartup = s.MuteOnStartup
 	if load && a.settingsFile == "" { // first load only, not a backup restore
@@ -1416,6 +1421,7 @@ func (a *app) current() settings {
 		HideDouyinHot:       a.hideDouyinHot,
 		HideDouyinGuess:     a.hideGuess,
 		LoudnessNorm:        a.loudnessNorm,
+		EQ:                  a.eq,
 		Danmaku:             !a.dmOff,
 		DanmakuByMode:       negated(a.dmOffBy),
 		DanmakuSpeed:        dm.Speed,
@@ -3446,6 +3452,32 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			if ui.Switch(c.Key("loudnessNorm"), &on).Label(tl("音量均衡开关")).Changed() {
 				a.setLoudnessNorm(on)
 			}
+		})
+		s.row("音频均衡器 (10 段 EQ)", "实时调节 31Hz–16kHz 频段与预设音效，内置防削波软限幅", func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				on := a.eq.Enabled
+				if ui.Switch(c.Key("settings-eq-switch"), &on).Label(tl("音频均衡器开关")).Changed() {
+					cfg := a.eq
+					cfg.Enabled = on
+					a.setEQConfig(cfg, true)
+				}
+				openBtn := ui.ButtonBase(c.Key("settings-eq-open")).Height(28).PaddingX(11).Radius(8).
+					AlignItems(ui.Center).Gap(5).FocusRing(false).Label(tl("打开均衡器"))
+				if a.eq.Enabled {
+					openBtn.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.50))
+				} else {
+					openBtn.Background(pal.raised).Border(1, pal.hairline)
+				}
+				openBtn.Children(func() {
+					ui.Icon(c, iconEQ).Size(13, 13).TextColor(onOff(a.eq.Enabled, pal.accent, pal.text))
+					lbl := onOff(a.eq.Enabled, "调音 · "+a.eqPresetName(), "打开均衡器")
+					ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(onOff(a.eq.Enabled, pal.strong, pal.text)).SingleLine()
+				})
+				if openBtn.Clicked() {
+					a.settingsOpen = false
+					a.eqOpen = true
+				}
+			})
 		})
 		s.row("连按两次空格点赞", "240ms 内快速连按两次空格直接点赞且不暂停画面（抖音 / TikTok / 红果 / B 站）", func() {
 			on := !a.doubleSpaceLikeOff

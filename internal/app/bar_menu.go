@@ -131,8 +131,23 @@ func (a *app) barMenu(c *ui.Context, key string, anchor ui.Element, open *bool, 
 func (a *app) barMenuRect(c *ui.Context, key string, anchor ui.Element, open *bool, width float32, items func(), rect *ui.Rect) ui.Element {
 	return a.barPopover(c, key, open, func() ui.Element {
 		return ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
-			panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(5).Gap(1).Width(width).
-				Radius(10).Background(ui.Hex("#2b2b2e")).Border(0.5, ui.RGBA(255, 255, 255, 0.14)).Shadow(0, 8, 24, -4, ui.RGBA(0, 0, 0, 0.4)).
+			panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).
+				Radius(13).
+				LinearGradient(ui.LinearGradient{
+					Angle: 150,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(34, 38, 54, 0.88), At: 0},
+						{Color: ui.RGBA(18, 20, 30, 0.92), At: 1},
+					},
+				}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+					Angle: 135,
+					Stops: []ui.GradientStop{
+						{Color: ui.RGBA(255, 255, 255, 0.34), At: 0},
+						{Color: ui.RGBA(255, 255, 255, 0.10), At: 0.5},
+						{Color: ui.RGBA(160, 195, 255, 0.22), At: 1},
+					},
+				}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
+				Shadow(0, 12, 32, -6, ui.RGBA(0, 0, 0, 0.65)).
 				Role(ui.RoleMenu).FocusGroup(ui.Vertical).
 				Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
 			if rect != nil && panel.Bounds().W > 0 {
