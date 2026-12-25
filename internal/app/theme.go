@@ -160,6 +160,15 @@ func parsePluginAccent(raw string) ui.Color {
 	return ui.Hex("#" + s)
 }
 
+// pageWash is the subtle gradient backdrop for plugin feed pages.
+func pageWash() ui.LinearGradient {
+	return ui.LinearGradient{
+		From:  onOff(pal.dark, ui.Hex("#111726"), ui.Hex("#DFEAFB")),
+		To:    onOff(pal.dark, ui.Hex("#0B0A12"), ui.Hex("#F2EDF8")),
+		Angle: 150,
+	}
+}
+
 // paletteFor returns the window palette for the given appearance and app mode
 // without mutating lightPal or darkPal. Every mode shares one ground (pure
 // black when dark), so switching modes never shifts it; each has its own
@@ -211,6 +220,98 @@ func (a *app) paletteFor(dark bool, mode appMode) palette {
 	return paletteFor(dark, mode)
 }
 
+// normalizePluginTheme normalizes a per-plugin theme override to "light",
+// "dark", or "" (follow global theme).
+func normalizePluginTheme(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "light":
+		return "light"
+	case "dark":
+		return "dark"
+	default:
+		return ""
+	}
+}
+
+func normalizePluginThemes(in map[string]string) map[string]string {
+	var out map[string]string
+	for id, raw := range in {
+		id = strings.TrimSpace(id)
+		v := normalizePluginTheme(raw)
+		if id == "" || v == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[id] = v
+	}
+	return out
+}
+
+func (a *app) pluginTheme(id string) string {
+	if a == nil {
+		return ""
+	}
+	return normalizePluginTheme(a.pluginThemes[strings.TrimSpace(id)])
+}
+
+func (a *app) setPluginTheme(id, theme string) {
+	if a == nil {
+		return
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	norm := normalizePluginTheme(theme)
+	if norm == "" {
+		delete(a.pluginThemes, id)
+	} else {
+		if a.pluginThemes == nil {
+			a.pluginThemes = map[string]string{}
+		}
+		a.pluginThemes[id] = norm
+	}
+	if a.mode.isPlugin() && a.resolvePluginID(a.mode) == id {
+		a.applyThemeSource()
+		a.redraw()
+	}
+	a.saveSettings()
+}
+
+func (a *app) effectiveThemeFor(mode appMode) string {
+	if a == nil {
+		return ""
+	}
+	if mode.isPlugin() {
+		if id := a.resolvePluginID(mode); id != "" {
+			if override := a.pluginTheme(id); override != "" {
+				return override
+			}
+		}
+	}
+	return a.orbit.theme
+}
+
+func (a *app) isDarkFor(mode appMode) bool {
+	switch a.effectiveThemeFor(mode) {
+	case "dark":
+		return true
+	case "light":
+		return false
+	default:
+		if a == nil || a.win == nil {
+			return false
+		}
+		return mygo.Theme.IsDark()
+	}
+}
+
+func (a *app) effectiveIsDark() bool {
+	return a.isDarkFor(a.mode)
+}
+
 // orbitIsDark reports whether the window is dark: as chosen, or as the system is.
 func (a *app) orbitIsDark() bool {
 	switch a.orbit.theme {
@@ -226,22 +327,62 @@ func (a *app) orbitIsDark() bool {
 	}
 }
 
+func (a *app) effectiveThemeSource() mygo.ThemeSource {
+	switch a.effectiveThemeFor(a.mode) {
+	case "dark":
+		return mygo.ThemeDark
+	case "light":
+		return mygo.ThemeLight
+	default:
+		return mygo.ThemeSystem
+	}
+}
+
+const linuxGTKTitlebarButtonCSS = `headerbar.mygo-window-controls button.titlebutton,
+headerbar.mygo-window-controls button.titlebutton:hover,
+headerbar.mygo-window-controls button.titlebutton:active {
+	background-size: 18px 18px;
+	background-repeat: no-repeat;
+	background-position: center;
+}`
+
+var (
+	applyNativeThemeSource = func(src mygo.ThemeSource) { mygo.Theme.SetSource(src) }
+	applyNativeGTKCSS      = func(css string) error { return nil }
+)
+
 // applyThemeSource has the native parts (menus, scroll bars) follow the choice.
 func (a *app) applyThemeSource() {
 	if a.win == nil {
 		return
 	}
-	switch a.orbit.theme {
-	case "dark":
-		mygo.Theme.SetSource(mygo.ThemeDark)
-	case "light":
-		mygo.Theme.SetSource(mygo.ThemeLight)
-	default:
-		mygo.Theme.SetSource(mygo.ThemeSystem)
+	src := a.effectiveThemeSource()
+	applyNativeThemeSource(src)
+	_ = applyNativeGTKCSS(linuxGTKTitlebarButtonCSS)
+	a.appliedThemeSource = src
+	a.appliedThemeSourceSet = true
+}
+
+func (a *app) syncThemeSource() {
+	if a.win == nil {
+		return
+	}
+	if !a.appliedThemeSourceSet || a.appliedThemeSource != a.effectiveThemeSource() {
+		a.applyThemeSource()
 	}
 }
 
 func (a *app) toggleOrbitTheme() {
 	a.orbit.theme = onOff(a.orbitIsDark(), "light", "dark")
 	a.applyThemeSource()
+}
+
+func (a *app) toggleEffectiveTheme() {
+	if a.mode.isPlugin() {
+		if id := a.resolvePluginID(a.mode); id != "" && a.pluginTheme(id) != "" {
+			a.setPluginTheme(id, onOff(a.effectiveIsDark(), "light", "dark"))
+			return
+		}
+	}
+	a.toggleOrbitTheme()
 }

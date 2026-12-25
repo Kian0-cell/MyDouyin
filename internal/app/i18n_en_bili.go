@@ -201,6 +201,9 @@ var enTextBili = map[string]string{
 	"视频卡片悬停预览":         "Video previews on hover",
 	"视频卡片悬停预览开关":       "Toggle video previews on hover",
 	"鼠标停在封面上时静音播放视频片段": "Play a muted clip when you hover over a cover",
+	"楼中楼回复自动加载":        "Auto-load reply threads",
+	"楼中楼回复自动加载开关":      "Toggle auto-loading reply threads",
+	"TikTok、B 站、YouTube、红果、人人视频与番茄的评论展开回复后，滚到底自动加载下一页；关闭时点一次按钮加载一批。抖音始终手动展开，一级评论不受影响": "On TikTok, Bilibili, YouTube, Hongguo, Renren and Fanqie, an opened reply thread loads its next page when you scroll to its end. Off, each click loads one batch. Douyin threads always open by hand. Top-level comments are not affected",
 
 	"历史记录":      "History",
 	"收藏夹":       "Favorites folder",

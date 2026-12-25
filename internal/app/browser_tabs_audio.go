@@ -175,6 +175,7 @@ func (a *app) browserApplyTabVolume(t *browserTab) {
 			l = a.ml
 		}
 		if l != nil {
+			tabScale := browserTabVolumeScale(t)
 			for i, cell := range l.cells {
 				if cell == nil {
 					continue
@@ -182,7 +183,7 @@ func (a *app) browserApplyTabVolume(t *browserTab) {
 				cellMuted := muted || l.globalMuted || (l.soloSlot >= 0 && l.soloSlot != i) || cell.muted
 				cellGain := 0.0
 				if !cellMuted {
-					cellGain = gain * max(0, min(liveMaxVolume, cell.volume))
+					cellGain = tabScale * max(0, min(liveMaxVolume, cell.volume))
 				}
 				cell.applyVolume(cellGain, cellMuted)
 			}
@@ -335,7 +336,7 @@ func (a *app) browserTickBackgroundTabs(now time.Time) {
 			}
 		}
 
-		if sleepAfter > 0 && !t.pinned && !a.browserTabPlaying(t) && !t.lastActiveAt.IsZero() && now.Sub(t.lastActiveAt) >= sleepAfter {
+		if sleepAfter > 0 && !t.pinned && !t.noAutoSleep && !a.browserTabPlaying(t) && !t.lastActiveAt.IsZero() && now.Sub(t.lastActiveAt) >= sleepAfter {
 			a.sleepBrowserTab(t.id)
 		}
 	}
@@ -374,7 +375,7 @@ func (a *app) browserTickBackgroundBili(t *browserTab) {
 					} else if bp.partIdx+1 < len(bp.detail.Pages) {
 						a.biliPlayPartFor(bp, bp.partIdx+1)
 					} else if bp.hasPlaylist() && bp.playlist.hasNext() {
-						a.biliPlayPlaylistAtFor(bp, bp.playlist, bp.playlist.pos+1)
+						a.biliPlayPlaylistAtFor(bp, bp.playlist, bp.playlist.nextPos())
 					} else if idx := bp.seasonEpIndex(); idx >= 0 && idx+1 < len(bp.detail.Season.Episodes) {
 						a.biliPlaySeasonEpisodeFor(bp, bp.detail.Season.Episodes[idx+1])
 					} else {
@@ -1423,14 +1424,16 @@ func (a *app) browserReloadActiveTab() bool {
 	case modeHongguo:
 		a.hgRefreshRoot()
 	case modeFanqie:
-		a.fqReloadMallTab()
+		a.fqRefreshKey()
 	case modeRenren:
-		if a.rr != nil {
-			a.rrEnsureActiveLoaded()
-		}
+		a.rrRefreshKey()
 	case modeTVBox:
 		if a.tv != nil {
-			a.tvEnsureActiveLoaded()
+			if a.tv.top() == nil && a.tv.root != tvRootMine {
+				a.tvSelectRoot(a.tv.root)
+			} else {
+				a.tvEnsureActiveLoaded()
+			}
 		}
 	case modeLive:
 		if a.ml != nil {
@@ -1441,12 +1444,10 @@ func (a *app) browserReloadActiveTab() bool {
 			}
 		}
 	case modeXimalaya:
-		if a.xm != nil {
-			a.xmEnsureActiveLoaded()
-		}
+		a.xmRefreshKey()
 	default:
 		if cur.mode.isPlugin() {
-			if fn := a.pluginReadingRefreshKey(); fn != nil {
+			if fn := a.pluginActiveRefreshFunc(); fn != nil {
 				fn()
 			} else {
 				a.pluginEnsureActiveLoaded()
@@ -1454,227 +1455,6 @@ func (a *app) browserReloadActiveTab() bool {
 		} else {
 			return false
 		}
-	}
-	a.redraw()
-	return true
-}
-
-// --- Detach Tab to Independent Window ---
-
-func (a *app) browserInstallSidePointer(t *browserTab) {
-	if t == nil || t.kind != browserTabMode {
-		return
-	}
-	switch t.mode {
-	case modeBili:
-		if t.bili != nil {
-			a.bili = t.bili
-		}
-	case modeYouTube:
-		if t.yt != nil {
-			a.yt = t.yt
-		}
-	case modeHongguo:
-		if t.hg != nil {
-			a.hg = t.hg
-		}
-	case modeFanqie:
-		if t.fq != nil {
-			a.fq = t.fq
-		}
-	case modeRenren:
-		if t.rr != nil {
-			a.rr = t.rr
-		}
-	case modeTVBox:
-		if t.tv != nil {
-			a.tv = t.tv
-		}
-	case modeLive:
-		if t.ml != nil {
-			a.ml = t.ml
-		}
-	case modeXimalaya:
-		if t.xm != nil {
-			a.xm = t.xm
-		}
-	default:
-		if t.mode.isPlugin() && t.plugin != nil {
-			if a.plugins == nil {
-				a.plugins = map[string]*pluginApp{}
-			}
-			a.plugins[t.pluginID] = t.plugin
-		}
-	}
-}
-
-func (a *app) browserRemoveTabWithoutSuspend(id uint64) {
-	idx := -1
-	for i, t := range a.browser.tabs {
-		if t != nil && t.id == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return
-	}
-	removing := a.browser.tabs[idx]
-	if removing.id == a.browser.autoPipTabID {
-		a.setPip(false)
-		a.browser.autoPipTabID = 0
-	}
-	wasActive := removing.id == a.browser.activeID
-	groupID := removing.groupID
-	a.browser.tabs = append(a.browser.tabs[:idx], a.browser.tabs[idx+1:]...)
-	if groupID != 0 {
-		a.browserPruneEmptyGroup(groupID)
-	}
-	if len(a.browser.tabs) == 0 {
-		nt := &browserTab{
-			id:           a.nextBrowserTabID(),
-			kind:         browserTabNew,
-			mode:         a.mode,
-			focusOmni:    true,
-			lastActiveAt: a.clockNow(),
-		}
-		a.browser.tabs = []*browserTab{nt}
-		a.browser.activeID = nt.id
-		a.applyModeStage(modeMemory{})
-		a.syncNowPlaying()
-		a.redraw()
-		return
-	}
-	if wasActive {
-		nextIdx := min(idx, len(a.browser.tabs)-1)
-		a.browser.activeID = 0
-		a.activateBrowserTab(a.browser.tabs[nextIdx].id)
-	}
-}
-
-func (a *app) detachBrowserTabToWindow(id uint64) bool {
-	t := a.browserTabByID(id)
-	if t == nil || t.kind != browserTabMode {
-		return false
-	}
-	active := a.browser.activeID == t.id
-
-	if t.mode == modeBili {
-		b := t.bili
-		if active && a.bili != nil {
-			b = a.bili
-		}
-		if b != nil && b.player != nil {
-			if a.bili == nil {
-				a.bili = b
-			}
-			bp := b.player
-			var bw *biliWindow
-			if bp.pgc != nil || bp.pgcSeasonID > 0 {
-				seasonID := bp.pgcSeasonID
-				title := bp.video.Title
-				cover := bp.video.Cover
-				if bp.pgc != nil {
-					if seasonID == 0 {
-						seasonID = bp.pgc.SeasonID
-					}
-					title = browserFirstNonEmpty(bp.pgc.Title, title)
-					cover = browserFirstNonEmpty(bp.pgc.Cover, cover)
-				}
-				epID := bp.pgcWantEPID
-				if ep, ok := bp.currentPGCEpisode(); ok {
-					epID = ep.EPID
-				}
-				bw = a.biliOpenPGCInWindow(nil, seasonID, epID, title, cover, bp.currentPos())
-			} else if strings.TrimSpace(bp.video.BVID) != "" {
-				bw = a.biliOpenVideoInWindow(nil, bp.video, bp.currentPos(), bp.playlist, false)
-			}
-			if bw != nil {
-				if !t.pinned {
-					a.closeBrowserTab(t.id)
-				} else {
-					bp.releasePlayer()
-				}
-				a.redraw()
-				return true
-			}
-		}
-	}
-
-	if t.mode == modeLive {
-		l := t.ml
-		if active && a.ml != nil {
-			l = a.ml
-		}
-		if l != nil {
-			slotIdx := -1
-			if l.focusedSlot >= 0 && l.focusedSlot < len(l.cells) && l.cells[l.focusedSlot] != nil && l.cells[l.focusedSlot].hasRoom() {
-				slotIdx = l.focusedSlot
-			} else {
-				for i, cell := range l.cells {
-					if cell != nil && cell.hasRoom() {
-						slotIdx = i
-						break
-					}
-				}
-			}
-			if slotIdx >= 0 {
-				var lw *liveWindow
-				if a.ml == l {
-					lw = a.livePopOutCell(slotIdx)
-				} else {
-					if a.ml == nil {
-						a.ml = l
-					}
-					cell := l.cells[slotIdx]
-					lw = a.liveOpenVideoInWindow(liveChanDrag{
-						Platform: cell.platform,
-						RoomID:   cell.roomID,
-						VideoID:  cell.videoID,
-						Title:    cell.title,
-						Name:     cell.anchor,
-						Cover:    cell.coverURL,
-						ChanID:   cell.channelID,
-					})
-				}
-				if lw != nil {
-					hasMoreRooms := false
-					for _, cell := range l.cells {
-						if cell != nil && cell.hasRoom() {
-							hasMoreRooms = true
-							break
-						}
-					}
-					if !hasMoreRooms && !t.pinned {
-						a.closeBrowserTab(t.id)
-					}
-					a.redraw()
-					return true
-				}
-			}
-		}
-	}
-
-	if !sideable(t.mode) {
-		return false
-	}
-
-	a.browserEnsureTabSession(t)
-	a.browserInstallSidePointer(t)
-	if active {
-		a.mainVideo.hide()
-		a.mainVideo.player = nil
-	}
-	a.split.on = true
-	a.split.setSide(t.mode)
-	a.split.sideMuted = t.muted
-	a.detachSplitWindow()
-	a.syncSplitWindowTitle()
-	if !t.pinned {
-		// Remove tab without suspending so the live player handed to the
-		// detached split window keeps playing uninterrupted.
-		a.browserDetachTabSession(t)
-		a.browserRemoveTabWithoutSuspend(t.id)
 	}
 	a.redraw()
 	return true

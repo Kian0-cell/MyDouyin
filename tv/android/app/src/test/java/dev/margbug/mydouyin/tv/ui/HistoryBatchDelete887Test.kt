@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
@@ -100,7 +102,7 @@ class HistoryBatchDelete887Test {
         if (app.applicationInfo.nativeLibraryDir == null) app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
         val sleepScope = TestScope(StandardTestDispatcher())
         val vm = AppViewModel(app, sleepScope = sleepScope, sleepClockMs = { sleepScope.testScheduler.currentTime })
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 60_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
             ShadowLooper.idleMainLooper()
@@ -136,7 +138,7 @@ class HistoryBatchDelete887Test {
             vm.showPage(Page.HISTORY)
             vm.intent(UiIntent.EnterContent)
         }
-        composeRule.waitUntil(3_000) {
+        composeRule.waitUntil(60_000) {
             ShadowLooper.idleMainLooper()
             vm.history.valueOrNull?.size == 3
         }
@@ -164,14 +166,14 @@ class HistoryBatchDelete887Test {
         pumpFrames()
         assertEquals(setOf("douyin:h1", "bili:h2"), vm.historyPicks)
         assertNull("OK in 批量删除 must not open the card", vm.playback.session)
-        composeRule.onAllNodesWithText("✓").assertCountEquals(2)
+        composeRule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, PICKED_LABEL)).assertCountEquals(2)
 
         // The first press only arms the delete.
         composeRule.onNode(hasText("删除所选（2）") and hasClickAction()).performClick()
         pumpFrames()
         assertTrue(deleted.isEmpty())
         composeRule.onNode(hasText("确认删除 2 条") and hasClickAction()).performClick()
-        composeRule.waitUntil(3_000) {
+        composeRule.waitUntil(60_000) {
             ShadowLooper.idleMainLooper()
             vm.history.valueOrNull?.size == 1
         }

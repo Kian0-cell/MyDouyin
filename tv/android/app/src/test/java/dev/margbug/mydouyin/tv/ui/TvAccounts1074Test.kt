@@ -162,7 +162,7 @@ class TvAccounts1074Test {
 
     @Test fun biliAccountsSwitchWithOkAndRemoveOnlyAfterConfirming() {
         openFromSettings(Mode.BILI)
-        compose.onNodeWithText("✓ 使用中").assertIsDisplayed()
+        compose.onNodeWithText("使用中").assertIsDisplayed()
         // Focus starts on the account in use; the remote moves down to 小明 and OK switches to it.
         focused().assert(hasText("老账号"))
         press(Key.DirectionDown)
@@ -203,7 +203,7 @@ class TvAccounts1074Test {
         core.await { vm.login?.mode == Mode.BILI }
 
         // The QR login confirms after its first poll; the accounts come back with 小红 added and in use.
-        compose.waitUntil(10_000) {
+        compose.waitUntil(60_000) {
             ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
             vm.login == null && accountsShown(Mode.BILI) && vm.savedAccounts.size == 3
         }

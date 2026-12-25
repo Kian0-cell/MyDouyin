@@ -42,6 +42,15 @@ func (p *fakeCommentPages) asked() int {
 	return p.calls
 }
 
+// askedBy is asked, once it is n or more: a page is asked for off the UI
+// thread, a moment after the frame that wants it.
+func (p *fakeCommentPages) askedBy(n int) int {
+	for deadline := time.Now().Add(giveUp); p.asked() < n && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	return p.asked()
+}
+
 func otherComments(n int) ([]dy.Comment, error) {
 	return []dy.Comment{{ID: fmt.Sprint("p", n), Text: fmt.Sprint("别的 ", n)}}, nil
 }
@@ -76,6 +85,7 @@ func landPage(t *testing.T, a *app, tt *ui.Tester) {
 }
 
 func TestCommentFindLoadButtonsShown1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, _ := autoFindApp(t, otherComments)
 	if !offered(tt, "加载更多评论继续查找") || !offered(tt, "自动加载更多评论") {
 		t.Fatalf("no query: load buttons missing: %q", tt.Texts())
@@ -114,6 +124,7 @@ func TestCommentFindLoadButtonsShown1048(t *testing.T) {
 }
 
 func TestCommentAutoLoadRestsAndStopsAtCap1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, p := autoFindApp(t, otherComments)
 	tt.Type("无此词")
 	tt.Frame()
@@ -122,7 +133,7 @@ func TestCommentAutoLoadRestsAndStopsAtCap1048(t *testing.T) {
 	}
 	tt.Frame()
 	for page := 1; page <= 5; page++ {
-		if p.asked() != page {
+		if p.askedBy(page) != page {
 			t.Fatalf("page %d: asked %d", page, p.asked())
 		}
 		landPage(t, a, tt)
@@ -135,7 +146,7 @@ func TestCommentAutoLoadRestsAndStopsAtCap1048(t *testing.T) {
 		// Not before the rest of 2 s; by its most, with the jitter.
 		tt.Advance(1900 * time.Millisecond)
 		tt.Frame()
-		if p.asked() != page {
+		if p.askedBy(page) != page {
 			t.Fatalf("page %d: asked the next %v early", page, p.asked())
 		}
 		tt.Advance(500 * time.Millisecond)
@@ -146,7 +157,7 @@ func TestCommentAutoLoadRestsAndStopsAtCap1048(t *testing.T) {
 	}
 	tt.Advance(10 * time.Second)
 	tt.Frame()
-	if p.asked() != 5 || p.mostBusy != 1 || len(sh.items) != 45 {
+	if p.askedBy(5) != 5 || p.mostBusy != 1 || len(sh.items) != 45 {
 		t.Fatalf("after the cap: asked %d, most at once %d, items %d", p.asked(), p.mostBusy, len(sh.items))
 	}
 
@@ -162,12 +173,13 @@ func TestCommentAutoLoadRestsAndStopsAtCap1048(t *testing.T) {
 	landPage(t, a, tt)
 	tt.Advance(5 * time.Second)
 	tt.Frame()
-	if p.asked() != 7 || !offered(tt, "已自动加载 2 页，已暂停") {
+	if p.askedBy(7) != 7 || !offered(tt, "已自动加载 2 页，已暂停") {
 		t.Fatalf("1 s, 2 pages: asked %d, %q", p.asked(), tt.Texts())
 	}
 }
 
 func TestCommentAutoLoadPausesAtMatch1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, p := autoFindApp(t, func(n int) ([]dy.Comment, error) {
 		if n == 2 {
 			return []dy.Comment{{ID: "hit", Text: "终于找到关键词"}}, nil
@@ -190,7 +202,7 @@ func TestCommentAutoLoadPausesAtMatch1048(t *testing.T) {
 	}
 	tt.Advance(10 * time.Second)
 	tt.Frame()
-	if p.asked() != 2 {
+	if p.askedBy(2) != 2 {
 		t.Fatalf("asked %d after the match", p.asked())
 	}
 
@@ -203,12 +215,13 @@ func TestCommentAutoLoadPausesAtMatch1048(t *testing.T) {
 	landPage(t, a, tt)
 	tt.Advance(2500 * time.Millisecond)
 	tt.Frame()
-	if p.asked() != 4 {
+	if p.askedBy(4) != 4 {
 		t.Fatalf("找到匹配后自动暂停 off: asked %d", p.asked())
 	}
 }
 
 func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
+	t.Parallel()
 	failing := func(n int) ([]dy.Comment, error) {
 		if n == 2 {
 			return nil, errors.New("接口出错")
@@ -223,7 +236,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		}
 		tt.Frame()
 		landPage(t, a, tt)
-		if sh.findBar.auto == nil || p.asked() != 1 {
+		if sh.findBar.auto == nil || p.askedBy(1) != 1 {
 			t.Fatalf("not running: asked %d", p.asked())
 		}
 		return a, tt, sh, p
@@ -234,12 +247,13 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 			tt.Advance(3 * time.Second)
 			tt.Frame()
 		}
-		if p.asked() != want {
+		if p.askedBy(want) != want {
 			t.Fatalf("asked %d, want %d", p.asked(), want)
 		}
 	}
 
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
 		a, tt, sh, p := start(t)
 		tt.Advance(2500 * time.Millisecond)
 		tt.Frame()
@@ -250,6 +264,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 2)
 	})
 	t.Run("verify", func(t *testing.T) {
+		t.Parallel()
 		_, tt, sh, p := start(t)
 		sh.verifying = true
 		tt.Frame()
@@ -259,6 +274,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 1)
 	})
 	t.Run("stop", func(t *testing.T) {
+		t.Parallel()
 		_, tt, _, p := start(t)
 		if err := tt.Click("停止自动加载（已加载 1 页 · 1 条）"); err != nil {
 			t.Fatal(err)
@@ -267,6 +283,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 1)
 	})
 	t.Run("close find", func(t *testing.T) {
+		t.Parallel()
 		_, tt, sh, p := start(t)
 		tt.Key(0, ui.KeyEscape)
 		tt.Frame()
@@ -276,6 +293,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 1)
 	})
 	t.Run("next video", func(t *testing.T) {
+		t.Parallel()
 		a, tt, sh, p := start(t)
 		a.step(1)
 		tt.Frame()
@@ -291,6 +309,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 1)
 	})
 	t.Run("another tab", func(t *testing.T) {
+		t.Parallel()
 		a, tt, sh, p := start(t)
 		a.pickSheetTab(sh, sheetTabRelated)
 		tt.Frame()
@@ -300,6 +319,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 		idle(t, tt, p, 1)
 	})
 	t.Run("close comments", func(t *testing.T) {
+		t.Parallel()
 		a, tt, sh, p := start(t)
 		if err := tt.Click("关闭评论"); err != nil {
 			t.Fatal(err)
@@ -319,6 +339,7 @@ func TestCommentAutoLoadStopsAtOnce1048(t *testing.T) {
 }
 
 func TestCommentFindTabFocus1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, p := autoFindApp(t, otherComments)
 	tt.Type("无此词")
 	tt.Frame()
@@ -328,7 +349,7 @@ func TestCommentFindTabFocus1048(t *testing.T) {
 	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
-	if p.asked() != 1 {
+	if p.askedBy(1) != 1 {
 		t.Fatalf("Tab, Enter: asked %d", p.asked())
 	}
 	landPage(t, a, tt)
@@ -363,6 +384,7 @@ func TestCommentFindTabFocus1048(t *testing.T) {
 }
 
 func TestCommentFindSettingsPersist1048(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a, _ := findTestApp(t, &sheet{done: true})
 	a.loadSettings(file)
@@ -397,6 +419,7 @@ func TestCommentFindSettingsPersist1048(t *testing.T) {
 // 设置 → 抖音 offers the find bar's switches, and its numbers while
 // 自动加载更多评论 is on.
 func TestCommentFindSettingsRows1048(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.loadSettings(file)
@@ -433,6 +456,7 @@ func TestCommentFindSettingsRows1048(t *testing.T) {
 // While a run goes, 加载更多评论继续查找 waits, disabled: Tab goes past it to
 // 停止自动加载 and Shift+Tab from there back to the query.
 func TestCommentFindTabPastBusyLoad1048(t *testing.T) {
+	t.Parallel()
 	_, tt, sh, _ := autoFindApp(t, otherComments)
 	if err := tt.Click("自动加载更多评论"); err != nil {
 		t.Fatal(err)
@@ -456,6 +480,7 @@ func TestCommentFindTabPastBusyLoad1048(t *testing.T) {
 
 // 自动加载更多评论 turned off in 设置 stops a run going.
 func TestCommentAutoLoadOffStopsRun1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, p := autoFindApp(t, otherComments)
 	if err := tt.Click("自动加载更多评论"); err != nil {
 		t.Fatal(err)
@@ -467,7 +492,7 @@ func TestCommentAutoLoadOffStopsRun1048(t *testing.T) {
 	tt.Frame()
 	tt.Advance(3 * time.Second)
 	tt.Frame()
-	if sh.findBar.auto != nil || p.asked() != 1 {
+	if sh.findBar.auto != nil || p.askedBy(1) != 1 {
 		t.Fatalf("自动加载 off: running %v, asked %d", sh.findBar.auto != nil, p.asked())
 	}
 }
@@ -475,6 +500,7 @@ func TestCommentAutoLoadOffStopsRun1048(t *testing.T) {
 // A match pauses the run as the page it asked for brings it, however many
 // occurrences there were before: the query narrowed while the page came.
 func TestCommentAutoLoadPausesAtNewPageMatch1048(t *testing.T) {
+	t.Parallel()
 	a, tt, sh, p := autoFindApp(t, otherComments)
 	tt.Type("填充")
 	tt.Frame()
@@ -490,7 +516,7 @@ func TestCommentAutoLoadPausesAtNewPageMatch1048(t *testing.T) {
 	}
 	tt.Advance(5 * time.Second)
 	tt.Frame()
-	if p.asked() != 1 {
+	if p.askedBy(1) != 1 {
 		t.Fatalf("asked %d after the match", p.asked())
 	}
 }

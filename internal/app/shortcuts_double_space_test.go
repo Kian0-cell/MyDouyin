@@ -84,8 +84,8 @@ func TestDoubleSpaceLikeAndCustomShortcuts(t *testing.T) {
 	if a.paused {
 		t.Fatal("with doubleSpaceLikeOff=true, second space must resume immediately")
 	}
-	a.bindKey(actMute, keyCombo{0, ui.KeyU})
-	a.bindKey(actHGDanmaku, keyCombo{0, ui.KeyT})
+	a.bindKey(actMute, 0, keyCombo{0, ui.KeyU})
+	a.bindKey(actHGDanmaku, 0, keyCombo{0, ui.KeyT})
 	flushTestSettings(t, a)
 
 	reloaded := &app{}

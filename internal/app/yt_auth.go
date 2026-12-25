@@ -452,13 +452,13 @@ func (a *app) ytOpenVerify(yp *ytPlayer) {
 		return
 	}
 	watch := "https://www.youtube.com/watch?v=" + yp.video.ID
-	pageOpts, err := a.overseas.pageOptions()
+	pageOpts, err := a.hostApp().overseas.pageOptions()
 	if err != nil {
 		a.toast = "验证页打不开：" + err.Error()
 		return
 	}
 	pageOpts = ytVerifyPageOptions(pageOpts, runtime.GOOS)
-	v, err := a.win.NewWebView(mygo.WebViewOptions{
+	v, err := newWebView(a.win, mygo.WebViewOptions{
 		URL:  "https://accounts.google.com/ServiceLogin?service=youtube&hl=zh-CN&continue=" + url.QueryEscape(watch),
 		Page: pageOpts,
 	})

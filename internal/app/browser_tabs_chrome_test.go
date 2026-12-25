@@ -21,6 +21,7 @@ func newBrowserChromeTestApp() *app {
 }
 
 func TestBrowserTabsChromeTopBarToggleAndNewTabLaunch(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.hub, _ = hub.OpenLog("")
 	a.hub.Record(hub.Item{
@@ -154,6 +155,7 @@ func TestBrowserTabsChromeTopBarToggleAndNewTabLaunch(t *testing.T) {
 }
 
 func TestBrowserTabsChromeVerticalSidebarCollapseAndPeek(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	a.openModeBrowserTab(modeBili, false)
@@ -262,6 +264,7 @@ func TestBrowserTabsChromeVerticalSidebarCollapseAndPeek(t *testing.T) {
 }
 
 func TestBrowserTabsChromeShortcutsContextMenuAndMiddleClickClose(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	t1 := a.browser.tabs[0]
@@ -358,6 +361,7 @@ func TestBrowserTabsChromeShortcutsContextMenuAndMiddleClickClose(t *testing.T) 
 }
 
 func TestBrowserTabsChromeSettingsPanelControls(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.openSettings(settingsLook)
 
@@ -384,6 +388,7 @@ func TestBrowserTabsChromeSettingsPanelControls(t *testing.T) {
 }
 
 func TestBrowserTabsSwitchFromNonShortToDouyinAndCloseNonLastTab(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	// Start on a non-short-video mode (matches user starting in Hongguo/Bili).
 	a.mode = modeHongguo
@@ -472,6 +477,7 @@ func TestBrowserTabsSwitchFromNonShortToDouyinAndCloseNonLastTab(t *testing.T) {
 }
 
 func TestBrowserTabsHongguoPlusNewTabLaunchDouyinAndCloseFirstViaButton(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.mode = modeHongguo
 	a.ensureHG()
@@ -533,6 +539,7 @@ func TestBrowserTabsHongguoPlusNewTabLaunchDouyinAndCloseFirstViaButton(t *testi
 }
 
 func TestBrowserTabsOmniboxFromNewTabIsolatesSiblingSession(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.mode = modeBili
 	a.ensureBili()
@@ -557,6 +564,7 @@ func TestBrowserTabsOmniboxFromNewTabIsolatesSiblingSession(t *testing.T) {
 }
 
 func TestBrowserTabsTopBarAlignmentAndSleepingTooltip(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	t2 := a.openModeBrowserTab(modeBili, true)
@@ -584,6 +592,7 @@ func TestBrowserTabsTopBarAlignmentAndSleepingTooltip(t *testing.T) {
 }
 
 func TestBrowserTabsGroupRenamePopover(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	t2 := a.openModeBrowserTab(modeBili, true)
@@ -678,6 +687,7 @@ func TestBrowserTabsGroupRenamePopover(t *testing.T) {
 }
 
 func TestBrowserTabsVolumeTooltipAndNavButtons(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	t1 := a.browser.tabs[0]
@@ -773,6 +783,7 @@ func TestBrowserTabsVolumeTooltipAndNavButtons(t *testing.T) {
 }
 
 func TestBrowserTabsCtrlTabFallbackAndPanelTabPriority(t *testing.T) {
+	t.Parallel()
 	a := newBrowserChromeTestApp()
 	a.setBrowserMode(true)
 	t1 := a.browser.tabs[0]
@@ -910,8 +921,7 @@ func TestBrowserTabsCtrlTabPanelConflictIsPerDirection(t *testing.T) {
 			a := newBrowserChromeTestApp()
 			a.setBrowserMode(true)
 			a.openModeBrowserTab(modeBili, true)
-			a.keys[actPanelTabNext] = bind(tc.next)
-			a.keys[actPanelTabPrev] = bind(tc.prev)
+			a.keys = keyBindings{actPanelTabNext: bind(tc.next), actPanelTabPrev: bind(tc.prev)}
 			panelOpen := true
 			panelCur := 0
 			var panelTabs []int
@@ -950,6 +960,7 @@ func TestBrowserTabsCtrlTabPanelConflictIsPerDirection(t *testing.T) {
 }
 
 func TestBrowserTabsShortcutsKeyGroupAndScope(t *testing.T) {
+	t.Parallel()
 	if got := keyGroupScope("浏览器标签页"); got != "window" {
 		t.Fatalf("keyGroupScope(浏览器标签页) = %q, want %q", got, "window")
 	}
@@ -957,8 +968,9 @@ func TestBrowserTabsShortcutsKeyGroupAndScope(t *testing.T) {
 	for _, g := range keyGroups {
 		if g.title == "浏览器标签页" {
 			found = true
-			if len(g.fixed) < 11 {
-				t.Fatalf("浏览器标签页 keyGroup has %d fixed entries, want at least 11", len(g.fixed))
+			// #1209: what was fixed binds now, but ⌘1–9 and ⌘[ ⌘].
+			if len(g.fixed) != 2 || len(g.acts) != 10 {
+				t.Fatalf("浏览器标签页 keyGroup has %d fixed entries and %d actions, want 2 and 10", len(g.fixed), len(g.acts))
 			}
 			break
 		}

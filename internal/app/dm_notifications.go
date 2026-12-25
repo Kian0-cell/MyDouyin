@@ -34,7 +34,10 @@ type dmWatch struct {
 	baseline time.Time
 	seen     map[string]dmCursor
 	unread   map[string]int
+	muted    map[string]bool // 免打扰 chats, whose unread the total leaves out
 	total    int
+	chats    []dy.Chat // latest successful poll, memory only for this login
+	polledAt time.Time
 }
 
 // Chats exposes millisecond timestamps but no message IDs. Keep identities
@@ -45,10 +48,16 @@ type dmCursor struct {
 	Keys map[string]bool
 }
 
+type dmReadTrack struct {
+	sent       uint64
+	retryAfter time.Time
+}
+
 type dmSnapshot struct {
 	Baseline time.Time
 	Seen     map[string]dmCursor
 	Unread   map[string]int
+	Muted    map[string]bool
 }
 
 // Keep the account snapshots in memory across switches too. A background
@@ -69,6 +78,10 @@ func (a *app) dmSnapshotFor(account string) dmSnapshot {
 		s = dmSnapshot{Seen: make(map[string]dmCursor), Unread: make(map[string]int)}
 		a.dmHistory[account] = s
 	}
+	if s.Muted == nil { // new, or a file from before it
+		s.Muted = make(map[string]bool)
+		a.dmHistory[account] = s
+	}
 	return s
 }
 
@@ -77,8 +90,9 @@ func (a *app) bindDMAccount(w *dmWatch, account string) {
 		return
 	}
 	w.account = account
+	w.chats, w.polledAt = nil, time.Time{}
 	s := a.dmSnapshotFor(account)
-	w.baseline, w.seen, w.unread = s.Baseline, s.Seen, s.Unread
+	w.baseline, w.seen, w.unread, w.muted = s.Baseline, s.Seen, s.Unread, s.Muted
 	// Settings and counts are written separately. A stale count must never
 	// reach the tray, even if the first poll fails or omits the hidden chat.
 	before := len(w.unread)
@@ -94,8 +108,10 @@ func (a *app) bindDMAccount(w *dmWatch, account string) {
 
 func (a *app) syncDMCount(w *dmWatch) {
 	total := 0
-	for _, n := range w.unread {
-		total += n
+	for id, n := range w.unread {
+		if !w.muted[id] {
+			total += n
+		}
 	}
 	if w.total != total {
 		w.total = total
@@ -105,7 +121,7 @@ func (a *app) syncDMCount(w *dmWatch) {
 
 func (a *app) saveDMHistory() {
 	if w := a.dmWatch; w != nil && w.account != "" {
-		a.dmHistory[w.account] = dmSnapshot{w.baseline, w.seen, w.unread}
+		a.dmHistory[w.account] = dmSnapshot{w.baseline, w.seen, w.unread, w.muted}
 		a.syncDMCount(w)
 	}
 	if a.settingsFile == "" {
@@ -185,10 +201,18 @@ func (a *app) syncDMWatch() {
 	}
 }
 
-func (a *app) finishDMPoll(w *dmWatch, account string, chats []dy.Chat, err error, started time.Time) {
+func (a *app) dmRedraw() {
+	if a.onDMRedraw != nil {
+		a.onDMRedraw()
+	}
+	a.redraw()
+}
+
+func (a *app) finishDMPoll(w *dmWatch, account string, chats []dy.Chat, err error, started time.Time) bool {
+	prevUnread := a.dmUnread()
 	if !a.dmSignedIn() {
 		a.stopDMWatch()
-		return
+		return a.dmUnread() != prevUnread
 	}
 	if w.timer != nil {
 		w.timer.Stop()
@@ -198,23 +222,30 @@ func (a *app) finishDMPoll(w *dmWatch, account string, chats []dy.Chat, err erro
 	} else {
 		w.delay = dmPollInterval
 		a.bindDMAccount(w, account) // Self may have resolved the owner during this fetch.
+		w.chats, w.polledAt = slices.Clone(chats), a.clockNow()
 		a.receiveDMs(w, chats, started)
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(w.delay, func() {
-		a.post(func() {
+		a.postQuiet(func() {
 			if a.dmWatch == w && w.timer == timer {
 				w.timer = nil
+				prev := a.dmUnread()
 				a.syncDMWatch()
+				if a.dmUnread() != prev && !a.quitting {
+					a.dmRedraw()
+				}
 			}
 		})
 	})
 	w.timer = timer
+	opened := false
 	if err == nil && account != "" && a.dmLaunch != "" {
 		id := a.dmLaunch
 		a.dmLaunch = ""
-		a.openDMNotice(id)
+		opened = a.openDMNotice(id)
 	}
+	return a.dmUnread() != prevUnread || opened
 }
 
 func (a *app) readingDM() string {
@@ -250,7 +281,16 @@ func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
 			continue
 		}
 		_, hidden := a.hiddenDMs[w.account][ch.ID]
+		if ch.Muted != w.muted[ch.ID] {
+			if ch.Muted {
+				w.muted[ch.ID] = true
+			} else {
+				delete(w.muted, ch.ID)
+			}
+			changed = true
+		}
 		cursor := w.seen[ch.ID]
+		serverRead := max(ch.ReadIndex, ch.MinIndex)
 		// Later syncs can fill gaps in the history even for known chats.
 		n := 0
 		var last dy.Message
@@ -272,23 +312,40 @@ func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
 			cursor.Keys[key] = true
 			w.seen[ch.ID] = cursor
 			changed = true
-			// Chats has no read receipt. A reply on another device covers
-			// messages through that reply, including earlier ones in this poll.
+			// A reply on another device or a server read_index covering this
+			// message means it was already read elsewhere.
 			if m.Mine {
 				delete(w.unread, ch.ID)
 				n = 0
+			} else if serverRead > 0 && m.Index > 0 && m.Index <= serverRead {
+				continue
 			} else if !first && !hidden && reading != ch.ID {
 				n++
 				last = m
 			}
 		}
+		if reading == ch.ID {
+			a.syncChatRead(ch, false)
+		}
 		if n > 0 {
 			w.unread[ch.ID] += n
+		}
+		if n > 0 && !ch.Muted {
 			count += n
 			conversations++
 			if !last.Time.Before(latest.Time) {
 				target, latest = ch.ID, last
 				name = cmp.Or(ch.Peer.Name, last.Sender.Name, tl("抖音私信"))
+			}
+		}
+		if cur := w.unread[ch.ID]; cur > 0 {
+			if next, ok := reconcileServerRead(ch, w.baseline, cur); ok && next != cur {
+				if next == 0 {
+					delete(w.unread, ch.ID)
+				} else {
+					w.unread[ch.ID] = next
+				}
+				changed = true
 			}
 		}
 	}
@@ -327,6 +384,106 @@ func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
 			}
 		}()
 	}
+}
+
+// reconcileServerRead shrinks a conversation's local unread count when
+// Douyin's server read_index/min_index shows messages were read on another
+// device. It returns ok=false if the conversation carries no server read
+// state or if the returned message window is truncated above serverRead.
+func reconcileServerRead(ch dy.Chat, baseline time.Time, current int) (int, bool) {
+	serverRead := max(ch.ReadIndex, ch.MinIndex)
+	if serverRead == 0 {
+		return current, false
+	}
+	maxIdx := ch.LastMsgIndex()
+	if maxIdx > 0 && serverRead >= maxIdx {
+		return 0, true
+	}
+	var minIdx uint64
+	stillUnread := 0
+	for _, m := range ch.Msgs {
+		if m.Index == 0 {
+			continue
+		}
+		if minIdx == 0 || m.Index < minIdx {
+			minIdx = m.Index
+		}
+		if m.Tip || m.Time.IsZero() || m.Time.Before(baseline) {
+			continue
+		}
+		if m.Mine {
+			stillUnread = 0
+			continue
+		}
+		if m.Index > serverRead {
+			stillUnread++
+		}
+	}
+	if minIdx == 0 || serverRead < minIdx {
+		return current, false
+	}
+	if stillUnread < current {
+		return stillUnread, true
+	}
+	return current, false
+}
+
+func (a *app) syncChatRead(ch dy.Chat, force bool) {
+	if a.quitting || a.acctBusy || ch.ID == "" || ch.ShortID == 0 {
+		return
+	}
+	readIndex := ch.LastMsgIndex()
+	if readIndex == 0 || readIndex <= ch.ReadIndex {
+		return
+	}
+	mark := a.markDMRead
+	if mark == nil && a.c != nil {
+		mark = a.c.MarkChatRead
+	}
+	if mark == nil {
+		return
+	}
+	if a.dmReadSent == nil || a.dmReadGen != a.acctGen {
+		a.dmReadSent = make(map[string]dmReadTrack)
+		a.dmReadGen = a.acctGen
+	}
+	track := a.dmReadSent[ch.ID]
+	if track.sent >= readIndex {
+		return
+	}
+	now := a.clockNow()
+	if !force && !track.retryAfter.IsZero() && now.Before(track.retryAfter) {
+		return
+	}
+	prevSent := track.sent
+	a.dmReadSent[ch.ID] = dmReadTrack{sent: readIndex}
+	a.dmReadBusy++
+	gen := a.acctGen
+	chatID := ch.ID
+	go func() {
+		err := mark(ch)
+		a.post(func() {
+			a.dmReadBusy--
+			if a.quitting || gen != a.acctGen {
+				return
+			}
+			if err != nil {
+				log.Printf("douyin: mark DM read: %v", err)
+				if cur := a.dmReadSent[chatID]; cur.sent == readIndex {
+					a.dmReadSent[chatID] = dmReadTrack{sent: prevSent, retryAfter: a.clockNow().Add(dmPollInterval)}
+				}
+				return
+			}
+			if cur := a.dmReadSent[chatID]; cur.sent < readIndex {
+				a.dmReadSent[chatID] = dmReadTrack{sent: readIndex}
+			}
+			if a.dms != nil {
+				if i := slices.IndexFunc(a.dms.chats, func(c dy.Chat) bool { return c.ID == chatID }); i >= 0 {
+					a.dms.chats[i].ReadIndex = max(a.dms.chats[i].ReadIndex, readIndex)
+				}
+			}
+		})
+	}()
 }
 
 func (a *app) readDMs(id string) {
@@ -368,15 +525,21 @@ func (a *app) openDMNotice(id string) bool {
 		a.setFullScreen(false)
 	}
 	a.openDMTarget(target)
-	a.redraw()
+	a.dmRedraw()
 	return true
 }
 
 func (a *app) openDMTarget(target string) {
-	a.sheet, a.notes = nil, nil
+	a.coverSheet()
+	a.notes = nil
 	d := a.dms
 	if d == nil || d.account != a.me.ID && a.me.ID != "" {
 		d = &dms{open: -1, loading: true, account: a.me.ID}
+		if w := a.dmWatch; w != nil && !a.acctBusy && w.account != "" && (d.account == "" || d.account == w.account) &&
+			a.clockNow().Sub(w.polledAt) < dmPollInterval {
+			d.account, d.chats, d.loading = w.account, slices.Clone(w.chats), false
+			a.unhideNewDMs(d.account, d.chats)
+		}
 		a.dms = d
 	}
 	d.jump = target

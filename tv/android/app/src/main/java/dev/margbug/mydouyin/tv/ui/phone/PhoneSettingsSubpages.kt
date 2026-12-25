@@ -58,6 +58,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -105,6 +107,7 @@ import dev.margbug.mydouyin.tv.ui.platformSettingsVisibility
 import dev.margbug.mydouyin.tv.ui.shortVideoSettingsHeader
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.tvboxProxySummary
+import dev.margbug.mydouyin.tv.ui.releaseSourceLabel
 import dev.margbug.mydouyin.tv.ui.youtubeQualityLabel
 import dev.margbug.mydouyin.tv.ui.DOUYIN_LIVE_QUALITIES
 import dev.margbug.mydouyin.tv.ui.PREFERRED_QUALITIES
@@ -124,6 +127,7 @@ internal enum class SettingsSubpage(val title: String) {
     PLUGINS("插件市场"),
     OVERLAY("界面显隐与防烧屏"),
     GESTURES("四象限自定义手势"),
+    LOCKS("平台密码锁"),
 }
 
 // ------------------------------------------------------------------ option pickers
@@ -183,7 +187,7 @@ internal fun modeTagline(mode: Mode, info: ModeInfo): String = when (mode) {
     Mode.RENREN -> "美剧、韩剧、日剧、电影与动漫"
     Mode.TVBOX -> "订阅源、网盘与 M3U 直播"
     Mode.DONGPIAN -> "插件运行时 · 秒开切线与全量弹幕"
-    Mode.LIVE -> "虎牙、斗鱼、B 站、抖音四平台同播"
+    Mode.LIVE -> "虎牙、斗鱼、B 站、抖音、Twitch 直播"
     Mode.FANQIE -> "免登录直读免费章节与听书"
     Mode.XIMALAYA -> "有声书与播客 · 后台常驻续播"
     else -> info.name
@@ -252,7 +256,7 @@ internal fun videoScalePicker(vm: AppViewModel): SettingsPicker = SettingsPicker
             when (m) {
                 VideoScaleMode.FIT_CENTER -> "完整显示画面，四周可能留黑边"
                 VideoScaleMode.FIT_TOP -> "完整显示并贴顶，下方留给字幕与互动"
-                VideoScaleMode.CROP_ZOOM -> "铺满屏幕，裁掉超出的边缘"
+                VideoScaleMode.CROP_ZOOM -> "竖屏视频铺满屏幕，裁掉超出的边缘；横屏视频完整显示"
                 VideoScaleMode.STRETCH_FILL -> "拉伸填满屏幕，画面可能变形"
             },
         )
@@ -288,7 +292,7 @@ internal fun mobileDataQualityPicker(vm: AppViewModel): SettingsPicker = Setting
 
 internal fun tapToPausePicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "暂停手势",
-    message = "调整播放画面点击时的暂停方式。开着「双击点赞」时，抖音等能点赞的短视频单击暂停、双击点赞",
+    message = "调整播放画面点击时的暂停方式。开着「双击点赞」时，抖音等能点赞的短视频单击暂停、双击点赞。直播不受影响：单击显示或隐藏控制栏，双击暂停",
     options = TapToPause.entries.map { mode -> PickerOption(mode.name, mode.label) },
     selected = vm.settings.tapToPause.name,
     onSelect = { name ->
@@ -302,6 +306,14 @@ internal fun youtubeQualityPicker(vm: AppViewModel): SettingsPicker = SettingsPi
     options = YOUTUBE_QUALITIES.map { q -> PickerOption(q.toString(), youtubeQualityLabel(q)) },
     selected = vm.settings.youtubeQuality.toString(),
     onSelect = { key -> key.toIntOrNull()?.let { q -> vm.updateSettings { it.copy(youtubeQuality = q) } } },
+)
+
+internal fun releaseSourcePicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
+    title = "更新线路",
+    message = "更新和插件先从哪里下载，选中的不通会自动换",
+    options = (listOf("") + vm.settings.releaseSources).map { PickerOption(it, releaseSourceLabel(it)) },
+    selected = vm.settings.releaseSource,
+    onSelect = { host -> vm.updateSettings { it.copy(releaseSource = host) } },
 )
 
 internal fun douyinGridAspectPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
@@ -668,50 +680,65 @@ internal fun PhoneDanmakuSettingsPage(vm: AppViewModel, onBack: () -> Unit, open
             }
         }
         item(key = "block") {
-            var draft by rememberSaveable { mutableStateOf("") }
-            fun add() {
-                val word = draft.trim().take(30)
-                if (word.isNotEmpty() && word !in s.danmakuBlock) set { it.copy(danmakuBlock = it.danmakuBlock + word) }
-                draft = ""
-            }
             Column {
                 PhoneSectionGroup(title = "弹幕屏蔽词") {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsTextField(
-                                value = draft,
-                                onValueChange = { draft = it },
-                                placeholder = "输入要屏蔽的关键词",
-                                onDone = ::add,
-                                modifier = Modifier.weight(1f),
-                            )
-                            PhonePrimaryButton(label = "添加", onClick = ::add, height = 40.dp)
-                        }
-                        if (s.danmakuBlock.isEmpty()) {
-                            PhoneText("还没有屏蔽词", style = PhoneTypography.meta, color = tokens.textTertiary)
-                        } else {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                s.danmakuBlock.forEach { word ->
-                                    Row(
-                                        Modifier
-                                            .clip(CircleShape)
-                                            .background(tokens.surfaceElevated)
-                                            .border(1.dp, tokens.hairline, CircleShape)
-                                            .semantics { contentDescription = "移除屏蔽词 $word" }
-                                            .clickable(role = Role.Button) { set { it.copy(danmakuBlock = it.danmakuBlock - word) } }
-                                            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        PhoneText(word, style = PhoneTypography.label.copy(fontSize = 13.sp))
-                                        PhoneIcon(PhoneIcons.Close, null, Modifier.size(12.dp), tint = tokens.textSecondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    BlockedWordsEditor(
+                        s.danmakuBlock,
+                        onAdd = { typed ->
+                            val word = typed.take(30)
+                            if (word !in s.danmakuBlock) set { it.copy(danmakuBlock = it.danmakuBlock + word) }
+                        },
+                        onRemove = { word -> set { it.copy(danmakuBlock = it.danmakuBlock - word) } },
+                        modifier = Modifier.padding(14.dp),
+                    )
                 }
                 SectionFooter("包含屏蔽词的弹幕不再显示，点关键词即可移除。")
+            }
+        }
+    }
+}
+
+/** A box to add a blocked word, and those there are, each gone at a tap: danmaku's, or 抖音's (#1479). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BlockedWordsEditor(words: List<String>, onAdd: (String) -> Unit, onRemove: (String) -> Unit, modifier: Modifier = Modifier) {
+    val tokens = MyDouyinColors.current
+    var draft by rememberSaveable { mutableStateOf("") }
+    fun add() {
+        draft.trim().takeIf { it.isNotEmpty() }?.let(onAdd)
+        draft = ""
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = "输入要屏蔽的关键词",
+                onDone = ::add,
+                modifier = Modifier.weight(1f),
+            )
+            PhonePrimaryButton(label = "添加", onClick = ::add, height = 40.dp)
+        }
+        if (words.isEmpty()) {
+            PhoneText("还没有屏蔽词", style = PhoneTypography.meta, color = tokens.textTertiary)
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                words.forEach { word ->
+                    Row(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(tokens.surfaceElevated)
+                            .border(1.dp, tokens.hairline, CircleShape)
+                            .semantics { contentDescription = "移除屏蔽词 $word" }
+                            .clickable(role = Role.Button) { onRemove(word) }
+                            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        PhoneText(word, style = PhoneTypography.label.copy(fontSize = 13.sp))
+                        PhoneIcon(PhoneIcons.Close, null, Modifier.size(12.dp), tint = tokens.textSecondary)
+                    }
+                }
             }
         }
     }
@@ -755,6 +782,7 @@ internal fun SettingsTextField(
                 singleLine = true,
                 textStyle = TextStyle(color = tokens.textPrimary, fontSize = 13.5.sp),
                 cursorBrush = SolidColor(accent),
+                visualTransformation = if (keyboardType == KeyboardType.Password) PasswordVisualTransformation() else VisualTransformation.None,
                 keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { onDone() }),
                 modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
@@ -903,6 +931,14 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                 if (Mode.HONGGUO !in hidden) add {
                     SettingsValueRow(PhoneIcons.Play, "红果偏好分辨率", hongguoResolutionLabel(s.hongguoResolution)) { openPicker(hongguoResolutionPicker(vm)) }
                 }
+                if (Mode.HONGGUO !in hidden) add {
+                    SettingsSwitchRow(
+                        PhoneIcons.EyeOff,
+                        "红果隐藏进度条",
+                        vm.hongguoProgressHidden,
+                        subtitle = "播放时不显示底部进度条，暂停时显示；左右滑动画面仍可快进快退",
+                    ) { on -> vm.updateHongguoProgressHidden(on) }
+                }
                 if (Mode.TVBOX !in hidden) add {
                     SettingsSwitchRow(
                         PhoneIcons.Tv,
@@ -935,6 +971,14 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                             youtubeQualityLabel(s.youtubeQuality),
                             subtitle = "无该档时取不超过它的最高画质",
                         ) { openPicker(youtubeQualityPicker(vm)) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.User,
+                            "播放时携带 YouTube 登录态",
+                            s.youtubeSignedPlay,
+                            subtitle = if (s.youtubeSignedPlay) "Premium 会员免前贴片广告等待，取流失败时自动改用匿名播放" else "只在 YouTube 要求验证时使用登录态",
+                        ) { on -> set { it.copy(youtubeSignedPlay = on) } }
                     }
                     add {
                         SettingsValueRow(
@@ -1013,6 +1057,65 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                             vm.commentSwipeGestures,
                             subtitle = "右滑退出评论区，左滑进入作者主页",
                         ) { on -> vm.updateCommentSwipeGestures(on) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.SkipForward,
+                            stringResource(R.string.dy_skip_ads),
+                            s.skipAds,
+                            subtitle = stringResource(R.string.dy_skip_ads_hint),
+                        ) { on -> set { it.copy(skipAds = on) } }
+                    }
+                    if (s.skipAds) {
+                        add {
+                            SettingsSwitchRow(
+                                PhoneIcons.SkipForward,
+                                stringResource(R.string.dy_skip_commerce),
+                                s.douyinFilter.skipCommerce,
+                                subtitle = stringResource(R.string.dy_skip_commerce_hint),
+                            ) { on -> set { it.copy(douyinFilter = it.douyinFilter.copy(skipCommerce = on)) } }
+                        }
+                        add {
+                            SettingsSwitchRow(PhoneIcons.SkipForward, stringResource(R.string.dy_ads_in_picks), s.douyinFilter.adsInPicks) { on ->
+                                set { it.copy(douyinFilter = it.douyinFilter.copy(adsInPicks = on)) }
+                            }
+                        }
+                    }
+                    add {
+                        var expanded by rememberSaveable { mutableStateOf(false) }
+                        val keywords = s.douyinFilter.keywords
+                        Column {
+                            SettingsValueRow(
+                                PhoneIcons.EyeOff,
+                                stringResource(R.string.dy_keywords),
+                                keywords.size.toString(),
+                                subtitle = stringResource(R.string.dy_keywords_hint),
+                                showChevron = false,
+                            ) { expanded = !expanded }
+                            if (expanded) BlockedWordsEditor(
+                                keywords, vm::addDouyinKeywords, vm::removeDouyinKeyword,
+                                Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                            )
+                        }
+                    }
+                    add {
+                        var expanded by rememberSaveable { mutableStateOf(false) }
+                        val blocked = s.douyinFilter.blockedAuthors
+                        Column {
+                            SettingsValueRow(
+                                PhoneIcons.User,
+                                stringResource(R.string.dy_blocked_authors),
+                                blocked.size.toString(),
+                                subtitle = stringResource(R.string.dy_blocked_authors_hint),
+                                showChevron = false,
+                            ) { expanded = !expanded }
+                            if (expanded) blocked.forEach { author ->
+                                PhoneHairlineDivider()
+                                SettingsValueRow(PhoneIcons.User, author.label, stringResource(R.string.dy_unblock_author), showChevron = false) {
+                                    vm.unblockDouyinAuthor(author)
+                                }
+                            }
+                        }
                     }
                     vm.douyinChannelCatalog.forEach { tab ->
                         add {

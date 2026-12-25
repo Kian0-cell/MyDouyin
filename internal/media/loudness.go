@@ -12,18 +12,21 @@ import (
 //     callback: K-weighted (ITU-R BS.1770-4) energy, a smoothed AGC gain and a
 //     soft-knee limiter, with no heap allocation and no locks.
 //   - ScalarLeveler drives a player whose only control is a [0, 1] volume. It
-//     keeps normal and quiet streams at full user volume (no static headroom
-//     cut, matching YouTube's -14 LUFS ceiling model) and cuts streams louder
-//     than LoudnessTargetLUFS down to target (#464).
+//     keeps a -14 LUFS stream at the user's volume (no static headroom cut,
+//     #464), cuts louder ones down to target, and lifts quieter ones as the
+//     processor does, up to LoudnessPCMMaxBoostDB, within the room the user's
+//     volume leaves under 1 (#1126). A volume of 1 or less never clips.
 const (
-	LoudnessTargetLUFS       = -14.0
-	LoudnessScalarHeadroomDB = 0.0
-	LoudnessPCMMaxBoostDB    = 9.0
-	LoudnessPCMMaxCutDB      = 18.0
-	LoudnessLimiterCeiling   = 0.89125 // -1.0 dBFS: the limiter's knee
-	LoudnessSilenceGateDBFS  = -50.0
-	MaxVolumeGain            = 3.0 // 300%: MyLive's own ceiling (#386, #778)
-	MaxVolumeBoost           = 5.0 // 500%: the most any player boosts, as 设置 allows (#922)
+	LoudnessTargetLUFS      = -14.0
+	LoudnessPCMMaxBoostDB   = 9.0
+	LoudnessPCMMaxCutDB     = 18.0
+	LoudnessLimiterCeiling  = 0.89125 // -1.0 dBFS: the limiter's knee
+	LoudnessSilenceGateDBFS = -50.0
+	MaxVolumeGain           = 3.0 // 300%: MyLive's own ceiling (#386, #778)
+	MaxVolumeBoost          = 5.0 // 500%: the most any player boosts, as 设置 allows (#922)
+
+	// maxSoundBoost is that on a room at the most its own loudness raises it.
+	maxSoundBoost = MaxVolumeBoost * 10.9
 )
 
 const (
@@ -50,8 +53,7 @@ const (
 	scalarPeakRelease = 2.0
 	// scalarCrestDB is the peak-to-loudness ratio ObservePeak assumes for
 	// typical programme: a -14 LUFS stream peaks near -2 dBFS.
-	scalarCrestDB  = 12.0
-	scalarPeakGate = 0.003 // about -50 dBFS
+	scalarCrestDB = 12.0
 )
 
 // LoudnessMeta is what is known of a stream's loudness before it plays: from
@@ -198,7 +200,7 @@ func (p *LoudnessProcessor) Reset(sampleRate float64, channels int, meta Loudnes
 }
 
 // BoostInterleaved multiplies frames frames of interleaved PCM in place by
-// boost, up to MaxVolumeBoost, its gain moving there from the last block's
+// boost, up to maxSoundBoost, its gain moving there from the last block's
 // across this one, under the levelling's peak limiter: the volume above 1
 // that AVPlayer's own cannot give (#778). It does no levelling.
 func (p *LoudnessProcessor) BoostInterleaved(pcm []float32, frames, channels int, boost float64) {
@@ -206,7 +208,7 @@ func (p *LoudnessProcessor) BoostInterleaved(pcm []float32, frames, channels int
 		return
 	}
 	frames = min(frames, len(pcm)/channels)
-	boost = clamp(boost, 0, MaxVolumeBoost)
+	boost = clamp(boost, 0, maxSoundBoost)
 	if frames <= 0 || math.IsNaN(boost) {
 		return
 	}
@@ -233,7 +235,7 @@ func (p *LoudnessProcessor) BoostNonInterleaved(chans [][]float32, frames int, b
 	for _, ch := range chans {
 		frames = min(frames, len(ch))
 	}
-	boost = clamp(boost, 0, MaxVolumeBoost)
+	boost = clamp(boost, 0, maxSoundBoost)
 	if frames <= 0 || len(chans) == 0 || math.IsNaN(boost) {
 		return
 	}
@@ -446,10 +448,10 @@ func NewScalarLeveler(meta LoudnessMeta) *ScalarLeveler {
 	return s
 }
 
-// Reset starts a new stream at the gain meta calls for, or at the nominal
-// headroom when meta is not valid.
+// Reset starts a new stream at the gain meta calls for, or at 0 dB when meta
+// is not valid.
 func (s *ScalarLeveler) Reset(meta LoudnessMeta) {
-	g := -LoudnessScalarHeadroomDB
+	g := 0.0
 	if meta.Valid {
 		g = scalarGainDB(meta.LUFS)
 	}
@@ -476,12 +478,18 @@ func (s *ScalarLeveler) ObserveLUFS(lufs float64, dt time.Duration) float64 {
 }
 
 // ObservePeak moves the gain from the stream's peak before any volume over the
-// last dt, for players that can only meter peaks. Silence leaves it as is.
+// last dt, for players that can only meter peaks. A peak whose loudness reads
+// under the silence gate leaves it as is, so a pause's noise floor is never
+// lifted.
 func (s *ScalarLeveler) ObservePeak(preGainPeak float64, dt time.Duration) float64 {
-	if math.IsNaN(preGainPeak) || preGainPeak < scalarPeakGate {
+	if math.IsNaN(preGainPeak) || preGainPeak <= 0 {
 		return s.Gain()
 	}
-	return s.observe(scalarGainDB(linearToDB(preGainPeak)-scalarCrestDB), dt, scalarPeakAttack, scalarPeakRelease)
+	lufs := linearToDB(preGainPeak) - scalarCrestDB
+	if lufs < LoudnessSilenceGateDBFS {
+		return s.Gain()
+	}
+	return s.observe(scalarGainDB(lufs), dt, scalarPeakAttack, scalarPeakRelease)
 }
 
 func (s *ScalarLeveler) observe(want float64, dt time.Duration, attack, release float64) float64 {
@@ -509,7 +517,7 @@ func (s *ScalarLeveler) EffectiveVolume(userVol float64, enabled bool) float64 {
 
 // scalarGainDB is the scalar gain, in dB, for a stream at lufs.
 func scalarGainDB(lufs float64) float64 {
-	return clamp(LoudnessTargetLUFS-lufs-LoudnessScalarHeadroomDB, linearToDB(scalarMinGain), 0)
+	return clamp(LoudnessTargetLUFS-lufs, linearToDB(scalarMinGain), LoudnessPCMMaxBoostDB)
 }
 
 // kWeightFilter is the BS.1770-4 K-weighting: a high shelf for the head's

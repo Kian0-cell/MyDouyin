@@ -82,6 +82,10 @@ type Service struct {
 	sidecarMu sync.RWMutex
 	sidecar   *SidecarClient
 
+	shelfCheckMu  sync.Mutex
+	shelfChecked  map[string]time.Time
+	shelfChecking bool
+
 	progressMu            sync.Mutex
 	progressCooldownUntil time.Time
 	progressUploadWG      sync.WaitGroup
@@ -112,6 +116,7 @@ func NewService(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	store.paused = cfg.Paused
 	limitBytes, err := cacheLimitMBToBytes(cfg.CacheLimitMB)
 	if err != nil {
 		if cfg.CacheLimitMB < 0 {
@@ -507,7 +512,7 @@ func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*Str
 
 // --- Discovery, Search, Ranks & Categories ---
 
-// Search queries novel.snssdk.com (filtering genre == "0") and falls back to
+// Search queries novel.snssdk.com (novels and publications) and falls back to
 // the anonymous app book search when web search fails or returns empty, then
 // to openhongguo's "小说" search tab if both fail.
 func (s *Service) Search(ctx context.Context, query string, offset, count int) (*SearchResult, error) {
@@ -764,9 +769,12 @@ func (s *Service) BookDetail(ctx context.Context, sourceID, bookID string) (*Boo
 // unless refresh is true.
 func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refresh bool) (*Directory, error) {
 	srcID := normalizeSourceID(sourceID)
+	var stale *Directory // still better than nothing when the source cannot be reached
 	if !refresh {
 		if cached, ok, err := s.cache.GetDirectory(srcID, bookID); err != nil {
 			return nil, err
+		} else if ok && lacksPages(srcID, cached.Format) {
+			stale = cached
 		} else if ok {
 			// Pre-app-channel web snapshots mark free chapters locked behind the
 			// QR wall; refetch them once instead of waiting out the TTL.
@@ -800,6 +808,9 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		}
 		dir, err = s.sourceClient.Directory(ctx, src, bookID)
 	}
+	if err != nil && stale != nil {
+		return stale, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -808,6 +819,19 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		s.store.HydrateProgressFromDirectory(bookID, dir)
 	}
 	return dir, nil
+}
+
+// StaleDirectory returns a disk-cached Directory regardless of TTL so callers
+// can fall back to the last known TOC when a live refresh fails offline.
+func (s *Service) StaleDirectory(sourceID, bookID string) (*Directory, bool) {
+	if s == nil || s.cache == nil {
+		return nil, false
+	}
+	dir, ok, err := s.cache.GetStaleDirectory(normalizeSourceID(sourceID), bookID)
+	if err != nil || !ok || dir == nil || len(dir.Chapters) == 0 {
+		return nil, false
+	}
+	return dir, true
 }
 
 // Chapter retrieves sanitized chapter paragraphs using the chain:
@@ -827,10 +851,13 @@ func (s *Service) Chapter(ctx context.Context, sourceID, bookID, itemID string, 
 		}
 	}
 
+	var stale *ChapterContent // still better than nothing when the source cannot be reached
 	if !refresh && bookID != "" {
 		if cached, ok, err := s.cache.GetChapter(srcID, bookID, itemID); err != nil {
 			return nil, err
-		} else if ok {
+		} else if ok && lacksPages(srcID, cached.Format) {
+			stale = cached
+		} else if ok && ((cached.SourceName != SourceApp && cached.SourceName != SourceWeb) || cached.Format >= chapterPicturesFormat) {
 			return cached, nil
 		}
 	}
@@ -856,6 +883,9 @@ func (s *Service) Chapter(ctx context.Context, sourceID, bookID, itemID string, 
 			return nil, ErrNotFound
 		}
 		ch, err = s.sourceClient.Chapter(ctx, src, bookID, itemID)
+	}
+	if err != nil && stale != nil {
+		return stale, nil
 	}
 	if err != nil {
 		return nil, err
@@ -1009,6 +1039,10 @@ func (s *Service) AddToShelf(item ShelfItem) (ShelfItem, error) {
 	return saved, err
 }
 
+func (s *Service) RemoveRecent(sourceID, bookID string) error {
+	return s.store.RemoveRecent(sourceID, bookID)
+}
+
 func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
 	return s.store.RemoveFromShelf(sourceID, bookID)
 }
@@ -1034,7 +1068,7 @@ func (s *Service) GetShelfItem(sourceID, bookID string) (ShelfItem, bool) {
 }
 
 func (s *Service) ListShelf() []ShelfItem {
-	items := s.store.ListShelf()
+	items := s.onDevice(s.store.ListShelf())
 	s.fillShelfScoresFromCache(items)
 	return items
 }
@@ -1044,7 +1078,7 @@ func (s *Service) ListReadOf(sourceID string) []ShelfItem {
 }
 
 func (s *Service) ListRecent(limit int) []ShelfItem {
-	items := s.store.ListRecent(limit)
+	items := s.onDevice(s.store.ListRecent(limit))
 	s.fillShelfScoresFromCache(items)
 	return items
 }
@@ -1348,7 +1382,11 @@ func (s *Service) UploadCloudProgress(ctx context.Context, req CloudProgressUplo
 
 // UploadCloudProgressAsync dispatches a tracked best-effort cloud progress
 // upload so Close() can wait briefly for it before tearing down HTTP pools.
+// In 无痕模式 it sends nothing.
 func (s *Service) UploadCloudProgressAsync(req CloudProgressUpload, timeout time.Duration, onDone func(error)) {
+	if s.store.incognito() {
+		return
+	}
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}

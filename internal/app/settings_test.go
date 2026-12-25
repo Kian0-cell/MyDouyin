@@ -21,7 +21,7 @@ func TestVideoSheetKeepsReboundFullscreen(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "settings.json")
 	previous := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	previous.loadSettings(file)
-	previous.bindKey(actFullscreen, keyCombo{0, ui.KeyF})
+	previous.bindKey(actFullscreen, 0, keyCombo{0, ui.KeyF})
 	if err := previous.flushSettings(); err != nil {
 		t.Fatal(err)
 	}
@@ -265,13 +265,14 @@ func TestPlaybackSpeedSettings(t *testing.T) {
 }
 
 func TestVolumeStepSetting(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.loadSettings(file)
 	tt := newTester(a)
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyMinus)
-	if a.volume != .9 {
+	if a.volume != .95 {
 		t.Fatalf("default volume down = %g", a.volume)
 	}
 	a.openSettings(settingsWatch)
@@ -287,7 +288,7 @@ func TestVolumeStepSetting(t *testing.T) {
 	for range 7 {
 		tt.Key(ui.Shift, ui.KeyMinus)
 	}
-	if a.volume != .83 || a.indicator.value != "83%" {
+	if a.volume != .88 || a.indicator.value != "88%" {
 		t.Fatalf("seven 1%% steps: volume %g, indicator %q", a.volume, a.indicator.value)
 	}
 	flushTestSettings(t, a)
@@ -296,14 +297,15 @@ func TestVolumeStepSetting(t *testing.T) {
 	tt = newTester(next)
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyEqual)
-	if next.volume != .84 {
+	if next.volume != .89 {
 		t.Fatalf("volume up after reload = %g", next.volume)
 	}
 	flushTestSettings(t, next)
 }
 
 func TestVolumeStepBounds(t *testing.T) {
-	for _, tc := range []struct{ raw, want int }{{-1, 1}, {0, 10}, {26, 25}} {
+	t.Parallel()
+	for _, tc := range []struct{ raw, want int }{{-1, 1}, {0, 5}, {26, 25}} {
 		file := filepath.Join(t.TempDir(), "settings.json")
 		if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"volumeStepPercent":%d}`, tc.raw)), 0o600); err != nil {
 			t.Fatal(err)
@@ -477,7 +479,7 @@ func TestKeyBindingSettings(t *testing.T) {
 
 	// Rebinding a global player key onto X must swap both Douyin's X and
 	// Hongguo's X so neither disjoint mode stays in conflict with it.
-	a.bindKey(actSpeedUp, keyCombo{0, ui.KeyX})
+	a.bindKey(actSpeedUp, 0, keyCombo{0, ui.KeyX})
 	if a.bound(actSpeedUp).name != "X" || a.bound(actComments).name != "]" || a.bound(actHGComments).name != "]" {
 		t.Fatalf("swap across disjoint scopes: speedUp=%q comments=%q hgComments=%q",
 			a.bound(actSpeedUp).name, a.bound(actComments).name, a.bound(actHGComments).name)
@@ -778,6 +780,7 @@ func TestSettingsSmartContextEntryAndQuickJump(t *testing.T) {
 }
 
 func TestSettingsHGWheelAction(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	if err := os.WriteFile(file, []byte(`{"volume":0.5}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -1035,6 +1038,7 @@ func TestSettingsKeysScopeFilterPills(t *testing.T) {
 }
 
 func TestSettingsPreserveUnknownFieldsOnSave(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	initial := `{
   "autoNext": true,
@@ -1097,6 +1101,7 @@ func TestSettingsPreserveUnknownFieldsOnSave(t *testing.T) {
 }
 
 func TestAlwaysShowTraySettingToggleAndPersistence(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	factory, created := fakeTrayFactory()
 	a := withRoots(&app{

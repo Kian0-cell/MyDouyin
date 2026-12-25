@@ -76,7 +76,7 @@ func newHubApp(t *testing.T) *app {
 	}
 	a.tt = tt
 	t.Cleanup(func() {
-		a.settingsSave.cancel()
+		stopSettingsSave(a)
 		if a.hub != nil {
 			_ = a.hub.Flush()
 		}
@@ -90,7 +90,7 @@ func drainPost(t *testing.T, a *app) {
 	select {
 	case fn := <-a.posted:
 		fn()
-	case <-time.After(2 * time.Second):
+	case <-time.After(giveUp):
 		t.Fatal("nothing posted back")
 	}
 }
@@ -132,6 +132,7 @@ func TestHubHistoryPanel(t *testing.T) {
 }
 
 func TestHubHongguoMobileHistoryResumesFromAnotherMode(t *testing.T) {
+	t.Parallel()
 	p := hg.CloudProgress{
 		Series:    hg.Series{ID: "7201", Title: "手机追剧", CoverURL: "https://img.example/7201"},
 		EpisodeID: "ep-2", EpisodeIndex: 2, Position: 27 * time.Second,

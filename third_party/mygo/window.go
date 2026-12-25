@@ -1182,6 +1182,9 @@ func (w *Window) SetFullScreen(v bool) {
 // maximized frameless style (kept compatible with upstream mygo v0.11.2).
 func (w *Window) SetFullScreenMaximized(bool) {}
 
+// SetTitleBarHeight adjusts custom titlebar height on platforms that support it.
+func (w *Window) SetTitleBarHeight(int) {}
+
 // ToggleFullScreen enters full screen or leaves it.
 func (w *Window) ToggleFullScreen() {
 	w.do(func(n platform.Window) { n.SetFullScreen(!n.IsFullScreen()) })

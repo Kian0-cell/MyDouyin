@@ -10,8 +10,11 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/image/draw"
@@ -28,6 +31,7 @@ type images struct {
 	soft          chan struct{}
 	decoding      chan struct{} // full-size source images being decoded at once
 	cacheDir      string        // optional bounded disk cache of scaled cover bytes
+	cacheKeep     int           // files kept there; 0 for coverCacheMaxFiles
 	frame         int
 	bytes         int
 	releasePixels bool        // true on GPU windows: drop CPU pixels after GPU upload
@@ -43,15 +47,17 @@ const (
 )
 
 type picture struct {
-	bmp       *ui.Bitmap
-	loading   bool
-	failed    bool   // kept, so a broken address is not asked for every frame
-	failedURL string // a renewed signature may work even when the old one failed
-	used      int    // the frame that last showed it
-	drawn     int    // first frame (1-based) that returned bmp to the view
-	released  bool   // ReleasePixels called after GPU upload
-	bytes     int
-	player    *ui.VideoPlayer // its frames, for a moving one asked for by getMotion; closed as it goes
+	bmp      *ui.Bitmap
+	url      string // where it was last asked for from
+	loading  bool
+	failed   bool // kept, so a broken address is not asked for every frame
+	retries  int  // how often it was asked for again on its own (pictureRetries)
+	retryAt  time.Time
+	used     int  // the frame that last showed it
+	drawn    int  // first frame (1-based) that returned bmp to the view
+	released bool // ReleasePixels called after GPU upload
+	bytes    int
+	player   *ui.VideoPlayer // its frames, for a moving one asked for by getMotion; closed as it goes
 }
 
 // drop closes p's player, as p leaves the cache.
@@ -59,6 +65,40 @@ func (p *picture) drop() {
 	if p.player != nil {
 		p.player.Close()
 	}
+	arrivalsMu.Lock()
+	delete(arrivals, p.bmp)
+	arrivalsMu.Unlock()
+}
+
+// arrivals is the frame each picture's bitmap first went to the view, and
+// the images whose frames those are, so that a cover fades in as it arrives
+// (coverFadeFor) and not again whenever its element is built anew: a list
+// coming back from a page laid over it, a post opened and closed, built
+// every cover again and faded them all in, as if they loaded again. Each
+// window's images go on its own main thread, so arrivalsMu guards it.
+var (
+	arrivalsMu sync.Mutex
+	arrivals   = map[*ui.Bitmap]arrival{}
+)
+
+type arrival struct {
+	im    *images
+	frame int
+}
+
+// noFade shows an element at once, with no Enter.
+var noFade = ui.ElementTransition{Duration: -1}
+
+// coverFadeFor is coverFade for a picture that arrived this frame, and
+// noFade for one the cache already had.
+func coverFadeFor(bmp *ui.Bitmap) ui.ElementTransition {
+	arrivalsMu.Lock()
+	a, ok := arrivals[bmp]
+	arrivalsMu.Unlock()
+	if ok && a.im.frame-a.frame <= 1 {
+		return coverFade
+	}
+	return noFade
 }
 
 const (
@@ -86,8 +126,9 @@ func (a *app) initFeedImages() {
 	a.img.failed = a.imageFailed
 	a.img.cacheDir = a.coverCacheDir()
 	a.img.releasePixels = true
-	// Two 20-card grids at 640×480 need 47 MiB, plus avatars and posters.
-	a.img.keep, a.img.budget = 96, 56<<20
+	// Cap decoded cover cache to 72 entries / 40 MiB (GPU-uploaded pixels are
+	// released immediately via releasePixels=true) to keep idle RAM lean.
+	a.img.keep, a.img.budget = 72, 40<<20
 }
 
 // get returns the picture at url decoded up to pictureEdge, nil while it loads
@@ -126,6 +167,9 @@ func (im *images) show(p *picture) *ui.Bitmap {
 	}
 	if p.bmp != nil && p.drawn == 0 {
 		p.drawn = im.frame + 1
+		arrivalsMu.Lock()
+		arrivals[p.bmp] = arrival{im, im.frame}
+		arrivalsMu.Unlock()
 	}
 	return p.bmp
 }
@@ -156,6 +200,30 @@ func douyinCoverKey(raw string) string {
 // and the player of its frames if it moves (getMotion).
 func (im *images) getFull(url string) (*ui.Bitmap, *ui.VideoPlayer) {
 	return im.getMotion("@full:"+url, url, commentFullEdge)
+}
+
+// loadedCopy returns the largest picture already loaded from one of urls,
+// under any key, with the player of its frames if it moves; nil for none. It
+// shows at once what another size of the same picture is loading for.
+func (im *images) loadedCopy(urls ...string) (*ui.Bitmap, *ui.VideoPlayer) {
+	if im == nil {
+		return nil, nil
+	}
+	var best *picture
+	var bestKey string
+	for key, p := range im.m {
+		if p.bmp == nil || !slices.Contains(urls, p.url) {
+			continue
+		}
+		if best == nil || p.bytes > best.bytes || p.bytes == best.bytes && key < bestKey {
+			best, bestKey = p, key
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	best.used = im.frame
+	return im.show(best), best.player
 }
 
 // getReadable returns the picture at url to read at full width: its shorter
@@ -200,22 +268,22 @@ func (im *images) picture(key, url string, maxEdge int, motion, across bool, lan
 		default:
 			return nil // the next redraw retries visible pictures; no unbounded map or queue
 		}
-		p = &picture{loading: true, used: im.frame}
+		p = &picture{url: url, loading: true, used: im.frame}
 		im.m[key] = p
 		go im.load(key, url, p, maxEdge, motion, across, lane)
 		return nil
 	}
 	p.used = im.frame
-	if p.failed && p.failedURL != url {
-		p.failed = false
+	if p.failed && !p.loading && p.url != url { // a renewed signature may work where the old one failed
+		p.failed, p.retries, p.retryAt = false, 0, time.Time{}
 	}
-	if p.bmp == nil && !p.loading && !p.failed {
+	if p.bmp == nil && !p.loading && (!p.failed || !p.retryAt.IsZero() && !time.Now().Before(p.retryAt)) {
 		select {
 		case ch <- struct{}{}:
 		default:
 			return nil
 		}
-		p.loading = true
+		p.loading, p.url = true, url
 		go im.load(key, url, p, maxEdge, motion, across, lane)
 		return nil
 	}
@@ -238,7 +306,8 @@ func (im *images) fetchForDisplay(raw string) ([]byte, error) {
 	return data, nil
 }
 
-// failedAt reports whether the picture asked for by key failed to load.
+// failedAt reports whether the picture asked for by key failed to load. It
+// may be on its way again.
 func (im *images) failedAt(key string) bool {
 	if im == nil {
 		return false
@@ -247,12 +316,35 @@ func (im *images) failedAt(key string) bool {
 	return p != nil && p.failed
 }
 
+// gaveUp reports whether the picture asked for by key failed for good: it is
+// asked for no more until retry.
+func (im *images) gaveUp(key string) bool {
+	return im.failedAt(key) && !im.m[key].loading && im.m[key].retryAt.IsZero()
+}
+
+// retry has the next frame ask again for the picture kept by key, which
+// failed.
+func (im *images) retry(key string) {
+	if im.failedAt(key) && !im.m[key].loading {
+		delete(im.m, key)
+	}
+}
+
+// pictureRetries is how long after each failure a picture still showing is
+// asked for again.
+var pictureRetries = [...]time.Duration{2 * time.Second, 6 * time.Second, 20 * time.Second}
+
+// refusedPicture matches how the clients report an HTTP status that asking
+// again does not change, all of 4xx but a timeout and being asked too often.
+var refusedPicture = regexp.MustCompile(`(?i)\b(?:http|media|image) 4(?:0[0-79]|1\d|2[0-46-8]|[3-9]\d)\b`)
+
 func (im *images) load(key, url string, p *picture, maxEdge int, motion, across bool, lane imageLane) {
 	var bmp *ui.Bitmap
 	var player *ui.VideoPlayer
 	var encoded []byte
 	var err error
-	playing := 0 // the bytes the player holds
+	passing := false // err may be gone if asked again
+	playing := 0     // the bytes the player holds
 	cacheDir := im.cacheDir
 	if cached := readCoverCache(cacheDir, key, maxEdge); len(cached) > 0 && !motion {
 		if b, derr := ui.DecodeBitmap(cached); derr == nil {
@@ -262,6 +354,7 @@ func (im *images) load(key, url string, p *picture, maxEdge int, motion, across 
 	if bmp == nil {
 		var raw []byte
 		raw, err = im.fetchForDisplay(url)
+		passing = err != nil && !refusedPicture.MatchString(err.Error())
 		if err == nil {
 			im.decoding <- struct{}{}
 			bmp, encoded, err = decodePictureBytes(raw, maxEdge, across)
@@ -290,7 +383,13 @@ func (im *images) load(key, url string, p *picture, maxEdge int, motion, across 
 		}
 		p.loading, p.bmp, p.player, p.failed = false, bmp, player, err != nil
 		if err != nil {
-			p.failedURL = url
+			p.retryAt = time.Time{}
+			if passing && p.retries < len(pictureRetries) {
+				wait := pictureRetries[p.retries]
+				p.retries++
+				p.retryAt = time.Now().Add(wait)
+				time.AfterFunc(wait, func() { im.post(func() {}) }) // a frame, which asks if it still shows
+			}
 			if im.failed != nil {
 				im.failed(err)
 			}
@@ -302,7 +401,7 @@ func (im *images) load(key, url string, p *picture, maxEdge int, motion, across 
 		}
 	})
 	if err == nil {
-		queueCoverWrite(cacheDir, key, maxEdge, encoded)
+		queueCoverWrite(cacheDir, key, maxEdge, encoded, cmp.Or(im.cacheKeep, coverCacheMaxFiles))
 	}
 }
 
@@ -344,7 +443,11 @@ func (im *images) sweep() {
 				stale = append(stale, key)
 			}
 		}
-		slices.SortFunc(stale, func(a, b string) int { return cmp.Compare(im.m[a].used, im.m[b].used) })
+		// A list left all at once was last seen in one frame: its top, which
+		// showed first, goes before the end it was scrolled to.
+		slices.SortFunc(stale, func(a, b string) int {
+			return cmp.Or(cmp.Compare(im.m[a].used, im.m[b].used), cmp.Compare(im.m[a].drawn, im.m[b].drawn))
+		})
 		for _, key := range stale {
 			if len(im.m) <= keep && im.bytes <= budget {
 				break
@@ -395,6 +498,12 @@ func fitPicture(w, h, edge int, across bool) (int, int) {
 // decodePictureBytes decodes data with its longer side up to maxEdge or,
 // across, its shorter side up to maxEdge and its longer up to readLongEdge.
 func decodePictureBytes(data []byte, maxEdge int, across bool) (*ui.Bitmap, []byte, error) {
+	if isSVG(data) {
+		var err error
+		if data, err = svgPicture(data, maxEdge, across); err != nil {
+			return nil, nil, err
+		}
+	}
 	data = webPPreview(data)
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -459,6 +568,40 @@ func decodePictureBytes(data []byte, maxEdge int, across bool) (*ui.Bitmap, []by
 		}
 	}
 	return ui.NewBitmap(small), nil, nil
+}
+
+// isSVG reports whether data is an SVG document, as 知乎 sends its formulas.
+func isSVG(data []byte) bool {
+	head := bytes.TrimSpace(bytes.TrimPrefix(data[:min(len(data), 1024)], []byte("\xef\xbb\xbf")))
+	if bytes.HasPrefix(head, []byte("<svg")) {
+		return true
+	}
+	return (bytes.HasPrefix(head, []byte("<?xml")) || bytes.HasPrefix(head, []byte("<!--")) || bytes.HasPrefix(head, []byte("<!DOCTYPE svg"))) &&
+		bytes.Contains(head, []byte("<svg"))
+}
+
+// svgPicture draws an SVG document at twice its size, to stay sharp, as a PNG
+// on white: a formula is black on nothing, which a dark page would hide.
+func svgPicture(data []byte, maxEdge int, across bool) ([]byte, error) {
+	s, err := ui.ParseSVG(data)
+	if err != nil {
+		return nil, err
+	}
+	const margin = 8
+	sw, sh := s.Size()
+	if !(sw > 0 && sh > 0 && sw <= readLongEdge && sh <= readLongEdge) {
+		return nil, fmt.Errorf("SVG size out of bounds: %gx%g", sw, sh)
+	}
+	w, h := fitPicture(max(1, int(2*sw)), max(1, int(2*sh)), max(1, maxEdge-2*margin), across)
+	if int64(w)*int64(h) > maxPicturePixels {
+		return nil, fmt.Errorf("SVG size out of bounds: %gx%g", sw, sh)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w+2*margin, h+2*margin))
+	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(margin, margin, margin+w, margin+h), s.Image(w, h, nil), image.Point{}, draw.Over)
+	var buf bytes.Buffer
+	err = png.Encode(&buf, img)
+	return buf.Bytes(), err
 }
 
 // webPPreview rewrites the first frame of an animated WebP as a still WebP.

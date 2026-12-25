@@ -608,6 +608,18 @@ func (a *app) xmEnsureMaintain() {
 	}()
 }
 
+func (a *app) xmRefreshKey() {
+	x := a.xm
+	if x == nil || x.top() != nil {
+		return
+	}
+	if x.root == xmRootSub {
+		a.xmSelectSubTab(x.subTab)
+		return
+	}
+	a.xmSelectRoot(x.root)
+}
+
 func (a *app) xmSelectRoot(root xmRootKind) {
 	x := a.ensureXM()
 	same := len(x.stack) == 0 && x.root == root
@@ -1484,6 +1496,8 @@ func (a *app) otherModeAudioPlaying() bool {
 		return true
 	}
 	switch {
+	case a.dyMusicSounds():
+		return true
 	case a.isShortVideo():
 		if !a.paused && len(a.pages) > 0 && a.cur().plays() {
 			return true
@@ -1569,7 +1583,7 @@ func (a *app) xmBgTick() {
 		a.xmSyncBgLoop()
 		return
 	}
-	if a.otherModeAudioPlaying() {
+	if a.bookClashes(modeXimalaya) {
 		a.xmSetPaused(true)
 		return
 	}
@@ -2000,7 +2014,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 					pl.lastPos = 0
 				}
 			}
-			if startPaused || pl.paused || shouldPauseOnOpen() || (a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying())) {
+			if startPaused || pl.paused || shouldPauseOnOpen() || (a.mode != modeXimalaya && a.bookYields(modeXimalaya)) {
 				pl.paused = true
 				aud.Pause()
 			} else {
@@ -2131,7 +2145,7 @@ func (a *app) xmApplySpeed(rate float64) {
 }
 
 func (a *app) xmSetSpeed(rate float64) {
-	a.speeds[modeXimalaya] = clampSpeed(rate)
+	a.recordSpeed(modeXimalaya, rate)
 	a.xmApplySpeed(a.rateOf(modeXimalaya))
 	a.saveSettings()
 }
@@ -2376,8 +2390,8 @@ func (a *app) xmCheckpoint(forceCloud bool) {
 }
 
 // xmMediaSession is Ximalaya as the system's media controls show it: in
-// modeXimalaya, and from other modes it plays on in, unless their own video
-// or sound plays or they auto-play their own (modeAutoPlaysOnEnter).
+// modeXimalaya, and from other modes it plays on in, unless it yields to
+// them (bookYields).
 func (a *app) xmMediaSession() (mediaSession, bool) {
 	x := a.xm
 	if x == nil {
@@ -2385,7 +2399,7 @@ func (a *app) xmMediaSession() (mediaSession, bool) {
 	}
 	pl := &x.player
 	if !pl.active || pl.track.ID == "" ||
-		(a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying() || (pl.audio == nil && !pl.loading && !pl.advancing))) {
+		(a.mode != modeXimalaya && (a.bookYields(modeXimalaya) || (pl.audio == nil && !pl.loading && !pl.advancing))) {
 		return mediaSession{}, false
 	}
 	playing := !(pl.paused || pl.loading || pl.ended || pl.audio == nil)
@@ -2647,7 +2661,7 @@ func (a *app) xmSearchField(c *ui.Context, x *xmApp, field ui.Element, showLabel
 	field.Children(func() {
 		in := ui.TextInputBase(c.Key("xm-search"), &a.query).Bind(&x.searchBox).Grow(1).MinWidth(0).
 			Placeholder(tl("搜索专辑、有声书、播客、声音…")).FontSize(13.5).Label(tl("搜索喜马拉雅"))
-		if in.Submitted() && !in.Composing() {
+		if searchEntered(c, in, a.query) {
 			a.xmSearch(a.query)
 		}
 		if a.query != "" {
@@ -2699,7 +2713,7 @@ func (a *app) xmSearchList(c *ui.Context) {
 						continue
 					}
 					chip := ui.Box(c.Key(fmt.Sprintf("xm-hot:%d:%s", i, w))).Height(26).PaddingX(10).Radius(13).
-						Center().Cursor(ui.CursorPointer).Label(rawStr(w)).KeepFocus()
+						Center().Cursor(ui.CursorPointer).Label(rawStr(w))
 					chip.Background(onOff(chip.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
 					chip.HandleInput(func(ev ui.InputEvent) bool {
 						if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
@@ -2730,7 +2744,7 @@ func (a *app) xmSearchList(c *ui.Context) {
 				}
 				word := w
 				row := ui.Row(c.Key("xm-hot-match:" + word)).Height(30).PaddingX(8).Gap(8).Radius(7).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(rawStr(word)).KeepFocus()
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(rawStr(word))
 				if row.Hovered() {
 					row.Background(pal.hover)
 				}
@@ -2766,9 +2780,6 @@ func (a *app) xmRecommendView(c *ui.Context, x *xmApp) {
 	ui.Row(c.Key("xm-rec-hdr")).Padding(10, inset+barGutter, 6, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("发现与推荐")).FontSize(20).FontWeight(700).TextColor(pal.strong).SingleLine()
 		ui.Spacer(c)
-		if refreshIconButton(c.Key("xm-rec-refresh"), 14, pal.muted, "刷新推荐").Clicked() {
-			a.xmLoadHomeFeed(true)
-		}
 	})
 
 	if len(x.channels) > 0 {
@@ -3010,9 +3021,6 @@ func (a *app) xmSubView(c *ui.Context, x *xmApp) {
 				x.subTab = tb
 				x.subList = ui.ListState{}
 			}
-		}
-		if refreshIconButton(c.Key("xm-sub-refresh"), 14, pal.muted, "刷新订阅").Clicked() {
-			a.xmEnsureSubLoaded(true)
 		}
 	})
 
@@ -3739,7 +3747,7 @@ func (a *app) xmPlayerBar(c *ui.Context, x *xmApp) {
 					}
 				}
 				vol := a.loudness()
-				if ui.Slider(c.Key("xm-vol"), &vol, 0, a.maxVolume()).Step(0.02).Width(76).Label(tl("音量")).Changed() {
+				if ui.Slider(c.Key("xm-vol"), &vol, 0, a.maxVolume()).Step(0.01).Width(76).Label(tl("音量")).Changed() {
 					a.setVolume(vol, vol <= 0.001)
 				}
 			}
@@ -3956,7 +3964,7 @@ func (a *app) xmAlbumCard(c *ui.Context, x *xmApp, al xm.Album, rankNum int) ui.
 func (a *app) xmCoverImage(c *ui.Context, x *xmApp, coverURL, title string, maxEdge int) {
 	if x != nil && x.img != nil && strings.TrimSpace(coverURL) != "" {
 		if bmp := x.img.getSized(xm.NormalizeImageURL(coverURL), maxEdge); bmp != nil {
-			ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+			ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 			return
 		}
 	}

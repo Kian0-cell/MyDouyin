@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -49,15 +48,36 @@ func (a *app) refreshFollowLive() {
 			if g.at == started { // logout may have reset it while the request was in flight
 				g.busy = false
 				a.followLive = rooms
+				for _, v := range rooms {
+					a.noteAuthorLive(dy.User{ID: v.AuthorID, OnAir: v.Live != nil && !v.Live.Ended})
+				}
 			}
 		})
 	}()
 }
 
+// liveStripWait is the least time between two rooms of a strip gone through
+// with the wheel or keys: each asks Douyin for the room and joins its chat, and
+// Douyin turns away those who ask too often (#758).
+const liveStripWait = time.Second
+
 func (a *app) openAccountLive(v dy.Video) {
-	live := *v.Live // opening updates the slot's room, not its preview
-	v.Live = &live
-	a.open(&page{title: v.Author + "的直播", done: true, list: []*slot{{v: v}}})
+	a.openLiveRooms([]dy.Video{v}, 0)
+}
+
+// openLiveRooms plays rooms[at], with the wheel and ↑/↓ going on to the
+// others in their order.
+func (a *app) openLiveRooms(rooms []dy.Video, at int) {
+	p := &page{title: rooms[at].Author + "的直播", done: true, liveStrip: true, idx: at}
+	if len(rooms) > 1 {
+		p.title = "直播中"
+	}
+	for _, v := range rooms {
+		live := *v.Live // opening updates the slot's room, not its preview
+		v.Live = &live
+		p.list = append(p.list, &slot{v: v})
+	}
+	a.open(p)
 }
 
 func (a *app) setLiveChatHidden(hidden bool) {
@@ -297,12 +317,9 @@ func (a *app) liveMessagePanel(c *ui.Context, chat *liveRoomView) {
 		if chat.status != "" || len(shown) == 0 {
 			ui.Text(c, tl(onOff(chat.status != "", chat.status, "等待直播消息…"))).Padding(4, 14, 8, 14).FontSize(12).TextColor(pal.muted)
 		}
-		if chat.scroll.Y >= chat.scroll.MaxY-3 {
-			chat.scroll.Y = math.MaxFloat32
-		}
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() { // the list, above the field to write in
 			listFoot(c)
-			ui.Scroll(c.Key("messages")).Grow(1).Padding(0, 14, listFade, 14).TrackScroll(&chat.scroll).Children(func() {
+			chatScroll(c.Key("messages"), &chat.scroll, 0, 0, true, func() {
 				for _, m := range shown {
 					a.liveMessageLine(c, m)
 				}

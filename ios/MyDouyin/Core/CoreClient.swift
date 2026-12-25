@@ -54,7 +54,7 @@ enum BackupFile: CaseIterable, Sendable {
 final class CoreClient: Sendable {
     let endpoint: CoreEndpoint
     let apiBaseURL: URL
-    private let sessionLock: OSAllocatedUnfairLock<URLSession>
+    private let sessionLock: UnfairLock<URLSession>
     let onLoopbackTransportError: (@Sendable () async -> CoreClient?)?
 
     var session: URLSession {
@@ -73,7 +73,7 @@ final class CoreClient: Sendable {
         }
         self.endpoint = endpoint
         self.apiBaseURL = base
-        self.sessionLock = OSAllocatedUnfairLock(initialState: URLSession(configuration: Self.loopbackConfiguration(configuration)))
+        self.sessionLock = UnfairLock(initialState: URLSession(configuration: Self.loopbackConfiguration(configuration)))
         self.onLoopbackTransportError = onLoopbackTransportError
     }
 
@@ -163,6 +163,11 @@ final class CoreClient: Sendable {
         try await (get(["modes", mode.rawValue, "channels"]) as CoreChannelsResponse).channels
     }
 
+    /// The mode's tabs, hidden ones too; only 抖音 lists them.
+    func allChannels(mode: ModeID) async throws -> [CoreChannelTab] {
+        try await (get(["modes", mode.rawValue, "channels"]) as CoreChannelsResponse).all
+    }
+
     func feed(mode: ModeID, channel: String, cursor: String = "", filter: [String: String] = [:]) async throws -> CoreFeedPage {
         try await get(["modes", mode.rawValue, "feed"], query: [
             "channel": channel, "cursor": cursor, "filter": Self.encodeFilter(filter),
@@ -170,7 +175,8 @@ final class CoreClient: Sendable {
     }
 
     /// `episodesOnly` asks for what a player needs, the episodes and where to resume (#1148).
-    func detail(card: CoreMediaCard, episodesOnly: Bool = false) async throws -> CoreDetail {
+    /// `refresh` asks the core to bypass cached catalog/metadata where supported (#1319).
+    func detail(card: CoreMediaCard, episodesOnly: Bool = false, refresh: Bool = false) async throws -> CoreDetail {
         var extraJSON = ""
         if !card.extra.isEmpty {
             extraJSON = String(decoding: try CoreJSON.encoder().encode(card.extra), as: UTF8.self)
@@ -181,6 +187,7 @@ final class CoreClient: Sendable {
             "extra": extraJSON,
         ]
         if episodesOnly { query["episodesOnly"] = "1" }
+        if refresh { query["refresh"] = "1" }
         return try await get(["modes", card.source.rawValue, "detail"], query: query)
     }
 
@@ -246,6 +253,22 @@ final class CoreClient: Sendable {
         try await send("DELETE", ["plugins", id])
     }
 
+    func pluginSettings(mode: ModeID) async throws -> CorePluginSettings {
+        try await get(["modes", mode.rawValue, "settings"])
+    }
+
+    func pluginSettingAction(
+        mode: ModeID,
+        actionId: String,
+        payload: [String: String] = [:]
+    ) async throws -> CorePluginSettingActionResult {
+        try await send(
+            "POST",
+            ["modes", mode.rawValue, "settings", "action"],
+            body: CorePluginSettingActionRequest(actionId: actionId, payload: payload)
+        )
+    }
+
     // MARK: - Playback
 
     func play(request: CorePlayRequest) async throws -> CorePlaySession {
@@ -262,6 +285,23 @@ final class CoreClient: Sendable {
 
     func interact(_ interaction: CoreInteraction) async throws -> CorePlayActions {
         try await send("POST", ["play", "interact"], body: interaction)
+    }
+
+    func removeFanqieRecent(bookId: String) async throws {
+        _ = try await interactRaw(source: .fanqie, id: bookId, authorId: "", action: "removeRecent", on: true)
+    }
+
+    func interactRaw(source: ModeID, id: String, authorId: String, action: String, on: Bool) async throws -> CorePlayActions {
+        struct RawInteraction: Encodable {
+            let source: ModeID
+            let id: String
+            let authorId: String
+            let action: String
+            let on: Bool
+        }
+        return try await send("POST", ["play", "interact"], body: RawInteraction(
+            source: source, id: id, authorId: authorId, action: action, on: on
+        ))
     }
 
     /// One danmaku segment; `endpoint` is the session's relative or absolute endpoint.
@@ -345,13 +385,132 @@ final class CoreClient: Sendable {
     // MARK: - Fanqie & Hongguo
 
     /// A reader mode's chapter (番茄, or a plugin declaring `reader`). An empty `item` is where
-    /// the book was left, else its first chapter.
-    func readChapter(mode: ModeID, book: String, item: String = "") async throws -> CoreReadChapter {
-        try await get(["modes", mode.rawValue, "chapter"], query: ["book": book, "item": item])
+    /// the book was left, else its first chapter. Pass `refresh: true` to force a live catalog check (#1319).
+    func readChapter(mode: ModeID, book: String, item: String = "", refresh: Bool = false) async throws -> CoreReadChapter {
+        var query = ["book": book, "item": item]
+        if refresh { query["refresh"] = "1" }
+        return try await get(["modes", mode.rawValue, "chapter"], query: query)
     }
 
     func saveReadProgress(mode: ModeID, _ progress: CoreReadProgress) async throws {
         try await send("POST", ["modes", mode.rawValue, "progress"], body: progress)
+    }
+
+    // MARK: - Comic (internal/core/mode_comic.go)
+
+    func comicChapter(mode: ModeID, bookId: String, chapterId: String = "") async throws -> ComicChapterData {
+        try await get(["modes", mode.rawValue, "comic", "chapter"], query: ["id": bookId, "ep": chapterId])
+    }
+
+    func saveComicProgress(mode: ModeID, _ progress: ComicProgressRequest) async throws {
+        try await send("POST", ["modes", mode.rawValue, "comic", "progress"], body: progress)
+    }
+
+    func comicSources(mode: ModeID) async throws -> ComicSourcesData {
+        try await get(["modes", mode.rawValue, "comic", "sources"])
+    }
+
+    func addComicRepo(mode: ModeID, url: String) async throws -> ComicRepoSubscriptionData {
+        try await send("POST", ["modes", mode.rawValue, "comic", "repos"], body: CoreComicRepoRequest(url: url))
+    }
+
+    func refreshComicRepo(mode: ModeID, url: String) async throws -> ComicRepoSubscriptionData {
+        try await send("POST", ["modes", mode.rawValue, "comic", "repos", "refresh"], body: CoreComicRepoRequest(url: url))
+    }
+
+    func removeComicRepo(mode: ModeID, url: String) async throws {
+        try await send("DELETE", ["modes", mode.rawValue, "comic", "repos"], query: ["url": url])
+    }
+
+    func installComicSource(
+        mode: ModeID,
+        url: String = "",
+        script: String = "",
+        repoUrl: String = "",
+        allowLocal: Bool = false
+    ) async throws -> ComicSourceMetaData {
+        try await send(
+            "POST",
+            ["modes", mode.rawValue, "comic", "sources"],
+            body: CoreComicInstallSourceRequest(url: url, script: script, repoUrl: repoUrl, allowLocal: allowLocal)
+        )
+    }
+
+    func updateComicSource(
+        mode: ModeID,
+        key: String,
+        enabled: Bool? = nil,
+        allowLocal: Bool? = nil,
+        networkMode: String? = nil,
+        proxyUrl: String? = nil,
+        settings: [String: JSONValue]? = nil,
+        callbackKey: String? = nil
+    ) async throws -> ComicSourceMetaData {
+        try await send(
+            "PUT",
+            ["modes", mode.rawValue, "comic", "sources", key],
+            body: CoreComicUpdateSourceRequest(
+                enabled: enabled,
+                allowLocal: allowLocal,
+                networkMode: networkMode,
+                proxyUrl: proxyUrl,
+                settings: settings,
+                callbackKey: callbackKey
+            ),
+            timeout: callbackKey != nil ? 125 : nil
+        )
+    }
+
+    func removeComicSource(mode: ModeID, key: String) async throws {
+        try await send("DELETE", ["modes", mode.rawValue, "comic", "sources", key])
+    }
+
+    func authComicSource(
+        mode: ModeID,
+        key: String,
+        action: String,
+        username: String = "",
+        password: String = "",
+        cookie: String = "",
+        url: String = "",
+        userAgent: String = ""
+    ) async throws -> CoreComicSourceAuthResponse {
+        try await send(
+            "POST",
+            ["modes", mode.rawValue, "comic", "sources", key, "auth"],
+            body: CoreComicSourceAuthRequest(
+                action: action,
+                username: username,
+                password: password,
+                cookie: cookie,
+                url: url,
+                userAgent: userAgent
+            ),
+            timeout: action.lowercased() == "login" ? 125 : nil
+        )
+    }
+
+    func comicPrompts(mode: ModeID, drain: Bool = false, source: String = "") async throws -> ComicPromptsResponse {
+        var query: [String: String] = [:]
+        if drain {
+            query["drain"] = "1"
+        }
+        if !source.isEmpty {
+            query["source"] = source
+        }
+        return try await get(["modes", mode.rawValue, "comic", "prompts"], query: query)
+    }
+
+    func respondComicPrompt(mode: ModeID, id: String, reply: CoreComicPromptReplyRequest) async throws {
+        try await send("POST", ["modes", mode.rawValue, "comic", "prompts", id], body: reply)
+    }
+
+    func comicShelf(mode: ModeID) async throws -> [ComicShelfEntryData] {
+        try await (get(["modes", mode.rawValue, "comic", "shelf"]) as CoreComicShelfResponse).items
+    }
+
+    func checkComicShelfUpdates(mode: ModeID) async throws -> [ComicShelfEntryData] {
+        try await (send("POST", ["modes", mode.rawValue, "comic", "shelf", "check-updates"], body: [String: String]()) as CoreComicShelfResponse).items
     }
 
     func fanqieAudioTones(book: String) async throws -> CoreFanqieAudioTones {
@@ -368,6 +527,16 @@ final class CoreClient: Sendable {
 
     func fanqieAudioStream(_ request: CoreFanqieAudioStreamRequest) async throws -> CoreFanqieAudioStream {
         try await send("POST", ["fanqie", "audio", "stream"], body: request)
+    }
+
+    /// Puts a .txt or .epub file on 番茄's shelf under its name (#1478); answers its card.
+    func importBook(at file: URL) async throws -> CoreMediaCard {
+        var upload = request(
+            try url(["fanqie", "books"], query: ["name": file.lastPathComponent]), method: "POST",
+            body: try Data(contentsOf: file, options: .mappedIfSafe), timeout: 300
+        )
+        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        return try decode(try await execute(upload))
     }
 
     func exportBackup(_ file: BackupFile) async throws -> Data {
@@ -392,6 +561,33 @@ final class CoreClient: Sendable {
         try await send("POST", ["hongguo", "sync"], body: [String: String]())
     }
 
+    // MARK: - Douyin share to friends
+
+    func douyinShareFriends() async throws -> [CoreDouyinShareFriend] {
+        try await (get(["douyin", "share", "friends"]) as CoreDouyinShareFriendsResponse).friends
+    }
+
+    /// Sends a Douyin video or live room card to a friend or group chat; uses an extended timeout
+    /// because Go's `ShareTo` drives the site's share panel via the native WebView bridge.
+    func shareDouyinVideo(_ request: CoreDouyinShareRequest) async throws -> CoreDouyinShareResult {
+        try await send("POST", ["douyin", "share"], body: request, timeout: 110)
+    }
+
+    func dmInbox(refresh: Bool = false) async throws -> CoreDMInbox {
+        try await get(["douyin", "dms"], query: refresh ? ["refresh": "1"] : [:])
+    }
+
+    /// Conversation `id`'s messages; reading them marks it read.
+    func dmThread(id: String, refresh: Bool = false) async throws -> CoreDMThread {
+        try await get(["douyin", "dms", id], query: refresh ? ["refresh": "1"] : [:])
+    }
+
+    /// Sends `text` once, through the site's own page as a share goes, and answers with the
+    /// conversation holding it.
+    func sendDM(id: String, text: String) async throws -> CoreDMThread {
+        try await send("POST", ["douyin", "dms", id], body: ["text": text], timeout: 110)
+    }
+
     // MARK: - Accounts
 
     func authStatus() async throws -> CoreAuthStatus {
@@ -413,6 +609,11 @@ final class CoreClient: Sendable {
 
     func logout(mode: ModeID) async throws {
         try await send("POST", ["auth", mode.rawValue, "logout"], body: [String: String]())
+    }
+
+    /// Tells the core the user passed a local verification challenge (`POST /api/v1/auth/{mode}/verified`).
+    func verified(mode: ModeID) async throws {
+        try await send("POST", ["auth", mode.rawValue, "verified"], body: [String: String]())
     }
 
     // MARK: - Settings & native
@@ -510,9 +711,21 @@ final class CoreClient: Sendable {
     }
 
     private func url(_ segments: [String], query: [String: String] = [:]) throws -> URL {
-        var url = apiBaseURL.appending(path: "api/v1")
+        var url = apiBaseURL.appendingPathComponent("api/v1")
         for segment in segments {
-            url = url.appending(component: segment)
+            if #available(iOS 16.0, *) {
+                url = url.appending(component: segment)
+            } else {
+                let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+                let encoded = segment.addingPercentEncoding(withAllowedCharacters: allowed) ?? segment
+                if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                    let prefix = comps.percentEncodedPath.hasSuffix("/") ? comps.percentEncodedPath : comps.percentEncodedPath + "/"
+                    comps.percentEncodedPath = prefix + encoded
+                    url = comps.url ?? url.appendingPathComponent(segment)
+                } else {
+                    url = url.appendingPathComponent(segment)
+                }
+            }
         }
         guard !query.isEmpty else { return url }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -530,11 +743,16 @@ final class CoreClient: Sendable {
         return url
     }
 
-    private func request(_ url: URL, method: String, body: Data? = nil) -> URLRequest {
+    private func request(_ url: URL, method: String, body: Data? = nil, timeout: TimeInterval? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         if isCoreURL(url) {
             request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+            // The core lists and plays 图文 posts only for a client that says it shows them (#1388).
+            request.setValue("1", forHTTPHeaderField: "X-MyDouyin-Photos")
         }
         if let body {
             request.httpBody = body
@@ -547,14 +765,14 @@ final class CoreClient: Sendable {
         try decode(try await execute(request(try url(segments, query: query), method: "GET")))
     }
 
-    private func send<T: Decodable>(_ method: String, _ segments: [String], query: [String: String] = [:], body: some Encodable) async throws -> T {
+    private func send<T: Decodable>(_ method: String, _ segments: [String], query: [String: String] = [:], body: some Encodable, timeout: TimeInterval? = nil) async throws -> T {
         let data = try CoreJSON.encoder().encode(body)
-        return try decode(try await execute(request(try url(segments, query: query), method: method, body: data)))
+        return try decode(try await execute(request(try url(segments, query: query), method: method, body: data, timeout: timeout)))
     }
 
-    private func send(_ method: String, _ segments: [String], query: [String: String] = [:], body: some Encodable) async throws {
+    private func send(_ method: String, _ segments: [String], query: [String: String] = [:], body: some Encodable, timeout: TimeInterval? = nil) async throws {
         let data = try CoreJSON.encoder().encode(body)
-        _ = try await execute(request(try url(segments, query: query), method: method, body: data))
+        _ = try await execute(request(try url(segments, query: query), method: method, body: data, timeout: timeout))
     }
 
     private func send(_ method: String, _ segments: [String], query: [String: String] = [:]) async throws {

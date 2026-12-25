@@ -30,6 +30,9 @@ type biliCommentComposer struct {
 	cmReplyRoot, cmReplyParent int64
 	cmReplyToName              string
 	cmWantFocus                bool
+	cmPics                     []*biliDraftPicture
+	cmPicking                  bool
+	cmPicNote                  string // why a picture was not taken, or what came of sending
 }
 
 type biliCommentPanel struct {
@@ -228,7 +231,7 @@ func (a *app) biliPlainLinks(text string) []bili.CommentSegment {
 // biliCommentRuns is cm's text, its emotes drawn in it, its @mentions
 // opening the users' spaces, the words Bilibili links to its search
 // searching in the app, and its web addresses and videos where they point
-// (biliFollowLink): Bilibili's in the app, the rest in the browser.
+// (followLink).
 func (a *app) biliCommentRuns(c *ui.Context, b *biliApp, cm bili.Comment, size float32, lines int) ui.Element {
 	segs := a.biliLinkify(cm.Segments, cm.Content)
 	if len(segs) == 0 {
@@ -269,14 +272,18 @@ func (a *app) biliCommentRuns(c *ui.Context, b *biliApp, cm bili.Comment, size f
 				offset += utf8.RuneCountInString(s.Text)
 				link := ui.Link(c.Key(fmt.Sprintf("bcm-link:%d:%d", cm.RPID, i)), tl(s.Text), "").FontSize(size).DecorationColor(ui.Color{})
 				link.TextColor(hoverLinkInk(onOff(pal.dark, biliMentionColor, biliMentionLightColor), link.Hovered()))
-				if link.Clicked() {
+				if s.Kind == bili.SegmentURL {
+					to := biliFirstNonEmpty(s.URL, s.Text)
+					if !strings.Contains(to, "://") { // a BV ID on its own
+						to = "https://www.bilibili.com/video/" + to
+					}
+					a.webLink(link, modeBili, to)
+				} else if link.Clicked() {
 					switch s.Kind {
 					case bili.SegmentMention:
 						a.biliOpenSpace(s.MID, strings.TrimPrefix(s.Text, "@"), "")
 					case bili.SegmentSearch:
 						a.biliSearchWord(s.Text)
-					default:
-						a.biliFollowLink(biliFirstNonEmpty(s.URL, s.Text))
 					}
 				}
 				i++
@@ -310,7 +317,9 @@ func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, bp *biliPlayer, cm 
 				Background(pal.press).FocusRing(false).Cursor(ui.CursorPointer).Label(tl("查看评论图片"))
 			btn.Children(func() {
 				if b != nil && b.img != nil {
-					if bmp := b.img.getSized(bili.ResizeImageURL(p.URL, 300, 300), commentPicEdge); bmp != nil {
+					if bmp, player := biliThumb(b, p.URL, 300, commentPicEdge); player != nil {
+						ui.Video(c, player).Size(w, h).Fit(ui.Cover)
+					} else if bmp != nil {
 						ui.Image(c, bmp).Size(w, h).Fit(ui.Cover)
 					}
 				}
@@ -323,7 +332,7 @@ func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, bp *biliPlayer, cm 
 			if btn.Clicked() && b != nil {
 				pics := make([]dy.CommentPic, len(cm.Pictures))
 				for j, q := range cm.Pictures {
-					pics[j] = dy.CommentPic{Thumb: bili.ResizeImageURL(q.URL, 300, 300), Origin: q.URL}
+					pics[j] = dy.CommentPic{Thumb: bili.ThumbURL(q.URL, 300, 300), Origin: q.URL}
 				}
 				viewer := &a.picViewer
 				if bp != nil && bp.owner != nil {
@@ -365,7 +374,7 @@ func (a *app) biliCommentMeta(c *ui.Context, bp biliCommentPanel, cm bili.Commen
 			}
 		})
 		if lb.Clicked() {
-			a.biliToggleCommentLike(bp.comments, cm.RPID)
+			a.biliToggleCommentLike(bp, cm.RPID)
 		}
 	})
 }
@@ -415,7 +424,7 @@ func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp biliCommentPanel,
 			}
 		})
 		if open {
-			th.auto.load(c, row, len(th.items), th.hasMore && !th.loading && th.err == "", func() { a.biliLoadReplies(f, cm.RPID, th) })
+			a.autoLoadReplies(c, &th.auto, row, len(th.items), th.hasMore && !th.loading && th.err == "", func() { a.biliLoadReplies(f, cm.RPID, th) })
 		}
 	})
 }

@@ -280,7 +280,7 @@ func (a *app) hgPrevOrbit() {
 }
 
 func (a *app) handleHGOrbitScroll(ev ui.InputEvent) bool {
-	if a.zoomWheel(ev) {
+	if a.windowWheel(ev) {
 		return true
 	}
 	h := a.hg
@@ -490,7 +490,7 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("hg-orbit-search"), &a.query).Bind(&h.searchBox).Grow(1).
 				Placeholder(tl("搜索短剧、漫剧、演员…")).FontSize(15).Label(tl("搜索"))
-			if in.Submitted() {
+			if searchEntered(c, in, a.query) {
 				h.orbit.hotOpen = false
 				a.hgSearch(a.query)
 			} else if in.Changed() {
@@ -814,7 +814,7 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 		b.Children(func() {
 			if h.img != nil {
 				if bmp := h.img.getSized(s.CoverURL, coverEdge); bmp != nil {
-					ui.Image(c.Key("cover"), bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c.Key("cover"), bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			}
 			if card.progress != "" {

@@ -120,6 +120,7 @@ func TestNowPlayingDouyinFeed(t *testing.T) {
 }
 
 func TestNowPlayingHongguoEpisodes(t *testing.T) {
+	t.Parallel()
 	const duration = 2 * time.Minute
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
@@ -182,6 +183,7 @@ func TestNowPlayingHongguoEpisodes(t *testing.T) {
 // gives them back once paused, and leaving it gives them to nobody: one
 // command handler throughout, none once nothing shows.
 func TestNowPlayingBiliLiveHandsOffWithXimalaya(t *testing.T) {
+	t.Parallel()
 	a, tt, svc, tracker := newXMTestApp(t, nil)
 	host := newFakeNowPlaying()
 	a.nowPlaying.host = host
@@ -275,3 +277,11 @@ func TestNowPlayingSystemMediaControlsCanBeDisabledAndRestored(t *testing.T) {
 		t.Fatalf("restoring media controls: handlers=%d sets=%d last=%+v", len(host.handlers), len(host.sets), host.last(t))
 	}
 }
+
+// noCommands is the system's media controls less their commands: a handler
+// registered there would stay for good, and keep every test's app in memory.
+type noCommands struct{ *mygo.NowPlayingModule }
+
+func (noCommands) OnCommand(func(mygo.MediaCommand, time.Duration)) (off func()) { return func() {} }
+
+func init() { nowPlayingSystem = noCommands{mygo.NowPlaying} }

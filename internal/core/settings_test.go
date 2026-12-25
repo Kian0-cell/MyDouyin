@@ -9,6 +9,7 @@ import (
 )
 
 func TestLoudnessNormDefaultsOnAndPersistsOptOut(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "tv-settings.json")
 	if !openSettings(path).Get().LoudnessNorm {
 		t.Fatal("new installs should normalize loudness")
@@ -29,6 +30,7 @@ func TestLoudnessNormDefaultsOnAndPersistsOptOut(t *testing.T) {
 }
 
 func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "tv-settings.json")
 	if got := openSettings(path).Get().DefaultSpeed; got != 1 {
 		t.Fatalf("new install speed = %v", got)
@@ -66,6 +68,7 @@ func TestDefaultSpeedMigrationAndValidation(t *testing.T) {
 }
 
 func TestYouTubeQualityPersistsAndRejectsUnknownHeights(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "tv-settings.json")
 	store := openSettings(path)
 	if got := store.Get().YouTubeQuality; got != 0 {
@@ -97,6 +100,7 @@ func startupSettings(path string) Settings {
 }
 
 func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T) {
+	t.Parallel()
 	// Fresh install (no file on disk).
 	fresh := startupSettings(filepath.Join(t.TempDir(), "tv-settings.json"))
 	if len(fresh.HiddenModes) != 0 {
@@ -133,6 +137,7 @@ func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T)
 }
 
 func TestOpenSettingsNewModesDisabledReconcilesUnseenModes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tv-settings.json")
 
@@ -374,6 +379,7 @@ func TestShortVideoScaleDefaultsPersistenceAndValidation(t *testing.T) {
 }
 
 func TestPhonePlaybackSettingsDefaultsPersistenceAndValidation(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "tv-settings.json")
 	if err := os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -405,6 +411,7 @@ func TestPhonePlaybackSettingsDefaultsPersistenceAndValidation(t *testing.T) {
 // #1095: 双击点赞 is on unless turned off, survives a reload, and a client
 // that saves settings without it keeps the saved choice.
 func TestDoubleTapLikeDefaultsOnAndPersistsOff(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "tv-settings.json")
 	if err := os.WriteFile(path, []byte(`{"tapToPause":"double"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -421,5 +428,24 @@ func TestDoubleTapLikeDefaultsOnAndPersistsOff(t *testing.T) {
 	}
 	if got := openSettings(path).Get(); got.DoubleTapLike || got.TapToPause != TapToPauseDouble {
 		t.Fatalf("reloaded: doubleTapLike=%v tapToPause=%q, want false/double", got.DoubleTapLike, got.TapToPause)
+	}
+}
+
+// #1231: 双击快进/后退 is on unless turned off, and the choice survives a reload.
+func TestDoubleTapSeekDefaultsOnAndPersistsOff(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "tv-settings.json")
+	if err := os.WriteFile(path, []byte(`{"tapToPause":"single"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := openSettings(path)
+	if !st.Get().DoubleTapSeek {
+		t.Fatal("a file from before #1231 should keep the double-tap seek on")
+	}
+	if _, _, err := st.Patch([]byte(`{"doubleTapSeek":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if openSettings(path).Get().DoubleTapSeek {
+		t.Fatal("reloaded: doubleTapSeek turned off came back on")
 	}
 }

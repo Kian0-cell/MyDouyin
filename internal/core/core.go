@@ -32,15 +32,19 @@ import (
 
 // Config is startCore's configJson.
 type Config struct {
-	DeviceID        string           `json:"deviceId"`
-	DeviceName      string           `json:"deviceName"`
-	AppVersion      string           `json:"appVersion"`
-	SystemProxy     string           `json:"systemProxy"`
-	EnableRemoteWeb bool             `json:"enableRemoteWeb"`
-	APIPort         int              `json:"apiPort"`
-	RemotePort      int              `json:"remotePort"`
-	ConfigDir       string           `json:"-"`
-	Plugins         *plugin.Registry `json:"-"`
+	DeviceID        string `json:"deviceId"`
+	DeviceName      string `json:"deviceName"`
+	AppVersion      string `json:"appVersion"`
+	SystemProxy     string `json:"systemProxy"`
+	EnableRemoteWeb bool   `json:"enableRemoteWeb"`
+	APIPort         int    `json:"apiPort"`
+	RemotePort      int    `json:"remotePort"`
+	NoHEVC          bool   `json:"noHevc"` // the device has no HEVC decoder, hardware or software
+	// UTCOffsetSec is the device's time zone, in seconds east of UTC. Go takes
+	// the local zone of Android and iOS for UTC, so their apps send it (#1467).
+	UTCOffsetSec int              `json:"utcOffsetSec"`
+	ConfigDir    string           `json:"-"`
+	Plugins      *plugin.Registry `json:"-"`
 }
 
 // Info is what startCore returns.
@@ -72,9 +76,15 @@ type Core struct {
 	// import, from the old adapters' final flush through the last file write.
 	profileMu sync.RWMutex
 
-	api    *http.Server
-	apiLn  net.Listener
-	remote *http.Server
+	// reportTail is closed once a mode's newest play report has run: the next
+	// waits for it, so an older position never lands over a newer one.
+	reportMu   sync.Mutex
+	reportTail map[Mode]<-chan struct{}
+
+	api      *http.Server
+	apiLn    net.Listener
+	apiConns sync.WaitGroup
+	remote   *http.Server
 	// remotePort is the phone remote's port on every interface.
 	remotePort string
 	// remoteKey is the phone remote's secret, in the URL its QR code holds.
@@ -91,6 +101,7 @@ type Core struct {
 
 	diagMu       sync.RWMutex
 	diagSnapshot DiagnosticsSnapshot
+	diagEvents   []DiagEvent
 }
 
 // keepSessions is how many play sessions keep their streams: the one
@@ -108,8 +119,9 @@ func maxKeepSessions() int {
 }
 
 // maxMultiLiveSessions is how many live sessions a KeepLive play keeps
-// pulling at once: the iOS app's 1+2 and 2x2 live grids.
-const maxMultiLiveSessions = 4
+// pulling at once: the four rooms of the phone apps' 2x2 live grid, and the
+// one a pane is leaving, which closes only once its next room has come (#1508).
+const maxMultiLiveSessions = 5
 
 // Start starts a core over dataDir and cacheDir. It points the process's
 // config, cache and temp directories there, as the packages find their
@@ -138,6 +150,10 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if runtime.GOOS == "android" { // its default, /data/local/tmp, is not the app's to write
 		os.Setenv("TMPDIR", cacheDir)
 	}
+	if cfg.UTCOffsetSec != 0 {
+		time.Local = time.FixedZone("", cfg.UTCOffsetSec)
+	}
+	media.SetHEVC(!cfg.NoHEVC)
 	if err := netproxy.SetRuntimeSystemProxy(cfg.SystemProxy); err != nil {
 		return nil, err
 	}
@@ -156,6 +172,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	}
 	settings := openSettings(filepath.Join(dataDir, "tv-settings.json"))
 	log.SetPaused(settings.Get().Incognito)
+	netproxy.SetReleaseSource(settings.Get().ReleaseSource)
 	reg := cfg.Plugins
 	ownsPlugins := false
 	if reg == nil {
@@ -189,6 +206,11 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 		events:     &events{},
 		bridge:     &bridge{},
 	}
+	c.env.bridge.onConnect = c.onBridgeConnect
+	c.env.bridge.webProxyURL = c.env.activeWebProxyEndpoint
+	if p := strings.TrimSpace(settings.Get().ProxyURL); p != "" {
+		c.syncWebProxy(p, false, false)
+	}
 	for _, m := range builtinModes {
 		c.modes[m] = &lazyMode{mode: m}
 	}
@@ -210,7 +232,18 @@ func (c *Core) listen() error {
 		return err
 	}
 	apiBase := "http://" + ln.Addr().String()
-	apiSrv := &http.Server{Handler: c.routes(), ReadHeaderTimeout: 10 * time.Second}
+	apiSrv := &http.Server{
+		Handler:           c.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				c.apiConns.Add(1)
+			case http.StateHijacked, http.StateClosed:
+				c.apiConns.Done()
+			}
+		},
+	}
 	c.mu.Lock()
 	c.apiLn = ln
 	c.api = apiSrv
@@ -359,6 +392,7 @@ func (c *Core) Suspend() {
 	media.SuspendLoopback()
 	closeDefaultIdleConnections()
 	closeIdleImageConnections()
+	c.plugins.NetworkChanged()
 }
 
 // Resume recovers the core after OS background suspension or network changes:
@@ -370,6 +404,7 @@ func (c *Core) Resume() Info {
 
 	closeDefaultIdleConnections()
 	closeIdleImageConnections()
+	c.plugins.NetworkChanged()
 	media.DropIdleConnections()
 
 	c.mu.Lock()
@@ -482,7 +517,9 @@ func (c *Core) Stop() {
 	c.mu.Unlock()
 	for _, s := range []*http.Server{apiSrv, c.remote} {
 		if s != nil {
-			_ = s.Shutdown(ctx)
+			if err := s.Shutdown(ctx); err == nil && s == apiSrv {
+				c.apiConns.Wait()
+			}
 		}
 	}
 	if apiLn != nil {
@@ -504,10 +541,56 @@ func (c *Core) Stop() {
 		_ = c.plugins.Close()
 	}
 	c.profileMu.Unlock()
+	c.env.closeWebProxy()
 	unregisterEnvCore(c.env)
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}
+}
+
+func (c *Core) onBridgeConnect() {
+	if ep := c.env.activeWebProxyEndpoint(); ep != "" {
+		c.pushWebProxy(ep, false)
+	}
+}
+
+func (c *Core) syncWebProxy(proxyRaw string, notify, reset bool) {
+	var endpoint string
+	if proxyRaw = strings.TrimSpace(proxyRaw); proxyRaw != "" {
+		u, err := netproxy.Parse(proxyRaw)
+		if err != nil || u == nil {
+			return
+		}
+		c.env.mu.Lock()
+		p := c.env.webProxy
+		if p == nil {
+			if p, err = newWebviewForwardProxy(); err == nil {
+				c.env.webProxy = p
+			}
+		}
+		c.env.mu.Unlock()
+		if err != nil {
+			return
+		}
+		p.setURL(u)
+		endpoint = p.endpoint
+	} else {
+		c.env.mu.Lock()
+		p := c.env.webProxy
+		c.env.mu.Unlock()
+		if p != nil {
+			p.setURL(nil)
+		}
+	}
+	if notify && c.env.bridge.Connected() {
+		go c.pushWebProxy(endpoint, reset)
+	}
+}
+
+func (c *Core) pushWebProxy(endpoint string, reset bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = c.env.bridge.Call(ctx, "webview.proxy", map[string]any{"proxyUrl": endpoint, "reset": reset})
 }
 
 // syncPluginModes reconciles c.modes, c.modeList, and hub sources with c.plugins.Manifests().

@@ -10,23 +10,32 @@ protocol AppRouting: AnyObject {
     /// short feed around it; a loaded `detail` saves the drama player a fetch.
     func play(_ card: MediaCard, episodeIndex: Int?, playlist: [MediaCard], detail: MediaDetailData?, from presenter: UIViewController)
     func openDetail(for card: MediaCard, from presenter: UIViewController)
-    /// A plugin creator's page also needs the card's `authorToken`.
-    func openCreator(authorId: String, name: String, source: ModeID, authorToken: String, from presenter: UIViewController)
-    func openShortFeed(items: [MediaCard], startIndex: Int, from presenter: UIViewController)
+    /// A plugin creator's page also needs the card's `authorToken`. 抖音's opens at the work `videoId`
+    /// names, "" for the newest.
+    func openCreator(authorId: String, name: String, source: ModeID, authorToken: String, at videoId: String, from presenter: UIViewController)
+    func openShortFeed(items: [MediaCard], startIndex: Int, kind: SwipeFeedKind, from presenter: UIViewController)
     /// Opens the drama player at once; without a `detail` it loads the episodes itself (#1148).
     /// `episodeIndex` nil starts at the episode the series was left off at.
     func openDramaBinge(card: MediaCard, detail: MediaDetailData?, episodeIndex: Int?, from presenter: UIViewController)
-    /// `episodeIndex` nil fetches the detail first and starts at its resume episode.
-    func openLongPlayer(card: MediaCard, episodeIndex: Int?, multiLive: Bool, from presenter: UIViewController)
+    /// `episodeIndex` nil fetches the detail first and starts at its resume episode. `liveList` is what a
+    /// live room was opened from: its grid and 频道列表 offer the rooms of it.
+    func openLongPlayer(card: MediaCard, episodeIndex: Int?, multiLive: Bool, liveList: [MediaCard], from presenter: UIViewController)
     func openNovelReader(book: MediaCard, chapterIndex: Int, from presenter: UIViewController)
+    func openComicReader(comic: MediaCard, chapterId: String?, detail: MediaDetailData?, from presenter: UIViewController)
+    func openComicSources(mode: ModeID, from presenter: UIViewController)
     func openAudioPlayer(from presenter: UIViewController)
     /// Plays a finished download with no network: audio in the audio player, else the long player.
     func openOfflineDownload(_ item: CoreDownloadItem, from presenter: UIViewController)
     func openComments(for card: MediaCard, episode: EpisodeItem?, defaultToEpisode: Bool, from presenter: UIViewController)
+    /// The comments of a video in `mix`, with the 合集 tab; `onPick` gets its episodes and the one tapped.
+    func openComments(for card: MediaCard, mix: DouyinMix, onPick: @escaping ([MediaCard], Int) -> Void, from presenter: UIViewController)
     func openCompanion(from presenter: UIViewController)
+    func openDouyinDMs(from presenter: UIViewController)
     /// The accounts & proxy page; with a mode, its login methods open right away.
     func openAccounts(highlighting mode: ModeID?, from presenter: UIViewController)
     func switchToSearchTab()
+    /// Search on `card`'s platform, offering what it is related to (#1491).
+    func openSearch(relatedTo card: MediaCard)
     func switchToTab(_ tab: AppTab)
     func registerLongPlayer(_ player: LongPlayerViewController)
     func restoreLongPlayerFromPiP(_ player: LongPlayerViewController, completion: @escaping (Bool) -> Void)
@@ -35,13 +44,21 @@ protocol AppRouting: AnyObject {
 }
 
 extension AppRouting {
+    func openLongPlayer(card: MediaCard, episodeIndex: Int?, multiLive: Bool, from presenter: UIViewController) {
+        openLongPlayer(card: card, episodeIndex: episodeIndex, multiLive: multiLive, liveList: [], from: presenter)
+    }
+
+    func openShortFeed(items: [MediaCard], startIndex: Int, from presenter: UIViewController) {
+        openShortFeed(items: items, startIndex: startIndex, kind: .shortVideo, from: presenter)
+    }
+
     func openCreator(authorId: String, name: String, source: ModeID, from presenter: UIViewController) {
-        openCreator(authorId: authorId, name: name, source: source, authorToken: "", from: presenter)
+        openCreator(authorId: authorId, name: name, source: source, authorToken: "", at: "", from: presenter)
     }
 
     /// The page of `card`'s creator, carrying the author token a plugin's author page needs.
-    func openCreator(of card: MediaCard, from presenter: UIViewController) {
-        openCreator(authorId: card.creatorId, name: card.author, source: card.source, authorToken: card.authorToken, from: presenter)
+    func openCreator(of card: MediaCard, at videoId: String = "", from presenter: UIViewController) {
+        openCreator(authorId: card.creatorId, name: card.author, source: card.source, authorToken: card.authorToken, at: videoId, from: presenter)
     }
 
     func openComments(for card: MediaCard, from presenter: UIViewController) {
@@ -62,11 +79,7 @@ final class AppRouter: AppRouting {
     func presentModeDeck(from presenter: UIViewController) {
         let vc = ModeDeckSheetController(store: store, router: self)
         if let sheet = vc.sheetPresentationController {
-            let deckDetent = UISheetPresentationController.Detent.custom(identifier: .init("modeDeck")) { context in
-                min(context.maximumDetentValue * 0.78, 620)
-            }
-            sheet.detents = [deckDetent]
-            sheet.selectedDetentIdentifier = deckDetent.identifier
+            sheet.applyCompatCustomDetent(identifier: "modeDeck", fraction: 0.78, maxHeight: 620)
             sheet.prefersGrabberVisible = true
             sheet.preferredCornerRadius = Theme.Radius.sheet
             sheet.prefersScrollingExpandsWhenScrolledToEdge = false
@@ -97,21 +110,40 @@ final class AppRouter: AppRouting {
             let loaded = detail.flatMap { $0.routes.first?.episodes.isEmpty == false ? $0 : nil }
             openDramaBinge(card: card, detail: loaded, episodeIndex: episodeIndex, from: presenter)
         case .longPlayer:
-            openLongPlayer(card: card, episodeIndex: episodeIndex, multiLive: false, from: presenter)
+            openLongPlayer(card: card, episodeIndex: episodeIndex, multiLive: false, liveList: playlist, from: presenter)
         case .reader:
             // Chapter 0 opens where the book was left off.
             openNovelReader(book: card, chapterIndex: episodeIndex ?? 0, from: presenter)
+        case .comic:
+            let selectedChapterId: String? = {
+                guard let episodeIndex, let detail else { return nil }
+                for route in detail.routes {
+                    if let ep = route.episodes.first(where: { $0.index == episodeIndex }) {
+                        return ep.id
+                    }
+                }
+                return nil
+            }()
+            openComicReader(comic: card, chapterId: selectedChapterId, detail: detail, from: presenter)
         case .audio:
             store.startAudio(from: card, episodeIndex: episodeIndex)
             openAudioPlayer(from: presenter)
         }
     }
 
-    /// A photo note opens its own note page; everything else the media detail page.
+    /// A timeline post opens the X-style tweet thread page, a feed article opens the Zhihu-style
+    /// article page, a photo note its own note page, and everything else the media detail page.
     func openDetail(for card: MediaCard, from presenter: UIViewController) {
-        let vc: UIViewController = card.isGalleryNote
-            ? PhotoNoteViewController(card: card, store: store, router: self)
-            : MediaDetailViewController(card: card, store: store, router: self)
+        let vc: UIViewController
+        if card.source.isTimelineLayout {
+            vc = TweetDetailViewController(card: card, store: store, router: self)
+        } else if card.source.isFeedLayout {
+            vc = ZhihuArticleViewController(card: card, store: store, router: self)
+        } else if card.isGalleryNote {
+            vc = PhotoNoteViewController(card: card, store: store, router: self)
+        } else {
+            vc = MediaDetailViewController(card: card, store: store, router: self)
+        }
         vc.hidesBottomBarWhenPushed = true
         if let nav = presenter.navigationController {
             nav.pushViewController(vc, animated: true)
@@ -120,9 +152,9 @@ final class AppRouter: AppRouting {
         }
     }
 
-    func openCreator(authorId: String, name: String, source: ModeID, authorToken: String, from presenter: UIViewController) {
+    func openCreator(authorId: String, name: String, source: ModeID, authorToken: String, at videoId: String, from presenter: UIViewController) {
         let vc = CreatorProfileViewController(
-            authorId: authorId, initialName: name, source: source, authorToken: authorToken, store: store, router: self
+            authorId: authorId, initialName: name, source: source, authorToken: authorToken, playingId: videoId, store: store, router: self
         )
         vc.hidesBottomBarWhenPushed = true
         if let nav = presenter.navigationController {
@@ -132,11 +164,11 @@ final class AppRouter: AppRouting {
         }
     }
 
-    func openShortFeed(items: [MediaCard], startIndex: Int, from presenter: UIViewController) {
+    func openShortFeed(items: [MediaCard], startIndex: Int, kind: SwipeFeedKind, from presenter: UIViewController) {
         let vc = ShortFeedViewController(
             items: items,
             startIndex: startIndex,
-            kind: .shortVideo,
+            kind: kind,
             embedded: false,
             store: store,
             router: self
@@ -157,8 +189,8 @@ final class AppRouter: AppRouting {
         presenter.present(vc, animated: true)
     }
 
-    func openLongPlayer(card: MediaCard, episodeIndex: Int?, multiLive: Bool = false, from presenter: UIViewController) {
-        let vc = LongPlayerViewController(card: card, episodeIndex: episodeIndex, multiLive: multiLive, store: store, router: self)
+    func openLongPlayer(card: MediaCard, episodeIndex: Int?, multiLive: Bool, liveList: [MediaCard], from presenter: UIViewController) {
+        let vc = LongPlayerViewController(card: card, episodeIndex: episodeIndex, multiLive: multiLive, liveList: liveList, store: store, router: self)
         activeLongPlayer = vc
         vc.installSlideBackTransition()
         presenter.present(vc, animated: true)
@@ -168,6 +200,22 @@ final class AppRouter: AppRouting {
         let vc = NovelReaderViewController(book: book, chapterIndex: chapterIndex, store: store)
         vc.installSlideBackTransition()
         presenter.present(vc, animated: true)
+    }
+
+    func openComicReader(comic: MediaCard, chapterId: String? = nil, detail: MediaDetailData? = nil, from presenter: UIViewController) {
+        let vc = ComicReaderViewController(comic: comic, initialChapterId: chapterId, detail: detail, store: store)
+        vc.installSlideBackTransition()
+        presenter.present(vc, animated: true)
+    }
+
+    func openComicSources(mode: ModeID, from presenter: UIViewController) {
+        let vc = ComicSourcesViewController(mode: mode, store: store)
+        vc.hidesBottomBarWhenPushed = true
+        if let nav = presenter.navigationController {
+            nav.pushViewController(vc, animated: true)
+        } else {
+            presentModalNavigation(root: vc, from: presenter)
+        }
     }
 
     func openAudioPlayer(from presenter: UIViewController) {
@@ -207,18 +255,21 @@ final class AppRouter: AppRouting {
         defaultToEpisode: Bool = false,
         from presenter: UIViewController
     ) {
-        let vc = CommentsSheetController(
+        presentComments(CommentsSheetController(
             card: card,
             store: store,
             episode: episode,
             defaultToEpisode: defaultToEpisode
-        )
+        ), from: presenter)
+    }
+
+    func openComments(for card: MediaCard, mix: DouyinMix, onPick: @escaping ([MediaCard], Int) -> Void, from presenter: UIViewController) {
+        presentComments(CommentsSheetController(card: card, store: store, mix: mix, onPickEpisode: onPick), from: presenter)
+    }
+
+    private func presentComments(_ vc: CommentsSheetController, from presenter: UIViewController) {
         if let sheet = vc.sheetPresentationController {
-            let douyinDetent = UISheetPresentationController.Detent.custom(identifier: .init("commentsSheet")) { context in
-                context.maximumDetentValue * 0.70
-            }
-            sheet.detents = [douyinDetent]
-            sheet.selectedDetentIdentifier = douyinDetent.identifier
+            sheet.applyCompatCustomDetent(identifier: "commentsSheet", fraction: 0.70)
             sheet.prefersGrabberVisible = false
             sheet.preferredCornerRadius = 16
             sheet.prefersEdgeAttachedInCompactHeight = true
@@ -229,6 +280,16 @@ final class AppRouter: AppRouting {
 
     func openCompanion(from presenter: UIViewController) {
         let vc = CompanionViewController(store: store)
+        if let nav = presenter.navigationController {
+            nav.pushViewController(vc, animated: true)
+        } else {
+            presentModalNavigation(root: vc, from: presenter)
+        }
+    }
+
+    func openDouyinDMs(from presenter: UIViewController) {
+        let vc = DouyinDMInboxViewController(store: store, router: self)
+        vc.hidesBottomBarWhenPushed = true
         if let nav = presenter.navigationController {
             nav.pushViewController(vc, animated: true)
         } else {
@@ -259,8 +320,13 @@ final class AppRouter: AppRouting {
         shell?.selectTab(.search)
     }
 
+    func openSearch(relatedTo card: MediaCard) {
+        shell?.selectTab(.search)
+        shell?.searchController?.offerSearches(relatedTo: card)
+    }
+
     func switchToTab(_ tab: AppTab) {
-        shell?.selectTab(tab)
+        shell?.selectTab(tab, triggerReselectAction: false)
     }
 
     func registerLongPlayer(_ player: LongPlayerViewController) {
@@ -320,7 +386,7 @@ final class AppRouter: AppRouting {
             if pathParts.count > 1 {
                 store.selectChannel(pathParts[1], for: mode)
             }
-            shell?.selectTab(.discover)
+            shell?.selectTab(.discover, triggerReselectAction: false)
             return true
 
         case "search":

@@ -9,10 +9,12 @@ import (
 
 const (
 	dyDockHist      = "hist"
+	dyDockLocalFav  = "local-fav"
 	dyDockDownloads = "downloads"
 	dyDockHome      = "home"
 	dyDockPicks     = "picks"
 	dyDockFeed      = "feed"
+	dyDockApp       = "app"
 	dyDockFollow    = "follow"
 	dyDockFriends   = "friends"
 	dyDockLive      = "live"
@@ -45,10 +47,12 @@ type dockSpec struct {
 
 var dyDockCatalog = newDockCatalog([]dockSpec{
 	{id: dyDockHist, label: "历史", note: "观看历史记录浮窗", icon: iconHistory, group: dyDockGroupUtil},
+	{id: dyDockLocalFav, label: "本地收藏", note: "点星标保存在本机的内容，无需登录", icon: iconStar, group: dyDockGroupUtil},
 	{id: dyDockDownloads, label: "下载列表", note: "离线缓存与下载队列", icon: iconDownload, group: dyDockGroupUtil},
 	{id: dyDockHome, label: "引力场", note: "围绕搜索框的视频封面星环", icon: iconOrbit, group: dyDockGroupExplore, isPage: true},
 	{id: dyDockPicks, label: "精选", note: "分类精选视频网格", icon: iconCompass, group: dyDockGroupExplore, isPage: true},
 	{id: dyDockFeed, label: "推荐", note: "个性化推荐视频流", icon: iconSpark, group: dyDockGroupExplore, isPage: true},
+	{id: dyDockApp, label: "App 推荐", note: "抖音 App 端个性化推荐，视频与图文混排", icon: iconAppFeed, group: dyDockGroupExplore, isPage: true},
 	{id: dyDockFollow, label: "关注", note: "已关注账号的最新动态", icon: iconFollow, group: dyDockGroupSocial, isPage: true},
 	{id: dyDockFriends, label: "朋友", note: "朋友分享与互动视频", icon: iconFriends, group: dyDockGroupSocial, isPage: true},
 	{id: dyDockLive, label: "直播", note: "正在直播的关注与热门直播间", icon: iconLive, group: dyDockGroupMedia, isPage: true},
@@ -202,7 +206,9 @@ func (l *dockLayout) reset() {
 
 func (l dockLayout) names() (order, hidden []string) {
 	ord := l.ordered()
-	if !slices.Equal(ord, l.defaults().order) {
+	// 历史 hidden with 本地收藏 shown is saved with the order, which names
+	// 本地收藏: parse takes a file that does not for one from before #1512.
+	if !slices.Equal(ord, l.defaults().order) || l.hidden[dyDockHist] && !l.hidden[dyDockLocalFav] {
 		order = ord
 	}
 	for _, id := range ord {
@@ -234,9 +240,14 @@ func (c *dockCatalog) parse(order, hidden []string) dockLayout {
 		}
 	}
 	for _, id := range c.order {
-		if !seen[id] {
-			l.order = append(l.order, id)
+		if seen[id] {
+			continue
 		}
+		if i := slices.Index(l.order, dyDockHist); id == dyDockLocalFav && i >= 0 {
+			l.order = slices.Insert(l.order, i+1, id) // where it was drawn before it had a place of its own (#1512)
+			continue
+		}
+		l.order = append(l.order, id)
 	}
 	if slices.Equal(l.order, c.order) {
 		l.order = nil
@@ -249,6 +260,9 @@ func (c *dockCatalog) parse(order, hidden []string) dockLayout {
 			}
 			l.hidden[id] = true
 		}
+	}
+	if l.hidden[dyDockHist] && !seen[dyDockLocalFav] {
+		l.hidden[dyDockLocalFav] = true // 历史 took 本地收藏 along when hidden, before #1512
 	}
 	if len(l.hidden) > 0 {
 		pages := l.effectivePages(nil)
@@ -277,6 +291,8 @@ func (a *app) dyDockPage(id string) *page {
 		return a.picks
 	case dyDockFeed:
 		return a.feed
+	case dyDockApp:
+		return a.appFeed
 	case dyDockFollow:
 		return a.follow
 	case dyDockFriends:
@@ -294,7 +310,7 @@ func (a *app) dyDockPage(id string) *page {
 
 func (a *app) dyDockEntryAvailable(id string) bool {
 	switch id {
-	case dyDockHist, dyDockDownloads:
+	case dyDockHist, dyDockLocalFav, dyDockDownloads:
 		return true
 	case dyDockLikes, dyDockSaves:
 		// Visible signed out for discovery and signed in once mine tabs exist;
@@ -340,6 +356,10 @@ func (a *app) openDyMineFromDock(tab, signedOutToast string) {
 		a.toast = "正在载入账号数据，请稍候"
 		return
 	}
+	if tab == "收藏" && len(a.dyMusicState().local) > 0 {
+		a.openLocalMusic()
+		return
+	}
 	a.toast = signedOutToast
 	if a.openLoginFn != nil {
 		a.openLoginFn()
@@ -369,8 +389,11 @@ func (a *app) dyDockRenderItems() (items []dyDockRenderItem, divs int) {
 		it.spec = sp
 		switch id {
 		case dyDockHist:
-			it.active = a.hubUI.open
+			it.active = a.hubUI.open && a.hubUI.mode != hubPanelBookmarks
 			it.onClick = a.openHubHistory
+		case dyDockLocalFav:
+			it.active = a.hubUI.open && a.hubUI.mode == hubPanelBookmarks
+			it.onClick = a.openHubBookmarks
 		case dyDockDownloads:
 			it.active = a.dl.open
 			it.onClick = func() { a.dl.open = true }

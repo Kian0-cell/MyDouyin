@@ -918,6 +918,9 @@ type Tray struct {
 	onVisible    listeners[func(bool)]
 }
 
+// Occluded reports whether the tray icon is occluded by the OS menu bar.
+func (t *Tray) Occluded() bool { return false }
+
 type trayHandler struct{ t *Tray }
 
 func (h trayHandler) Clicked()                    { fire(&h.t.onClick) }

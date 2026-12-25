@@ -17,6 +17,7 @@ import (
 // synced. The 历史 card says where the phone got to, and opening it plays
 // from there, not from this desktop's episode 20 or season 2's first.
 func TestHGCompanionSyncedProgressPlaysFromThere1156(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		series string
@@ -43,7 +44,7 @@ func TestHGCompanionSyncedProgressPlaysFromThere1156(t *testing.T) {
 			}
 			a.hgRecordWatch(s1, hg.Episode{ID: "fr1-e20", Index: 20}, 10*time.Second, time.Minute)
 
-			srv := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "电脑"}, a.companionHandlers())
+			srv := companion.NewServer(companion.ServerConfig{Port: companionPort(t), StateDir: t.TempDir(), Name: "电脑"}, a.companionHandlers())
 			if err := srv.Start(); err != nil {
 				t.Fatal(err)
 			}

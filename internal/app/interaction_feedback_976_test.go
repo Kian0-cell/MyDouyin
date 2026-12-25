@@ -35,8 +35,9 @@ func turnApp(t *testing.T, fail *bool) (*app, *slot, *ui.Tester) {
 // #976: 点赞 / 收藏操作提示 on, as by default, a like and a save say what
 // they did, as #967 has them.
 func TestTurnToastsShowByDefault976(t *testing.T) {
+	t.Parallel()
 	fail := false
-	a, _, tt := turnApp(t, &fail)
+	a, s, tt := turnApp(t, &fail)
 	if a.turnToastsOff {
 		t.Fatal("点赞 / 收藏操作提示 should be on by default")
 	}
@@ -45,7 +46,7 @@ func TestTurnToastsShowByDefault976(t *testing.T) {
 		want string
 	}{{ui.KeyZ, "已点赞"}, {ui.KeyZ, "已取消点赞"}, {ui.KeyC, "已收藏"}, {ui.KeyC, "已取消收藏"}} {
 		tt.Key(0, step.key)
-		waitFor(t, a, tt, func() bool { return tt.HasText(step.want) })
+		waitFor(t, a, tt, func() bool { return tt.HasText(step.want) && !s.liking && !s.saving })
 		tt.Advance(5 * time.Second)
 	}
 }
@@ -54,6 +55,7 @@ func TestTurnToastsShowByDefault976(t *testing.T) {
 // the icon and its count without a toast; a write Douyin did not take still
 // says why.
 func TestTurnToastsOff976(t *testing.T) {
+	t.Parallel()
 	fail := false
 	a, s, tt := turnApp(t, &fail)
 	a.turnToastsOff = true
@@ -94,6 +96,7 @@ func TestTurnToastsOff976(t *testing.T) {
 }
 
 func TestTurnToastsPersist976(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	saved := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	saved.loadSettings(file)

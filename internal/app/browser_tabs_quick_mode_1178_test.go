@@ -15,7 +15,7 @@ func TestBrowserTabsQuickModeShortcutAndOpenPosition1178(t *testing.T) {
 		t.Fatal("missing initial browser tab")
 	}
 
-	a.bindKey(actQuickBili, keyCombo{ui.Ctrl | ui.Alt, ui.KeyB})
+	a.bindKey(actQuickBili, 0, keyCombo{ui.Ctrl | ui.Alt, ui.KeyB})
 	if len(a.bound(actQuickBili).combos) != 1 || a.bound(actQuickBili).combos[0] != (keyCombo{ui.Ctrl | ui.Alt, ui.KeyB}) {
 		t.Fatalf("quick Bilibili shortcut was not bound: %q", a.bound(actQuickBili).name)
 	}
@@ -54,14 +54,14 @@ func TestBrowserTabsQuickModeClassicSwitchAndOpenPositionPersists1178(t *testing
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := newBrowserOpenTestApp(t)
 	a.loadSettings(file)
-	t.Cleanup(a.settingsSave.cancel)
+	t.Cleanup(func() { stopSettingsSave(a) })
 	a.setBrowserTabOpenPosition(browserTabsEnd)
 	if err := a.flushSettings(); err != nil {
 		t.Fatal(err)
 	}
 	next := newBrowserOpenTestApp(t)
 	next.loadSettings(file)
-	t.Cleanup(next.settingsSave.cancel)
+	t.Cleanup(func() { stopSettingsSave(next) })
 	if next.browserTabOpenPosition() != browserTabsEnd {
 		t.Fatalf("open position did not persist: %q", next.browserTabOpenPosition())
 	}

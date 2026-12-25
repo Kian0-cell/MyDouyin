@@ -76,7 +76,7 @@ func TestShortcut1005SplitPresetKeys(t *testing.T) {
 		{ui.KeyW, func() bool { return p.idx == 0 }, "W steps back to video 0"},
 		{ui.KeyA, func() bool { return a.indicator.label == "快退" && p.idx == 0 }, "A seeks back"},
 		{ui.KeyD, func() bool { return a.indicator.label == "快进" && p.idx == 0 }, "D seeks forward"},
-		{ui.KeyUp, func() bool { return a.volume == 0.6 && p.idx == 0 }, "↑ turns the volume up"},
+		{ui.KeyUp, func() bool { return a.volume == 0.55 && p.idx == 0 }, "↑ turns the volume up"},
 		{ui.KeyDown, func() bool { return a.volume == 0.5 && p.idx == 0 }, "↓ turns it down"},
 		{ui.KeyRight, func() bool { return a.playSpeed() == 1.25 && a.indicator.label == "倍速" }, "→ speeds up"},
 		{ui.KeyLeft, func() bool { return a.playSpeed() == 1 && a.indicator.label == "倍速" }, "← slows down"},
@@ -99,7 +99,8 @@ func TestShortcut1005PresetTweakPersistRestore(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a, tt := presetApp(t, file)
 	pick(t, a, tt, "分离")
-	a.bindKey(actVolumeUp, keyCombo{ui.Alt, ui.KeyUp})
+	a.bindKey(actVolumeUp, 0, keyCombo{ui.Alt, ui.KeyUp}) // in place of ↑
+	a.unbindKey(actVolumeUp, 1)                           // and Shift + = taken away (#1209)
 	tt.Frame()
 	if a.keyPreset() != presetCustom || a.bound(actVolumeUp).name != (keyCombo{ui.Alt, ui.KeyUp}).label() || !tt.HasText("已单独修改其中的键；选一个方案可整体重设") {
 		t.Fatalf("one key changed: preset %d, 增大音量 %q", a.keyPreset(), a.bound(actVolumeUp).name)
@@ -143,8 +144,8 @@ func TestShortcut1005PresetTweakPersistRestore(t *testing.T) {
 func TestShortcut1005PresetTakesKeysFromOthers(t *testing.T) {
 	t.Parallel()
 	a := &app{}
-	a.bindKey(actLike, keyCombo{0, ui.KeyW}) // 交换: 上一个 is left ↑ alone
-	a.bindKey(actClear, keyCombo{0, ui.KeyLeft})
+	a.bindKey(actLike, 0, keyCombo{0, ui.KeyW}) // 交换: 上一个 is left ↑ alone
+	a.bindKey(actClear, 0, keyCombo{0, ui.KeyLeft})
 	a.applyKeyPreset(presetSplit)
 	if a.bound(actPrev).name != "W" || a.bound(actSpeedDown).name != "←  或  [" {
 		t.Fatalf("分离: 上一个 %q 减速 %q", a.bound(actPrev).name, a.bound(actSpeedDown).name)

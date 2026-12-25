@@ -400,6 +400,10 @@ func (t *rawHTTPTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Respo
 			return nil, fmt.Errorf("%w: credential header refused", sdk.ErrAuthenticationRequired)
 		}
 	}
+	req, err := applyShortFilterPicks(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	method := req.Method
 	if method == "" {
 		method = http.MethodGet
@@ -541,11 +545,18 @@ func (c *Client) ShortFilterPanel(ctx context.Context, genre string) ([]FilterRo
 }
 
 func (c *Client) ShortFilter(ctx context.Context, genre string, selected map[string]string, cursor string) (Page[Series], error) {
-	selections := buildShortFilterSelections(genre, selected)
-	page, err := c.sdkClient().ShortFilter(ctx, sdk.ShortFilterQuery{
-		Selections: selections,
-		Cursor:     cursor,
-	})
+	// The SDK refuses a row it does not know, and 红果 adds rows (#1504): it
+	// gets the genre, which picks the scene, and the transport the rest.
+	picks := buildShortFilterSelections(genre, selected)
+	var query sdk.ShortFilterQuery
+	if g := picks["genre"]; len(g) > 0 {
+		query.Selections = map[string][]string{"genre": g}
+	}
+	query.Cursor = cursor
+	page, err := c.sdkClient().ShortFilter(withShortFilterPicks(ctx, picks), query)
+	if errors.Is(err, sdk.ErrContentUnavailable) {
+		return Page[Series]{}, nil // nothing matches
+	}
 	if err != nil {
 		return Page[Series]{}, err
 	}
@@ -1051,6 +1062,7 @@ func mapSeriesSummaries(items []model.SeriesSummary) []Series {
 			Title:        item.Title,
 			CoverURL:     item.CoverURL,
 			Abstract:     item.Description,
+			Author:       parseAuthor(item.Author),
 			Category:     item.Category,
 			EpisodeCount: item.EpisodeCount,
 		})
@@ -1079,6 +1091,7 @@ func mapSeriesDetail(m *model.Series) Series {
 		Title:         m.Title,
 		CoverURL:      m.CoverURL,
 		Abstract:      m.Description,
+		Author:        parseAuthor(m.Author),
 		Category:      m.Category,
 		StatusText:    statusText,
 		AlbumID:       m.RelatedAlbumID,
@@ -1110,6 +1123,13 @@ func mapSeriesDetail(m *model.Series) Series {
 		case model.InfoScore:
 			if s.Score == "" {
 				s.Score = text
+			}
+		case model.InfoAuthorName:
+			if s.Author == "" {
+				s.Author = parseAuthor(text)
+			}
+			if s.AuthorID == "" {
+				s.AuthorID = extractAuthorIDFromSchema(row.Schema)
 			}
 		case model.InfoTags, model.InfoPlotTag:
 			tags = append(tags, splitList(text)...)
@@ -1453,6 +1473,32 @@ func formatHeat(heat int64) string {
 		return fmt.Sprintf("%.1f万热度", float64(heat)/10000.0)
 	}
 	return fmt.Sprintf("%d热度", heat)
+}
+
+func parseAuthor(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"作者：", "作者:", "作者·", "编剧：", "编剧:", "编剧·", "原著：", "原著:", "原著·"} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractAuthorIDFromSchema(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, key := range []string{"user_id", "author_id", "uid"} {
+		if id := strings.TrimSpace(q.Get(key)); id != "" && id != "0" {
+			return id
+		}
+	}
+	return ""
 }
 
 func parseActors(raw string) []string {

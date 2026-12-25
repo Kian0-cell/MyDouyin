@@ -1,7 +1,7 @@
 {
   "name": "XoDouyin",
   "identifier": "dev.kian0.xodouyin",
-  "version": "0.3.32",
+  "version": "0.3.33",
   "out": "build.noindex",
   "macos": {
     "minimumSystemVersion": "13.0"

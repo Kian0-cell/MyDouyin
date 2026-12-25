@@ -1,12 +1,14 @@
 package bili
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -627,11 +629,11 @@ func (c *Client) Ranking(ctx context.Context, rid int) ([]Video, error) {
 
 // Search queries Bilibili videos by keyword.
 func (c *Client) Search(ctx context.Context, keyword string, page int) ([]Video, bool, error) {
-	return c.SearchWithOrder(ctx, keyword, page, SearchDefault)
+	return c.SearchFiltered(ctx, keyword, page, SearchFilter{})
 }
 
-// SearchWithOrder asks Bilibili to sort the full result set before paging.
-func (c *Client) SearchWithOrder(ctx context.Context, keyword string, page int, order SearchOrder) ([]Video, bool, error) {
+// SearchFiltered asks Bilibili to sort and filter the full result set before paging.
+func (c *Client) SearchFiltered(ctx context.Context, keyword string, page int, filter SearchFilter) ([]Video, bool, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return nil, false, nil
@@ -641,9 +643,15 @@ func (c *Client) SearchWithOrder(ctx context.Context, keyword string, page int, 
 	}
 	params := map[string]string{
 		"search_type": "video",
-		"order":       string(order),
+		"order":       string(cmp.Or(filter.Order, SearchDefault)),
 		"keyword":     keyword,
 		"page":        itoa(page),
+	}
+	if filter.TID > 0 {
+		params["tids"] = itoa(filter.TID)
+	}
+	if filter.Duration > 0 {
+		params["duration"] = itoa(filter.Duration)
 	}
 	data, err := c.searchType(ctx, params)
 	if err != nil {
@@ -1727,7 +1735,9 @@ func (pb Playback) WithAudio(wantAudioQN int, maxTier string) Playback {
 }
 
 // Danmaku concurrently fetches 6-minute protobuf danmaku segments from
-// /x/v2/dm/web/seg.so and merges them sorted by timestamp.
+// /x/v2/dm/web/seg.so (retrying with WBI /x/v2/dm/wbi/web/seg.so on risk
+// control and falling back to /x/v1/dm/list.so XML when protobuf segments are
+// unavailable) and merges them deduplicated and sorted by timestamp.
 func (c *Client) Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, error) {
 	if cid <= 0 {
 		return nil, nil
@@ -1747,8 +1757,7 @@ func (c *Client) Danmaku(ctx context.Context, cid int64, duration time.Duration)
 	results := make([][]Danmaku, segs)
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	var firstErr error
-	var errMu sync.Mutex
+	segErrs := make([]error, segs)
 
 	for i := range segs {
 		idx := i + 1
@@ -1759,37 +1768,46 @@ func (c *Client) Danmaku(ctx context.Context, cid int64, duration time.Duration)
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				segErrs[i] = ctx.Err()
 				return
 			}
-			resp, err := c.requestDanmakuSegment(ctx, cid, idx, cookie)
-			if err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-				return
-			}
-			results[i], _ = decodeDanmakuSegment(resp)
+			results[i], segErrs[i] = c.fetchDanmakuSegment(ctx, cid, idx, cookie)
 		}()
 	}
 	wg.Wait()
 
-	total := 0
-	for _, seg := range results {
-		total += len(seg)
+	merged := slices.Concat(results...)
+	var firstErr error
+	for i, err := range segErrs {
+		if err != nil {
+			firstErr = fmt.Errorf("seg.so %d/%d: %w", i+1, segs, err)
+			break
+		}
 	}
-	if total == 0 && firstErr != nil {
-		return nil, firstErr
+	if len(merged) == 0 || firstErr != nil {
+		// One list covers the video. Keep good segments (including their IDs)
+		// and fill only the missing ranges when a subset failed.
+		items, err := c.fetchDanmakuXML(ctx, cid, cookie)
+		if err != nil {
+			err = fmt.Errorf("list.so: %w", err)
+		}
+		if firstErr != nil || err != nil {
+			log.Printf("bilibili: danmaku cid=%d segments=%d items=%d error=%v XML items=%d error=%v", cid, segs, len(merged), firstErr, len(items), err)
+		}
+		if len(merged) == 0 {
+			if len(items) == 0 {
+				return nil, errors.Join(firstErr, err)
+			}
+			return dedupeAndSortDanmaku(items), nil
+		}
+		for _, d := range items {
+			i := int(d.At / (dmSegmentSeconds * time.Second))
+			if i >= 0 && i < segs && segErrs[i] != nil {
+				merged = append(merged, d)
+			}
+		}
 	}
-	merged := make([]Danmaku, 0, total)
-	for _, seg := range results {
-		merged = append(merged, seg...)
-	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		return merged[i].At < merged[j].At
-	})
-	return merged, nil
+	return dedupeAndSortDanmaku(merged), nil
 }
 
 // DanmakuSegment reads one 1-based six-minute segment of a video.
@@ -1797,15 +1815,66 @@ func (c *Client) DanmakuSegment(ctx context.Context, cid int64, index int) ([]Da
 	if cid <= 0 || index < 1 || index > dmMaxSegments {
 		return nil, nil
 	}
-	resp, err := c.requestDanmakuSegment(ctx, cid, index, c.cookieHeader(ctx))
+	items, err := c.fetchDanmakuSegment(ctx, cid, index, c.cookieHeader(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return dedupeAndSortDanmaku(items), nil
+}
+
+func dedupeAndSortDanmaku(items []Danmaku) []Danmaku {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(items))
+	out := make([]Danmaku, 0, len(items))
+	for _, d := range items {
+		if d.ID > 0 {
+			if _, dup := seen[d.ID]; dup {
+				continue
+			}
+			seen[d.ID] = struct{}{}
+		}
+		out = append(out, d)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At != out[j].At {
+			return out[i].At < out[j].At
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func shouldRetryDanmakuWithWBI(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.Code == riskCodeBlocked || ae.Code == riskCodeForbidden || ae.Code == riskCodeRateLimit
+	}
+	return false
+}
+
+func (c *Client) fetchDanmakuSegment(ctx context.Context, cid int64, index int, cookie string) ([]Danmaku, error) {
+	resp, err := c.requestDanmakuSegment(ctx, cid, index, cookie)
 	if err != nil {
 		return nil, err
 	}
 	items, err := decodeDanmakuSegment(resp)
-	if err != nil {
-		return nil, err
+	if err == nil || !shouldRetryDanmakuWithWBI(err) {
+		return items, err
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].At < items[j].At })
+	// Retry once with WBI-signed /x/v2/dm/wbi/web/seg.so when unsigned seg.so
+	// hits Bilibili risk control (-352 / -403 / -412).
+	wbiResp, wbiErr := c.requestDanmakuSegmentWBI(ctx, cid, index, cookie)
+	if wbiErr == nil {
+		items, wbiErr = decodeDanmakuSegment(wbiResp)
+	}
+	if wbiErr != nil {
+		return items, fmt.Errorf("%w, WBI: %w", err, wbiErr)
+	}
 	return items, nil
 }
 
@@ -1823,16 +1892,79 @@ func (c *Client) requestDanmakuSegment(ctx context.Context, cid int64, index int
 	return c.http.Do(req)
 }
 
-func decodeDanmakuSegment(resp *http.Response) ([]Danmaku, error) {
+func (c *Client) requestDanmakuSegmentWBI(ctx context.Context, cid int64, index int, cookie string) (*http.Response, error) {
+	mixin, err := c.ensureWBI(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	q := SignWBI(map[string]string{
+		"type":          "1",
+		"oid":           strconv.FormatInt(cid, 10),
+		"segment_index": strconv.Itoa(index),
+	}, mixin, c.now())
+	u := c.baseURL + "/x/v2/dm/wbi/web/seg.so?" + wbiEncodeQuery(q)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Referer", defaultReferer)
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	return c.http.Do(req)
+}
+
+func (c *Client) fetchDanmakuXML(ctx context.Context, cid int64, cookie string) ([]Danmaku, error) {
+	u := fmt.Sprintf("%s/x/v1/dm/list.so?oid=%d", c.baseURL, cid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Referer", defaultReferer)
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSegBodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("bili: danmaku xml HTTP %d", resp.StatusCode)
+	}
+	body = decompressDanmakuBody(body, resp.Header.Get("Content-Encoding"))
+	if derr := detectDanmakuBodyError(body); derr != nil {
+		return nil, derr
+	}
+	return parseDanmakuXML(body, dmMaxPerSegment*2)
+}
+
+func decodeDanmakuSegment(resp *http.Response) ([]Danmaku, error) {
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSegBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return nil, &apiError{Code: riskCodeRateLimit}
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, &apiError{Code: riskCodeForbidden}
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bili: danmaku HTTP %d", resp.StatusCode)
 	}
-	return ParseDanmakuSeg(body, dmMaxPerSegment), nil
+	body = decompressDanmakuBody(body, resp.Header.Get("Content-Encoding"))
+	if derr := detectDanmakuBodyError(body); derr != nil {
+		return nil, derr
+	}
+	return parseDanmakuSeg(body, dmMaxPerSegment)
 }
 
 // Comments fetches read-only video comments via /x/v2/reply/wbi/main.
@@ -1871,6 +2003,9 @@ func (c *Client) CommentsByType(ctx context.Context, commentType int, oid int64,
 				NextOffset string `json:"next_offset"`
 			} `json:"pagination_reply"`
 		} `json:"cursor"`
+		Control struct {
+			PictureState int `json:"upload_picture_icon_state"` // 2 greyed, 3 hidden
+		} `json:"control"`
 		TopReplies []rawReply `json:"top_replies"`
 		Replies    []rawReply `json:"replies"`
 	}
@@ -1897,6 +2032,7 @@ func (c *Client) CommentsByType(ctx context.Context, commentType int, oid int64,
 		HasMore:      hasMore,
 		Total:        payload.Cursor.AllCount,
 		GuestLimited: guestLimited,
+		NoPictures:   payload.Control.PictureState == 2 || payload.Control.PictureState == 3,
 	}, nil
 }
 

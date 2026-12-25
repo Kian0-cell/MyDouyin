@@ -59,7 +59,7 @@ final class UnifiedPluginTests: XCTestCase {
     func testPluginsTakeTheirNameIconAccountAndSearchFromTheCore() {
         XCTAssertEqual(weread.label, "微信读书")
         XCTAssertTrue(weread.isPlugin)
-        XCTAssertEqual(weread.iconURL?.path(), "/api/v1/modes/weread/icon")
+        XCTAssertEqual(weread.iconURL?.path, "/api/v1/modes/weread/icon")
         XCTAssertTrue(weread.supportsAccount, "qr_login and cookie_auth sign in")
         XCTAssertTrue(xhs.supportsAccount)
         XCTAssertTrue(dongpian.supportsAccount, "cookie_auth signs in")
@@ -194,10 +194,22 @@ final class UnifiedPluginTests: XCTestCase {
         XCTAssertEqual(frames[1].height, 100 + text, accuracy: 0.01)
         XCTAssertEqual(frames[2].minY, frames[1].maxY + 12, accuracy: 0.01)
 
+        let larger = BrowseViewController.waterfallFrames(ratios: [1], columns: 1, width: 100, gutter: 8, scale: 1.5)
+        XCTAssertEqual(larger[0].height, 100 + text * 1.5, accuracy: 0.01, "the text under the cover grows, the cover follows its column")
+
         var note = card(xhs, aspect: .portrait)
         XCTAssertEqual(note.coverRatio, 0.75, accuracy: 0.001, "no measured shape: the card's 3:4")
         note.extra["posterAspect"] = .double(0.6)
         XCTAssertEqual(note.coverRatio, 0.6, accuracy: 0.001)
+    }
+
+    /// 首页缩放 (#1450): the columns are those of a page as wide as this one divided by the scale.
+    func testWaterfallColumnsFollowTheWidthDividedByTheScale() {
+        func columns(_ width: CGFloat, _ scale: CGFloat) -> Int { BrowseViewController.waterfallColumns(width: width, scale: scale) }
+        XCTAssertEqual([402, 834, 1194, 1366, 1800].map { columns($0, 1) }, [2, 3, 4, 4, 4], "the usual size is as it was")
+        XCTAssertEqual([1.3, 1.4, 2].map { columns(834, $0) }, [3, 2, 2], "an iPad upright goes from three to two")
+        XCTAssertEqual(columns(834, 0.5), 5)
+        XCTAssertEqual([0.5, 1.6, 2].map { columns(402, $0) }, [3, 2, 1])
     }
 
     func testPhotoNoteReadsAsPicturesThenTextAndAuthorPagesCarryTheToken() throws {
@@ -246,15 +258,15 @@ final class UnifiedPluginTests: XCTestCase {
         MockURLProtocol.respond(200, Data(#"{"bookId":"b1","itemId":"c1","title":"第一章","paragraphs":["正文"]}"#.utf8))
         let chapter = try await CoreMediaRepository(client: client).chapter(mode: weread, bookId: "b1", itemId: "")
         XCTAssertEqual(chapter.paragraphs, ["正文"])
-        XCTAssertEqual(MockURLProtocol.last?.request.url?.path(), "/api/v1/modes/weread/chapter")
+        XCTAssertEqual(MockURLProtocol.last?.request.url?.path, "/api/v1/modes/weread/chapter")
 
         MockURLProtocol.respond(200, Data(#"{"ok":true}"#.utf8))
         try await client.saveReadProgress(mode: weread, CoreReadProgress(bookId: "b1", itemId: "c1", paragraph: 3))
         XCTAssertEqual(MockURLProtocol.last?.request.httpMethod, "POST")
-        XCTAssertEqual(MockURLProtocol.last?.request.url?.path(), "/api/v1/modes/weread/progress")
+        XCTAssertEqual(MockURLProtocol.last?.request.url?.path, "/api/v1/modes/weread/progress")
 
         _ = try await client.readChapter(mode: .fanqie, book: "fq1")
-        XCTAssertEqual(MockURLProtocol.last?.request.url?.path(), "/api/v1/modes/fanqie/chapter", "番茄 reads through the same route")
+        XCTAssertEqual(MockURLProtocol.last?.request.url?.path, "/api/v1/modes/fanqie/chapter", "番茄 reads through the same route")
     }
 
     func testLibraryGathersEachPluginsOwnShelf() {
@@ -275,6 +287,21 @@ final class UnifiedPluginTests: XCTestCase {
         XCTAssertEqual(collections.last?.channelId, "mine")
     }
 
+    /// #1366: a `mine` page also lists what was watched; only what was collected belongs in the library.
+    func testLibraryShelvesLeaveOutWhatWasOnlyWatched() throws {
+        func ids(_ tab: LibraryViewController.LibraryTab, _ mode: ModeID, _ shelfIds: [String]) throws -> [String] {
+            let shelf = try XCTUnwrap(LibraryViewController.remoteShelves(for: tab, plugins: []) { _ in [] }.first { $0.mode == mode })
+            let shelves = shelfIds.map { id in
+                MediaShelf(id: id, title: id, subtitle: "", aspect: .landscape, items: [card(mode, id: id, aspect: .landscape)])
+            }
+            return shelf.cards(in: FeedSnapshot(mode: mode, channelId: "mine", hero: nil, filterChips: [], shelves: shelves, gridItems: [])).map(\.id)
+        }
+        XCTAssertEqual(try ids(.collections, .bili, ["history", "later", "fav", "collections"]), ["fav", "collections"])
+        XCTAssertEqual(try ids(.collections, .bili, ["history"]), [])
+        XCTAssertEqual(try ids(.collections, .renren, ["favorites", "history"]), ["favorites"])
+        XCTAssertEqual(try ids(.bookshelf, .ximalaya, ["subs", "history"]), ["subs"])
+    }
+
     func testAccountsListEveryPluginThatSignsIn() {
         let accountModes = ModeRegistry.shared.allModes.filter(\.supportsAccount)
         XCTAssertTrue(accountModes.contains(weread))
@@ -286,9 +313,9 @@ final class UnifiedPluginTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func card(_ source: ModeID, aspect: MediaAspect, live: Bool = false, extra: [String: JSONValue] = [:]) -> MediaCard {
+    private func card(_ source: ModeID, id: String = "w1", aspect: MediaAspect, live: Bool = false, extra: [String: JSONValue] = [:]) -> MediaCard {
         MediaCard(
-            id: "w1", source: source, title: "作品", subtitle: "", author: "作者", authorId: "u1", aspect: aspect,
+            id: id, source: source, title: "作品", subtitle: "", author: "作者", authorId: "u1", aspect: aspect,
             badge: "", categoryTag: "", score: "", durationSec: 0, progressSec: 0, episode: 0, totalEpisodes: 0,
             isLive: live, isVertical: false, viewerCountText: "", likeCountText: "", commentCountText: "",
             publishedText: "", artworkMood: .inkPorcelain, artworkMonogram: "作", coverURL: nil, extra: extra
@@ -302,5 +329,160 @@ final class UnifiedPluginTests: XCTestCase {
             endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:43210", token: "test-token"),
             configuration: configuration
         )
+    }
+
+    /// 懂片帝's 推荐 pages by whole shelves: the next page's go below the ones shown.
+    func testShelfFeedShowsTheNextPagesShelves() async throws {
+        let harness = try DouyinHarness()
+        func shelf(_ title: String, _ ids: [String]) -> String {
+            let items = ids.map { #"{"source":"dongpian","id":"\#($0)","title":"影片\#($0)","aspect":"2:3"}"# }
+            return #"{"id":"\#(title)","title":"\#(title)","aspect":"2:3","items":[\#(items.joined(separator: ","))]}"#
+        }
+        let first = (0..<5).map { shelf("栏目\($0)", ["a\($0)", "b\($0)"]) } + [shelf("高分电影", ["h1", "h2"])]
+        let second = [shelf("高分电影", ["h2", "h3"]), shelf("冷门好片", ["c1"])]
+        let feed = "/api/v1/modes/dongpian/feed"
+        MockURLProtocol.route("/api/v1/modes/dongpian/channels", 200, Data(#"{"channels":[{"id":"home","title":"推荐","kind":"shelves"}]}"#.utf8))
+        MockURLProtocol.route(feed, 200, Data(#"{"shelves":[\#(first.joined(separator: ","))],"nextCursor":"offset6","hasMore":true}"#.utf8))
+        MockURLProtocol.route(feed + "?cursor=offset6", 200, Data(#"{"shelves":[\#(second.joined(separator: ","))]}"#.utf8))
+        harness.store.selectMode(dongpian)
+        let browse = BrowseViewController(store: harness.store, router: harness.router)
+        let window = harness.show(browse)
+        defer { window.isHidden = true }
+        func list() -> UICollectionView? {
+            browse.view.shown(UICollectionView.self).first { $0.contentSize.height > 1000 }
+        }
+        await waitFor("first page", in: window) { list() != nil }
+        let shelves = try XCTUnwrap(list())
+        await waitFor("冷门好片 at the bottom", in: window) {
+            shelves.contentOffset.y = max(0, shelves.contentSize.height - shelves.bounds.height)
+            shelves.layoutIfNeeded()
+            return shelves.shown(UILabel.self).contains { $0.text == "冷门好片" }
+        }
+        XCTAssertEqual(MockURLProtocol.captured(path: feed).count, 2, "the last page is the end")
+    }
+
+    func testNextPageAddsOnlyNewCardsToAShelfShown() throws {
+        let repository = try DouyinHarness().repository
+        func shelf(_ title: String, _ ids: [String]) -> MediaShelf {
+            MediaShelf(id: "s", title: title, subtitle: "", aspect: .portrait, items: ids.map {
+                repository.card(CoreMediaCard(source: dongpian, id: $0, title: $0))
+            })
+        }
+        let merged = MediaShelf.merging([shelf("高分电影", ["2", "3"]), shelf("冷门好片", ["2"])], into: [shelf("高分电影", ["1", "2"])])
+        XCTAssertEqual(merged.map(\.title), ["高分电影", "冷门好片"])
+        XCTAssertEqual(merged.map { $0.items.map(\.id) }, [["1", "2", "3"], ["2"]])
+    }
+
+    // MARK: - Emby plugin & declarative settings
+
+    func testEmbyPluginDescriptorCapabilitiesAndMarketChips() throws {
+        let embyCaps = ["home", "catalog", "detail", "search", "danmaku", "interact", "play_progress", "settings"]
+        let embyInfo = Self.plugin("emby", label: "Emby", group: "vod_drama", caps: embyCaps)
+        ModeRegistry.shared.update(plugins: Self.installedPlugins + [embyInfo]) { URL(string: "http://127.0.0.1:43210" + $0) }
+
+        let emby = ModeID(rawValue: "emby")
+        XCTAssertTrue(emby.isPlugin)
+        XCTAssertEqual(emby.group, .vodDrama)
+        XCTAssertTrue(emby.supportsPluginSettings)
+        XCTAssertTrue(emby.capabilities.contains(.settings))
+        XCTAssertTrue(emby.capabilities.contains(.playProgress))
+        XCTAssertTrue(emby.capabilities.contains(.danmaku))
+        XCTAssertTrue(emby.capabilities.contains(.interact))
+        XCTAssertFalse(dongpian.supportsPluginSettings)
+
+        var wire = CorePluginMarketItem(
+            id: "emby",
+            label: "Emby",
+            description: "家庭媒体库 Emby / Jellyfin",
+            author: "MyDouyin Official",
+            version: "1.0.0",
+            installedVersion: "1.0.0",
+            state: "installed",
+            group: "vod_drama",
+            accentColor: "#52B54B",
+            capabilities: embyCaps,
+            official: true
+        )
+        wire.iconUrl = "/api/v1/modes/emby/icon"
+        let entry = try XCTUnwrap(PluginMarketEntry(wire: wire))
+        let meta = PluginMarketCell.metaText(for: entry)
+        XCTAssertTrue(meta.contains("插件设置"), "missing 插件设置 in \(meta)")
+        XCTAssertTrue(meta.contains("进度同步"), "missing 进度同步 in \(meta)")
+
+        let store = AppStore(repository: MockMediaRepository.shared)
+        XCTAssertTrue(store.visibleModes(in: .vodDrama).contains(emby))
+    }
+
+    func testPluginSettingsViewControllerLoadsSchemaAndSubmitsFullDrafts() async throws {
+        let embyCaps = ["home", "catalog", "detail", "search", "danmaku", "interact", "play_progress", "settings"]
+        let embyInfo = Self.plugin("emby", label: "Emby", group: "vod_drama", caps: embyCaps)
+        let emby = ModeID(rawValue: "emby")
+        ModeRegistry.shared.update(plugins: Self.installedPlugins + [embyInfo]) { URL(string: "http://127.0.0.1:43210" + $0) }
+
+        let client = try makeClient()
+        let store = AppStore(repository: MockMediaRepository.shared)
+        store.attachCore(state: .stopped, client: client, repository: CoreMediaRepository(client: client))
+
+        let schema = CorePluginSettings(
+            title: "Emby 服务器设置",
+            status: "已连接 · Home Emby (alice)",
+            statusTone: "ok",
+            sections: [
+                CorePluginSettingsSection(
+                    id: "connection",
+                    title: "连接设置",
+                    description: "配置 Emby 服务器",
+                    fields: [
+                        CorePluginSettingField(key: "server_url", kind: "text", label: "服务器地址", placeholder: "http://192.168.1.50:8096", value: "http://192.168.1.50:8096"),
+                        CorePluginSettingField(key: "username", kind: "text", label: "用户名", value: "alice"),
+                        CorePluginSettingField(key: "password", kind: "password", label: "密码", placeholder: "留空保持不变", value: "", hasSecret: true, badge: "已保存"),
+                        CorePluginSettingField(key: "direct_play", kind: "toggle", label: "优先直连", boolValue: true, actionId: "toggle_direct_play"),
+                        CorePluginSettingField(key: "save", kind: "button", label: "测试并保存", actionId: "save_server", buttonLabel: "测试并保存连接"),
+                    ]
+                ),
+            ]
+        )
+        let actionResult = CorePluginSettingActionResult(
+            message: "已连接并保存服务器",
+            reload: true,
+            schema: schema
+        )
+
+        MockURLProtocol.route("/api/v1/modes/emby/settings", 200, try CoreJSON.encoder().encode(schema))
+        MockURLProtocol.route("/api/v1/modes/emby/settings/action", 200, try CoreJSON.encoder().encode(actionResult))
+        MockURLProtocol.route("/api/v1/modes", 200, try CoreJSON.encoder().encode(CoreModesResponse(modes: Self.installedPlugins + [embyInfo])))
+        MockURLProtocol.route("/api/v1/auth/status", 200, Data(#"{"modes":{}}"#.utf8))
+
+        let vc = PluginSettingsViewController(store: store, mode: emby)
+        vc.loadViewIfNeeded()
+        await vc.loadSchema()
+
+        XCTAssertEqual(vc.schema?.title, "Emby 服务器设置")
+        XCTAssertEqual(vc.draftValue(forKey: "server_url"), "http://192.168.1.50:8096")
+        XCTAssertEqual(vc.draftValue(forKey: "password"), "", "password field draft starts empty")
+
+        vc.setDraft("http://10.0.0.8:8096", forKey: "server_url")
+        vc.setDraft("bob", forKey: "username")
+        vc.setDraft("topsecret", forKey: "password")
+
+        let saveField = try XCTUnwrap(vc.schema?.sections.first?.fields.first(where: { $0.key == "save" }))
+        let reloadExp = expectation(forNotification: .myDouyinPluginSettingsDidChange, object: store)
+        let submitted = await vc.submitAction(for: saveField)
+        await fulfillment(of: [reloadExp], timeout: 2.0)
+
+        XCTAssertEqual(submitted?.message, "已连接并保存服务器")
+        XCTAssertEqual(vc.feedbackMessage, "已连接并保存服务器")
+        let actionCall = try XCTUnwrap(MockURLProtocol.captured(path: "/api/v1/modes/emby/settings/action").last)
+        let actionBody = try XCTUnwrap(JSONSerialization.jsonObject(with: actionCall.body) as? [String: Any])
+        XCTAssertEqual(actionBody["actionId"] as? String, "save_server")
+        let sentPayload = try XCTUnwrap(actionBody["payload"] as? [String: String])
+        XCTAssertEqual(sentPayload["server_url"], "http://10.0.0.8:8096")
+        XCTAssertEqual(sentPayload["username"], "bob")
+        XCTAssertEqual(sentPayload["password"], "topsecret")
+        XCTAssertEqual(sentPayload["key"], "save")
+
+        XCTAssertEqual(vc.draftValue(forKey: "password"), "", "password draft clears after save")
+        let secondPayload = vc.buildActionPayload(for: saveField)
+        XCTAssertNil(secondPayload["password"], "empty password draft is omitted so saved secret is preserved")
     }
 }

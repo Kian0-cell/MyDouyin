@@ -372,6 +372,23 @@ func (p *VideoPlayer) Muted() bool { return p.muted }
 // a goroutine of its own once the frame it may be decoding is done; or
 // stops the system's player, and its sound. The video shows the frame it
 // was at.
+// Detach disconnects the player from the UI thread immediately and returns a
+// release closure that tears down the underlying engine on a background worker,
+// avoiding UI-thread stalls during Media Foundation shutdown (#1087).
+func (p *VideoPlayer) Detach() func() {
+	if p == nil || p.closed {
+		return nil
+	}
+	if p.eng != nil {
+		eng := p.eng
+		p.closed, p.ended = true, true
+		p.eng = nil
+		return func() { eng.close() }
+	}
+	p.Close()
+	return nil
+}
+
 func (p *VideoPlayer) Close() {
 	if p.closed {
 		return

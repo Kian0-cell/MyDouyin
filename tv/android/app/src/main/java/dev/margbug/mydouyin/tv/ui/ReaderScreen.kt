@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -45,6 +47,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +70,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
@@ -87,14 +91,15 @@ import androidx.lifecycle.viewModelScope
 import androidx.compose.ui.zIndex
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.core.InteractAction
 import dev.margbug.mydouyin.tv.core.InteractRequest
 import dev.margbug.mydouyin.tv.core.Mode
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import dev.margbug.mydouyin.tv.core.ReadChapter
 import dev.margbug.mydouyin.tv.core.ReadImage
 import dev.margbug.mydouyin.tv.player.DEFAULT_READER_AUDIO_TONES
-import dev.margbug.mydouyin.tv.player.NativeTtsController
 import dev.margbug.mydouyin.tv.player.READER_AUDIO_SPEEDS
 import dev.margbug.mydouyin.tv.player.formatReaderAudioSpeed
 import dev.margbug.mydouyin.tv.player.formatReaderAudioTime
@@ -110,6 +115,7 @@ import dev.margbug.mydouyin.tv.ui.phone.PhoneReaderHudOverlay
 import dev.margbug.mydouyin.tv.ui.phone.PhoneReaderTocSheet
 import dev.margbug.mydouyin.tv.ui.phone.hostWindow
 import dev.margbug.mydouyin.tv.ui.theme.LocalTvPalette
+import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
 import kotlin.math.abs
@@ -117,7 +123,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-internal const val TV_READER_HINT = "← → 翻页 · 长按 OK 或菜单键：字号 · 目录"
+internal const val TV_READER_HINT = "左右键翻页 · 长按 OK 或菜单键：字号 · 目录"
 
 @Composable
 fun ReaderScreen(vm: AppViewModel, state: RemoteState.Reader) {
@@ -137,6 +143,7 @@ fun ReaderScreen(vm: AppViewModel, state: RemoteState.Reader) {
                 PhoneReader(vm, r, state.overlay, paperTheme)
                 return@Box
             }
+            val voice = if (r.book.isLocalBook) rememberReaderVoice(vm, r) else null
             when (val load = r.chapter) {
                 Load.Loading -> Hint("正在打开 ${r.book.title}…")
                 is Load.Failed -> Hint(
@@ -148,10 +155,12 @@ fun ReaderScreen(vm: AppViewModel, state: RemoteState.Reader) {
                     ch = load.value,
                     paperTheme = paperTheme,
                     overlayOpen = state.overlay != ReaderOverlay.NONE,
+                    spoken = voice?.state?.paragraphIndex ?: -1,
+                    highlight = accentOf(Mode.FANQIE, vm.modeInfo(Mode.FANQIE), paperTheme.isDarkPaper).copy(alpha = 0.16f),
                 )
             }
             when (state.overlay) {
-                ReaderOverlay.MENU -> ReaderMenu(vm, r.chapter.valueOrNull)
+                ReaderOverlay.MENU -> ReaderMenu(vm, r.chapter.valueOrNull, voice)
                 ReaderOverlay.TOC -> ReaderTocSheet(
                     vm = vm,
                     bookTitle = r.book.title.ifEmpty { r.chapter.valueOrNull?.bookTitle.orEmpty() },
@@ -170,10 +179,9 @@ private fun PhoneReader(vm: AppViewModel, reader: ReaderUi, overlay: ReaderOverl
     val chapter = reader.chapter.valueOrNull
     val prefs = remember { context.getSharedPreferences("reader_bookmarks", Context.MODE_PRIVATE) }
     var marks by remember(book.id) { mutableStateOf(prefs.getStringSet(book.id, emptySet()).orEmpty().toSet()) }
-    var voice by remember(book.id) { mutableStateOf<NativeTtsController?>(null) }
-    var continueAt by remember(book.id) { mutableStateOf<String?>(null) }
-    val speech = voice?.state
-    val speaking = speech?.isSpeaking == true
+    val voice = rememberReaderVoice(vm, reader)
+    val speech = voice.state
+    val speaking = voice.speaking
     val accent = accentOf(Mode.FANQIE, vm.modeInfo(Mode.FANQIE), paper.isDarkPaper)
     val window = LocalView.current.hostWindow()
     var paused by remember(reader.gen, vm.readerAutoScrollSpeed, vm.readerMode) { mutableStateOf(false) }
@@ -184,7 +192,6 @@ private fun PhoneReader(vm: AppViewModel, reader: ReaderUi, overlay: ReaderOverl
         val keep = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         val wasAwake = (window?.attributes?.flags ?: 0) and keep != 0
         onDispose {
-            voice?.release()
             if (window != null && brightness != null) {
                 window.attributes = window.attributes.apply { screenBrightness = brightness }
                 if (wasAwake) window.addFlags(keep) else window.clearFlags(keep)
@@ -201,27 +208,20 @@ private fun PhoneReader(vm: AppViewModel, reader: ReaderUi, overlay: ReaderOverl
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         if (automatic || speaking) window?.addFlags(flag) else window?.clearFlags(flag)
     }
-    LaunchedEffect(reader.gen, reader.chapter) {
-        if (voice?.state?.isSpeaking == true) voice?.stop()
-        if (chapter != null && continueAt == chapter.itemId && chapter.paragraphs.any { it.isNotBlank() }) {
-            voice?.speak(chapter.paragraphs, 0)
-        }
-        if (reader.chapter !is Load.Loading) continueAt = null
-    }
     when (val load = reader.chapter) {
         Load.Loading -> Hint("正在打开 ${book.title}…")
         is Load.Failed -> Hint("没打开：${load.error.message}\n点击重试，返回退出") { vm.turnPage(0) }
         is Load.Ready -> ChapterReader(vm, reader, load.value, paper, overlay != ReaderOverlay.NONE,
-            spoken = speech?.paragraphIndex ?: -1, highlight = accent.copy(alpha = 0.16f),
+            spoken = speech.paragraphIndex, highlight = accent.copy(alpha = 0.16f),
             paused = paused, onPauseChanged = { paused = it })
     }
     if (speaking && overlay == ReaderOverlay.NONE) {
         Box(Modifier.fillMaxSize().safeDrawingPadding().padding(bottom = 28.dp), contentAlignment = Alignment.BottomCenter) {
             Row(Modifier.background(accent, CircleShape), verticalAlignment = Alignment.CenterVertically) {
-                Text("♪ 听书中 · ${speech.rate}x · 点此变速", color = Color.White, fontSize = 13.sp,
-                    modifier = Modifier.clickable { voice?.cycleRate() }.padding(12.dp))
+                Text("听书中 · ${speech.rate}x · 点此变速", color = Color.White, fontSize = 13.sp,
+                    modifier = Modifier.clickable { voice.cycleRate() }.padding(12.dp))
                 Text("停止", color = Color.White, fontSize = 13.sp,
-                    modifier = Modifier.clickable { voice?.stop() }.padding(12.dp))
+                    modifier = Modifier.clickable { voice.stop() }.padding(12.dp))
             }
         }
     }
@@ -230,23 +230,7 @@ private fun PhoneReader(vm: AppViewModel, reader: ReaderUi, overlay: ReaderOverl
         ReaderOverlay.TOC -> PhoneReaderTocSheet(vm, chapter, paper, marks)
         ReaderOverlay.MENU -> PhoneReaderHudOverlay(
             vm, paper, speaking, chapter?.itemId in marks,
-            onListen = {
-                if (speaking) voice?.stop()
-                else if (chapter == null || chapter.paragraphs.none { it.isNotBlank() }) vm.showToast("本章没有可朗读的正文")
-                else {
-                    val tts = voice ?: NativeTtsController.create(context) { vm.showToast("朗读失败，请检查系统中文语音包") }
-                    voice = tts
-                    tts.onChapterFinished = {
-                        val current = vm.reader?.chapter?.valueOrNull
-                        if (current != null && current.nextId.isNotEmpty()) {
-                            continueAt = current.nextId
-                            vm.turnChapter(1, atEnd = false)
-                        } else vm.showToast("已读完最新章节")
-                    }
-                    tts.speak(chapter.paragraphs, vm.readerAnchor.paragraphIndex)
-                    vm.intent(UiIntent.CloseReaderMenu)
-                }
-            },
+            onListen = voice::toggle,
             onBookmark = {
                 if (chapter != null) {
                     val add = chapter.itemId !in marks
@@ -472,7 +456,7 @@ private fun PagedChapterBody(
     val endFooterStyle = remember(noticeBaseStyle, readerInkDim) {
         noticeBaseStyle.copy(color = readerInkDim)
     }
-    val endFooterText = if (ch.nextId.isEmpty()) "全书完" else "本章完 · 再翻一页进入下一章"
+    val endFooterText = readerEndFooterText(ch, isPaged = true)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val listPadPx = with(density) { listPadDp.roundToPx() }
@@ -484,6 +468,8 @@ private fun PagedChapterBody(
             ch.title,
             ch.notice,
             ch.locked,
+            ch.nextId,
+            ch.bookStatus,
             ch.paragraphs,
             ch.images,
             contentWidthPx,
@@ -633,7 +619,9 @@ private fun ReaderPageContent(
             val topPad = if (idx > 0 && slice.startChar == 0) paraGapDp else 0.dp
             val image = images[slice.paragraphIndex]
             if (image != null) {
-                ReaderImage(image, Modifier.padding(top = topPad), maxHeight = maxImageHeight)
+                key(slice.paragraphIndex) {
+                    ReaderImage(image, Modifier.padding(top = topPad), maxHeight = maxImageHeight)
+                }
                 return@forEachIndexed
             }
             val isSpoken = spoken >= 0 && slice.paragraphIndex == spoken
@@ -666,15 +654,38 @@ private fun ReaderPageContent(
  */
 @Composable
 private fun ReaderImage(image: ReadImage, modifier: Modifier = Modifier, maxHeight: Dp = Dp.Unspecified) {
+    val context = LocalContext.current
     val loader = LocalImageLoader.current
     var failed by remember(image.url) { mutableStateOf(false) }
-    val ratio = if (image.ratio > 0) image.ratio.toFloat() else 1f
+    var retryCount by remember(image.url) { mutableIntStateOf(0) }
+    val ratio = normalizedReaderImageRatio(image.ratio)
+    val request = remember(context, image.url, ratio, maxHeight, retryCount) {
+        ImageRequest.Builder(context)
+            .data(image.url)
+            .apply {
+                // Tall vertical comic strips in scroll mode must stay within Android 6–10's 4096px GPU texture cap.
+                if (maxHeight == Dp.Unspecified && ratio > 3f) {
+                    size(2048, 4096)
+                }
+            }
+            .build()
+    }
     Box(
         modifier
             .fillMaxWidth()
             .then(if (maxHeight != Dp.Unspecified) Modifier.heightIn(max = maxHeight) else Modifier)
             .aspectRatio(1f / ratio, matchHeightConstraintsFirst = maxHeight != Dp.Unspecified)
             .background(TvColors.readerInkDim.copy(alpha = 0.08f))
+            .then(
+                if (failed && loader != null && image.url.isNotBlank()) {
+                    Modifier.clickable {
+                        failed = false
+                        retryCount++
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .semantics { contentDescription = "插图" },
         contentAlignment = Alignment.Center,
     ) {
@@ -682,7 +693,7 @@ private fun ReaderImage(image: ReadImage, modifier: Modifier = Modifier, maxHeig
             Text("图片加载失败", style = MaterialTheme.typography.bodySmall, color = TvColors.readerInkDim)
         } else {
             AsyncImage(
-                model = image.url,
+                model = request,
                 contentDescription = null,
                 imageLoader = loader,
                 contentScale = ContentScale.Fit,
@@ -697,7 +708,7 @@ private fun ReaderImage(image: ReadImage, modifier: Modifier = Modifier, maxHeig
  * Dedicated continuous vertical scroll mode (`ReaderMode.SCROLL`) with optional frame-paced auto-scroll (#481).
  */
 @Composable
-private fun ScrollChapterBody(
+private fun BoxScope.ScrollChapterBody(
     vm: AppViewModel,
     r: ReaderUi,
     ch: ReadChapter,
@@ -812,8 +823,12 @@ private fun ScrollChapterBody(
         }
     }
 
+    var preview by remember(r.gen) { mutableIntStateOf(0) }
     val scrollGestureMod = if (!isTv && !overlayOpen) {
         Modifier.scrollTouchGestures(
+            list = list, ch = ch,
+            onPreview = { preview = it },
+            onTurn = { vm.turnChapter(it) },
             antiMistouch = antiMistouch,
             autoScrollActive = autoScrollSpeed != ReaderAutoScrollSpeed.OFF,
             onTouchHoldChange = { touchHolding = it },
@@ -867,14 +882,41 @@ private fun ScrollChapterBody(
             }
         }
         item("end") {
-            Text(
-                if (ch.nextId.isEmpty()) "全书完" else "本章完 · 继续翻页进入下一章",
-                style = MaterialTheme.typography.bodyMedium,
-                color = readerInkDim,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp),
-            )
+            Column(Modifier.fillMaxWidth().padding(vertical = 40.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    readerEndFooterText(ch, isPaged = false),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = readerInkDim,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (ch.nextId.isEmpty() && ch.bookStatus != "已完结" && r.book.source == Mode.FANQIE) {
+                    Text(
+                        "检查新章节",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { vm.checkReaderUpdates(advanceToNext = true) }
+                            .padding(vertical = 4.dp),
+                    )
+                }
+            }
         }
     }
+    if (preview != 0) {
+        Text(
+            stringResource(if (preview > 0) R.string.reader_release_next else R.string.reader_release_prev),
+            color = readerInkDim,
+            modifier = Modifier.align(if (preview > 0) Alignment.BottomCenter else Alignment.TopCenter)
+                .background(TvColors.readerPaper).padding(12.dp),
+        )
+    }
+}
+
+internal fun readerEndFooterText(ch: ReadChapter, isPaged: Boolean): String = when {
+    ch.nextId.isNotEmpty() -> if (isPaged) "本章完 · 再翻一页进入下一章" else "本章完 · 继续翻页进入下一章"
+    ch.bookStatus == "已完结" -> "全书完"
+    else -> if (isPaged) "已读到最新章节 · 再翻一页检查更新" else "已读到最新章节"
 }
 
 internal fun classifyPhoneReaderTap(x: Float, width: Float): ReaderTapZone = when {
@@ -967,7 +1009,8 @@ private fun PhonePageTurn(
                     val step = if (travel < 0) 1 else -1
                     val commit = if (horizontal) commitReaderDrag(dx, velocity.calculateVelocity().x, width, flingSpeed)
                         else abs(dy) >= verticalThreshold
-                    if (!cancelled && commit && available(step)) {
+                    val canCheckUpdate = step > 0 && !available(1) && chapter.bookStatus != "已完结"
+                    if (!cancelled && commit && (available(step) || canCheckUpdate)) {
                         vm.turnPage(step)
                     } else if (offset != 0f) {
                         settling = true
@@ -1012,7 +1055,7 @@ private fun PhonePageTurn(
                 }.background(paper), contentAlignment = Alignment.Center) {
                     val adjacent = pages.getOrNull(index + step)
                     if (adjacent != null) render(adjacent)
-                    else Text(if (step > 0) "松开进入下一章" else "松开返回上一章", color = TvColors.readerInkDim)
+                    else Text(stringResource(if (step > 0) R.string.reader_release_next else R.string.reader_release_prev), color = TvColors.readerInkDim)
                 }
             }
             Box(Modifier.fillMaxSize().graphicsLayer {
@@ -1029,7 +1072,7 @@ internal fun phoneReaderMeta(chapter: Int, total: Int, pages: String, clock: Str
     append("   $clock")
     if (level in 0..100) {
         append(" · ")
-        if (charging) append("⚡")
+        if (charging) append("充电 ")
         append("$level%")
     }
 }
@@ -1053,6 +1096,10 @@ private fun PhoneReaderFooter(ch: ReadChapter, pages: String) {
  */
 @Composable
 private fun Modifier.scrollTouchGestures(
+    list: LazyListState,
+    ch: ReadChapter,
+    onPreview: (Int) -> Unit,
+    onTurn: (Int) -> Unit,
     antiMistouch: Boolean,
     autoScrollActive: Boolean,
     onTouchHoldChange: (Boolean) -> Unit,
@@ -1064,9 +1111,13 @@ private fun Modifier.scrollTouchGestures(
     val currentHoldChange by rememberUpdatedState(onTouchHoldChange)
     val currentToggleAutoScroll by rememberUpdatedState(onToggleAutoScroll)
     val currentOpenMenu by rememberUpdatedState(onOpenMenu)
-    return pointerInput(Unit) {
+    return pointerInput(ch) {
+        val threshold = 64.dp.toPx()
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            // A fling that reaches an edge must stop there. Only a new drag can turn.
+            val atEnd = !list.canScrollForward && ch.nextId.isNotEmpty()
+            val atStart = !list.canScrollBackward && ch.prevId.isNotEmpty()
             val startPos = down.position
             val zone = classifyReaderTapZone(startPos.x, startPos.y, size.width.toFloat(), size.height.toFloat())
             val slop = viewConfiguration.touchSlop
@@ -1092,8 +1143,23 @@ private fun Modifier.scrollTouchGestures(
                         } while (drain.changes.any { it.pressed })
                         return@awaitEachGesture
                     }
-                    val change = event.changes.firstOrNull { it.id == down.id }
-                    if (change == null || !change.pressed) break
+                    val change = event.changes.singleOrNull() ?: return@awaitEachGesture
+                    if (change.id != down.id) return@awaitEachGesture
+                    val drag = change.position - startPos
+                    val turn = when {
+                        abs(drag.y) <= abs(drag.x) -> 0
+                        atEnd && drag.y < -threshold && !list.canScrollForward -> 1
+                        atStart && drag.y > threshold && !list.canScrollBackward -> -1
+                        else -> 0
+                    }
+                    if (!change.pressed) {
+                        if (turn != 0) {
+                            onTurn(turn)
+                            return@awaitEachGesture
+                        }
+                        break
+                    }
+                    onPreview(turn)
                     lastUptimeMs = change.uptimeMillis
                     if (change.isConsumed || (change.position - startPos).getDistance() > slop) {
                         movedBeyondSlop = true
@@ -1110,6 +1176,7 @@ private fun Modifier.scrollTouchGestures(
                     }
                 }
             } finally {
+                onPreview(0)
                 currentHoldChange(false)
             }
             if (longPressFired || movedBeyondSlop) return@awaitEachGesture
@@ -1124,7 +1191,7 @@ private fun Modifier.scrollTouchGestures(
 /** Reading settings drawer: mode, font, line height, column width, page transition, anti-mistouch, auto-scroll, TOC, exit. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReaderMenu(vm: AppViewModel, ch: ReadChapter?) {
+private fun ReaderMenu(vm: AppViewModel, ch: ReadChapter?, voice: ReaderVoice?) {
     val isTv = LocalIsTv.current
     val first = remember { FocusRequester() }
     val close = { vm.intent(UiIntent.CloseReaderMenu) }
@@ -1247,12 +1314,15 @@ private fun ReaderMenu(vm: AppViewModel, ch: ReadChapter?) {
 
             if (ch != null) {
                 val audio = vm.readerAudio
-                Text("官方智能听书", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                Text(if (voice != null) "系统语音听书" else "官方智能听书", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (!audio.active) {
+                    if (voice != null) {
+                        PillButton(if (voice.speaking) "停止听书" else "开始听书", voice::toggle)
+                        if (voice.speaking) PillButton("语速 ${voice.state.rate}x", voice::cycleRate)
+                    } else if (!audio.active) {
                         PillButton("开始听书", { close(); vm.toggleReaderAudio() })
                     } else {
                         PillButton(
@@ -1264,44 +1334,66 @@ private fun ReaderMenu(vm: AppViewModel, ch: ReadChapter?) {
                     }
                 }
 
-                Text("朗读倍速", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                // 定时停止 (#1217): the remote reaches every preset here, the running one marked.
+                val sleep = vm.sleepTimer.state
+                Text(
+                    readerSleepTimerLabel(sleep),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (sleep.isActive) LocalAccent.current else TvColors.textDim,
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    READER_AUDIO_SPEEDS.forEach { sp ->
+                    SleepTimerPreset.entries.forEach { preset ->
                         PillButton(
-                            text = formatReaderAudioSpeed(sp),
-                            onClick = { vm.selectReaderAudioSpeed(sp) },
-                            selected = abs(vm.readerAudioSpeed - sp) < 0.01f,
+                            text = preset.readerLabel,
+                            onClick = { vm.selectReaderSleepTimer(preset) },
+                            selected = preset == sleep.activePreset,
                         )
                     }
                 }
 
-                Text("朗读音色", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
-                val displayTones = audio.tones.ifEmpty { DEFAULT_READER_AUDIO_TONES }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    displayTones.forEach { tone ->
+                if (voice == null) {
+                    Text("朗读倍速", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        READER_AUDIO_SPEEDS.forEach { sp ->
+                            PillButton(
+                                text = formatReaderAudioSpeed(sp),
+                                onClick = { vm.selectReaderAudioSpeed(sp) },
+                                selected = abs(vm.readerAudioSpeed - sp) < 0.01f,
+                            )
+                        }
+                    }
+
+                    Text("朗读音色", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                    val displayTones = audio.tones.ifEmpty { DEFAULT_READER_AUDIO_TONES }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        displayTones.forEach { tone ->
+                            PillButton(
+                                text = tone.label,
+                                onClick = { vm.selectReaderAudioTone(tone.id) },
+                                selected = vm.readerAudioToneId == tone.id,
+                            )
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         PillButton(
-                            text = tone.label,
-                            onClick = { vm.selectReaderAudioTone(tone.id) },
-                            selected = vm.readerAudioToneId == tone.id,
+                            text = "逐句流式（需登录）",
+                            onClick = { vm.toggleReaderAudioStreamTts() },
+                            selected = vm.readerAudioStreamTts,
                         )
                     }
-                }
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PillButton(
-                        text = "逐句流式（需登录）",
-                        onClick = { vm.toggleReaderAudioStreamTts() },
-                        selected = vm.readerAudioStreamTts,
-                    )
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1397,6 +1489,15 @@ private fun ReaderAudioBar(
                 color = inkDim,
                 maxLines = 1,
             )
+            val sleep = vm.sleepTimer.state
+            if (sleep.isActive) {
+                Text(
+                    text = readerSleepTimerLabel(sleep),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = accent,
+                    maxLines = 1,
+                )
+            }
         }
 
         if (isTv) {

@@ -15,6 +15,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/bili"
+	"douyin/internal/comic"
 	"douyin/internal/companion"
 	"douyin/internal/dy"
 	"douyin/internal/fq"
@@ -246,7 +248,9 @@ var companionFiles = map[string][]string{
 	companion.PartSessions: {
 		"Douyin/bilibili-session.json",
 		"Douyin/bilibili-device.json",
+		"Douyin/" + bili.AccountsFile,
 		"Douyin/youtube-session.json",
+		"Douyin/" + yt.AccountsFile,
 		"Douyin/renren-session.json",
 		"Douyin/hongguo-session.json",
 		"Douyin/hongguo-device.json",
@@ -309,6 +313,12 @@ func companionExportWithPlugins(_ context.Context, parts []string, extraPluginID
 				out.Files = append(out.Files, companion.File{Path: "Douyin/tvbox/" + f.Path, Data: f.Data})
 			}
 		}
+		if id, ok := companion.PluginSessionIDFromPath(rel); ok && !companion.InspectPluginSession(id, b).LoggedIn {
+			return
+		}
+		if _, ok := companion.PluginSecretsIDFromPath(rel); ok && !companion.HasPluginSecrets(b) {
+			return
+		}
 		seenPath[rel] = true
 		out.Files = append(out.Files, companion.File{Path: rel, Data: b})
 	}
@@ -317,16 +327,21 @@ func companionExportWithPlugins(_ context.Context, parts []string, extraPluginID
 			addFile(rel)
 		}
 		switch part {
+		case companion.PartComic:
+			out.Files = append(out.Files, comic.SyncFiles(filepath.Join(root, "Douyin"))...)
 		case companion.PartConfig:
 			for _, id := range extraPluginIDs {
 				if cleanID := sanitizePluginFileID(id); cleanID != "" {
 					addFile("Douyin/" + cleanID + "-history.json")
+					addFile("Douyin/" + cleanID + "-origins.json")
+					addFile("Douyin/" + cleanID + "-kv.json")
 				}
 			}
 		case companion.PartSessions:
 			for _, id := range extraPluginIDs {
 				if cleanID := sanitizePluginFileID(id); cleanID != "" {
 					addFile("Douyin/" + cleanID + "-session.json")
+					addFile("Douyin/" + cleanID + "-secrets.json")
 				}
 			}
 			if companionFanqieSessionFn != nil {

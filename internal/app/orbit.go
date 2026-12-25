@@ -290,7 +290,7 @@ func (a *app) prevOrbit() {
 }
 
 func (a *app) handleOrbitScroll(ev ui.InputEvent) bool {
-	if a.zoomWheel(ev) {
+	if a.windowWheel(ev) {
 		return true
 	}
 	if ev.Kind != ui.InputScroll || ev.Momentum || ev.DY == 0 || a.orbit.hidden {
@@ -381,6 +381,7 @@ func (a *app) playFromOrbit(src *page, idx int) {
 		return
 	}
 	a.open(&page{title: src.title, list: slices.Clone(src.list), idx: idx, from: src, fromGen: src.gen})
+	a.pickLiveRoom(src.list[idx])
 }
 
 const (
@@ -909,14 +910,14 @@ func (a *app) relationsDialog(c *ui.Context) {
 			}
 			ui.Row(c.Key("rel:"+u.ID)).Padding(6, 18, 6, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 				b := ui.ButtonBase(c.Key("open")).Row().Gap(12).Padding(6, 8).Radius(10).Grow(1).Shrink(1).MinWidth(0).
-					AlignItems(ui.Center).FocusRing(false).Label(tl(u.Name)).Cursor(ui.CursorPointer)
+					AlignItems(ui.Center).FocusRing(false).Label(rawStr(tl(u.Name) + a.remark(u.ID))).Cursor(ui.CursorPointer)
 				if b.Hovered() {
 					b.Background(pal.hover)
 				}
 				b.Children(func() {
 					a.avatar(c, pal, u.Avatar, u.Name, 40)
 					ui.Column(c).Gap(3).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-						ui.Text(c, tl(u.Name)).FontSize(14).FontWeight(600).TextColor(pal.text).SingleLine()
+						ui.Text(c, rawStr(tl(u.Name)+a.remark(u.ID))).FontSize(14).FontWeight(600).TextColor(pal.text).SingleLine()
 						if sig := strings.Join(strings.Fields(u.Signature), " "); sig != "" {
 							ui.Text(c, tl(sig)).FontSize(12).TextColor(pal.faint).SingleLine()
 						}
@@ -1046,11 +1047,11 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 	if !compact {
 		a.updatePill(c)
 	}
-	dark := a.orbitIsDark()
+	dark := a.effectiveIsDark()
 	themeIcon := onOff(dark, iconSun, iconMoon)
 	themeLabel := onOff(dark, "切换浅色主题", "切换深色主题")
 	if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
-		a.toggleOrbitTheme()
+		a.toggleEffectiveTheme()
 	}
 	if a.pinButton(c).Clicked() {
 		a.toggleAlwaysOnTop()
@@ -1110,11 +1111,11 @@ func (a *app) topRight(c *ui.Context) {
 						HitTest(func(float32, float32, ui.Rect) bool { return false })
 				}
 			})
-			dark := a.orbitIsDark()
+			dark := a.effectiveIsDark()
 			themeIcon := onOff(dark, iconSun, iconMoon)
 			themeLabel := onOff(dark, "切换浅色主题", "切换深色主题")
 			if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
-				a.toggleOrbitTheme()
+				a.toggleEffectiveTheme()
 			}
 			if a.pinButton(c).Clicked() {
 				a.toggleAlwaysOnTop()
@@ -1131,7 +1132,7 @@ func (a *app) topRight(c *ui.Context) {
 				ui.Box(c.Key("dm-wrap")).Children(func() {
 					if iconButton(c.Key("dm"), iconChat, 16, onOff(a.dms != nil, pal.strong, pal.muted), onOff(a.dms != nil, "收起私信", "私信")).Clicked() {
 						if a.dms != nil {
-							a.dms = nil
+							a.closeInbox()
 						} else {
 							a.openDMs()
 						}
@@ -1141,7 +1142,7 @@ func (a *app) topRight(c *ui.Context) {
 				ui.Box(c.Key("bell-wrap")).Children(func() {
 					if iconButton(c.Key("bell"), iconBell, 16, onOff(a.notes != nil, pal.strong, pal.muted), onOff(a.notes != nil, "收起通知", "通知")).Clicked() {
 						if a.notes != nil {
-							a.notes = nil
+							a.closeInbox()
 						} else {
 							a.openNotes()
 						}
@@ -1557,16 +1558,10 @@ func (a *app) renderDockBackToTop(c *ui.Context) {
 	}
 	left := dockLeft + (dockCollapsedW-dockBackToTopSize)/2
 	top := min(a.dockFrameRect.bottom+dockBackToTopGap, a.dockFrameRect.winH-dockBottomClear-dockBackToTopSize)
-	b := ui.ButtonBase(c.Key("dock-back-to-top")).Absolute().Left(left).Top(top).
+	b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("dock-back-to-top")).Absolute().Left(left).Top(top).
 		Size(dockBackToTopSize, dockBackToTopSize).Radius(dockBackToTopSize/2).
-		Center().FocusRing(false).Label(tl("回到顶部")).Tooltip(tl("回到顶部")).
-		Border(1, pal.dockBorder).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).
-		Shadow(0, 10, 26, -6, pal.dockShadow).
+		Center().FocusRing(false).Label(tl("回到顶部")).Tooltip(tl("回到顶部"))).
 		ZIndex(35)
-	hoverBg := pal.dockHoverBg.Over(pal.dockTint).Alpha(float32(pal.dockTint.A) / 255)
-	bg := onOff(b.Hovered(), hoverBg, pal.dockTint)
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 140 * time.Millisecond, Oklab: true}))
 	color := onOff(b.Hovered(), pal.strong, pal.muted)
 	iconScale := float32(1)
 	switch {
@@ -1714,7 +1709,7 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("orbit-search"), &a.query).Bind(&a.searchBox).Grow(1).
 				Placeholder(tl("搜索视频、博主、热搜…")).FontSize(15).Label(tl("搜索"))
-			if in.Submitted() {
+			if searchEntered(c, in, a.query) {
 				a.orbit.hotOpen = false
 				a.search(a.query)
 			} else if in.Changed() {
@@ -2009,7 +2004,7 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 				bmp = a.img.getSized(v.Cover, coverEdge)
 			}
 			if bmp != nil {
-				ui.Image(c.Key("cover"), bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+				ui.Image(c.Key("cover"), bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 			} else {
 				// Soft placeholder gradient well while the cover image decodes.
 				ui.Box(c.Key("well-sheen")).Absolute().Top(0).Left(0).Right(0).Bottom(0).

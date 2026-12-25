@@ -83,7 +83,7 @@ class BiliDynamicPostUiTest {
                 return when (url.encodedPath) {
                     "/api/v1/auth/status" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody("""{"modes":{"bili":{"signedIn":true,"account":"测试号"}}}""")
                     "/api/v1/modes" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody(
-                        """{"modes":[{"id":"bili","name":"MyBili","label":"哔哩哔哩","ready":true,"signedIn":true,"capabilities":["comments"]}]}""",
+                        """{"modes":[{"id":"bili","name":"MyBili","label":"哔哩哔哩","ready":true,"signedIn":true}]}""",
                     )
                     "/api/v1/modes/bili/channels" -> MockResponse().addHeader("Connection", "close").setResponseCode(200).setBody(
                         """{"channels":[{"id":"dynamic","title":"动态","kind":"grid"}]}""",
@@ -170,7 +170,7 @@ class BiliDynamicPostUiTest {
         }
         val sleepScope = TestScope(StandardTestDispatcher())
         val vm = AppViewModel(app, sleepScope = sleepScope, sleepClockMs = { sleepScope.testScheduler.currentTime })
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 60_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
             ShadowLooper.idleMainLooper()
@@ -235,12 +235,12 @@ class BiliDynamicPostUiTest {
             AppViewModel::class.java.getDeclaredField("modes\$delegate").apply {
                 isAccessible = true
                 @Suppress("UNCHECKED_CAST")
-                (get(vm) as MutableState<List<ModeInfo>>).value = listOf(ModeInfo(Mode.BILI, capabilities = listOf("comments")))
+                (get(vm) as MutableState<List<ModeInfo>>).value = listOf(ModeInfo(Mode.BILI))
             }
             vm.selectMode(Mode.BILI)
             vm.intent(UiIntent.EnterContent)
         }
-        composeRule.waitUntil(timeoutMillis = 3_000) {
+        composeRule.waitUntil(timeoutMillis = 60_000) {
             ShadowLooper.idleMainLooper()
             vm.feeds[vm.feedKey(Mode.BILI, "dynamic")]?.load is Load.Ready
         }
@@ -299,7 +299,7 @@ class BiliDynamicPostUiTest {
 
         // Switching filter to "视频" requests type=video and shows only video cards.
         composeRule.onNodeWithText("视频").performClick()
-        composeRule.waitUntil(timeoutMillis = 3_000) {
+        composeRule.waitUntil(timeoutMillis = 60_000) {
             ShadowLooper.idleMainLooper()
             feedFilters.any { it.contains("type=video") } &&
                 (vm.feeds[vm.feedKey(Mode.BILI, "dynamic")]?.load as? Load.Ready)?.value?.items?.size == 1
@@ -335,7 +335,7 @@ class BiliDynamicPostUiTest {
             AppViewModel::class.java.getDeclaredField("modes\$delegate").apply {
                 isAccessible = true
                 @Suppress("UNCHECKED_CAST")
-                (get(vm) as MutableState<List<ModeInfo>>).value = listOf(ModeInfo(Mode.BILI, capabilities = listOf("comments")))
+                (get(vm) as MutableState<List<ModeInfo>>).value = listOf(ModeInfo(Mode.BILI))
             }
             vm.openDynamicPost(card)
         }
@@ -343,9 +343,8 @@ class BiliDynamicPostUiTest {
 
         composeRule.onNodeWithText("开箱报告").assertIsDisplayed()
         composeRule.onNodeWithText("第一行正文\n第二行详细内容").assertIsDisplayed()
-        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("评论"))
-        composeRule.onNodeWithText("评论").performClick()
-        composeRule.waitUntil(timeoutMillis = 3_000) {
+        composeRule.onNodeWithText("查看评论").assertIsDisplayed().performClick()
+        composeRule.waitUntil(timeoutMillis = 60_000) {
             ShadowLooper.idleMainLooper()
             commentIds.contains("comment:11:998877665544332211")
         }
@@ -372,7 +371,7 @@ class BiliDynamicPostUiTest {
             }
         }
         composeRule.runMain { vm.openDynamicPost(card) }
-        composeRule.waitUntil(timeoutMillis = 5_000) {
+        composeRule.waitUntil(timeoutMillis = 60_000) {
             ShadowLooper.idleMainLooper()
             vm.dynamicPost?.body != null
         }

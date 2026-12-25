@@ -15,6 +15,7 @@ import (
 
 // A cell owns the stream and chat. Only its presentation changes on a move.
 type liveWindow struct {
+	menus                   barMenus // its bar menus (#1296)
 	id                      uint64
 	app                     *app
 	win                     *mygo.Window
@@ -22,7 +23,6 @@ type liveWindow struct {
 	pinned, winFS, chatOpen bool
 	awayMin, awayOff        bool
 	winBg, toast            string
-	indicator               indicator
 	blurClick               blurResumeClick
 	closed                  bool
 }
@@ -53,7 +53,6 @@ func (cell *liveCell) detachSurface() {
 	cell.surface.hide()
 	cell.surface = nativeSurface{}
 	cell.menuOpen, cell.hud = "", hgStageHUD{}
-	cell.volumeRect, cell.volumeHeld = ui.Rect{}, false
 	cell.chatBox = ui.Handle{}
 	cell.occludedSince = time.Time{}
 }
@@ -83,6 +82,7 @@ func (a *app) livePopOutCell(slotIdx int) *liveWindow {
 	}
 	cell.detachSurface()
 	l.cells[slotIdx] = newLiveCell(slotIdx)
+	l.cells[slotIdx].volume = cell.volume
 	lw := a.liveNewWindow(cell)
 	if cell.muted && cell.volume > 0 {
 		cell.muted = false
@@ -116,6 +116,7 @@ func (a *app) liveOpenVideoInWindow(room liveChanDrag) *liveWindow {
 		}
 	}
 	lw := a.liveNewWindow(newLiveCell(-1))
+	lw.cell.volume = a.liveInitialVolume(-1)
 	a.liveOpenBroadcastForCell(lw.cell, room)
 	newLiveOSWindow(lw)
 	return lw
@@ -352,11 +353,6 @@ func (lw *liveWindow) togglePin() {
 	lw.toast = onOff(lw.pinned, "直播窗口已置顶", "已取消直播窗口置顶")
 }
 
-func (lw *liveWindow) nudge(d float64) {
-	lw.app.liveSetVolumeForCell(lw.cell, lw.cell.volume+d)
-	lw.indicator = indicator{label: tl("音量"), value: fmt.Sprintf("%.0f%%", lw.cell.volume*100), fresh: true}
-}
-
 func (lw *liveWindow) menu(m *ui.Menu) {
 	a, cell := lw.app, lw.cell
 	if lw.closed {
@@ -376,6 +372,7 @@ func (lw *liveWindow) menu(m *ui.Menu) {
 	}
 	a.liveStreamMenu(m, cell)
 	a.liveDelaySubmenu(m, cell)
+	liveOrientationSubmenu(m, cell)
 	m.Separator()
 	if m.Item(tl("置顶窗口")).Checked(lw.pinned).Shortcut(ui.Cmd|ui.Shift, ui.KeyT).Chosen() {
 		lw.togglePin()
@@ -408,10 +405,13 @@ func (lw *liveWindow) shortcuts(c *ui.Context, root ui.Element) {
 		}
 	}
 	c.OnWindowShortcut(ui.Cmd, ui.KeyW, once(lw.close))
-	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyT, once(lw.togglePin))
+	a.windowPinKeys(c, true, func() {
+		if !lw.closed {
+			lw.togglePin()
+		}
+	})
 	c.OnShortcut(0, ui.KeyEscape, once(func() {
-		if cell.menuOpen != "" {
-			cell.menuOpen = ""
+		if lw.menus.dismiss() { // a bar's menu first (#1296)
 		} else if cell.scOpen {
 			cell.scOpen = false
 		} else if lw.fullScreen() {
@@ -430,7 +430,7 @@ func (lw *liveWindow) shortcuts(c *ui.Context, root ui.Element) {
 	c.OnShortcut(0, ui.KeyD, once(func() { a.liveToggleDelayMenu(cell) }))
 	c.OnShortcut(0, ui.KeyX, once(func() { lw.chatOpen = !lw.chatOpen }))
 	c.OnShortcut(0, ui.KeyM, once(func() { a.liveToggleMuteForCell(cell) }))
-	a.volumeKeys(c, true, lw.nudge)
+	a.volumeKeys(c, true, func(d float64) { a.liveNudgeVolume(cell, d) })
 	a.appMuteKeys(c)
 }
 
@@ -460,6 +460,7 @@ func (lw *liveWindow) view(c *ui.Context) {
 		return
 	}
 	a, cell := lw.app, lw.cell
+	a.beginMenus(&lw.menus)
 	prev := pal
 	defer func() { pal = prev }()
 	pal = a.paletteFor(a.orbitIsDark(), modeLive)
@@ -468,7 +469,7 @@ func (lw *liveWindow) view(c *ui.Context) {
 	t.Accent, t.AccentText = pal.accent, white
 	t.Inverse, t.InverseText = onOff(pal.dark, white, ui.Hex("#11141e")), onOff(pal.dark, ui.Hex("#11141e"), white)
 	t.Selection = pal.accent.Alpha(.35)
-	t.Font = a.effectiveUIFont()
+	t.Font = a.themeFont()
 	if lw.win != nil && lw.winBg != pal.bgHex {
 		lw.winBg = pal.bgHex
 		_ = lw.win.SetBackgroundColor(pal.bgHex)
@@ -503,10 +504,6 @@ func (lw *liveWindow) view(c *ui.Context) {
 			}
 		})
 	})
-	if lw.indicator.fresh {
-		c.AddToast(ui.Toast{ID: "indicator", Title: fmt.Sprintf("%s %s", lw.indicator.label, lw.indicator.value)})
-		lw.indicator = indicator{}
-	}
 	if lw.toast != "" {
 		c.Toast(tl(lw.toast))
 		lw.toast = ""

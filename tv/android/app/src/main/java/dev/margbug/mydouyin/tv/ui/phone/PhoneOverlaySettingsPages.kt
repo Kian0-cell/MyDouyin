@@ -130,7 +130,7 @@ internal fun PhoneOverlaySettingsPage(vm: AppViewModel, onBack: () -> Unit, open
             PhoneSectionGroup(title = "播放控制栏") {
                 SettingsSwitchRow(
                     PhoneIcons.Timer, "自动隐藏控制栏", a.autoHideControls,
-                    subtitle = "红果等轻触可呼出控制栏的视频，无操作 2.5 秒后收起；暂停、拖动进度或打开面板时保持显示",
+                    subtitle = "视频播放时无操作 2.5 秒后收起，轻触画面再呼出；暂停、拖动进度、打开面板或看直播时保持显示",
                 ) { on -> set { it.copy(autoHideControls = on) } }
             }
         }
@@ -181,14 +181,19 @@ private fun OverlayPreview(a: OverlayAppearance) {
                 repeat(4) { PreviewDot(ink) }
             }
         }
+        val controlsAlpha = a.effectiveControlsAlpha()
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.alpha(controlsAlpha), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PreviewBar(18, ink)
+                PreviewBar(26, ink)
+            }
             if (a.captionShown) {
                 Column(Modifier.alpha(a.captionAlpha), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     PreviewBar(48, ink)
                     PreviewBar(120, ink)
                 }
             }
-            Row(Modifier.fillMaxWidth().alpha(a.controlsAlpha), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().alpha(controlsAlpha), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(0.4f).height(2.dp).background(a.progressColor.color))
                 Box(Modifier.weight(0.6f).height(2.dp).background(Color(0x40FFFFFF)))
             }

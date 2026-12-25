@@ -313,6 +313,7 @@ func (a *app) biliWantImmTopBar(c *ui.Context, root ui.Element, b *biliApp) bool
 
 var biliDockCatalog = newDockCatalog([]dockSpec{
 	{id: "hist", icon: iconHistory, label: "历史"},
+	{id: "local-fav", icon: iconStar, label: "本地收藏"},
 	{id: "watchlater", icon: iconLater, label: "稍后再看"},
 	{id: "downloads", icon: iconDownload, label: "下载列表"},
 	{id: "home", icon: iconCompass, label: "首页", isPage: true, root: biliRootHome},
@@ -386,7 +387,9 @@ func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
 			click := func() { a.openBiliDockRoot(b, it.root) }
 			switch it.id {
 			case "hist":
-				on, click = a.hubUI.open, a.openHubHistory
+				on, click = a.hubUI.open && a.hubUI.mode != hubPanelBookmarks, a.openHubHistory
+			case "local-fav":
+				on, click = a.hubUI.open && a.hubUI.mode == hubPanelBookmarks, a.openHubBookmarks
 			case "watchlater":
 				on, click = watchLaterActive, func() { a.biliOpenMineTab(biliMineTabWatchLater) }
 			case "downloads":
@@ -437,7 +440,7 @@ func (a *app) biliTopBar(c *ui.Context, b *biliApp) {
 		field.Children(func() {
 			in := ui.TextInputBase(c.Key("bili-search"), &a.query).Bind(&b.searchBox).Grow(1).MinWidth(0).
 				Placeholder(tl("搜索视频、番剧、UP主或粘贴 BV 号")).FontSize(13.5).Label(tl("搜索"))
-			if in.Submitted() {
+			if searchEntered(c, in, a.query) {
 				a.biliSearch(a.query)
 			} else if in.Changed() {
 				a.biliSuggest()
@@ -820,16 +823,6 @@ func (a *app) biliPopularView(c *ui.Context, b *biliApp) {
 		ui.Text(c, tl("当前全站热度飙升视频")).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
 		a.biliFilterManageButton(c, b, "popular")
 		a.biliGridDensityBar(c, "popular")
-		rb := ui.ButtonBase(c.Key("bili-popular-refresh")).Height(32).PaddingX(12).Gap(5).Radius(16).
-			AlignItems(ui.Center).FocusRing(false).Label(tl("刷新热门"))
-		rb.Background(onOff(rb.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
-		rb.Children(func() {
-			spinningRefresh(c, rb, iconRefresh, 13).TextColor(pal.text)
-			ui.Text(c, tl("刷新")).FontSize(12.5).FontWeight(500).TextColor(pal.text).SingleLine()
-		})
-		if rb.Clicked() {
-			a.biliLoadPopular(true)
-		}
 	})
 
 	l := b.popular
@@ -958,7 +951,7 @@ func (a *app) biliWideCardView(c *ui.Context, b *biliApp, wc biliWideCard) bool 
 			a.browserCardInput(coverBtn, openInTab)
 			coverBtn.Children(func() {
 				if bmp := b.gridCover(wc.video.Cover); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 				if hov {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.05)).PassThrough()
@@ -1181,23 +1174,43 @@ func (a *app) biliSearchView(c *ui.Context, b *biliApp, p *biliPage) {
 			}
 		})
 		if p.searchTab == biliSearchTabVideo {
-			ui.Row(c.Key("bsrch-order")).Padding(2, inset, 8, inset).Gap(8).Children(func() {
+			pick := func(f bili.SearchFilter) {
+				if f != p.searchFilter {
+					p.searchFilter = f
+					a.biliLoadSearch(p, true)
+				}
+			}
+			choices := func(key string, opts []bili.Partition, cur int, set func(*bili.SearchFilter, int)) {
+				for _, opt := range opts {
+					if a.biliPill(c, fmt.Sprintf("%s:%d", key, opt.ID), opt.Name, opt.ID == cur) {
+						f := p.searchFilter
+						set(&f, opt.ID)
+						pick(f)
+					}
+				}
+			}
+			ui.ScrollHorizontal(c.Key("bsrch-order")).Height(34+barGutter).Padding(2, inset, barGutter, inset).Gap(8).AlignItems(ui.Center).Children(func() {
 				for _, opt := range []struct {
 					order bili.SearchOrder
 					label string
 				}{
-					{bili.SearchDefault, "综合排序"},
+					{"", "综合排序"},
 					{bili.SearchViews, "最多播放"},
 					{bili.SearchNewest, "最新发布"},
 					{bili.SearchDanmaku, "最多弹幕"},
 					{bili.SearchFavorites, "最多收藏"},
 				} {
-					active := opt.order == p.searchOrder
-					if a.biliPill(c, "bsrch-order:"+string(opt.order), opt.label, active) && !active {
-						p.searchOrder = opt.order
-						a.biliLoadSearch(p, true)
+					if a.biliPill(c, "bsrch-order:"+string(opt.order), opt.label, opt.order == p.searchFilter.Order) {
+						f := p.searchFilter
+						f.Order = opt.order
+						pick(f)
 					}
 				}
+				ui.Box(c).Width(1).Height(16).Background(pal.hairline)
+				choices("bsrch-duration", bili.SearchDurations, p.searchFilter.Duration, func(f *bili.SearchFilter, id int) { f.Duration = id })
+			})
+			ui.ScrollHorizontal(c.Key("bsrch-tid")).Height(34+barGutter).Padding(2, inset, barGutter, inset).Gap(8).AlignItems(ui.Center).Children(func() {
+				choices("bsrch-tid", bili.SearchPartitions, p.searchFilter.TID, func(f *bili.SearchFilter, id int) { f.TID = id })
 			})
 		}
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
@@ -1330,10 +1343,8 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 		spec.coverRadius = 6
 	}
 	items := l.items
-	nCardRows := 0
-	if len(items) > 0 {
-		nCardRows = (len(items) + cols - 1) / cols
-	}
+	n := l.find.count(len(items))
+	nCardRows := (n + cols - 1) / cols
 	totalRows := nCardRows + 1
 	l.list.KeepOffset = true
 	l.list.Key = func(row int) any {
@@ -1345,7 +1356,7 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 
 	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("bili-grid:"+key), &l.list, totalRows, func(row int) {
-		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
+		if l.find.hits == nil && row >= nCardRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()
 		}
 		if row == nCardRows {
@@ -1358,6 +1369,8 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 				switch {
 				case l.loading:
 					text = "载入中…"
+				case l.find.hits != nil && n == 0:
+					text = "已加载的内容中没有匹配结果"
 				case l.loaded && len(items) == 0:
 					text = emptyText
 				case l.loaded && !l.hasMore:
@@ -1374,7 +1387,8 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 		ui.Row(c).Padding(0, inset+barGutter, spec.rowGap, inset).Gap(spec.gap).AlignItems(onOff(spec.framed, ui.Stretch, ui.Start)).Children(func() {
 			for j := range cols {
 				idx := start + j
-				if idx < len(items) {
+				if idx < n {
+					idx = l.find.index(idx)
 					v := items[idx]
 					var openFn func()
 					if l.onOpen != nil && v.Link == "" {
@@ -1417,7 +1431,7 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 		if v.Dynamic != nil && v.BVID == "" && v.EPID == 0 {
 			a.biliOpenDynamicPost(v)
 		} else if v.Link != "" {
-			c.OpenURL(v.Link)
+			a.followLink(modeBili, v.Link, 0)
 		} else if customOpen != nil {
 			customOpen()
 		} else {
@@ -1448,7 +1462,7 @@ func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spe
 					return
 				}
 				if bmp := b.gridCover(v.Cover); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 				if v.Invalid {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(0, 0, 0, 0.38)).PassThrough()

@@ -628,33 +628,33 @@ func (a *app) hgTrackLayoutToggle(c *ui.Context, h *hgApp) {
 }
 
 // hgTrackStatus is where a drama, all its released seasons, stands in 我的追剧
-// and 最近观看, its card and its list row alike (#978).
+// and 最近观看, its card and its list row alike (#978). It is about watching
+// alone: 已追剧, on the detail page a series followed, is none of these, and a
+// new season reserved is a tag beside it (hgTrackNote, #1519).
 type hgTrackStatus uint8
 
 const (
 	hgTrackNew      hgTrackStatus = iota // 查看剧集: nothing watched yet
 	hgTrackWatching                      // 继续观看: started, not through
-	hgTrackDone                          // 已看完: every released season watched, no new one reserved
-	hgTrackFollowed                      // 已追剧: every released season watched, a new one reserved to come
+	hgTrackDone                          // 已看完: every season watched
 )
 
 func (s hgTrackStatus) label() string {
-	return [...]string{"查看剧集", "继续观看", "已看完", "已追剧"}[s]
+	return [...]string{"查看剧集", "继续观看", "已看完"}[s]
 }
 
-// hgTrackGroupStatus is g's status, upcoming the reservations still to
-// come. A season stopped part way into an episode, its last one too, is
-// 继续观看: there is a place to resume.
-func hgTrackGroupStatus(g hgSeasonGroup[hgTrackEntry], upcoming []hgParsedSeason) hgTrackStatus {
-	started, partWay := false, false
+// hgTrackGroupStatus is g's status. Watched is hgGroupDone, as 已看完 files it
+// and the seasons' tags say: a season at its last episode is watched though
+// it stopped part way into it or plays it again (#346, #1216, #1237). A later
+// season under way not followed is still 继续观看 (#937).
+func hgTrackGroupStatus(g hgSeasonGroup[hgTrackEntry]) hgTrackStatus {
+	started, underWay := false, false
 	for _, m := range g.All {
 		started = started || m.Item.EpisodeIndex > 0
-		partWay = partWay || hgPartWay(m.Item.WatchEntry) || hgPartWay(m.Item.next)
+		underWay = underWay || m.Item.nextUnderWay()
 	}
 	switch {
-	case !partWay && hgGroupDone(g) && hgNewSeasonReserved(g, upcoming):
-		return hgTrackFollowed
-	case !partWay && hgGroupDone(g):
+	case !underWay && hgGroupDone(g):
 		return hgTrackDone
 	case started:
 		return hgTrackWatching
@@ -673,6 +673,30 @@ func hgGroupDone(g hgSeasonGroup[hgTrackEntry]) bool {
 		}
 	}
 	return true
+}
+
+// hgWithNextSeason is g with the later season under way not followed, if there
+// is one, as a season of its own its card speaks for (#1528).
+func hgWithNextSeason(g hgSeasonGroup[hgTrackEntry]) hgSeasonGroup[hgTrackEntry] {
+	i := slices.IndexFunc(g.All, func(m hgSeasonMember[hgTrackEntry]) bool { return m.Item.nextUnderWay() })
+	if i < 0 {
+		return g
+	}
+	next := g.All[i].Item.resumeEntry()
+	p := hgParseSeasonInfo(next.Title, "", next.AlbumID)
+	num := cmp.Or(p.seasonNum, p.bareNum)
+	label := p.seasonLabel
+	if label == "" && num > 0 {
+		label = hgFormatSeasonLabel(num, p.seasonUnit)
+	}
+	all := slices.Clone(g.All)
+	for i := range all {
+		all[i].IsPrimary = false
+	}
+	g.Primary = hgSeasonMember[hgTrackEntry]{Item: next, SeasonNum: num, SeasonLabel: label, IsPrimary: true}
+	g.All = append(all, g.Primary)
+	g.Members = g.All
+	return g
 }
 
 // hgUnfinishedView is g as 未看完 lists it: only the seasons left to watch,
@@ -705,10 +729,45 @@ func hgUnfinishedView(g hgSeasonGroup[hgTrackEntry]) hgSeasonGroup[hgTrackEntry]
 	return g
 }
 
+// hgFinishedView is g as 已看完 lists it: only the seasons watched through to
+// their last episode, its card speaking for the one it showed if that is done,
+// else the one last watched of them (#1315). Returns ok=false when no season
+// in g is finished yet.
+func hgFinishedView(g hgSeasonGroup[hgTrackEntry]) (hgSeasonGroup[hgTrackEntry], bool) {
+	var done []hgSeasonMember[hgTrackEntry]
+	for _, m := range g.All {
+		if hgSeriesDone(m.Item.WatchEntry) {
+			done = append(done, m)
+		}
+	}
+	if len(done) == 0 {
+		return hgSeasonGroup[hgTrackEntry]{}, false
+	}
+	if len(done) == len(g.All) {
+		return g, true
+	}
+	pick := 0
+	for i, m := range done {
+		if m.IsPrimary {
+			pick = i
+			break
+		}
+		if m.Item.UpdatedAt.After(done[pick].Item.UpdatedAt) {
+			pick = i
+		}
+	}
+	for i := range done {
+		done[i].IsPrimary = i == pick
+	}
+	g.Primary, g.Members = done[pick], done
+	return g, true
+}
+
 // hgPartWay tells that e stopped where there is more to watch: before its
-// last episode, or part way into that one.
+// last episode, or part way into that one. A series watched again has none
+// left: 继续观看 goes to the season that does (#1518).
 func hgPartWay(e hg.WatchEntry) bool {
-	if e.EpisodeIndex <= 0 {
+	if e.EpisodeIndex <= 0 || e.Rewatching() {
 		return false
 	}
 	return !hgSeriesDone(e) || e.Position > 0 && !e.Finished && !hg.PlayedThrough(e.Position, e.Duration)
@@ -717,7 +776,32 @@ func hgPartWay(e hg.WatchEntry) bool {
 // hgSeasonStatus is one season's status in an expanded group.
 func hgSeasonStatus(e hgTrackEntry) hgTrackStatus {
 	e.next = hg.WatchEntry{}
-	return hgTrackGroupStatus(hgSingleGroup(hgSeasonMember[hgTrackEntry]{Item: e, IsPrimary: true}), nil)
+	return hgTrackGroupStatus(hgSingleGroup(hgSeasonMember[hgTrackEntry]{Item: e, IsPrimary: true}))
+}
+
+// hgTrackNote is what g's button does not say of a drama whose followed
+// seasons are all watched: the season not followed 继续观看 plays, or that a
+// new one is reserved (#1519).
+func hgTrackNote(g hgSeasonGroup[hgTrackEntry], upcoming []hgParsedSeason) string {
+	if !hgGroupDone(g) {
+		return ""
+	}
+	for _, m := range g.All {
+		if next := m.Item.next; m.Item.nextUnderWay() {
+			season := hgParseSeasonInfo(next.Title, "", next.AlbumID).seasonLabel
+			return hgFirstNonEmpty(season, "下一季") + " · " + fmt.Sprintf("看到第 %d 集", next.EpisodeIndex)
+		}
+	}
+	if hgNewSeasonReserved(g, upcoming) {
+		return "新季已预约"
+	}
+	return ""
+}
+
+func (h *hgApp) trackNoteTag(c *ui.Context, g hgSeasonGroup[hgTrackEntry]) {
+	if note := hgTrackNote(g, h.trackCache.upcoming); note != "" {
+		hgTag(c, note, pal.muted)
+	}
 }
 
 // hgNewSeasonReserved tells whether a reservation still to come is a season
@@ -749,23 +833,66 @@ func hgUpcomingSeasons(items []hgReservation) []hgParsedSeason {
 	return out
 }
 
-// hgSplitTrack folds entries into dramas, then files each drama, its seasons
-// together, under 全部 / 未看完 / 已看完, under 已看完 once every season is
-// (hgGroupDone), and under 有更新 when a season of it has an update (#978):
-// grouped after the split, a drama part watched showed its seasons apart,
-// one under each. The counts stay entries: the seasons each watched pill
-// lists (hgUnfinishedView under 未看完), the updated ones under 有更新.
+// hgTrackGroupCompletedForOrder reports whether g belongs in the completed
+// trailing section of 我的追剧 → 全部 (#1251): every followed season is watched
+// through (hgGroupDone), no season has an unread update badge, and no later
+// unfollowed season is partway through playback.
+func hgTrackGroupCompletedForOrder(g hgSeasonGroup[hgTrackEntry]) bool {
+	if !hgGroupDone(g) {
+		return false
+	}
+	for _, m := range g.All {
+		if m.Item.update != "" || m.Item.nextUnderWay() {
+			return false
+		}
+	}
+	return true
+}
+
+// hgOrderTrackUnwatchedFirst orders 我的追剧 → 全部 so unwatched, in-progress,
+// and newly-updated dramas always appear ahead of completed ones while
+// preserving each bucket's relative order (#1251).
+func hgOrderTrackUnwatchedFirst(groups []hgSeasonGroup[hgTrackEntry]) []hgSeasonGroup[hgTrackEntry] {
+	if len(groups) < 2 {
+		return groups
+	}
+	out := make([]hgSeasonGroup[hgTrackEntry], 0, len(groups))
+	var done []hgSeasonGroup[hgTrackEntry]
+	for _, g := range groups {
+		if hgTrackGroupCompletedForOrder(g) {
+			done = append(done, g)
+		} else {
+			out = append(out, g)
+		}
+	}
+	return append(out, done...)
+}
+
+// hgSplitTrack folds entries into dramas, then files each drama's unfinished
+// seasons under 未看完 (hgUnfinishedView) and its finished seasons under 已看完
+// (hgFinishedView), and updated ones under 有更新 (#978, #1107, #1315). Keeping
+// finished seasons in 已看完 even when another season of the same drama (such
+// as an unfollowed later season in 最近观看 or an unstarted followed season in
+// 我的追剧) is unfinished keeps watched counts consistent between 我的追剧 and
+// 最近观看. A later season under way not followed is listed under 未看完 too, as
+// 最近观看 does and the card's 继续观看 says (#1528); 全部 is what is followed, so
+// len(未看完)+len(已看完) is over len(全部) by those seasons alone.
 func hgSplitTrack(entries []hgTrackEntry) (split [4][]hgTrackEntry, groups [4][]hgSeasonGroup[hgTrackEntry]) {
 	all := hgGroupTrackEntries(entries)
 	split[0], groups[0] = entries, all
 	for _, g := range all {
-		i, view := 2, g
-		if !hgGroupDone(g) {
-			i, view = 1, hgUnfinishedView(g)
+		if whole := hgWithNextSeason(g); !hgGroupDone(whole) {
+			unfin := hgUnfinishedView(whole)
+			groups[1] = append(groups[1], unfin)
+			for _, m := range unfin.Members {
+				split[1] = append(split[1], m.Item)
+			}
 		}
-		groups[i] = append(groups[i], view)
-		for _, m := range view.Members {
-			split[i] = append(split[i], m.Item)
+		if done, ok := hgFinishedView(g); ok {
+			groups[2] = append(groups[2], done)
+			for _, m := range done.Members {
+				split[2] = append(split[2], m.Item)
+			}
 		}
 		updated := false
 		for _, m := range g.Members {
@@ -783,9 +910,16 @@ func hgSplitTrack(entries []hgTrackEntry) (split [4][]hgTrackEntry, groups [4][]
 
 // hgTrackResume is the season 继续观看 plays: a later season under way not
 // followed (#937), the one under way, the first left to watch otherwise.
+// Checks Members first, then falls back to All so a partially-watched drama
+// card shown under 已看完 still resumes the unfinished season (#1315).
 func hgTrackResume(g hgSeasonGroup[hgTrackEntry]) hgTrackEntry {
 	for _, m := range g.Members {
-		if hgPartWay(m.Item.next) {
+		if m.Item.nextUnderWay() {
+			return m.Item.resumeEntry()
+		}
+	}
+	for _, m := range g.All {
+		if m.Item.nextUnderWay() {
 			return m.Item.resumeEntry()
 		}
 	}
@@ -797,7 +931,17 @@ func hgTrackResume(g hgSeasonGroup[hgTrackEntry]) hgTrackEntry {
 			return m.Item
 		}
 	}
+	for _, m := range g.All {
+		if hgPartWay(m.Item.WatchEntry) {
+			return m.Item
+		}
+	}
 	for _, m := range g.Members {
+		if !hgSeriesDone(m.Item.WatchEntry) {
+			return m.Item
+		}
+	}
+	for _, m := range g.All {
 		if !hgSeriesDone(m.Item.WatchEntry) {
 			return m.Item
 		}
@@ -815,13 +959,11 @@ func (a *app) hgTrackOpen(st hgTrackStatus, g hgSeasonGroup[hgTrackEntry]) {
 	a.hgOpenDetail(g.Primary.Item.series())
 }
 
-// trackStatus is g's status as the track page shows it.
-func (h *hgApp) trackStatus(g hgSeasonGroup[hgTrackEntry]) hgTrackStatus {
-	return hgTrackGroupStatus(g, h.trackCache.upcoming)
-}
-
 func hgTrackProgressText(tab int, e hgTrackEntry) string {
 	if hgSeriesDone(e.WatchEntry) {
+		if e.Rewatching() {
+			return fmt.Sprintf("已看完 · 重温第 %d 集", e.EpisodeIndex)
+		}
 		return "已看完"
 	}
 	if e.EpisodeIndex > 0 {
@@ -834,7 +976,7 @@ func hgTrackProgressText(tab int, e hgTrackEntry) string {
 	if tab == 0 && e.FanqieOnly() {
 		return "番茄收藏"
 	}
-	return onOff(tab == 0, "未开始观看", "看过") // 已追剧 is a status of its own (#978)
+	return onOff(tab == 0, "未开始观看", "看过")
 }
 
 func hgGroupSourceBadge(g hgSeasonGroup[hgTrackEntry], showHongguo bool) (string, ui.Color) {
@@ -851,8 +993,9 @@ func hgGroupSourceBadge(g hgSeasonGroup[hgTrackEntry], showHongguo bool) (string
 }
 
 // hgDramaTotals is the size of g's drama: its seasons here, or Hongguo's
-// season list as the update check last read it once that has more, or as
-// many with more episodes, as when a new season is out (#1167).
+// season list as the update check last read it once that has more, as when a
+// new season is out (#1167). Of as many seasons, theirs here are the counts to
+// add up: the season list has some too high (#1472).
 func hgDramaTotals(g hgSeasonGroup[hgTrackEntry]) hgDramaSize {
 	d := hgDramaSize{Seasons: len(g.All)}
 	known := true
@@ -864,7 +1007,7 @@ func hgDramaTotals(g hgSeasonGroup[hgTrackEntry]) hgDramaSize {
 		d.Episodes = 0
 	}
 	for _, m := range g.All {
-		if s := m.Item.drama; s.Seasons > d.Seasons || s.Seasons == d.Seasons && s.Episodes > d.Episodes {
+		if s := m.Item.drama; s.Seasons > d.Seasons || s.Seasons == d.Seasons && d.Episodes == 0 {
 			d = s
 		}
 	}
@@ -967,7 +1110,7 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 				openBtn.Children(func() {
 					ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 						if bmp := h.img.getSized(ps.CoverURL, thumbEdge); bmp != nil {
-							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 						}
 					})
 					ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
@@ -991,6 +1134,7 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 							if primary.EpisodeCount > 0 {
 								ui.Text(c, tl(fmt.Sprintf("共%d集", primary.EpisodeCount))).FontSize(12).TextColor(pal.muted).SingleLine()
 							}
+							h.trackNoteTag(c, g)
 							if onlyHere {
 								hgTag(c, "仅本机", pal.muted)
 							}
@@ -1004,7 +1148,7 @@ func (a *app) hgTrackGroupListCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 					a.hgOpenTrackCard(tab, primary)
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					if st := h.trackStatus(g); ui.Button(c.Key("track-grp-watch:"+ps.ID), tl(st.label())).Clicked() {
+					if st := hgTrackGroupStatus(g); ui.Button(c.Key("track-grp-watch:"+ps.ID), tl(st.label())).Clicked() {
 						a.hgTrackOpen(st, g)
 					}
 					if hgExpandSeasonBtn(c, fmt.Sprintf("track-grp-exp:%d:%s", tab, g.Key), len(g.Members), expanded) {
@@ -1042,7 +1186,7 @@ func (a *app) hgTrackSeasonSubRow(c *ui.Context, h *hgApp, tab int, m hgSeasonMe
 		openBtn.Children(func() {
 			ui.Box(c).Size(30, 40).Radius(5).Clip().Background(pal.bg).Children(func() {
 				if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			})
 			hgTag(c, seasonBadge, onOff(m.IsPrimary, pal.accent, pal.muted))
@@ -1075,7 +1219,11 @@ func (a *app) hgTrackSeasonSubRow(c *ui.Context, h *hgApp, tab int, m hgSeasonMe
 			}
 			switch tab {
 			case 0:
-				if e.FanqieOnly() {
+				if !e.followed() {
+					if hgCompactActionBtnLabeled(c, "track-fav:"+s.ID, "追剧", seasonBadge, false) {
+						a.hgSetFavorite(s, true)
+					}
+				} else if e.FanqieOnly() {
 					if hgCompactActionBtnLabeled(c, "track-add-hg:"+s.ID, "加入红果追剧", seasonBadge, false) {
 						a.hgSetFavorite(s, true)
 					}
@@ -1116,7 +1264,7 @@ func (a *app) hgResGroupListCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 				openBtn.Children(func() {
 					ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 						if bmp := h.img.getSized(ps.CoverURL, thumbEdge); bmp != nil {
-							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 						}
 					})
 					ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
@@ -1191,7 +1339,7 @@ func (a *app) hgResSeasonSubRow(c *ui.Context, h *hgApp, m hgSeasonMember[hgRese
 		openBtn.Children(func() {
 			ui.Box(c).Size(30, 40).Radius(5).Clip().Background(pal.bg).Children(func() {
 				if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			})
 			hgTag(c, seasonBadge, onOff(it.Online, pal.accent, ui.Hex("#e08b36")))
@@ -1312,7 +1460,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 		coverBtn.Children(func() {
 			ui.Box(c).FillWidth().AspectRatio(3.0 / 4.0).Clip().Background(pal.well).Children(func() {
 				if bmp := h.img.getSized(ps.CoverURL, coverEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 				if coverBtn.Hovered() {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
@@ -1368,7 +1516,9 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 				if onlyHere {
 					hgTag(c, "仅本机", pal.muted)
 				}
-				if !dense && when != "" {
+				if note := hgTrackNote(g, h.trackCache.upcoming); note != "" { // no room for the time beside it
+					ui.Text(c, tl(note)).FontSize(11).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
+				} else if !dense && when != "" {
 					ui.Spacer(c)
 					ui.Text(c, tl(when)).FontSize(10.5).TextColor(pal.faint).SingleLine()
 				}
@@ -1379,7 +1529,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 				if !multi {
 					watchKey = "track-watch:" + ps.ID
 				}
-				if st := h.trackStatus(g); hgCompactActionBtn(c, watchKey, st.label(), true) {
+				if st := hgTrackGroupStatus(g); hgCompactActionBtn(c, watchKey, st.label(), true) {
 					a.hgTrackOpen(st, g)
 				}
 				if multi {
@@ -1465,7 +1615,11 @@ func (a *app) hgTrackWaterfallSeasonItem(c *ui.Context, h *hgApp, tab int, m hgS
 			}
 			switch tab {
 			case 0:
-				if e.FanqieOnly() {
+				if !e.followed() {
+					if hgCompactActionBtnLabeled(c, "track-fav:"+s.ID, "追剧", seasonBadge, false) {
+						a.hgSetFavorite(s, true)
+					}
+				} else if e.FanqieOnly() {
 					if hgCompactActionBtnLabeled(c, "track-add-hg:"+s.ID, "加入红果追剧", seasonBadge, false) {
 						a.hgSetFavorite(s, true)
 					}
@@ -1519,7 +1673,7 @@ func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgRese
 		coverBtn.Children(func() {
 			ui.Box(c).FillWidth().AspectRatio(3.0 / 4.0).Clip().Background(pal.well).Children(func() {
 				if bmp := h.img.getSized(ps.CoverURL, coverEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 				if primary.Playable && coverBtn.Hovered() {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))

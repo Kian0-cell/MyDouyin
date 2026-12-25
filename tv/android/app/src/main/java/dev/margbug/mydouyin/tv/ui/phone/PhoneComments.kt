@@ -113,6 +113,7 @@ import dev.margbug.mydouyin.tv.ui.formatTime
 import dev.margbug.mydouyin.tv.ui.designsystem.AvatarBadgeView
 import dev.margbug.mydouyin.tv.ui.designsystem.MyDouyinColors
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneBottomSheet
+import dev.margbug.mydouyin.tv.ui.designsystem.PhoneSheetSlide
 import dev.margbug.mydouyin.tv.ui.designsystem.overVideoSheetColor
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneHairlineDivider
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneIcon
@@ -301,10 +302,12 @@ internal fun PhoneCommentsSheet(
     danmaku: DanmakuTab? = null,
     onDismiss: () -> Unit,
 ) {
-    PhoneBottomSheet(onDismiss = onDismiss, detent = 0.68f, containerColor = overVideoSheetColor()) {
-        val sheet = this
-        val gestures = if (swipe == null) Modifier else Modifier.commentSwipe(swipe.onOpenAuthor != null) { toAuthor ->
-            if (toAuthor) sheet.dismiss { swipe.onOpenAuthor?.invoke() } else sheet.dismiss()
+    val slide = remember { PhoneSheetSlide() }
+    PhoneBottomSheet(onDismiss = onDismiss, detent = 0.68f, containerColor = overVideoSheetColor(), slide = slide) {
+        // The swipe has already carried the sheet out of the window: it closes without sliding down (#1212).
+        val gestures = if (swipe == null) Modifier else Modifier.commentSwipe(slide, swipe.onOpenAuthor != null) { toAuthor ->
+            onDismiss()
+            if (toAuthor) swipe.onOpenAuthor?.invoke()
         }
         CommentsPanel(controller, core, onClose = { dismiss() }, inlineMode = false, onVerify = onVerify, modifier = Modifier.weight(1f).then(gestures), danmaku = danmaku)
     }
@@ -320,9 +323,16 @@ internal fun PhoneCommentsInlineContent(
     core: CoreClient?,
     modifier: Modifier = Modifier,
     onVerify: ((Mode, VerifyChallenge, () -> Unit) -> Unit)? = null,
+    lead: CommentsLead? = null,
 ) {
-    CommentsPanel(controller, core, onClose = null, inlineMode = true, onVerify = onVerify, modifier = modifier)
+    CommentsPanel(controller, core, onClose = null, inlineMode = true, onVerify = onVerify, modifier = modifier, lead = lead)
 }
+
+/**
+ * What a note's page shows above its comments and scrolls away with them (#1484): keyed [rows], then the
+ * comments' own header with the site's [commentCount].
+ */
+internal class CommentsLead(val commentCount: Long, val rows: List<Pair<String, @Composable () -> Unit>>)
 
 private data class GalleryRequest(val images: List<String>, val index: Int)
 
@@ -337,6 +347,7 @@ private fun CommentsPanel(
     onVerify: ((Mode, VerifyChallenge, () -> Unit) -> Unit)?,
     modifier: Modifier,
     danmaku: DanmakuTab? = null,
+    lead: CommentsLead? = null,
 ) {
     val tokens = MyDouyinColors.current
     val context = LocalContext.current
@@ -369,15 +380,16 @@ private fun CommentsPanel(
         keyboard?.hide()
     }
     fun collapse(parentId: String) {
-        val target = collapseScrollTarget(rows, parentId, listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        val above = lead?.let { it.rows.size + 1 } ?: 0
+        val target = collapseScrollTarget(rows, parentId, listState.firstVisibleItemIndex - above, listState.firstVisibleItemScrollOffset)
         controller.collapseReplies(parentId)
-        if (target != null) scope.launch { listState.scrollToItem(target) }
+        if (target != null) scope.launch { listState.scrollToItem(target + above) }
     }
 
     val panelBg = if (inlineMode && !tokens.isDark) tokens.surface else Color.Transparent
     Column(modifier.fillMaxWidth().background(panelBg).imePadding()) {
         if (inlineMode) {
-            InlineCommentsHeader(controller)
+            if (lead == null) InlineCommentsHeader(controller) // else it scrolls with the comments, under the lead
         } else {
             CommentsHeader(controller, onClose, danmaku, danmakuSelected) { danmakuSelected = it }
             PhoneHairlineDivider(Modifier)
@@ -393,22 +405,13 @@ private fun CommentsPanel(
             val thread = controller.thread
             when {
                 shownDanmaku != null -> DanmakuList(shownDanmaku)
-                !thread.loadedOnce && thread.error != null -> Column(
-                    Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    PhoneText(thread.error, style = PhoneTypography.caption, color = tokens.textSecondary)
-                    PhoneText(
-                        "重试",
-                        Modifier.clip(CircleShape).border(1.dp, tokens.hairlineStrong, CircleShape)
-                            .clickable(role = Role.Button) { controller.retry() }.padding(horizontal = 18.dp, vertical = 7.dp),
-                        style = PhoneTypography.label,
-                    )
-                }
-                !thread.loadedOnce -> PhoneText("加载评论…", Modifier.align(Alignment.Center), style = PhoneTypography.caption, color = tokens.textTertiary)
-                rows.isEmpty() -> PhoneText("还没有评论", Modifier.align(Alignment.Center), style = PhoneTypography.caption, color = tokens.textTertiary)
+                lead == null && rows.isEmpty() -> NoCommentsYet(thread, controller::retry, Modifier.align(Alignment.Center))
                 else -> LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                    lead?.rows?.forEach { (key, content) -> item(key = "lead:$key") { content() } }
+                    if (lead != null) item(key = "comments-header") { InlineCommentsHeader(controller, lead.commentCount) }
+                    if (rows.isEmpty()) item(key = "no-comments") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) { NoCommentsYet(thread, controller::retry) }
+                    }
                     itemsIndexed(rows, key = { _, row -> row.key }) { _, row ->
                         when (row) {
                             is CommentRow.Root -> RootCommentRow(
@@ -528,6 +531,25 @@ private fun CommentsPanel(
     }
 }
 
+/** Where the comments go while there are none: loading, failed or empty. */
+@Composable
+private fun NoCommentsYet(thread: CommentThread, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    val tokens = MyDouyinColors.current
+    if (thread.loadedOnce || thread.error == null) {
+        PhoneText(if (thread.loadedOnce) "还没有评论" else "加载评论…", modifier, style = PhoneTypography.caption, color = tokens.textTertiary)
+        return
+    }
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PhoneText(thread.error, style = PhoneTypography.caption, color = tokens.textSecondary)
+        PhoneText(
+            "重试",
+            Modifier.clip(CircleShape).border(1.dp, tokens.hairlineStrong, CircleShape)
+                .clickable(role = Role.Button, onClick = onRetry).padding(horizontal = 18.dp, vertical = 7.dp),
+            style = PhoneTypography.label,
+        )
+    }
+}
+
 @Composable
 private fun MenuItem(label: String, onClick: () -> Unit) {
     PhoneText(
@@ -575,14 +597,14 @@ private fun SmileyIcon(tint: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun InlineCommentsHeader(controller: CommentsController) {
+private fun InlineCommentsHeader(controller: CommentsController, count: Long = 0) {
     val tokens = MyDouyinColors.current
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         PhoneText(
-            if (controller.sortByTime) "最新评论" else "热门评论",
+            (if (controller.sortByTime) "最新评论" else "热门评论") + if (count > 0) " ${compactCount(count)}" else "",
             Modifier.weight(1f),
             style = PhoneTypography.label.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
             color = tokens.textPrimary,

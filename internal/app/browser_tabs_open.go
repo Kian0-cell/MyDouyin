@@ -37,7 +37,7 @@ var (
 	browserTikTokUserRe         = regexp.MustCompile(`(?i)/@([A-Za-z0-9_.\-]+)`)
 	browserFanqieBookRe         = regexp.MustCompile(`(?i)(?:/page/|[?&]book_id=)(\d{4,})`)
 	browserHongguoIDRe          = regexp.MustCompile(`(?i)(?:[?&](?:series_id|book_id)=|/detail/)(\d{4,})`)
-	browserBareURLHostRe        = regexp.MustCompile(`(?i)^(?:www\.|m\.|v\.|vm\.|vt\.|live\.|space\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|douyin\.com|iesdouyin\.com|tiktok\.com|fanqienovel\.com|hongguoduanju\.com|xiaohongshu\.com|xhslink\.com)/`)
+	browserBareURLHostRe        = regexp.MustCompile(`(?i)^(?:www\.|m\.|mobile\.|v\.|vm\.|vt\.|live\.|space\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|douyin\.com|iesdouyin\.com|tiktok\.com|fanqienovel\.com|hongguoduanju\.com|xiaohongshu\.com|xhslink\.com|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|instagram\.com|instagr\.am)/`)
 	browserOmniboxEmptyPrefixRe = regexp.MustCompile(`(?i)^(?:b|bili|bilibili|yt|youtube|dy|douyin|tt|tiktok|hg|hongguo|fq|fanqie|rr|renren|tv|tvbox|xm|ximalaya|live)\s*[:：]\s*$`)
 )
 
@@ -390,7 +390,7 @@ func (a *app) browserOpenDouyinAuthorTab(mode appMode, name, id, handle string, 
 			q.next = a.c.Posts(id)
 			go func() {
 				if u, err := a.c.Profile(id); err == nil {
-					a.post(func() { q.user = &u })
+					a.post(func() { q.user = &u; a.noteAuthorLive(u) })
 				}
 			}()
 		}
@@ -807,6 +807,8 @@ func browserMatchClipboardURL(raw string) (candidate string, platformLabel strin
 			return cand, "红果短剧", true
 		case hostMatchesDomain(host, "xiaohongshu.com") || hostMatchesDomain(host, "xhslink.com"):
 			return cand, "小红书", true
+		case hostMatchesDomain(host, "instagram.com") || host == "instagr.am":
+			return cand, "Instagram", true
 		default:
 			return "", "", false
 		}
@@ -817,11 +819,47 @@ func browserMatchClipboardURL(raw string) (candidate string, platformLabel strin
 	return "", "", false
 }
 
+func (a *app) matchPluginURL(candidate string) (pluginID, itemID, searchQuery, label string, ok bool) {
+	if a.pluginReg == nil {
+		return "", "", "", "", false
+	}
+	id, itemID, _, sq, matched := a.pluginReg.MatchOpen(candidate)
+	if !matched || id == "" {
+		return "", "", "", "", false
+	}
+	label = id
+	if m, has := a.pluginReg.Manifest(id); has {
+		label = pluginDisplayLabel(m)
+	}
+	return id, itemID, sq, label, true
+}
+
+func (a *app) browserMatchClipboardURLForApp(raw string) (candidate, platformLabel string, ok bool) {
+	if cand, plat, matched := browserMatchClipboardURL(raw); matched {
+		return cand, plat, true
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 2048 {
+		return "", "", false
+	}
+	cand := extractBrowserCandidateURL(s)
+	if cand == "" {
+		return "", "", false
+	}
+	if _, _, _, label, matched := a.matchPluginURL(cand); matched {
+		return cand, label, true
+	}
+	return "", "", false
+}
+
 // --- Smart Omnibox URL & Prefix Router ---
 
 func (a *app) browserTargetTab(mode appMode, customTitle string, background bool) *browserTab {
-	if !a.browser.on {
-		a.setBrowserMode(true)
+	if !a.browser.on { // the one window goes to mode, and browserRunInTab runs there
+		if a.mode != mode {
+			a.switchMainMode(mode)
+		}
+		return &browserTab{kind: browserTabMode, mode: mode}
 	}
 	title := browserSingleLineTitle(customTitle)
 	if background {
@@ -891,6 +929,7 @@ func (a *app) browserRunModeSearch(mode appMode, q string, background bool) {
 			p := a.searchPage(q)
 			a.pages = []*page{p}
 			a.paused = true
+			a.loadSearchHeader(p)
 			return
 		}
 		if len(a.pages) > 0 {
@@ -898,6 +937,7 @@ func (a *app) browserRunModeSearch(mode appMode, q string, background bool) {
 		} else {
 			p := a.searchPage(q)
 			a.pages = []*page{p}
+			a.loadSearchHeader(p)
 		}
 	case modeTikTok:
 		a.query = q
@@ -1015,25 +1055,29 @@ func hostMatchesDomain(host, domain string) bool {
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
-func (a *app) findXHSPluginID(candidate string) string {
+func (a *app) findPluginIDForURL(candidate string, fallbackIDs ...string) string {
 	if a.pluginReg != nil {
 		for _, m := range a.pluginReg.Manifests() {
 			if _, _, _, ok := m.MatchOpen(candidate); ok {
 				return m.ID
 			}
 		}
-		for _, id := range []string{"xhs", "myxhs"} {
+		for _, id := range fallbackIDs {
 			if _, ok := a.pluginReg.Manifest(id); ok {
 				return id
 			}
 		}
 	}
-	for _, id := range []string{"xhs", "myxhs"} {
+	for _, id := range fallbackIDs {
 		if _, ok := knownPluginManifest(id); ok {
 			return id
 		}
 	}
 	return ""
+}
+
+func (a *app) findXHSPluginID(candidate string) string {
+	return a.findPluginIDForURL(candidate, "xhs", "myxhs")
 }
 
 func (a *app) browserOpenDouyinURLInTab(t *browserTab, candidate string, background bool) {
@@ -1131,7 +1175,7 @@ func (a *app) browserOpenOmnibox(raw string, background bool) bool {
 						return
 					}
 					if !background {
-						a.biliFollowLink(candidate)
+						a.followLink(modeBili, candidate, 0)
 						return
 					}
 					svc := b.svc
@@ -1208,7 +1252,7 @@ func (a *app) browserOpenOmnibox(raw string, background bool) bool {
 							return
 						}
 						if !background {
-							a.followDouyinShort(candidate)
+							a.followLink(modeDouyin, candidate, 0)
 							return
 						}
 						client := a.c
@@ -1233,6 +1277,10 @@ func (a *app) browserOpenOmnibox(raw string, background bool) bool {
 				}
 				if m := browserDouyinLiveRe.FindStringSubmatch(candidate); len(m) == 2 {
 					t := a.browserTargetTab(modeDouyin, m[1], background)
+					if room := douyinLiveRoom(candidate); room != "" && !background {
+						a.browserRunInTab(t, func() { a.hubOpenDouyinLive(hub.Item{ID: room, Title: "直播"}) })
+						return true
+					}
 					a.browserRunSearchInTab(t, modeDouyin, m[1], background)
 					return true
 				}
@@ -1317,6 +1365,27 @@ func (a *app) browserOpenOmnibox(raw string, background bool) bool {
 				if id := a.findXHSPluginID(candidate); id != "" {
 					pm := pluginMode(id)
 					t := a.browserTargetTab(pm, "小红书", background)
+					a.browserRunBackgroundSafe(t, background, func() {
+						a.pluginSearch(id, candidate)
+					})
+					return true
+				}
+
+			case hostMatchesDomain(host, "instagram.com") || host == "instagr.am":
+				if id := a.findPluginIDForURL(candidate, "ins", "instagram", "myins"); id != "" {
+					pm := pluginMode(id)
+					t := a.browserTargetTab(pm, "Instagram", background)
+					a.browserRunBackgroundSafe(t, background, func() {
+						a.pluginSearch(id, candidate)
+					})
+					return true
+				}
+
+			default:
+				if id, itemID, sq, label, ok := a.matchPluginURL(candidate); ok {
+					pm := pluginMode(id)
+					title := pluginFirstNonEmpty(itemID, sq, label)
+					t := a.browserTargetTab(pm, title, background)
 					a.browserRunBackgroundSafe(t, background, func() {
 						a.pluginSearch(id, candidate)
 					})

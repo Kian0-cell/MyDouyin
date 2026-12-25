@@ -11,6 +11,7 @@ import (
 	"log"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,6 +78,7 @@ func (a *app) trimIdleMemory() {
 // showing, every MyLive room and the split's other side (#1191). Background
 // tabs fall silent while there (trayHushed).
 func (a *app) pauseForTray() {
+	a.stopHoverPreview()
 	a.blurAutoPause, a.blurResume = false, nil
 	if !a.trayKeepsPlaying {
 		a.pausePlayback()
@@ -154,9 +156,11 @@ func (a *app) pausePlayback() func() {
 func (a *app) playToggle() func() {
 	var toggle func()
 	switch {
+	case a.dyMusicSounds():
+		toggle = a.toggleDyMusic
 	case a.isShortVideo():
 		if !a.paused {
-			toggle = a.toggle
+			toggle = a.flipPlayback
 		}
 	case a.hgPlaying():
 		if hp := a.hg.player; hp != nil && !hp.paused && !hp.finished {
@@ -189,8 +193,12 @@ func (a *app) playToggle() func() {
 	case a.mode == modeLive:
 		toggle = a.livePlayToggle()
 	}
-	if toggle == nil && a.xmActivelyPlaying() {
-		toggle = a.xmTogglePlay
+	book := a.bookPlayToggle()
+	switch {
+	case toggle == nil:
+		return book
+	case book != nil && a.bookOverlap && !a.browser.on: // both play, and pause together
+		return func() { toggle(); book() }
 	}
 	return toggle
 }
@@ -310,14 +318,21 @@ func (b *blurResumeClick) consumeClick(now time.Time) bool {
 // #1165). Windows reports no app going inactive, so the app no longer
 // active once things settle is the user gone to another app; a window of
 // its own taking the keyboard is not.
-func (a *app) windowBlurred() {
-	if a.blurAction == blurKeep {
+func (a *app) windowBlurred() { a.checkWindowBlur(nil) }
+
+func (a *app) checkWindowBlur(from *biliWindow) {
+	pauseOnSwitch := from != nil && a.settingsSave.biliPauseOnSwitch && a.biliMultiWindow()
+	if a.blurAction == blurKeep && !pauseOnSwitch {
 		return
 	}
 	time.AfterFunc(blurSettle, func() {
 		a.post(func() {
 			if !a.isAppActive() {
-				a.leftApp()
+				if a.blurAction != blurKeep {
+					a.leftApp()
+				}
+			} else if pauseOnSwitch && from.awayOff && !from.awayMin && !from.closed && a.bili != nil {
+				a.pauseBackgroundBiliWindows()
 			}
 		})
 	})
@@ -355,7 +370,7 @@ func (a *app) leaveAs(action string) {
 	switch action {
 	case blurPause:
 		a.blurAutoPause = true
-		if a.blurResume == nil && (!a.isShortVideo() || a.shortPlays()) {
+		if a.blurResume == nil && (!a.isShortVideo() || a.shortPlays()) && !(a.blurKeepLive && a.mainPlaybackLive()) {
 			a.blurResume = a.pausePlayback()
 		}
 	case blurPip:
@@ -366,6 +381,23 @@ func (a *app) leaveAs(action string) {
 		}
 	}
 	a.syncFollowAway()
+}
+
+func (a *app) mainPlaybackLive() bool {
+	switch {
+	case a.isShortVideo():
+		s := a.shownVideo()
+		if s == nil {
+			s = a.searchInline
+		}
+		return s != nil && s.v.Live != nil
+	case a.ytPlaying():
+		return a.yt.player.isLive()
+	case a.pluginPlaying():
+		return a.activePlugin().player.isLive()
+	default:
+		return a.mode == modeLive || a.biliLivePlaying() || a.tvLivePlaying()
+	}
 }
 
 // shortPlays reports whether the Douyin surface shows a video to play or
@@ -421,15 +453,25 @@ func (a *app) pauseOnScreenLock() {
 // pauseOnOpen captures whether playback should start paused when a stream
 // finishes opening, even if the screen has unlocked by then.
 func (a *app) pauseOnOpen() func() bool {
+	pause := a.pauseOnStreamOpen()
+	return func() bool { return pause(false) }
+}
+
+// A stream may only be known to be live once it has resolved. Check the
+// opening player, since a separate Bilibili window can be playing a video.
+func (a *app) pauseOnStreamOpen() func(live bool) bool {
 	if a.reopeningPaused {
-		return func() bool { return true }
+		return func(bool) bool { return true }
 	}
 	locked, locks := a.screenLocked, a.screenLocks
-	return func() bool {
+	return func(live bool) bool {
 		if locked || locks != a.screenLocks || a.bossHidden {
 			return true
 		}
 		if a.blurAutoPause {
+			if live && a.blurKeepLive {
+				return false
+			}
 			if a.blurResume == nil {
 				a.blurResume = a.playToggle()
 			}
@@ -445,6 +487,11 @@ func (a *app) pauseOnOpen() func() bool {
 func (a *app) bossKey() {
 	if a.bossHidden {
 		resume := a.bossResume
+		for _, w := range a.windows {
+			if w.bossResume != nil {
+				defer w.bossResume()
+			}
+		}
 		a.showFromTray() // which focuses the app, in the background as the key came
 		if resume != nil {
 			resume()
@@ -455,6 +502,14 @@ func (a *app) bossKey() {
 	a.bossHidden, a.bossResume = true, a.pausePlayback()
 	if !a.hideToTray() {
 		a.bossHidden, a.bossResume = false, nil
+		return
+	}
+	for _, w := range a.windows {
+		w.bossHidden, w.bossResume = true, w.pausePlayback()
+		w.setPip(false)
+		if w.win != nil {
+			w.win.Hide()
+		}
 	}
 }
 
@@ -476,11 +531,38 @@ func (a *app) globalShortcuts() globalShortcutHost {
 	return nil
 }
 
+// boundAccelerator is every key of action id as mygo.GlobalShortcut takes
+// them, a line each: a global action's backup keys work system wide too
+// (#1209). "" for none.
 func (a *app) boundAccelerator(id keyActionID) string {
-	if ks := a.bound(id).combos; len(ks) > 0 {
-		return ks[0].accelerator()
+	accs := make([]string, len(a.bound(id).combos))
+	for i, k := range a.bound(id).combos {
+		accs[i] = k.accelerator()
 	}
-	return ""
+	return strings.Join(accs, "\n")
+}
+
+// registerAccelerators registers each line of want, and returns those
+// taken, unregistered again, with the first error: all of an action's keys
+// work, or none.
+func registerAccelerators(gs globalShortcutHost, want string, fn func()) error {
+	var done []string
+	for acc := range strings.SplitSeq(want, "\n") {
+		if err := gs.Register(acc, fn); err != nil {
+			for _, d := range done {
+				gs.Unregister(d)
+			}
+			return fmt.Errorf("%s: %w", acc, err)
+		}
+		done = append(done, acc)
+	}
+	return nil
+}
+
+func unregisterAccelerators(gs globalShortcutHost, accs string) {
+	for acc := range strings.SplitSeq(accs, "\n") {
+		gs.Unregister(acc)
+	}
 }
 
 func (a *app) mainPlayControl() (toggle func(), playing bool) {
@@ -524,6 +606,9 @@ func (a *app) mainPlayControl() (toggle func(), playing bool) {
 	case a.mode == modeXimalaya && a.xmPlaying():
 		return a.xmTogglePlay, !a.xm.player.paused
 	}
+	if m, book, ok := a.backgroundBook(); ok && m == modeFanqie {
+		return book.toggle, book.playing
+	}
 	if a.xmPlaying() {
 		return a.xmTogglePlay, !a.xm.player.paused
 	}
@@ -537,6 +622,10 @@ func (a *app) mainPlayControl() (toggle func(), playing bool) {
 // 小窗, and split playback without hiding or focusing any window (#531).
 func (a *app) globalPlayPause() {
 	if a.bossHidden {
+		return
+	}
+	if w := a.mediaWindow(); w != a {
+		w.globalPlayPause()
 		return
 	}
 	a.blurResume = nil
@@ -588,15 +677,15 @@ func (a *app) applyBossKey() {
 	wantPlay := a.boundAccelerator(actGlobalPlay)
 	wantMute := a.boundAccelerator(actGlobalMute)
 	if a.bossAcc != "" && a.bossAcc != wantBoss {
-		gs.Unregister(a.bossAcc)
+		unregisterAccelerators(gs, a.bossAcc)
 		a.bossAcc = ""
 	}
 	if a.globalPlayAcc != "" && a.globalPlayAcc != wantPlay {
-		gs.Unregister(a.globalPlayAcc)
+		unregisterAccelerators(gs, a.globalPlayAcc)
 		a.globalPlayAcc = ""
 	}
 	if a.globalMuteAcc != "" && a.globalMuteAcc != wantMute {
-		gs.Unregister(a.globalMuteAcc)
+		unregisterAccelerators(gs, a.globalMuteAcc)
 		a.globalMuteAcc = ""
 	}
 	sync := func(want string, acc, keyErr *string, label string, fn func()) {
@@ -604,14 +693,14 @@ func (a *app) applyBossKey() {
 			return
 		}
 		if *acc != "" {
-			gs.Unregister(*acc)
+			unregisterAccelerators(gs, *acc)
 		}
 		*acc, *keyErr = "", ""
 		if want == "" {
 			return
 		}
-		if err := gs.Register(want, fn); err != nil {
-			log.Printf("douyin: %s %s: %v", label, want, err)
+		if err := registerAccelerators(gs, want, fn); err != nil {
+			log.Printf("douyin: %s: %v", label, err)
 			*keyErr = "这个键被别的程序占用了，换一个"
 			return
 		}
@@ -627,9 +716,9 @@ func (a *app) unregisterGlobalKeys() {
 	if gs == nil {
 		return
 	}
-	for _, acc := range []*string{&a.bossAcc, &a.globalPlayAcc, &a.globalMuteAcc, &a.stealth.acc} {
+	for _, acc := range []*string{&a.bossAcc, &a.globalPlayAcc, &a.globalMuteAcc, &a.stealth.acc, &a.pipThrough.acc} {
 		if *acc != "" {
-			gs.Unregister(*acc)
+			unregisterAccelerators(gs, *acc)
 			*acc = ""
 		}
 	}
@@ -640,9 +729,12 @@ func (a *app) unregisterGlobalKeys() {
 type trayHandle interface {
 	OnClick(fn func()) func()
 	OnRightClick(fn func()) func()
+	OnVisibleChange(fn func(bool)) func()
 	SetMenu(m *mygo.Menu)
 	SetIcon([]byte, bool) error
 	SetToolTip(string)
+	Visible() bool
+	Occluded() bool
 	SetVisible(bool)
 	PopUpMenu()
 	Destroy()
@@ -657,7 +749,13 @@ type indicatorTray struct {
 }
 
 func defaultNewTray() (trayHandle, error) {
-	tr, err := mygo.NewTray(mygo.TrayOptions{Icon: trayPNG, ToolTip: "XoDouyin"})
+	opts := mygo.TrayOptions{Icon: trayPNG, ToolTip: "XoDouyin"}
+	if runtime.GOOS == "darwin" {
+		// Stable autosave name lets macOS preserve the icon's position and
+		// visibility across launches and Tray.Destroy (#1214).
+		opts.ID = "main"
+	}
+	tr, err := mygo.NewTray(opts)
 	if err == nil && runtime.GOOS == "linux" {
 		return &indicatorTray{trayHandle: tr}, nil
 	}
@@ -667,6 +765,9 @@ func defaultNewTray() (trayHandle, error) {
 // Unread DMs keep the tray visible until read, even when the user hasn't
 // enabled a permanent tray icon or hidden the main window (#503, #691).
 func (a *app) syncTray() {
+	if a.host != nil {
+		return
+	}
 	switch {
 	case a.quitting:
 		a.destroyTray()
@@ -686,12 +787,76 @@ func (a *app) syncTray() {
 	}
 }
 
+func (a *app) setDockVisible(visible bool) {
+	if a.setDockVisFn != nil {
+		a.setDockVisFn(visible)
+		return
+	}
+	if a.win == nil {
+		return
+	}
+	if visible {
+		mygo.App.Dock.Show()
+	} else {
+		mygo.App.Dock.Hide()
+	}
+}
+
+// trayReachable reports whether the tray icon is currently visible and not
+// occluded off-screen (e.g. disabled in macOS Menu Bar settings or clipped
+// behind a MacBook notch, #1214).
+func (a *app) trayReachable() bool {
+	return a.tray != nil && a.tray.Visible() && !a.tray.Occluded()
+}
+
+func (a *app) cancelTrayVisCheck() {
+	if a.trayVisTimer != nil {
+		a.trayVisTimer.Stop()
+		a.trayVisTimer = nil
+	}
+}
+
+func (a *app) scheduleTrayVisCheck() {
+	a.cancelTrayVisCheck()
+	delay := a.trayCheckWait
+	if delay <= 0 {
+		delay = 400 * time.Millisecond
+	}
+	a.trayVisTimer = time.AfterFunc(delay, func() {
+		a.post(func() { a.recheckTrayInDock() })
+	})
+}
+
+func (a *app) recheckTrayInDock() {
+	a.trayVisTimer = nil
+	if !a.inTray || a.bossHidden || a.quitting {
+		return
+	}
+	if !a.trayReachable() {
+		log.Printf("douyin: tray icon hidden or occluded after layout (visible=%v occluded=%v); restoring Dock icon",
+			a.tray != nil && a.tray.Visible(), a.tray != nil && a.tray.Occluded())
+		a.setDockVisible(true)
+	}
+}
+
+func (a *app) onTrayVisibleChanged(visible bool) {
+	if !visible && a.inTray && !a.bossHidden && !a.quitting {
+		log.Printf("douyin: tray icon hidden by system while in tray; restoring Dock icon")
+		a.cancelTrayVisCheck()
+		a.setDockVisible(true)
+	}
+}
+
 func (a *app) setAlwaysShowTray(on bool) {
 	a.alwaysShowTray = on
 	a.syncTray()
+	if on && a.tray != nil && !a.trayReachable() {
+		a.toast = "菜单栏未显示托盘图标，请在系统设置 → 菜单栏允许 MyDouyin 或清理刘海区图标"
+	}
 }
 
 func (a *app) destroyTray() {
+	a.cancelTrayVisCheck()
 	if a.tray == nil {
 		return
 	}
@@ -726,13 +891,26 @@ func (a *app) hideToTray() bool {
 	if !a.makeTray() {
 		return false
 	}
+	a.cancelTrayVisCheck()
 	if a.searchInline != nil {
 		a.release(a.searchInline)
 	}
 	a.setPip(false)
 	if a.win != nil {
 		a.win.Hide()
-		mygo.App.Dock.Hide()
+	}
+	// On macOS, only hide the Dock icon when the menu bar icon is actually
+	// reachable (or 老板键 hid the window, which has its own global hotkey).
+	// If macOS Menu Bar settings suppress the icon or a notch clips it,
+	// keeping the Dock icon lets OnActivate reopen the window (#1214).
+	if a.bossHidden || a.trayReachable() {
+		a.setDockVisible(false)
+		if !a.bossHidden && ((runtime.GOOS == "darwin" && a.win != nil) || a.trayCheckWait > 0) {
+			a.scheduleTrayVisCheck()
+		}
+	} else {
+		log.Printf("douyin: tray icon not visible in menu bar (visible=%v occluded=%v); keeping Dock icon visible",
+			a.tray.Visible(), a.tray.Occluded())
 	}
 	// Persist debounced settings when hiding to tray so an installer closing
 	// the main window and later terminating the tray process cannot lose them (#504).
@@ -759,6 +937,8 @@ func (a *app) makeTray() bool {
 				tr.hidden = false
 				tr.SetVisible(true)
 			}
+		} else if !a.tray.Visible() {
+			a.tray.SetVisible(true)
 		}
 		return true
 	}
@@ -775,7 +955,13 @@ func (a *app) makeTray() bool {
 		return false
 	}
 	a.tray = tray
+	if !tray.Visible() {
+		tray.SetVisible(true)
+	}
 	tray.OnClick(a.onTrayClick)
+	tray.OnVisibleChange(func(visible bool) {
+		a.post(func() { a.onTrayVisibleChanged(visible) })
+	})
 	if tr, ok := tray.(*indicatorTray); ok {
 		var last trayMenuState
 		mounted := false
@@ -838,14 +1024,18 @@ func (a *app) trayIsMuted() bool {
 type trayMenuState struct {
 	english, canHide, muted bool
 	canPlay, playing        bool
-	xm, prev, next          bool
+	xm, fq, prev, next      bool // fq: 番茄听书 behind another mode
 	title, subtitle         string
 	unread                  int
 }
 
 func (a *app) trayState() trayMenuState {
 	s := trayMenuState{unread: a.trayDMUnread(), english: uiEnglish.Load(), canHide: !a.inTray && !a.bossHidden, muted: a.trayIsMuted(), xm: a.xmPlaying()}
-	if s.xm {
+	if m, book, ok := a.backgroundBook(); ok && m == modeFanqie {
+		s.xm, s.fq, s.prev, s.next = false, true, book.canPrev, book.canNext
+		s.title, s.subtitle = book.title, book.artist
+		s.canPlay, s.playing = true, book.playing
+	} else if s.xm {
 		pl := &a.xm.player
 		s.title = xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅"))
 		if pl.track.Title != "" {
@@ -916,7 +1106,15 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 			Click: func(*mygo.MenuItem, *mygo.Window) { a.openDMNotice(id) },
 		}, mygo.Separator())
 	}
-	if s.xm {
+	step, stop := a.xmStepTrack, a.xmStopAudio
+	if s.fq {
+		step, stop = func(d int) {
+			if _, book, ok := a.backgroundBook(); ok {
+				book.step(d)
+			}
+		}, a.fqTTSStop
+	}
+	if s.xm || s.fq {
 		items = append(items, &mygo.MenuItem{
 			Label:    rawStr(s.title),
 			Subtitle: rawStr(s.subtitle),
@@ -928,7 +1126,9 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 			Label: tl(onOff(s.playing, "暂停", "播放")),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				// The active player can change without changing the labels.
-				if a.xmPlaying() {
+				if s.fq {
+					a.fqTTSToggle()
+				} else if a.xmPlaying() {
 					a.xmTogglePlay()
 				} else if toggle, _, ok := a.trayPlayControl(); ok {
 					toggle()
@@ -937,21 +1137,21 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 			},
 		})
 	}
-	if s.xm {
+	if s.xm || s.fq {
 		if s.prev {
 			items = append(items, &mygo.MenuItem{
-				Label: tl("上一集"),
+				Label: tl(onOff(s.fq, "上一段", "上一集")),
 				Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.xmStepTrack(-1)
+					step(-1)
 					a.redraw()
 				},
 			})
 		}
 		if s.next {
 			items = append(items, &mygo.MenuItem{
-				Label: tl("下一集"),
+				Label: tl(onOff(s.fq, "下一段", "下一集")),
 				Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.xmStepTrack(1)
+					step(1)
 					a.redraw()
 				},
 			})
@@ -959,7 +1159,7 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 		items = append(items, &mygo.MenuItem{
 			Label: tl("停止"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				a.xmStopAudio()
+				stop()
 				a.redraw()
 			},
 		})
@@ -1002,10 +1202,9 @@ func (a *app) restoreExternalTray() {
 	if !a.inTray || a.bossHidden || a.quitting || (a.win != nil && (!a.win.IsVisible() || a.win.IsMinimized())) {
 		return
 	}
+	a.cancelTrayVisCheck()
 	a.inTray = false
-	if a.win != nil {
-		mygo.App.Dock.Show()
-	}
+	a.setDockVisible(true)
 	a.browserApplyAllBackgroundVolumes()
 	a.syncTray()
 	a.syncFollowAway()
@@ -1014,9 +1213,18 @@ func (a *app) restoreExternalTray() {
 // showFromTray brings the window back from the tray, restored if it went
 // there minimized, and tears down the tray icon unless 托盘图标常驻 is on.
 func (a *app) showFromTray() {
+	a.cancelTrayVisCheck()
 	a.bossHidden, a.bossResume, a.inTray = false, nil, false
+	for _, w := range a.windows {
+		if w.bossHidden {
+			w.bossHidden, w.bossResume = false, nil
+			if w.win != nil {
+				w.win.Show()
+			}
+		}
+	}
+	a.setDockVisible(true)
 	if a.win != nil {
-		mygo.App.Dock.Show()
 		a.win.Show()
 		a.win.Restore()
 		mygo.App.Focus()

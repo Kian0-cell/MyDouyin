@@ -12,6 +12,7 @@ import (
 // a save or a follow by key says what it did, its undoing too, and a double
 // click on a video already liked still bursts its heart.
 func TestInteractionsSayWhatTheyDidInClearAndFullScreen(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		enter func(a *app)
@@ -37,8 +38,8 @@ func TestInteractionsSayWhatTheyDidInClearAndFullScreen(t *testing.T) {
 			says := func(key ui.Key, want string) {
 				t.Helper()
 				tt.Key(0, key)
-				waitFor(t, a, tt, func() bool { return tt.HasText(want) })
-				tt.Advance(5 * time.Second) // the toast gone before the next one
+				waitFor(t, a, tt, func() bool { return tt.HasText(want) && !s.liking && !s.saving }) // a key pressed before the last one's request ends does nothing
+				tt.Advance(5 * time.Second)                                                          // the toast gone before the next one
 			}
 			says(ui.KeyZ, "已点赞")
 			says(ui.KeyZ, "已取消点赞")
@@ -68,6 +69,7 @@ func TestInteractionsSayWhatTheyDidInClearAndFullScreen(t *testing.T) {
 
 // #967: a comment's like and its undoing say so as the heart beside it turns.
 func TestCommentLikeSaysWhatItDid(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 1)
 	ready(t, feed.list[0])
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})

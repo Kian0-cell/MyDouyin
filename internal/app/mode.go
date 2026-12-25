@@ -281,6 +281,10 @@ func (a *app) ensureHG() *hgApp {
 	if a.hg != nil {
 		return a.hg
 	}
+	if a.host != nil {
+		a.hg = a.browserNewHGInstance()
+		return a.hg
+	}
 	cfg := a.hgConfig()
 	h := newHGApp(cfg)
 	newSvc := a.newHGService
@@ -460,6 +464,10 @@ func (a *app) ensureBili() *biliApp {
 	if a.bili != nil {
 		return a.bili
 	}
+	if a.host != nil {
+		a.bili = a.browserNewBiliInstance()
+		return a.bili
+	}
 	cfg := a.biliConfig()
 	b := newBiliApp(cfg)
 	if a.biliSidebar.hidden["home"] {
@@ -526,6 +534,8 @@ func (a *app) ytConfig() yt.Config {
 		AllowAV1:   ytSupportsAV1Hardware(),
 		PreferH264: !ytSupportsAV1Hardware(),
 		WebCookies: a.ytWebSignIn,
+
+		AnonymousFirst: a.ytAnonymous.Load,
 	}
 }
 
@@ -533,6 +543,11 @@ func (a *app) ytConfig() yt.Config {
 // first entry into MyYouTube mode.
 func (a *app) ensureYT() *ytApp {
 	if a.yt != nil {
+		return a.yt
+	}
+	if a.host != nil {
+		a.yt = a.browserNewYTInstance()
+		a.ytWeb.seedSigning(a.yt.svc)
 		return a.yt
 	}
 	cfg := a.ytConfig()
@@ -619,6 +634,10 @@ func (a *app) ensureRR() *rrApp {
 	if a.rr != nil {
 		return a.rr
 	}
+	if a.host != nil {
+		a.rr = a.browserNewRRInstance()
+		return a.rr
+	}
 	cfg := a.rrConfig()
 	r := newRRApp(cfg)
 	newSvc := a.newRRService
@@ -677,6 +696,10 @@ func (a *app) tvConfig() tvbox.Config {
 // subscription/history store on first entry into MyTV mode.
 func (a *app) ensureTV() *tvApp {
 	if a.tv != nil {
+		return a.tv
+	}
+	if a.host != nil {
+		a.tv = a.browserNewTVInstance()
 		return a.tv
 	}
 	cfg := a.tvConfig()
@@ -738,6 +761,7 @@ func (a *app) fqConfig() fq.Config {
 	cfg := fq.DefaultConfig(a.fqDir())
 	cfg.CacheLimitMB = a.fqCacheLimitMBValue()
 	cfg.Secrets = a.fqNewSecretStore()
+	cfg.Paused = func() bool { return a.hub.Paused() }
 	cfg.Sidecar = fq.SidecarConfig{
 		BaseURL:     strings.TrimSpace(a.fqSidecarURL),
 		AllowRemote: a.fqSidecarAllowRemote,
@@ -750,6 +774,10 @@ func (a *app) fqConfig() fq.Config {
 // on first entry into MyFanqie mode.
 func (a *app) ensureFQ() *fqApp {
 	if a.fq != nil {
+		return a.fq
+	}
+	if a.host != nil {
+		a.fq = a.browserNewFQInstance()
 		return a.fq
 	}
 	cfg := a.fqConfig()
@@ -779,8 +807,19 @@ func (a *app) ensureFQ() *fqApp {
 // fqSuspend checkpoints reading progress and releases decoded cover bitmaps
 // when leaving MyFanqie mode, keeping the page stack intact to resume cleanly.
 func (a *app) fqSuspend() {
+	a.fqSuspendKeepTTS(false)
+}
+
+func (a *app) fqSuspendKeepTTS(keep bool) {
+	if a.fqReaderPip() {
+		a.dismissPip()
+	}
 	if a.fq != nil {
-		a.fqTTSStop()
+		if keep {
+			a.fq.tts.toneMenuOpen, a.fq.tts.volumeOpen = false, false
+		} else {
+			a.fqTTSStop()
+		}
 		a.fqCloseDialogs()
 		a.fqReaderCheckpoint()
 		a.fq.img.clear()
@@ -811,6 +850,10 @@ func (a *app) xmConfig() xm.Config {
 
 func (a *app) ensureXM() *xmApp {
 	if a.xm != nil {
+		return a.xm
+	}
+	if a.host != nil {
+		a.xm = a.browserNewXMInstance()
 		return a.xm
 	}
 	cfg := a.xmConfig()
@@ -887,6 +930,7 @@ func (a *app) switchMainMode(next appMode) {
 }
 
 func (a *app) changeMainMode(next appMode, returning bool) {
+	a.stopHoverPreview()
 	a.brandMenuOpen = false
 	if a.browserHandleModeSwitch(next, returning) {
 		return
@@ -920,7 +964,11 @@ func (a *app) changeMainMode(next appMode, returning bool) {
 		a.volume, a.split.sideVolume, a.split.sideVolumeSet = a.sideVolume(), a.volume, true
 	}
 	if !a.split.on || out != a.split.side {
-		a.suspendMode(out)
+		if out == modeFanqie {
+			a.fqSuspendKeepTTS(a.fqTTSGoing())
+		} else {
+			a.suspendMode(out)
+		}
 	} else if out == modeLive {
 		a.liveDetachCellSurfaces()
 	}
@@ -945,6 +993,7 @@ func (a *app) changeMainMode(next appMode, returning bool) {
 	} else {
 		a.activePluginID = ""
 	}
+	a.syncThemeSource()
 	a.recordGroupMode(next)
 	if leftYouTube {
 		a.ytWeb.touch() // shorten idle timeout after leaving YouTube
@@ -970,13 +1019,16 @@ func (a *app) changeMainMode(next appMode, returning bool) {
 		a.fill()
 	}
 	if a.mode != modeXimalaya && a.xmBgActive() {
-		if modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying() {
+		if a.bookYields(modeXimalaya) {
 			a.xmSetPaused(true)
 		} else {
 			a.xmSyncBgLoop()
 		}
 	} else if a.mode == modeXimalaya {
 		a.xmSyncBgLoop()
+	}
+	if a.fqTTSBehind() && a.fqTTSGoing() && a.bookYields(modeFanqie) {
+		a.fqTTSPause()
 	}
 	a.applyRate() // a.pages may now be the other short mode's, at its own speed (#217)
 	if a.split.on {
@@ -993,7 +1045,7 @@ func (a *app) changeMainMode(next appMode, returning bool) {
 // releaseIdleWebViews destroys background WebViews that have no active eval,
 // login modal, or pinned layout so hidden windows do not keep WebContent alive.
 func (a *app) releaseIdleWebViews() {
-	if a.web.warmIdle() && (a.sheet == nil || !a.signedIn) {
+	if a.web.warmIdle() && !a.commentsOnPage() {
 		a.web.destroy()
 	}
 	if a.ttWeb.warmIdle() {
@@ -1003,6 +1055,7 @@ func (a *app) releaseIdleWebViews() {
 		a.ytWeb.destroy()
 	}
 	a.destroyGuestLiveSignerIfIdle()
+	cctvH5E.destroyIfIdle()
 }
 
 // scheduleHeapTrim coalesces an asynchronous FreeOSMemory pass after dropping
@@ -1027,7 +1080,9 @@ func (a *app) scheduleHeapTrim() {
 
 const modeCount = int(modePlugin) + 1
 
-// modeGroupID identifies one of the 6 Scheme B top-level mode groups.
+// modeGroupID identifies one of the top-level mode groups: the 6 of the
+// built-in modes, and 插件, which holds every plugin whatever its kind, so that
+// plugins added one after another never crowd a built-in group.
 type modeGroupID uint8
 
 const (
@@ -1037,6 +1092,7 @@ const (
 	modeGroupVOD
 	modeGroupLive
 	modeGroupRead
+	modeGroupPlugin
 	modeGroupCount
 )
 
@@ -1052,25 +1108,10 @@ func (id modeGroupID) String() string {
 		return "live"
 	case modeGroupRead:
 		return "read"
+	case modeGroupPlugin:
+		return "plugin"
 	}
 	return "short"
-}
-
-func pluginModeGroupID(group string) modeGroupID {
-	switch strings.ToLower(strings.TrimSpace(group)) {
-	case plugin.GroupShortVideo:
-		return modeGroupShort
-	case plugin.GroupHongguo:
-		return modeGroupHongguo
-	case plugin.GroupVideoCommunity:
-		return modeGroupVideo
-	case plugin.GroupLiveHub:
-		return modeGroupLive
-	case plugin.GroupReadListen:
-		return modeGroupRead
-	default:
-		return modeGroupVOD
-	}
 }
 
 type modeGroupDef struct {
@@ -1087,6 +1128,7 @@ var modeGroupDefs = [modeGroupCount]modeGroupDef{
 	modeGroupVOD:     {modeGroupVOD, "影视剧集", "影视", []appMode{modeRenren, modeTVBox}},
 	modeGroupLive:    {modeGroupLive, "聚合直播", "聚合直播", []appMode{modeLive}},
 	modeGroupRead:    {modeGroupRead, "阅读听书", "读听", []appMode{modeFanqie, modeXimalaya}},
+	modeGroupPlugin:  {modeGroupPlugin, "插件", "插件", nil},
 }
 
 // modeGroup is one visible group derived from modeLayout.shown().
@@ -1099,10 +1141,7 @@ type modeGroup struct {
 
 func modeGroupOf(m appMode) modeGroupID {
 	if m.isPlugin() {
-		if pm, ok := knownPluginManifest(m.pluginID()); ok {
-			return pluginModeGroupID(pm.EffectiveGroup())
-		}
-		return modeGroupVOD
+		return modeGroupPlugin
 	}
 	for _, def := range modeGroupDefs {
 		if slices.Contains(def.modes, m) {
@@ -1110,16 +1149,6 @@ func modeGroupOf(m appMode) modeGroupID {
 		}
 	}
 	return modeGroupShort
-}
-
-func (a *app) modeGroupOf(m appMode) modeGroupID {
-	if m.isPlugin() {
-		if pm, ok := a.lookupPluginManifest(a.resolvePluginID(m)); ok {
-			return pluginModeGroupID(pm.EffectiveGroup())
-		}
-		return modeGroupVOD
-	}
-	return modeGroupOf(m)
 }
 
 func (l modeLayout) manifests() []plugin.Manifest {
@@ -1155,9 +1184,11 @@ func (l modeLayout) availableModes() []appMode {
 
 func (l modeLayout) groupModes(gid modeGroupID) []appMode {
 	out := slices.Clone(modeGroupDefs[gid].modes)
+	if gid != modeGroupPlugin {
+		return out
+	}
 	for _, pm := range l.manifests() {
-		id := strings.TrimSpace(pm.ID)
-		if id != "" && pluginModeGroupID(pm.EffectiveGroup()) == gid {
+		if id := strings.TrimSpace(pm.ID); id != "" {
 			m := pluginMode(id)
 			if !slices.Contains(out, m) {
 				out = append(out, m)
@@ -1246,7 +1277,7 @@ func (a *app) recordGroupMode(m appMode) {
 	if m == modeNone {
 		return
 	}
-	gid := a.modeGroupOf(m)
+	gid := modeGroupOf(m)
 	a.groupLast[gid] = m
 	a.groupLastSet[gid] = true
 }
@@ -1691,14 +1722,14 @@ func (a *app) brandSwitcher(c *ui.Context) {
 		}
 
 		if a.mode == modeLive && !(a.split.on && a.split.detached && a.split.side == modeLive) {
-			pb := ui.ButtonBase(c.Key("brand-live-popout")).Row().Height(30).Padding(0, 9).Gap(5).Radius(8).
+			pb := ui.ButtonBase(c.Key("brand-live-popout")).Row().Height(30).Padding(0, 9).Gap(5).Radius(8).Shrink(1).MinWidth(31).
 				AlignItems(ui.Center).FocusRing(false).Label(tl("弹出副窗")).
 				Tooltip(tl("弹出到副屏独立窗口（主窗口可全屏刷抖音 / B站）")).Border(1, pal.hairline)
 			pb.Background(onOff(pb.Hovered(), pal.press, pal.hover))
 			pb.Children(func() {
 				ui.Icon(c, iconExternalWindow).Size(13, 13).TextColor(pal.accent)
 				ui.Text(c, tl("弹出副窗")).FontSize(12).FontWeight(600).
-					TextColor(onOff(pb.Hovered(), pal.strong, pal.text)).SingleLine()
+					TextColor(onOff(pb.Hovered(), pal.strong, pal.text)).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 			})
 			if pb.Clicked() {
 				a.openSplitWindow(modeLive)
@@ -1708,6 +1739,7 @@ func (a *app) brandSwitcher(c *ui.Context) {
 		if a.split.on && a.split.detached {
 			a.brandSplitWindowBadge(c)
 		}
+		a.backgroundBookBadge(c)
 
 		if showSibs {
 			for _, sib := range sibs {
@@ -1844,7 +1876,20 @@ func (l modeLayout) modeKeyName(m appMode) string {
 
 func (a *app) modeKeyName(m appMode) string {
 	a.ensurePluginRegistry()
-	return a.modes.modeKeyName(m)
+	for i, g := range a.modes.groups() {
+		if slices.Contains(g.modes, m) {
+			if i < len(modeGroupActionIDs) {
+				if combos := a.bound(modeGroupActionIDs[i]).combos; !slices.Equal(combos, keyActions[modeGroupActionIDs[i]].keys) {
+					if len(combos) == 0 {
+						return ""
+					}
+					return combos[0].label()
+				}
+			}
+			return modeGroupKeyName(i)
+		}
+	}
+	return ""
 }
 
 func modeKeyName(m appMode) string {
@@ -2052,6 +2097,11 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 		return
 	}
 
+	if g.id == modeGroupPlugin {
+		a.brandMenuPluginGrid(c, g, keyText)
+		return
+	}
+
 	primary := a.groupPrimary(g)
 	groupActive := slices.Contains(g.modes, a.mode)
 	var siblings []appMode
@@ -2174,6 +2224,66 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 			})
 		})
 	})
+}
+
+// pluginGridColumns is how many plugins a row of the brand menu's 插件 holds.
+const pluginGridColumns = 4
+
+// brandMenuPluginGrid is the brand menu's 插件: every plugin a tile of its
+// logo and short name, pluginGridColumns a row, as many rows as it takes,
+// under a line naming the group with its ⌘ key.
+func (a *app) brandMenuPluginGrid(c *ui.Context, g modeGroup, keyText string) {
+	groupActive := slices.Contains(g.modes, a.mode)
+	ui.Column(c.Key("mode-group:"+g.id.String())).Padding(6, 6, 6, 6).Gap(4).Radius(10).
+		Background(onOff(groupActive, pal.press, ui.RGBA(0, 0, 0, 0))).Children(func() {
+		ui.Row(c).Height(20).Padding(0, 4, 0, 4).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl(g.name)).FontSize(11.5).FontWeight(600).TextColor(pal.muted).SingleLine()
+			ui.Box(c).Grow(1)
+			if keyText != "" {
+				ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
+			}
+			ui.Box(c).Size(14, 14)
+		})
+		for start := 0; start < len(g.modes); start += pluginGridColumns {
+			row := g.modes[start:min(start+pluginGridColumns, len(g.modes))]
+			ui.Row(c).Gap(4).Children(func() {
+				for _, m := range row {
+					a.brandMenuPluginTile(c, m)
+				}
+				for range pluginGridColumns - len(row) { // keep the columns where full rows have them
+					ui.Box(c).Grow(1).Shrink(1).MinWidth(0)
+				}
+			})
+		}
+	})
+}
+
+func (a *app) brandMenuPluginTile(c *ui.Context, m appMode) {
+	active := a.mode == m
+	name := a.modeAboutOf(m).short
+	title := a.modeTitle(m)
+	b := ui.ButtonBase(c.Key("mode:"+m.String())).Column().Grow(1).Shrink(1).MinWidth(0).Height(62).
+		Padding(8, 4, 6, 4).Gap(5).Radius(9).AlignItems(ui.Center).FocusRing(false).
+		Label(tl("切换到 " + title)).Tooltip(tl(title)).Drag(modeDrag{mode: m})
+	switch {
+	case b.Hovered() || b.FocusVisible():
+		b.Background(pal.hover).Border(1, pal.hairline)
+	case active:
+		b.Background(pal.raised).Border(1, pal.accent)
+	case a.split.on && m == a.split.side: // playing in the side pane
+		b.Border(1, pal.accent.Alpha(0.5))
+	}
+	b.Children(func() {
+		ui.Image(c, a.modeLogo(m)).Size(28, 28)
+		ui.Text(c, tl(name)).FontSize(11.5).FontWeight(onOff(active, 700, 500)).
+			TextColor(onOff(active, pal.strong, pal.text)).SingleLine().MaxWidth(60)
+	})
+	if b.Clicked() {
+		a.switchMode(m)
+	}
+	if b.Dragging() { // the menu and its backdrop go, for the drop targets under them
+		a.brandMenuOpen = false
+	}
 }
 
 // modeDock slides out after dockDwell at the window's left edge and
@@ -2417,8 +2527,7 @@ func (a *app) dockItem(c *ui.Context, g modeGroup, groupIdx int) (centerY float3
 	return centerY, hovered
 }
 
-// modeSettings is 设置 → 频道与账号's mode ordering, visibility, launch page
-// and edge dock controls (#197).
+// modeSettings is 设置 → 频道与账号's mode ordering and visibility (#197).
 func (a *app) modeSettings(c *ui.Context, group func(string, func()), row func(string, string, func()), seg func(string, string, string, []string, func(string))) {
 	a.ensurePluginRegistry()
 	group("频道顺序与显示", func() {
@@ -2464,12 +2573,15 @@ func (a *app) modeSettings(c *ui.Context, group func(string, func()), row func(s
 			}
 		})
 	})
-	group("启动与快捷切换", func() {
-		row("左边缘呼出频道浮窗", "播放时把鼠标停在窗口最左边，弹出频道列表", func() {
-			on := !a.dockOff
-			if ui.Switch(c.Key("edgeDock"), &on).Label(tl("左边缘模式浮窗开关")).Changed() {
-				a.dockOff = !on
-			}
-		})
+}
+
+// edgeDockRow is 设置 → 外观与窗口's switch for the mode dock at the window's
+// left edge (#197, #1465).
+func (a *app) edgeDockRow(s *settingsUI) {
+	s.row("左边缘弹出平台菜单", "鼠标停在窗口最左边时，弹出抖音、红果、长视频等平台图标。关闭后不再弹出，仍可用左上角的平台菜单或快捷键切换", func() {
+		on := !a.dockOff
+		if ui.Switch(s.c.Key("edgeDock"), &on).Label(tl("左边缘弹出平台菜单开关")).Changed() {
+			a.dockOff = !on
+		}
 	})
 }

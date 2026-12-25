@@ -77,14 +77,66 @@ type updates struct {
 	ready            bool // found is installed, and runs once the app relaunches
 	progress         float64
 	speedBps         float64 // live download speed in bytes/sec for UI display
-	err              string // why installing failed
+	source           string  // selected release mirror source host
+	err              string  // why installing failed
 	changelogOpen    bool   // historical changelog viewer open inside Settings (#474)
 	changelogQuery   string
 	changelogBox     ui.Handle
 	changelogVersion string
 }
 
-const forkLatestReleaseAPI = "https://api.github.com/repos/Kian0-cell/MyDouyin/releases/latest"
+const (
+	forkLatestReleaseAPI = "https://api.github.com/repos/Kian0-cell/MyDouyin/releases/latest"
+	sponsorURL           = "https://github.com/Kian0-cell/MyDouyin"
+)
+
+func (a *app) setReleaseSource(host string) {
+	netproxy.SetReleaseSource(host)
+	a.upd.source = netproxy.ReleaseSource()
+}
+
+func releaseSourceLabel(host string) string {
+	switch host {
+	case "":
+		return "自动"
+	case "github.com":
+		return "GitHub 直连"
+	}
+	return host
+}
+
+func installerName(goos, arch, version string) string {
+	switch {
+	case version == "":
+		return ""
+	case goos == "windows":
+		return "mydouyin-setup-" + version + "-" + arch + ".exe"
+	case goos == "darwin":
+		return "mydouyin-" + version + "-" + arch + ".dmg"
+	case goos == "linux" && arch == "amd64":
+		return "mydouyin_" + version + "_amd64.deb"
+	}
+	return ""
+}
+
+func (a *app) manualUpdateButtons(c *ui.Context) {
+	ui.Row(c.Key("manual-update")).Gap(8).AlignItems(ui.Center).Children(func() {
+		if ui.Button(c.Key("open-page"), tl("打开下载页")).Clicked() {
+			a.openInBrowser("https://github.com/Kian0-cell/MyDouyin/releases/latest")
+		}
+		if a.upd.found != nil && a.upd.found.Version != "" {
+			if ui.Button(c.Key("copy-link"), tl("复制镜像链接")).Clicked() {
+				tag := "v" + strings.TrimPrefix(a.upd.found.Version, "v")
+				if ok, _, edgeDL := media.EdgeReleaseEndpoints(tag, "XoDouyin.exe"); ok && edgeDL != "" {
+					writeClipboardText(edgeDL)
+				} else {
+					writeClipboardText("https://github.com/Kian0-cell/MyDouyin/releases/download/" + tag + "/XoDouyin.exe")
+				}
+				a.toast = "已复制安装包的加速链接，可粘贴到浏览器下载"
+			}
+		}
+	})
+}
 
 // watchUpdates checks for a newer version now and every updateEvery. Signed
 // builds use mygo.Updater; unsigned builds (e.g. GitHub Actions artifacts)
