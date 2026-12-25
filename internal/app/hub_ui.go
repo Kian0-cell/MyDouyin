@@ -1742,6 +1742,13 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			statPill("today", "今日观看", fmt.Sprintf("%d 条", stats.TodayCount), stats.TodayCount > 0)
 			statPill("unfin", "待续播", fmt.Sprintf("%d 条", stats.UnfinishedCount), stats.UnfinishedCount > 0)
 			statPill("total", "累计记录", fmt.Sprintf("%d 条", stats.TotalCount), false)
+			if stats.TotalCount > 0 {
+				finRate := int(float64(stats.TotalCount-stats.UnfinishedCount) / float64(stats.TotalCount) * 100)
+				if finRate < 0 {
+					finRate = 0
+				}
+				statPill("rate", "完播率", fmt.Sprintf("%d%%", finRate), finRate >= 60)
+			}
 			if stats.TotalWatchedDur >= time.Minute {
 				statPill("dur", "累计时长", formatTotalWatchDur(stats.TotalWatchedDur), false)
 			}
@@ -2184,11 +2191,13 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 							ui.Text(c, tl(p)).FontSize(11).FontWeight(600).TextColor(pFg).SingleLine()
 						})
 						if it.Unfinished() && it.Duration > 0 && it.Progress > 0 {
-							pct := int(min(99, max(1, (float64(it.Progress)/float64(it.Duration))*100)))
-							ui.Row(c).Height(20).PaddingX(6).Radius(6).AlignItems(ui.Center).
-								Background(pal.pillBg).Border(1, pal.hairline).Shrink(0).Children(func() {
-								ui.Text(c, tl(fmt.Sprintf("%d%%", pct))).FontSize(10.5).FontWeight(600).TextColor(pal.muted).SingleLine()
-							})
+							remTxt := formatWatchRemaining(it.Progress, it.Duration)
+							if remTxt != "" {
+								ui.Row(c).Height(20).PaddingX(6).Radius(6).AlignItems(ui.Center).
+									Background(pal.pillBg).Border(1, pal.hairline).Shrink(0).Children(func() {
+									ui.Text(c, tl(remTxt)).FontSize(10.5).FontWeight(600).TextColor(pal.muted).SingleLine()
+								})
+							}
 						}
 					}
 					ui.Box(c).Grow(1)
@@ -2200,6 +2209,27 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		})
 		if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 			a.hubOpenItem(it)
+		}
+		if onForget != nil && it.Unfinished() && hovered {
+			rb := ui.Box(c.Key("hub-restart-item:" + it.Key())).Absolute().Top(6).Right(52).
+				Height(20).PaddingX(7).Radius(10).Center().Cursor(ui.CursorPointer).
+				Background(pal.pillBg).Border(1, pal.hairline).
+				Label(tl("从头播放 " + title))
+			if rb.Hovered() {
+				rb.Background(pal.accent.Alpha(0.20)).Border(1, pal.accent.Alpha(0.50))
+			}
+			rb.HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+					fresh := it
+					fresh.Progress = 0
+					a.hubOpenItem(fresh)
+					return true
+				}
+				return false
+			})
+			rb.Children(func() {
+				ui.Text(c, tl("从头看")).FontSize(10).FontWeight(600).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
+			})
 		}
 		if a.hub != nil {
 			saved := a.hub.IsBookmarked(it.Source, it.ID)

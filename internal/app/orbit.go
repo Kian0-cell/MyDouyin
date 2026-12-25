@@ -19,6 +19,8 @@ type orbitSource int
 
 const (
 	orbitPicks orbitSource = iota
+	orbitForYou
+	orbitFeed
 	orbitFollow
 	orbitLater
 	orbitHistory
@@ -32,22 +34,27 @@ type orbitSourceSpec struct {
 
 var orbitSources = []orbitSourceSpec{
 	{id: orbitPicks, label: "精选"},
+	{id: orbitForYou, label: "猜你喜欢"},
+	{id: orbitFeed, label: "推荐"},
 	{id: orbitFollow, label: "关注", needSignIn: true},
 	{id: orbitLater, label: "稍后", needSignIn: true},
-	{id: orbitHistory, label: "历史", needSignIn: true},
+	{id: orbitHistory, label: "历史"},
 }
 
 // orbitState holds all UI state for the Orbital Home (引力场).
 type orbitState struct {
 	source         orbitSource
-	userPicked     bool      // true once the user explicitly chooses a source pill
-	hidden         bool      // 「收起周围画面」 pure-search mode
-	hotOpen        bool      // 「热搜潜望」 opt-in hot-search popover
-	offset         int       // starting index for 「换一批」 cycling
-	pendingAdvance bool      // waiting for a freshly fetched ring before advancing
-	theme          string    // "", "light", or "dark"; "" follows system appearance
-	swipeAt        time.Time // last precise trackpad scroll event time
-	scrollAt       time.Time // last committed scroll refresh time
+	userPicked     bool            // true once the user explicitly chooses a source pill
+	hidden         bool            // 「收起周围画面」 pure-search mode
+	hotOpen        bool            // 「热搜潜望」 opt-in hot-search popover
+	unwatchedOnly  bool            // 「只看未看过」 filter on orbital cards
+	dismissed      map[string]bool // session-dismissed video IDs (不感兴趣)
+	hoveredIdx     int             // last-frame hovered card index (-1 = none) for Spotlight Focus
+	offset         int             // starting index for 「换一批」 cycling
+	pendingAdvance bool            // waiting for a freshly fetched ring before advancing
+	theme          string          // "", "light", or "dark"; "" follows system appearance
+	swipeAt        time.Time       // last precise trackpad scroll event time
+	scrollAt       time.Time       // last committed scroll refresh time
 }
 
 // orbitCardRect is one card's placed rectangle on the orbital canvas.
@@ -86,6 +93,16 @@ func (a *app) orbitSpec(src orbitSource) orbitSourceSpec {
 // when the source requires login and is not yet available.
 func (a *app) orbitSourcePage(src orbitSource) *page {
 	switch src {
+	case orbitForYou:
+		if a.orbitPicks != nil {
+			return a.orbitPicks
+		}
+		if a.feed != nil {
+			return a.feed
+		}
+		return a.picks
+	case orbitFeed:
+		return a.feed
 	case orbitFollow:
 		if a.signedIn || (a.follow != nil && len(a.follow.list) > 0) {
 			return a.follow
@@ -595,15 +612,16 @@ func (a *app) orbitView(c *ui.Context) {
 				orbitHaloRings(c, "orbit", w, h)
 			}
 			if !a.orbit.hidden {
-				a.orbitCards(c, w, h)
+				px, py := a.orbitUpdateParallax(canvas, w, h)
+				a.orbitCards(c, w, h, px, py)
 			}
 			ui.Box(c.Key("orbit-brand")).Absolute().Top(11).Left(brandBarLeft()).ZIndex(30).Children(func() {
 				a.brandSwitcher(c)
 			})
 			a.orbitCenterHub(c, w, h)
-			if !a.orbit.hidden && h >= 720 {
-				if src := a.orbitSourcePage(a.orbit.source); src != nil && len(src.list) > orbitRing {
-					a.orbitBatchFooter(c, w, len(src.list))
+			if !a.orbit.hidden && h >= 700 {
+				if _, slots := a.orbitVisibleSlots(); len(slots) > 0 {
+					a.orbitBatchFooter(c, w, len(slots))
 				}
 			}
 		})
@@ -621,16 +639,33 @@ func (a *app) orbitView(c *ui.Context) {
 
 func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
 	ringNo := (a.orbit.offset / orbitRing) + 1
-	b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Absolute().Bottom(14).Left((w - 208) / 2).Width(208).Height(28).
-		Radius(14).Row().Center().Gap(6).ZIndex(18).FocusRing(false)).Label(tl("切换下一批画面"))
-	b.Children(func() {
-		ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
-		ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或点击换一批", ringNo))).
-			FontSize(11).FontWeight(500).TextColor(onOff(b.Hovered(), pal.text, pal.muted)).SingleLine()
+	ui.Row(c.Key("orbit-footer-row")).Absolute().Bottom(14).Left(0).Right(0).Justify(ui.Center).Gap(8).ZIndex(18).Children(func() {
+		b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Height(28).PaddingX(13).
+			Radius(14).Row().Center().Gap(6).FocusRing(false)).Label(tl("切换下一批画面"))
+		b.Children(func() {
+			ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
+			ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或 R 换一批", ringNo))).
+				FontSize(11).FontWeight(500).TextColor(onOff(b.Hovered(), pal.text, pal.muted)).SingleLine()
+		})
+		if b.Clicked() && !a.orbit.pendingAdvance {
+			a.cycleOrbit()
+		}
+
+		uf := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-unwatched-pill")).Height(28).PaddingX(11).
+			Radius(14).Row().Center().Gap(5).FocusRing(false)).Label(tl("只看未看过"))
+		if a.orbit.unwatchedOnly {
+			uf.Border(1, pal.accent.Alpha(0.55))
+		}
+		uf.Children(func() {
+			ui.Box(c).Size(5.5, 5.5).Radius(3).Background(onOff(a.orbit.unwatchedOnly, pal.accent, pal.faint))
+			ui.Text(c, tl("只看未看过")).FontSize(11).FontWeight(onOff(a.orbit.unwatchedOnly, 600, 500)).
+				TextColor(onOff(a.orbit.unwatchedOnly, pal.accent, pal.muted)).SingleLine()
+		})
+		if uf.Clicked() {
+			a.orbit.unwatchedOnly = !a.orbit.unwatchedOnly
+			a.orbit.offset = 0
+		}
 	})
-	if b.Clicked() && !a.orbit.pendingAdvance {
-		a.cycleOrbit()
-	}
 }
 
 // chrome is what every page shares, over it: the dock down the left and the
@@ -1056,6 +1091,7 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 	if a.pinButton(c).Clicked() {
 		a.toggleAlwaysOnTop()
 	}
+	a.sleepTimerTopButton(c)
 	a.eqTopButton(c)
 	ui.Box(c.Key("settings-wrap")).Children(func() {
 		if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
@@ -1288,6 +1324,7 @@ func (a *app) topRight(c *ui.Context) {
 			a.pluginTopRight(c, nameW)
 		}
 		if !horizSplit {
+			a.sleepTimerTopButton(c)
 			a.eqTopButton(c)
 			ui.Box(c.Key("settings-wrap")).Children(func() {
 				if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
@@ -1680,7 +1717,8 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 	srcPage := a.orbitSourcePage(a.orbit.source)
 	spec := a.orbitSpec(a.orbit.source)
 
-	ui.Column(c.Key("orbit-hub")).Absolute().Left(hx).Top(hy).Width(hw).AlignItems(ui.Center).ZIndex(25).Children(func() {
+	ui.Column(c.Key("orbit-hub")).Absolute().Left(hx).Top(hy - 22).Width(hw).AlignItems(ui.Center).ZIndex(25).Children(func() {
+		a.orbitGreetingStrip(c)
 		focused := c.Focused(a.searchBox)
 		field := ui.Row(c.Key("orbit-search-bar")).Width(hw).Height(54).Radius(27).Padding(0, 10, 0, 18).Gap(8).
 			AlignItems(ui.Center).
@@ -1845,7 +1883,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		words = a.sugs[:min(6, len(a.sugs))]
 	case a.orbit.hotOpen && len(a.hot) > 0:
 		isHot = true
-		for _, h := range a.hot[:min(6, len(a.hot))] {
+		for _, h := range a.hot[:min(10, len(a.hot))] {
 			words = append(words, h.Word)
 		}
 	}
@@ -1946,9 +1984,9 @@ func orbitCardMotion(i int) ui.ElementTransition {
 // coverFade fades a cover in once loaded, rather than popping over its card.
 var coverFade = ui.ElementTransition{Duration: 120 * time.Millisecond, Enter: &ui.Motion{Opacity: 0}}
 
-func (a *app) orbitCards(c *ui.Context, w, h float32) {
-	src := a.orbitSourcePage(a.orbit.source)
-	if src == nil || len(src.list) == 0 {
+func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
+	src, slots := a.orbitVisibleSlots()
+	if len(slots) == 0 {
 		return
 	}
 	rects := orbitLayout(w, h)
@@ -1957,15 +1995,17 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 	}
 	q := strings.ToLower(strings.TrimSpace(a.query))
 	pq := parseSmartQuery(a.query)
-	n := len(src.list)
+	n := len(slots)
 	start := a.orbit.offset % n
+	prevHovered := a.orbit.hoveredIdx
+	nextHovered := -1
 
 	for i, r := range rects {
 		if i >= n {
 			break
 		}
 		slotIdx := (start + i) % n
-		v := src.list[slotIdx].v
+		v := slots[slotIdx].v
 		matched := pq.Empty() || pq.MatchesItem(hub.Item{
 			Source:   a.shortVideoSource(),
 			ID:       v.ID,
@@ -1974,12 +2014,16 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 			Duration: v.Duration,
 		})
 
-		b := ui.ButtonBase(c.Key(fmt.Sprintf("orbit-card:%d:%s", slotIdx, v.ID))).Absolute().Left(r.x).Top(r.y).Size(r.w, r.h).
+		depth := orbitDepthWeights[i%len(orbitDepthWeights)]
+		offX := -px * 11 * depth
+		offY := -py * 8 * depth
+		b := ui.ButtonBase(c.Key(fmt.Sprintf("orbit-card:%d:%s", slotIdx, v.ID))).Absolute().Left(r.x + offX).Top(r.y + offY).Size(r.w, r.h).
 			Radius(20).Clip().Background(pal.well).FocusRing(false).Label(tl(v.Desc)).Transition(orbitCardMotion(i))
 		hovered := b.Hovered()
 		if hovered {
+			nextHovered = i
 			a.img.get(v.Poster) // what the stage shows until the video does, there as it is clicked
-			a.prewarmSlot(src.list[slotIdx])
+			a.prewarmSlot(slots[slotIdx])
 		}
 		bd, z, pose := pal.cardBorder, 10, ui.Pose{}
 		shadow := pal.cardShadow
@@ -1987,9 +2031,12 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 		case q != "" && !matched:
 			pose = ui.Pose{Scale: 0.97, Fade: 0.8}
 		case hovered:
-			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.68), 0.55))
-			z, pose = 26, ui.Pose{Scale: 1.045, Y: -5}
-			shadow = onOff(pal.dark, ui.RGBA(0, 0, 0, 0.88), ui.RGBA(15, 23, 42, 0.28))
+			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.72), 0.58))
+			z, pose = 26, ui.Pose{Scale: 1.05, Y: -6}
+			shadow = onOff(pal.dark, ui.RGBA(0, 0, 0, 0.90), ui.RGBA(15, 23, 42, 0.30))
+		case prevHovered >= 0 && prevHovered != i && q == "":
+			// Spotlight Focus: softly dim sibling cards while one card is inspected.
+			pose = ui.Pose{Scale: 0.988, Fade: 0.32}
 		case q != "":
 			bd, z = pal.accent.Alpha(0.58), 18
 		}
@@ -1999,6 +2046,7 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 			AnimatePose(pose, ui.Smooth)
 
 		small := r.w < 200 // a little card, its text smaller
+		qaConsumed := false
 		b.Children(func() {
 			coverURL := orbitCardCover(v, r)
 			bmp := a.img.getSized(coverURL, coverEdge)
@@ -2020,11 +2068,17 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 				liveBadge(c)
 			} else if v.Duration > 0 || v.IsAlbum() {
 				ui.Row(c).Absolute().Top(10).Left(10).Height(22).PaddingX(8).Radius(11).
-					AlignItems(ui.Center).Background(ui.RGBA(10, 12, 18, 0.62)).
+					AlignItems(ui.Center).Gap(5).Background(ui.RGBA(10, 12, 18, 0.62)).
 					Border(1, ui.RGBA(255, 255, 255, 0.16)).Children(func() {
 					ui.Text(c, tl(lengthLabel(v))).FontSize(10.5).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.94))
+					if a.orbit.source == orbitForYou {
+						if reason := a.orbitTasteReason(v); reason != "" {
+							ui.Text(c, tl("· "+reason)).FontSize(10).FontWeight(600).TextColor(pal.accent).SingleLine()
+						}
+					}
 				})
 			}
+			qaConsumed = a.orbitCardQuickActions(c, src, v, hovered)
 			ui.Box(c.Key("play")).Absolute().Top(10).Right(10).Size(32, 32).Radius(16).
 				Background(pal.accent).Border(1, ui.RGBA(255, 255, 255, 0.28)).
 				Shadow(0, 6, 18, -2, pal.accent.Alpha(0.55)).Center().
@@ -2072,14 +2126,21 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 				}
 			}
 		})
-		if b.Clicked() {
-			a.playFromOrbit(src, slotIdx)
+		if b.Clicked() && !qaConsumed {
+			if src != nil {
+				if realIdx := findSlotIndex(src.list, v.ID); realIdx >= 0 {
+					a.playFromOrbit(src, realIdx)
+					continue
+				}
+			}
+			a.open(&page{title: a.orbitSpec(a.orbit.source).label, list: slots, idx: slotIdx})
 		}
 	}
+	a.orbit.hoveredIdx = nextHovered
 	// The next ring's covers load now, so 换一批 shows them at once.
 	if n > orbitRing {
 		for i, r := range rects {
-			a.img.getSized(orbitCardCover(src.list[(start+orbitRing+i)%n].v, r), coverEdge)
+			a.img.getSized(orbitCardCover(slots[(start+orbitRing+i)%n].v, r), coverEdge)
 		}
 	}
 }

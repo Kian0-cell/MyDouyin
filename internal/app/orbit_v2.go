@@ -1,0 +1,413 @@
+package app
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"time"
+
+	"douyin/internal/dy"
+	"douyin/internal/hub"
+	"github.com/egoist/mygo/ui"
+)
+
+// orbitDepthWeights assigns each of the 8 orbital cards a 3D parallax depth
+// factor (near / mid / far) so pointer movement produces subtle VisionOS-style
+// depth separation while keeping the center search hub anchored.
+var orbitDepthWeights = [orbitRing]float32{
+	1.05, 0.65, 0.85, 1.15, 0.78, 1.00, 0.90, 0.70,
+}
+
+// orbitTasteReason returns a concise personalized reason badge for v based on
+// the user's on-device taste profile (taste-profile.json), or "" if neutral.
+func (a *app) orbitTasteReason(v dy.Video) string {
+	if a.incognito {
+		return ""
+	}
+	at := a.currentTaste()
+	if at == nil || at.TotalEvents == 0 {
+		return ""
+	}
+	now := a.clockNow()
+	if w, ok := at.Authors[tasteAuthorKey(v)]; ok && decayScore(w, now) >= 1.4 {
+		return "常看作者"
+	}
+	for _, tag := range dy.ExtractHashtags(v.Desc) {
+		if w, ok := at.Tags[tag]; ok && decayScore(w, now) >= 1.2 {
+			return "偏好题材"
+		}
+	}
+	return ""
+}
+
+// orbitForYouSlots builds a personalized, taste-ranked slice of slots from the
+// available orbitPicks + recommend feed pools, filtering out dismissed/muted items.
+func (a *app) orbitForYouSlots() []*slot {
+	seen := make(map[string]bool, 64)
+	var pool []*slot
+	appendFrom := func(p *page) {
+		if p == nil {
+			return
+		}
+		for _, s := range p.list {
+			if s == nil || s.v.ID == "" || seen[s.v.ID] || a.orbit.dismissed[s.v.ID] {
+				continue
+			}
+			seen[s.v.ID] = true
+			pool = append(pool, s)
+		}
+	}
+	appendFrom(a.orbitPicks)
+	appendFrom(a.feed)
+	appendFrom(a.picks)
+	if len(pool) <= 1 || a.incognito {
+		return pool
+	}
+	now := a.clockNow()
+	at := a.currentTaste()
+	if at == nil || (at.TotalEvents == 0 && len(at.MutedUntil) == 0) {
+		return pool
+	}
+	type scored struct {
+		s     *slot
+		score float64
+	}
+	out := make([]scored, 0, len(pool))
+	for i, s := range pool {
+		akey := tasteAuthorKey(s.v)
+		if until, ok := at.MutedUntil[akey]; ok && now.Before(until) {
+			continue
+		}
+		sc := float64(len(pool)-i) * 0.08
+		if w, ok := at.Authors[akey]; ok {
+			sc += math.Max(-4.0, math.Min(5.0, decayScore(w, now)*0.85))
+		}
+		for _, tag := range dy.ExtractHashtags(s.v.Desc) {
+			if w, ok := at.Tags[tag]; ok {
+				sc += math.Max(-2.0, math.Min(3.0, decayScore(w, now)*0.55))
+			}
+		}
+		if a.hub != nil && !a.hub.Paused() {
+			if rec, ok := a.hub.Get(a.shortVideoSource(), s.v.ID); ok && rec.Finished() {
+				sc -= 3.5 // demote already-finished videos in For You
+			}
+		}
+		out = append(out, scored{s: s, score: sc})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
+	res := make([]*slot, len(out))
+	for i := range out {
+		res[i] = out[i].s
+	}
+	return res
+}
+
+// orbitLocalHistorySlots synthesizes orbital cards from local cross-platform
+// Douyin watch history when the user is not signed in to Douyin.
+func (a *app) orbitLocalHistorySlots() []*slot {
+	if a.hub == nil || a.hub.Paused() {
+		return nil
+	}
+	recent := a.hub.Recent(48)
+	var out []*slot
+	for _, it := range recent {
+		if it.Source != hub.Douyin || it.ID == "" || a.orbit.dismissed[it.ID] {
+			continue
+		}
+		out = append(out, &slot{v: dy.Video{
+			ID:        it.ID,
+			Desc:      it.Title,
+			Author:    it.Author,
+			AuthorUID: it.UID,
+			Cover:     it.Cover,
+			Duration:  it.Duration,
+		}})
+	}
+	return out
+}
+
+// orbitVisibleSlots returns the filtered slot list and source page for the
+// active Gravity Field orbital source, honoring dismissed cards & "只看未看过".
+func (a *app) orbitVisibleSlots() (src *page, slots []*slot) {
+	switch a.orbit.source {
+	case orbitForYou:
+		src = a.orbitPicks
+		if src == nil {
+			src = a.feed
+		}
+		slots = a.orbitForYouSlots()
+	case orbitFeed:
+		src = a.feed
+		if src != nil {
+			slots = src.list
+		}
+	case orbitHistory:
+		src = a.orbitSourcePage(orbitHistory)
+		if src != nil && len(src.list) > 0 {
+			slots = src.list
+		} else {
+			slots = a.orbitLocalHistorySlots()
+		}
+	default:
+		src = a.orbitSourcePage(a.orbit.source)
+		if src != nil {
+			slots = src.list
+		}
+	}
+	if len(slots) == 0 {
+		return src, nil
+	}
+	filtered := make([]*slot, 0, len(slots))
+	for _, s := range slots {
+		if s == nil || s.v.ID == "" {
+			continue
+		}
+		if a.orbit.dismissed[s.v.ID] {
+			continue
+		}
+		if a.orbit.unwatchedOnly && a.hub != nil && !a.hub.Paused() {
+			if rec, ok := a.hub.Get(a.shortVideoSource(), s.v.ID); ok && rec.Finished() {
+				continue
+			}
+		}
+		filtered = append(filtered, s)
+	}
+	return src, filtered
+}
+
+func (a *app) dismissOrbitCard(v dy.Video) {
+	if v.ID == "" {
+		return
+	}
+	if a.orbit.dismissed == nil {
+		a.orbit.dismissed = make(map[string]bool)
+	}
+	a.orbit.dismissed[v.ID] = true
+	a.recordTasteSignal(v, signalNotInterested)
+	a.toast = "已标记不感兴趣，将减少此类推荐"
+}
+
+func orbitTimeGreeting(now time.Time) string {
+	h := now.Hour()
+	switch {
+	case h < 6:
+		return "夜深了"
+	case h < 11:
+		return "早上好"
+	case h < 14:
+		return "中午好"
+	case h < 18:
+		return "下午好"
+	default:
+		return "晚上好"
+	}
+}
+
+// orbitGreetingStrip renders a quiet Liquid Glass status strip above the
+// centered search hub with time greeting, today's watch count/duration
+// (click -> Watch History), and active EQ preset badge (click -> EQ Studio).
+func (a *app) orbitGreetingStrip(c *ui.Context) {
+	now := a.clockNow()
+	greet := orbitTimeGreeting(now)
+	var todayCount int
+	var todayDur time.Duration
+	if a.hub != nil && !a.hub.Paused() {
+		st := computeHubWatchStats(a.hub.Recent(200), "", now)
+		todayCount = st.TodayCount
+		todayDur = st.TotalWatchedDur
+	}
+	ui.Row(c.Key("orbit-greeting-strip")).Margin(0, 0, 12, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+		brief := greet
+		if todayCount > 0 {
+			brief += fmt.Sprintf(" · 今日已看 %d 条", todayCount)
+			if todayDur >= time.Minute {
+				brief += " · 累计 " + formatTotalWatchDur(todayDur)
+			}
+		} else {
+			brief += " · 探索今天的精彩"
+		}
+		gb := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-greet-btn")).Height(26).PaddingX(11).Radius(13).
+			Row().Center().Gap(6).FocusRing(false)).Label(tl("打开观看记录"))
+		gb.Children(func() {
+			ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+			ui.Text(c, tl(brief)).FontSize(11.5).FontWeight(500).
+				TextColor(onOff(gb.Hovered(), pal.strong, pal.muted)).SingleLine()
+		})
+		if gb.Clicked() {
+			a.openHubHistory()
+		}
+
+		if a.eq.Enabled {
+			eb := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-eq-pill")).Height(26).PaddingX(10).Radius(13).
+				Row().Center().Gap(5).FocusRing(false)).Label(tl("打开音频均衡器"))
+			eb.Children(func() {
+				ui.Icon(c, iconEQ).Size(11, 11).TextColor(pal.accent)
+				ui.Text(c, tl("EQ · "+a.eqPresetName())).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
+			})
+			if eb.Clicked() {
+				a.eqOpen = true
+			}
+		}
+	})
+}
+
+// orbitKeys registers fast keyboard shortcuts active on the Gravity Field home:
+// 1-8 play card, R cycle batch, Tab cycle source, H toggle pure-search mode.
+func (a *app) orbitKeys(c *ui.Context, blocked bool) {
+	if blocked || a.mode != modeDouyin || !a.isHome(a.cur()) {
+		return
+	}
+	c.OnShortcut(0, ui.KeyR, func() {
+		if !c.ShortcutRepeated() && !a.orbit.hidden && !a.orbit.pendingAdvance {
+			a.cycleOrbit()
+		}
+	})
+	c.OnShortcut(0, ui.KeyH, func() {
+		if !c.ShortcutRepeated() {
+			a.orbit.hidden = !a.orbit.hidden
+		}
+	})
+	c.OnShortcut(0, ui.KeyTab, func() {
+		if !c.ShortcutRepeated() {
+			next := (int(a.orbit.source) + 1) % len(orbitSources)
+			a.setOrbitSource(orbitSources[next].id)
+		}
+	})
+	numKeys := [orbitRing]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8}
+	for idx, k := range numKeys {
+		cardIdx := idx
+		c.OnShortcut(0, k, func() {
+			if c.ShortcutRepeated() || a.orbit.hidden {
+				return
+			}
+			src, slots := a.orbitVisibleSlots()
+			if len(slots) == 0 {
+				return
+			}
+			pos := (a.orbit.offset + cardIdx) % len(slots)
+			chosen := slots[pos]
+			if src != nil {
+				if realIdx := findSlotIndex(src.list, chosen.v.ID); realIdx >= 0 {
+					a.playFromOrbit(src, realIdx)
+					return
+				}
+			}
+			a.open(&page{title: a.orbitSpec(a.orbit.source).label, list: slots, idx: pos})
+		})
+	}
+}
+
+func findSlotIndex(list []*slot, id string) int {
+	for i, s := range list {
+		if s != nil && s.v.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// orbitUpdateParallax computes normalized pointer coordinates [-1, 1] for
+// smooth 3-layer card parallax on the Gravity Field canvas.
+func (a *app) orbitUpdateParallax(canvas ui.Element, w, h float32) (nx, ny float32) {
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	px, py, over := canvas.PointerPosition()
+	var tx, ty float32
+	if over {
+		tx = clampF32((px/w-0.5)*2, -1, 1)
+		ty = clampF32((py/h-0.5)*2, -1, 1)
+	}
+	nx = canvas.Animate("orb-px", tx, 260*time.Millisecond)
+	ny = canvas.Animate("orb-py", ty, 260*time.Millisecond)
+	return nx, ny
+}
+
+func clampF32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// orbitCardQuickActions renders the 3-button Liquid Glass hover pill on an
+// orbital card: Watch Later, Not Interested, and Open Author Profile.
+// Returns true if any quick action was clicked (so card click is suppressed).
+func (a *app) orbitCardQuickActions(c *ui.Context, src *page, v dy.Video, hovered bool) bool {
+	if !hovered || v.ID == "" {
+		return false
+	}
+	consumed := false
+	applyLiquidGlassChrome(ui.Row(c.Key("qa:"+v.ID)).Absolute().Top(10).Right(48).Height(28).Padding(0, 4).Gap(2).Radius(14).
+		AlignItems(ui.Center).ZIndex(5)).Children(func() {
+		laterBtn := ui.ButtonBase(c.Key("qa-later:"+v.ID)).Size(24, 24).Radius(12).Center().FocusRing(false).
+			Label(tl("稍后再看")).Tooltip(tl("加入稍后再看"))
+		if laterBtn.Hovered() {
+			laterBtn.Background(ui.RGBA(255, 255, 255, 0.16))
+		}
+		laterBtn.Children(func() {
+			ui.Icon(c, iconLater).Size(12, 12).TextColor(white)
+		})
+		if laterBtn.Clicked() {
+			a.toggleLater(v)
+			consumed = true
+		}
+
+		if v.Author != "" && v.AuthorUID != "" {
+			auBtn := ui.ButtonBase(c.Key("qa-author:"+v.ID)).Size(24, 24).Radius(12).Center().FocusRing(false).
+				Label(tl("作者主页")).Tooltip(tl("进入 @" + v.Author + " 主页"))
+			if auBtn.Hovered() {
+				auBtn.Background(ui.RGBA(255, 255, 255, 0.16))
+			}
+			auBtn.Children(func() {
+				ui.Icon(c, iconUser).Size(12, 12).TextColor(white)
+			})
+			if auBtn.Clicked() {
+				a.openAuthor(src, v.Author, v.AuthorUID)
+				consumed = true
+			}
+		}
+
+		disBtn := ui.ButtonBase(c.Key("qa-dismiss:"+v.ID)).Size(24, 24).Radius(12).Center().FocusRing(false).
+			Label(tl("不感兴趣")).Tooltip(tl("不感兴趣（减少此类推荐）"))
+		if disBtn.Hovered() {
+			disBtn.Background(ui.RGBA(255, 80, 95, 0.28))
+		}
+		disBtn.Children(func() {
+			ui.Icon(c, iconClose).Size(11, 11).TextColor(ui.RGBA(255, 255, 255, 0.90))
+		})
+		if disBtn.Clicked() {
+			a.dismissOrbitCard(v)
+			consumed = true
+		}
+	})
+	return consumed
+}
+
+// formatWatchRemaining formats remaining time (e.g. "剩 4:12") for Watch History cards.
+func formatWatchRemaining(pos, dur time.Duration) string {
+	if dur <= 0 || pos <= 0 {
+		return ""
+	}
+	if pos >= dur-3*time.Second || float64(pos)/float64(dur) >= 0.96 {
+		return "已看完"
+	}
+	rem := dur - pos
+	pct := int(math.Round(float64(pos) / float64(dur) * 100))
+	return fmt.Sprintf("%d%% · 剩 %s", pct, formatResumeClock(rem))
+}
+
+// hubFilterLabel returns the localized label for the Watch History status filter.
+func hubStatusMatch(it hub.Item, status string) bool {
+	switch status {
+	case "unfinished":
+		return it.Unfinished()
+	case "finished":
+		return it.Source != hub.Fanqie && it.Finished()
+	default:
+		return true
+	}
+}

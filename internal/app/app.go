@@ -603,6 +603,9 @@ type app struct {
 	loudnessNorm   bool               // 音量均衡: level every stream's loudness
 	eq             media.EQConfig     // 10-band real-time audio equalizer
 	eqOpen         bool               // Liquid Glass EQ Studio modal open
+	sleepTimer     sleepTimerState    // Sleep timer countdown / pause-after-video
+	abLoop         abLoopState        // Seamless A-B segment loop
+	viewingOSD     viewingOSDState    // Centered Liquid Glass OSD feedback
 	comp           companionSvc       // 客厅伴侣服务 (companion.go)
 	dmOff          bool               // bullet comments hidden in a mode whose 弹 was never toggled: the one 弹 of before #771
 	dmOffBy        map[string]bool    // each mode's own 弹, by appMode.String (#771)

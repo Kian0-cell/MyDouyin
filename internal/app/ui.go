@@ -573,6 +573,8 @@ func (a *app) view(c *ui.Context) {
 		}
 		a.appMuteKeys(c) // #981
 		a.tabMuteKeys(c) // #1173
+		a.orbitKeys(c, modalOpen || textFocused)
+		a.abLoopKeys(c, modalOpen || textFocused)
 		c.OnShortcut(ui.Alt, ui.KeyE, func() {
 			if !c.ShortcutRepeated() {
 				a.eqOpen = !a.eqOpen
@@ -959,6 +961,10 @@ func (a *app) view(c *ui.Context) {
 	}
 	a.settingsOver(c)
 	a.eqDialog(c)
+	a.tickSleepTimer(c)
+	a.tickABLoop()
+	a.drawABLoopPill(c)
+	a.drawViewingOSD(c)
 	a.sessionVaultDialog(c)
 	a.webview2RuntimeDialog(c)
 	a.updateDialog(c)
