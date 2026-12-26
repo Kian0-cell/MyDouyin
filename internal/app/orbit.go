@@ -655,8 +655,8 @@ func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
 				a.prevOrbit()
 			}
 		}
-		b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Height(28).PaddingX(13).
-			Radius(14).Row().Center().Gap(6).FocusRing(false)).Label(tl("切换下一批画面"))
+		b := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Height(28).PaddingX(13).
+			Radius(14).Row().Center().Gap(6).FocusRing(false)).Label(tl("切换下一批画面")), 1.03, 0.96, 1)
 		b.Children(func() {
 			ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
 			ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或 R 换一批", ringNo))).
@@ -1920,7 +1920,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		popW = min(max(hw, 500), 560)
 	}
 	applyLiquidGlassChrome(ui.Column(c.Key("orbit-popover")).Width(popW).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18)).
-		Label(tl("搜索建议")).Children(func() {
+		Transition(popoverTransition).Label(tl("搜索建议")).Children(func() {
 		if showHub && q == "" {
 			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
@@ -2086,9 +2086,12 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 		switch {
 		case q != "" && !matched:
 			pose = ui.Pose{Scale: 0.97, Fade: 0.8}
+		case b.Pressed():
+			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.80), 0.65))
+			z, pose = 26, ui.Pose{Scale: 0.985, Y: -1}
 		case hovered:
 			bd = pal.accent.Alpha(onOff(pal.dark, float32(0.72), 0.58))
-			z, pose = 26, ui.Pose{Scale: 1.05, Y: -6}
+			z, pose = 26, ui.Pose{Scale: 1.055, Y: -7}
 			shadow = onOff(pal.dark, ui.RGBA(0, 0, 0, 0.90), ui.RGBA(15, 23, 42, 0.30))
 		case prevHovered >= 0 && prevHovered != i && q == "":
 			// Spotlight Focus: softly dim sibling cards while one card is inspected.
@@ -2099,7 +2102,7 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 		b.Border(1, bd).ZIndex(z).
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
 			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
-			AnimatePose(pose, ui.Smooth)
+			AnimatePose(pose, springCard)
 
 		small := r.w < 200 // a little card, its text smaller
 		qaConsumed := false

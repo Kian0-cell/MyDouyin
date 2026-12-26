@@ -71,7 +71,7 @@ func (a *app) orbitClipboardPill(c *ui.Context, hw float32) {
 	link := a.orbit.clipLink
 	plat := a.orbit.clipPlatform
 	applyLiquidGlassChrome(ui.Row(c.Key("orbit-clip-pill")).Margin(10, 0, 0, 0).MaxWidth(min(hw, 440)).
-		Height(32).Padding(0, 6, 0, 11).Gap(7).Radius(16).AlignItems(ui.Center)).Children(func() {
+		Height(32).Padding(0, 6, 0, 11).Gap(7).Radius(16).AlignItems(ui.Center)).Transition(pillTransition).Children(func() {
 		ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent).Shrink(0)
 		openBtn := ui.ButtonBase(c.Key("orbit-clip-open")).Height(28).Row().AlignItems(ui.Center).Gap(6).
 			Grow(1).Shrink(1).MinWidth(0).FocusRing(false).Label(tl("打开剪贴板视频链接"))
@@ -399,8 +399,8 @@ func (a *app) orbitUpdateParallax(canvas ui.Element, w, h float32) (nx, ny float
 		tx = clampF32((px/w-0.5)*2, -1, 1)
 		ty = clampF32((py/h-0.5)*2, -1, 1)
 	}
-	nx = canvas.Animate("orb-px", tx, 260*time.Millisecond)
-	ny = canvas.Animate("orb-py", ty, 260*time.Millisecond)
+	nx = canvas.AnimateTo("orb-px", tx, springCard)
+	ny = canvas.AnimateTo("orb-py", ty, springCard)
 	return nx, ny
 }
 
@@ -423,7 +423,7 @@ func (a *app) orbitCardQuickActions(c *ui.Context, src *page, v dy.Video, hovere
 	}
 	consumed := false
 	applyLiquidGlassChrome(ui.Row(c.Key("qa:"+v.ID)).Absolute().Top(10).Right(48).Height(28).Padding(0, 4).Gap(2).Radius(14).
-		AlignItems(ui.Center).ZIndex(5)).Children(func() {
+		AlignItems(ui.Center).ZIndex(5)).Transition(pillTransition).Children(func() {
 		laterBtn := ui.ButtonBase(c.Key("qa-later:"+v.ID)).Size(24, 24).Radius(12).Center().FocusRing(false).
 			Label(tl("稍后再看")).Tooltip(tl("加入稍后再看"))
 		if laterBtn.Hovered() {

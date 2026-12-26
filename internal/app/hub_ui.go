@@ -1041,7 +1041,7 @@ func (a *app) hubOverlay(c *ui.Context) {
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		applyLiquidGlassPanel(panel.Width(panelW).Height(panelH).Radius(22).Clip()).Label(tl(title))
+		applyLiquidGlassPanel(panel.Width(panelW).Height(panelH).Radius(22).Clip()).Transition(modalTransition).Label(tl(title))
 		dlgTheme := *c.Theme()
 		dlgTheme.Background = pal.popover
 		ui.Themed(c, &dlgTheme).Fill().Background(ui.Transparent).Children(func() {
@@ -2200,6 +2200,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		a.browserCardGesture(b, openInTab)
 		activeHover := hovered || b.Hovered()
 		applyLiquidGlassCard(b, srcColor, activeHover)
+		attachTactileSpring(b, 1.012, 0.988, 1.5)
 		b.Children(func() {
 			a.hubThumb(c, it, activeHover)
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Stretch).Children(func() {

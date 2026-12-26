@@ -1,8 +1,6 @@
 package app
 
 import (
-	"time"
-
 	"github.com/egoist/mygo/ui"
 )
 
@@ -46,8 +44,8 @@ func attachLiquidSliderH(sl ui.Element, frac float32, accent ui.Color) {
 		frac = 1
 	}
 	_, pressed := sl.PressedButton()
-	held := sl.Animate("lg-held", onOff[float32](pressed, 1, 0), 150*time.Millisecond)
-	hov := sl.Animate("lg-hov", onOff[float32](sl.Hovered(), 1, 0), 120*time.Millisecond)
+	held := sl.AnimateTo("lg-held", onOff[float32](pressed, 1, 0), springKnob)
+	hov := sl.AnimateTo("lg-hov", onOff[float32](sl.Hovered(), 1, 0), springTactile)
 
 	const (
 		trackH = float32(6)
@@ -100,8 +98,8 @@ func attachLiquidSliderV(sl ui.Element, frac float32, accent ui.Color) {
 		frac = 1
 	}
 	_, pressed := sl.PressedButton()
-	held := sl.Animate("lg-held", onOff[float32](pressed, 1, 0), 150*time.Millisecond)
-	hov := sl.Animate("lg-hov", onOff[float32](sl.Hovered(), 1, 0), 120*time.Millisecond)
+	held := sl.AnimateTo("lg-held", onOff[float32](pressed, 1, 0), springKnob)
+	hov := sl.AnimateTo("lg-hov", onOff[float32](sl.Hovered(), 1, 0), springTactile)
 
 	const (
 		trackW = float32(6)

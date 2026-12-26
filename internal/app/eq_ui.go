@@ -83,6 +83,23 @@ func (a *app) drawEQCurve(c *ui.Context) {
 	applyLiquidGlassCard(card, pal.accent, a.eq.Enabled)
 
 	cfg := a.eq
+	// Morph all 10 EQ bands & preamp smoothly with spring physics whenever the
+	// user switches between the 15 flagship presets or hits Reset Flat.
+	animCfg := cfg
+	for i := 0; i < media.EQBandCount; i++ {
+		target := float32(0)
+		if cfg.Enabled {
+			target = float32(cfg.Bands[i])
+		}
+		animCfg.Bands[i] = float64(card.AnimateTo(fmt.Sprintf("eq-b-%d", i), target, springCurve))
+	}
+	preTarget := float32(0)
+	if cfg.Enabled {
+		preTarget = float32(cfg.PreampDB)
+	}
+	animCfg.PreampDB = float64(card.AnimateTo("eq-pre", preTarget, springCurve))
+	animCfg.Enabled = true
+
 	accent := pal.accent
 	dark := pal.dark
 	card.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -147,7 +164,7 @@ func (a *app) drawEQCurve(c *ui.Context) {
 		for i := 0; i < samples; i++ {
 			t := float64(i) / float64(samples-1)
 			hz := math.Pow(10, logMin+t*logSpan)
-			db := media.EvaluateEQResponseDB(cfg, hz)
+			db := media.EvaluateEQResponseDB(animCfg, hz)
 			x := gx + float32(t)*gw
 			y := dbToY(db)
 			pts[i] = [2]float32{x, y}
@@ -179,7 +196,7 @@ func (a *app) drawEQCurve(c *ui.Context) {
 		// Glowing control dots at each of the 10 ISO band centers
 		for i, hz := range media.EQBandFreqs {
 			x := freqToX(hz)
-			y := dbToY(media.EvaluateEQResponseDB(cfg, hz))
+			y := dbToY(media.EvaluateEQResponseDB(animCfg, hz))
 			if cfg.Enabled {
 				p.Fill(ui.Rect{X: x - 5.5, Y: y - 5.5, W: 11, H: 11}, accent.Alpha(0.26), 5.5)
 			}
@@ -218,7 +235,8 @@ func (a *app) eqDialog(c *ui.Context) {
 		if topPad > 0 {
 			back.Padding(topPad, 0, 16, 0)
 		}
-		applyLiquidGlassPanel(panel.Width(panelW).Radius(22).Padding(20, 24).Gap(12).Clip()).Label(tl("音频均衡器"))
+		applyLiquidGlassPanel(panel.Width(panelW).Radius(22).Padding(20, 24).Gap(12).Clip()).
+			Transition(modalTransition).Label(tl("音频均衡器"))
 		panel.Children(func() {
 			// Header
 			ui.Row(c).WidthPercent(100).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(12).Children(func() {
@@ -278,8 +296,8 @@ func (a *app) eqDialog(c *ui.Context) {
 					for _, preset := range media.EQPresets {
 						active := a.eq.Enabled && a.eq.Preset == preset.ID
 						featured := preset.Tag != ""
-						btn := ui.ButtonBase(c.Key("eq-preset:"+preset.ID)).Height(28).PaddingX(10).Radius(99).
-							AlignItems(ui.Center).Gap(5).FocusRing(false).Label(tl("均衡器预设：" + preset.Name))
+						btn := attachTactileSpring(ui.ButtonBase(c.Key("eq-preset:"+preset.ID)).Height(28).PaddingX(10).Radius(99).
+							AlignItems(ui.Center).Gap(5).FocusRing(false).Label(tl("均衡器预设：" + preset.Name)), 1.03, 0.96, 1)
 						if active {
 							btn.Background(pal.accent.Alpha(0.24)).Border(1, pal.accent.Alpha(0.70))
 						} else if btn.Hovered() {

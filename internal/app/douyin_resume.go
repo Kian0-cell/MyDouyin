@@ -91,7 +91,7 @@ func (a *app) drawDouyinResumeNotice(c *ui.Context, p *page) {
 		return
 	}
 	c.After(left)
-	ui.Box(c.Key("dy-resume-banner")).Absolute().Left(18).Bottom(108).ZIndex(23).Children(func() {
+	ui.Box(c.Key("dy-resume-banner")).Absolute().Left(18).Bottom(108).ZIndex(23).Transition(pillTransition).Children(func() {
 		applyLiquidGlassChrome(ui.Row(c).Height(34).Padding(0, 6, 0, 12).Gap(8).Radius(17).AlignItems(ui.Center)).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
 			ui.Text(c, tl("已从 "+formatResumeClock(n.at)+" 续播")).FontSize(12).FontWeight(600).TextColor(pal.text).SingleLine()

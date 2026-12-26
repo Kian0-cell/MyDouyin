@@ -178,7 +178,7 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 	if a.sleepTimer.menuOpen {
 		ui.PopoverBase(c.Key("sleep-menu"), anchor, &a.sleepTimer.menuOpen, func(panel ui.Element) {
 			applyLiquidGlassChrome(panel.AttachTo(anchor, ui.AnchorBottom, ui.AnchorTop).Margin(6, 0, 0, 0).
-				Width(176).Padding(6).Gap(2).Radius(14))
+				Width(176).Padding(6).Gap(2).Radius(14)).Transition(popoverTransition)
 			panel.Children(func() {
 				ui.Text(c, tl("睡眠定时")).FontSize(11).FontWeight(700).TextColor(pal.muted).Padding(4, 8, 4, 8)
 				opt := func(key, text string, selected bool, fn func()) {
@@ -309,7 +309,7 @@ func (a *app) drawABLoopPill(c *ui.Context) {
 	if a.abLoop.hasB {
 		label = fmt.Sprintf("A-B 循环 %s → %s", formatResumeClock(a.abLoop.a), formatResumeClock(a.abLoop.b))
 	}
-	ui.Box(c.Key("ab-loop-pill")).Absolute().Left(18).Bottom(148).ZIndex(23).Children(func() {
+	ui.Box(c.Key("ab-loop-pill")).Absolute().Left(18).Bottom(148).ZIndex(23).Transition(pillTransition).Children(func() {
 		applyLiquidGlassChrome(ui.Row(c).Height(30).Padding(0, 6, 0, 11).Gap(7).Radius(15).AlignItems(ui.Center)).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
 			ui.Text(c, tl(label)).FontSize(11.5).FontWeight(600).TextColor(pal.text).SingleLine()
@@ -334,13 +334,16 @@ func (a *app) drawViewingOSD(c *ui.Context) {
 	c.After(left)
 	ui.Row(c.Key("viewing-osd-wrap")).Absolute().Top(64).Left(0).Right(0).Justify(ui.Center).ZIndex(135).
 		HitTest(func(float32, float32, ui.Rect) bool { return false }).Children(func() {
-		applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(5).Radius(16).AlignItems(ui.Center)).Children(func() {
+		osd := applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(5).Radius(16).AlignItems(ui.Center)).
+			Transition(osdTransition)
+		osd.Children(func() {
 			ui.Text(c, tl(a.viewingOSD.title)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
 			if a.viewingOSD.barFrac >= 0 {
-				frac := min(1, max(0, a.viewingOSD.barFrac))
+				targetFrac := min(1, max(0, a.viewingOSD.barFrac))
+				animFrac := osd.AnimateTo("osd-bar-frac", targetFrac, springTactile)
 				ui.Box(c.Key("viewing-osd-bar")).Width(148).Height(5).Radius(2.5).
 					Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.16), ui.RGBA(15, 23, 42, 0.14))).Clip().Children(func() {
-					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(148 * frac).Radius(2.5).Background(pal.accent)
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(148 * min(1, max(0, animFrac))).Radius(2.5).Background(pal.accent)
 				})
 			}
 			if a.viewingOSD.sub != "" {

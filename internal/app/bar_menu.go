@@ -149,7 +149,7 @@ func (a *app) barMenuRect(c *ui.Context, key string, anchor ui.Element, open *bo
 				}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
 				Shadow(0, 12, 32, -6, ui.RGBA(0, 0, 0, 0.65)).
 				Role(ui.RoleMenu).FocusGroup(ui.Vertical).
-				Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
+				Transition(popoverTransition)
 			if rect != nil && panel.Bounds().W > 0 {
 				*rect = panel.Bounds()
 			}
