@@ -213,7 +213,6 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 			tile := ui.Row(c.Key("bento-kpi:"+k)).Height(54).Padding(8, 12).Gap(10).Radius(14).
 				AlignItems(ui.Center).Grow(1).MinWidth(122)
 			applyLiquidGlassCard(tile, accent, active)
-			attachSpotlightSheen(tile, 14, accent)
 			tile.Children(func() {
 				ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
 					ui.Text(c, tl(label)).FontSize(10.5).FontWeight(500).TextColor(pal.muted).SingleLine()
@@ -247,7 +246,6 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 		chartTile := ui.Row(c.Key("bento-7day-chart")).Height(54).Padding(8, 12).Gap(10).Radius(14).
 			AlignItems(ui.Center).Grow(1).MinWidth(186)
 		applyLiquidGlassCard(chartTile, pal.accent, sum7 > 0)
-		attachSpotlightSheen(chartTile, 14, pal.accent)
 		chartTile.Tooltip(tl(fmt.Sprintf("近 7 天累计观看 %d 条（今日 %d 条）", sum7, counts7[6])))
 		chartTile.Children(func() {
 			ui.Column(c).Gap(2).Shrink(0).Children(func() {

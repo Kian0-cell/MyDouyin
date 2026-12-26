@@ -2153,7 +2153,6 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		a.browserCardGesture(b, openInTab)
 		activeHover := hovered || b.Hovered()
 		applyLiquidGlassCard(b, srcColor, activeHover)
-		attachSpotlightSheen(b, 14, srcColor)
 		attachTactileSpring(b, 1.012, 0.988, 1.5)
 		b.Children(func() {
 			a.hubThumb(c, it, activeHover)

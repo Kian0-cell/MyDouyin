@@ -587,7 +587,7 @@ func (a *app) ytVideoGrid(c *ui.Context, y *ytApp, key string, l *ytVideoList, e
 func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(8)
 	wrap.Children(func() {
-		mainBtn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Title))
+		mainBtn := attachTactileSpring(ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Title)), 1.016, 0.985, 2.5)
 		var openInTab func(bool)
 		if a.browser.on && v.ID != "" {
 			openInTab = func(bg bool) { a.browserOpenYTVideoTab(v, bg) }
@@ -600,6 +600,7 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 				coverBg, coverFit = ui.RGB(0, 0, 0), ui.Contain
 			}
 			cover := ui.Box(c).AspectRatio(16.0 / 9.0).Radius(8).Clip().Background(coverBg)
+			attachSpotlightSheen(cover, 8, youtubeAccent)
 			cover.Children(func() {
 				if y.img != nil && v.Cover != "" {
 					if bmp := y.img.getSized(v.Cover, coverEdge); bmp != nil {

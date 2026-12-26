@@ -147,6 +147,7 @@ func attachLiquidSliderV(sl ui.Element, frac float32, accent ui.Color) {
 // 135° specular refraction gradient border, top specular inset rim, and deep
 // ambient elevation shadow.
 func applyLiquidGlassPanel(el ui.Element) ui.Element {
+	el.Transition(modalTransition)
 	if pal.dark {
 		return el.LinearGradient(ui.LinearGradient{
 			Angle: 145,
@@ -186,6 +187,7 @@ func applyLiquidGlassPanel(el ui.Element) ui.Element {
 // applyLiquidGlassCard styles content cards (Changelog versions, Watch History
 // cards, Settings cards) with subtle specular glass depth and refractive border.
 func applyLiquidGlassCard(el ui.Element, accent ui.Color, active bool) ui.Element {
+	defer func() { attachSpotlightSheen(el, 14, accent) }()
 	if pal.dark {
 		topA := float32(0.075)
 		botA := float32(0.032)

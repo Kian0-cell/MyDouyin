@@ -157,11 +157,11 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 	}
 	var anchor ui.Element
 	if active {
-		btn := ui.ButtonBase(c.Key("sleep-top-active")).Height(26).PaddingX(8).Radius(13).Row().Center().Gap(4).
+		btn := attachTactileSpring(ui.ButtonBase(c.Key("sleep-top-active")).Height(26).PaddingX(8).Radius(13).Row().Center().Gap(4).
 			FocusRing(false).Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.45)).
-			Label(tl(tip)).Tooltip(tl(tip))
+			Label(tl(tip)).Tooltip(tl(tip)), 1.03, 0.96, 1)
 		btn.Children(func() {
-			ui.Icon(c, iconTimer).Size(12.5, 12.5).TextColor(pal.accent)
+			drawStatusOrb(c, "sleep-top-orb", 11, pal.accent, true)
 			ui.Text(c, tl(lbl)).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine()
 		})
 		if btn.Clicked() {

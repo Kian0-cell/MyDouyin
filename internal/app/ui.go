@@ -2115,12 +2115,13 @@ func (a *app) cardByline(c *ui.Context, p *page, v dy.Video, size float32, weigh
 // in two lines, and its author and day.
 func (a *app) card(c *ui.Context, p *page, i int, s *slot, viewport ui.Element) ui.Element {
 	v := s.v
-	b := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Desc))
+	b := attachTactileSpring(ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Desc)), 1.018, 0.982, 2.5)
 	openInTab := func(bg bool) { a.browserOpenDouyinVideoTab(a.mode, v, bg) }
 	a.browserDyCardMenu(b, p, s, v.Cover, openInTab)
 	previewing := a.previews(p, i) && s.vp != nil
 	b.Children(func() {
 		cover := ui.Box(c).AspectRatio(p.covers.ratio()).Radius(10).Clip().Background(pal.well)
+		attachSpotlightSheen(cover, 10, pal.accent)
 		pictureReady := previewing && videoPictureReady(s.vp)
 		if pictureReady && nativePlayer(s.vp) {
 			cover.Background(ui.Color{}) // AVPlayerLayer sits behind the card.

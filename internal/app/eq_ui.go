@@ -69,8 +69,9 @@ func (a *app) eqTopButton(c *ui.Context) {
 			a.eqOpen = !a.eqOpen
 		}
 		if active && a.eq.Enabled {
-			ui.Box(c).Absolute().Top(5).Right(5).Size(6, 6).Radius(3).Background(pal.accent).
-				HitTest(func(float32, float32, ui.Rect) bool { return false })
+			ui.Box(c).Absolute().Top(3).Right(3).HitTest(func(float32, float32, ui.Rect) bool { return false }).Children(func() {
+				drawStatusOrb(c, "eq-top-orb", 10, pal.accent, true)
+			})
 		}
 	})
 }
