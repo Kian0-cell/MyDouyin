@@ -307,10 +307,10 @@ func (a *app) orbitGreetingStrip(c *ui.Context) {
 		} else {
 			brief += " · 探索今天的精彩"
 		}
-		gb := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-greet-btn")).Height(26).PaddingX(11).Radius(13).
-			Row().Center().Gap(6).FocusRing(false)).Label(tl("打开观看记录"))
+		gb := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-greet-btn")).Height(26).PaddingX(11).Radius(13).
+			Row().Center().Gap(6).FocusRing(false)).Label(tl("打开观看记录")), 1.03, 0.96, 1)
 		gb.Children(func() {
-			ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+			drawStatusOrb(c, "orbit-greet-orb", 14, pal.accent, true)
 			ui.Text(c, tl(brief)).FontSize(11.5).FontWeight(500).
 				TextColor(onOff(gb.Hovered(), pal.strong, pal.muted)).SingleLine()
 		})

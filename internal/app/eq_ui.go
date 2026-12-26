@@ -193,12 +193,15 @@ func (a *app) drawEQCurve(c *ui.Context) {
 		}
 		p.StrokePolyline(pts, 2.2, lineCol)
 
-		// Glowing control dots at each of the 10 ISO band centers
+		// EvilCharts-style luminous vertical beam under boosted/cut bands + glowing nodes
 		for i, hz := range media.EQBandFreqs {
 			x := freqToX(hz)
 			y := dbToY(media.EvaluateEQResponseDB(animCfg, hz))
+			if cfg.Enabled && math.Abs(animCfg.Bands[i]) >= 0.4 {
+				p.Line(x, zeroY, x, y, 2.2, accent.Alpha(0.20))
+			}
 			if cfg.Enabled {
-				p.Fill(ui.Rect{X: x - 5.5, Y: y - 5.5, W: 11, H: 11}, accent.Alpha(0.26), 5.5)
+				p.Fill(ui.Rect{X: x - 6, Y: y - 6, W: 12, H: 12}, accent.Alpha(0.28), 6)
 			}
 			dotCol := onOff(cfg.Enabled && math.Abs(cfg.Bands[i]) >= 0.1, ui.RGB(255, 255, 255), lineCol)
 			p.Fill(ui.Rect{X: x - 3, Y: y - 3, W: 6, H: 6}, dotCol, 3)
@@ -252,7 +255,8 @@ func (a *app) eqDialog(c *ui.Context) {
 							ui.Text(c, "音频均衡器").FontSize(17).FontWeight(700).TextColor(pal.strong)
 							pillBg := onOff(a.eq.Enabled, pal.accent.Alpha(0.18), pal.raised)
 							pillBorder := onOff(a.eq.Enabled, pal.accent.Alpha(0.45), pal.hairline)
-							ui.Box(c).Padding(2, 8).Radius(99).Background(pillBg).Border(1, pillBorder).Children(func() {
+							ui.Row(c).Padding(2, 8).Radius(99).Gap(5).AlignItems(ui.Center).Background(pillBg).Border(1, pillBorder).Children(func() {
+								drawStatusOrb(c, "eq-status-orb", 12, pal.accent, a.eq.Enabled)
 								txt := onOff(a.eq.Enabled, "实时生效 · "+a.eqPresetName(), "直通原声")
 								ui.Text(c, txt).FontSize(11).FontWeight(600).TextColor(onOff(a.eq.Enabled, pal.accent, pal.muted)).SingleLine()
 							})

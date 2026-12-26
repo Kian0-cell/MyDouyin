@@ -1,11 +1,9 @@
-## v0.3.40
+## v0.3.41
 
-- **全域 Apple 级弹簧物理动效系统全面升级（`motion_presets.go`）**：
-  - **统一 GPU 合成弹簧物理引擎**：新增 8 套 Apple macOS / visionOS 风格阻尼弹簧预设（`springModal`、`springPopover`、`springOSD`、`springPill`、`springCard`、`springKnob`、`springTactile`、`springCurve`），全部在 GPU 绘制管线执行且自动遵循系统减弱动态效果偏好；
-  - **10 段 EQ 频响曲线弹簧丝滑形变**：点击切换 15 套大师 EQ 预设或一键归零时，频响曲线与 10 个发光控制点不再跳变，而是以物理弹簧实时平滑形变过渡；
-  - **液态玻璃滑块阻尼回弹升级**：音量、弹幕与 10 段 EQ 液态玻璃放大镜滑块接入 `springKnob` 弹性放大/回弹物理曲线，手感更跟手；
-  - **全域弹窗、浮层、OSD 与卡片触感统一升级**：
-    - 设置、EQ 调音台、观看历史、全局搜索弹窗全面接入弹簧缩放上浮入场（`modalTransition`）；
-    - 控制栏弹出菜单（音量/倍速/清晰度/字幕）、睡眠定时、引力场热搜榜接入弹性弹出（`popoverTransition`）；
-    - 居中液态玻璃 OSD 接入顶部弹簧下落入场与平滑进度条动画（`osdTransition`）；
-    - 续播胶囊、A-B 循环胶囊、剪贴板链接雷达、引力场轨道卡片与观看历史卡片全面接入悬停浮起与按压微压缩触感弹簧，引力场 3D 鼠标视差同步升级为弹簧阻尼跟随。
+- **次世代视觉、着色器背景、霓虹图表与 Bento 仪表盘全面升级**（融合 `shaders.paper.design` / `hover.dev` / `orbui.dev` / `evilcharts.com` / `boardui.com` / `bencho.dev` / `originkit.dev` / `transitions.dev` 设计语言）：
+  - **动态流体极光网格背景（`attachAuroraMesh`）**：引力场底层升级为原生 GPU 实时三光源流体极光网格，沿利萨如曲线柔和呼吸流动并随鼠标位置微偏转，深浅主题自适应且超低功耗（24fps 丝滑呼吸）；
+  - **磁吸流光聚光灯悬停交互（`attachSpotlightSheen`）**：引力场轨道卡片、观看历史卡片、Bento 仪表盘磁贴全面接入跟随鼠标实时移动的径向高光聚光灯，移入即亮、移出柔隐；
+  - **呼吸流光智能状态光球（`drawStatusOrb`）**：在引力场灵动问候胶囊、10 段 EQ 实时调音台状态栏与今日观影 Bento 卡片中嵌入多环呼吸发光状态球；
+  - **BoardUI Bento 观影仪表盘 + EvilCharts 霓虹图表**：
+    - 观看历史顶部升级为 5 格 Bento 液态玻璃仪表盘（今日观看 + 呼吸光球 / 待续播 / 完播率 + 发光环形进度圆弧 / 累计时长 / **EvilCharts 风格近 7 天霓虹折线渐变面积图**）；
+    - 10 段 EQ 频响图升级发光垂直增益光柱与霓虹节点。

@@ -571,52 +571,17 @@ func (a *app) orbitView(c *ui.Context) {
 			canvas.RadialGradient(ui.RadialGradient{Center: ui.Point{X: 0.5, Y: 0.46}, Oklab: true, Stops: pal.veil})
 		}
 		canvas.Children(func() {
+			px, py := a.orbitUpdateParallax(canvas, w, h)
 			if !(a.web.v != nil && a.web.layout) {
 				if pal.dark {
-					// Multi-layered cosmic halo: soft center aura + twin low-key nebula blooms.
 					ui.Box(c.Key("orbit-singularity")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
 						RadialGradient(ui.RadialGradient{Center: ui.Point{X: 0.5, Y: 0.5}, Radius: min(w, h) * 0.68, Oklab: true, Stops: pal.veil}).
 						HitTest(noHit)
-					ui.Box(c.Key("orbit-nebula-accent")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-						RadialGradient(ui.RadialGradient{
-							Center: ui.Point{X: 0.22, Y: 0.28}, Radius: max(w, h) * 0.42, Oklab: true,
-							Stops: []ui.GradientStop{
-								{Color: pal.accent.Alpha(0.075), At: 0},
-								{Color: pal.accent.Alpha(0.025), At: 0.45},
-								{Color: ui.Transparent, At: 1},
-							},
-						}).HitTest(noHit)
-					ui.Box(c.Key("orbit-nebula-cool")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-						RadialGradient(ui.RadialGradient{
-							Center: ui.Point{X: 0.78, Y: 0.72}, Radius: max(w, h) * 0.46, Oklab: true,
-							Stops: []ui.GradientStop{
-								{Color: ui.RGBA(82, 132, 255, 0.08), At: 0},
-								{Color: ui.RGBA(64, 102, 210, 0.028), At: 0.48},
-								{Color: ui.Transparent, At: 1},
-							},
-						}).HitTest(noHit)
-				} else {
-					ui.Box(c.Key("orbit-nebula-light-accent")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-						RadialGradient(ui.RadialGradient{
-							Center: ui.Point{X: 0.24, Y: 0.28}, Radius: max(w, h) * 0.44, Oklab: true,
-							Stops: []ui.GradientStop{
-								{Color: pal.accent.Alpha(0.045), At: 0},
-								{Color: ui.Transparent, At: 1},
-							},
-						}).HitTest(noHit)
-					ui.Box(c.Key("orbit-nebula-light-cool")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-						RadialGradient(ui.RadialGradient{
-							Center: ui.Point{X: 0.78, Y: 0.72}, Radius: max(w, h) * 0.46, Oklab: true,
-							Stops: []ui.GradientStop{
-								{Color: ui.RGBA(96, 138, 248, 0.05), At: 0},
-								{Color: ui.Transparent, At: 1},
-							},
-						}).HitTest(noHit)
 				}
+				attachAuroraMesh(c, "orbit-aurora-mesh", w, h, px, py)
 				orbitHaloRings(c, "orbit", w, h)
 			}
 			if !a.orbit.hidden {
-				px, py := a.orbitUpdateParallax(canvas, w, h)
 				a.orbitCards(c, w, h, px, py)
 			}
 			ui.Box(c.Key("orbit-brand")).Absolute().Top(11).Left(brandBarLeft()).ZIndex(30).Children(func() {
@@ -2103,6 +2068,7 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
 			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
 			AnimatePose(pose, springCard)
+		attachSpotlightSheen(b, 20, pal.accent)
 
 		small := r.w < 200 // a little card, its text smaller
 		qaConsumed := false

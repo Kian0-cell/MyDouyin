@@ -1776,55 +1776,8 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 		})
 		return
 	}
-	// Compact watch statistics overview strip.
-	if stats := computeHubWatchStats(u.items, u.filter, now); stats.TotalCount > 0 {
-		ui.Row(c.Key("hub-stats-strip")).Padding(8, 18, 2, 18).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
-			statPill := func(k, label, val string, accent bool) {
-				ui.Row(c.Key("hub-stat:"+k)).Height(24).PaddingX(9).Gap(5).Radius(12).AlignItems(ui.Center).
-					Background(onOff(accent, pal.accent.Alpha(onOff(pal.dark, float32(0.14), 0.09)), pal.pillBg)).
-					Border(1, onOff(accent, pal.accent.Alpha(0.35), pal.hairline)).Children(func() {
-					ui.Text(c, tl(label)).FontSize(11).TextColor(pal.muted).SingleLine()
-					ui.Text(c, tl(val)).FontSize(11.5).FontWeight(700).TextColor(onOff(accent, pal.accent, pal.strong)).SingleLine()
-				})
-			}
-			statPill("today", "今日观看", fmt.Sprintf("%d 条", stats.TodayCount), stats.TodayCount > 0)
-			statPill("unfin", "待续播", fmt.Sprintf("%d 条", stats.UnfinishedCount), stats.UnfinishedCount > 0)
-			statPill("total", "累计记录", fmt.Sprintf("%d 条", stats.TotalCount), false)
-			if stats.TotalCount > 0 {
-				finRate := int(float64(stats.TotalCount-stats.UnfinishedCount) / float64(stats.TotalCount) * 100)
-				if finRate < 0 {
-					finRate = 0
-				}
-				statPill("rate", "完播率", fmt.Sprintf("%d%%", finRate), finRate >= 60)
-			}
-			if stats.TotalWatchedDur >= time.Minute {
-				statPill("dur", "累计时长", formatTotalWatchDur(stats.TotalWatchedDur), false)
-			}
-			a.drawHub7DaySparkbar(c, u.items, u.filter, now)
-			for _, au := range topWatchedAuthors(u.items, u.filter, 4) {
-				tag := "@" + au.Name
-				on := strings.EqualFold(strings.TrimSpace(u.historyQuery), tag)
-				ab := ui.ButtonBase(c.Key("hub-top-au:"+au.Name)).Height(24).PaddingX(9).Gap(4).Radius(12).Row().Center().
-					FocusRing(false).Label(tl("筛选作者：" + au.Name))
-				if on {
-					ab.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
-				} else {
-					ab.Background(onOff(ab.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
-				}
-				ab.Children(func() {
-					ui.Text(c, tl(fmt.Sprintf("@%s (%d)", au.Name, au.Count))).FontSize(11).
-						FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
-				})
-				if ab.Clicked() {
-					if on {
-						u.historyQuery = ""
-					} else {
-						u.historyQuery = tag
-					}
-				}
-			}
-		})
-	}
+	// BoardUI Bento KPI Dashboard + EvilCharts 7-Day Neon Sparkchart + Top Authors.
+	a.drawHubBentoDashboard(c, u.items, u.filter, now)
 	// Show a quick one-click "最近正在看" Resume Hero bar when browsing full history with >= 3 records.
 	if len(u.items) >= 3 && !u.unfinished && u.filter == "" && qNorm == "" && u.timeRange == "" {
 		for _, it := range u.items {
@@ -2200,6 +2153,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 		a.browserCardGesture(b, openInTab)
 		activeHover := hovered || b.Hovered()
 		applyLiquidGlassCard(b, srcColor, activeHover)
+		attachSpotlightSheen(b, 14, srcColor)
 		attachTactileSpring(b, 1.012, 0.988, 1.5)
 		b.Children(func() {
 			a.hubThumb(c, it, activeHover)
