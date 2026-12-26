@@ -3,23 +3,25 @@ package app
 import (
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"douyin/internal/hub"
 	"github.com/egoist/mygo/ui"
+	uivideo "github.com/egoist/mygo/ui/video"
 )
 
-// ui_craft.go brings modern web-craft visual primitives natively to mygo/ui's
-// GPU painter with zero web overhead:
-//   - Paper Shaders inspired dynamic breathing Aurora Mesh backdrop
-//   - Hover.dev inspired cursor-following magnetic Spotlight sheen
-//   - OrbUI inspired multi-ring luminous breathing status orb
-//   - EvilCharts inspired glowing neon spline + area charts & radial progress rings
-//   - BoardUI / Awesmos inspired Bento KPI dashboard tiles
+// ui_craft.go brings 9 flagship web-craft visual design systems natively to
+// mygo/ui's GPU painter with zero web overhead:
+//   - shaders.paper.design : dynamic breathing 3-blob GPU Aurora Mesh + dot-matrix grid
+//   - hover.dev            : cursor-following radial Spotlight Sheen + rotating Conic border
+//   - orbui.dev            : multi-ring breathing luminous status orb
+//   - evilcharts.com       : glowing neon spline/area charts, radial rings, segmented bars
+//   - boardui.com/awesmos  : modular 2-row Bento KPI & telemetry dashboards
+//   - bencho/originkit/transitions : tactile spring micro-interactions & Oklab color glides
 
 // attachAuroraMesh paints a living, ultra-slow breathing 3-blob GPU Aurora Mesh
-// (shaders.paper.design inspired) that drifts smoothly in harmonic Lissajous
-// orbits and subtly follows the pointer (nx, ny in [-1, 1]).
+// overlaid with an awesmos/paper-shaders radial-masked micro dot-matrix grid.
 func attachAuroraMesh(c *ui.Context, key string, w, h, nx, ny float32) {
 	noHit := func(float32, float32, ui.Rect) bool { return false }
 	box := ui.Box(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).HitTest(noHit)
@@ -29,7 +31,6 @@ func attachAuroraMesh(c *ui.Context, key string, w, h, nx, ny float32) {
 		if r.W <= 0 || r.H <= 0 {
 			return
 		}
-		// Calm 24fps breathing clock — imperceptible CPU/GPU cost, silky fluid drift.
 		t := float64(p.Now().UnixNano()) / 1e9
 		p.AnimationFrameRate(24)
 
@@ -45,15 +46,15 @@ func attachAuroraMesh(c *ui.Context, key string, w, h, nx, ny float32) {
 			p.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx1, Y: cy1}, Radius: rad, Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: accent.Alpha(0.115), At: 0},
-					{Color: accent.Alpha(0.035), At: 0.46},
+					{Color: accent.Alpha(0.125), At: 0},
+					{Color: accent.Alpha(0.038), At: 0.46},
 					{Color: ui.Transparent, At: 1},
 				},
 			}, 0)
 			p.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx2, Y: cy2}, Radius: rad * 1.05, Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(76, 130, 255, 0.11), At: 0},
+					{Color: ui.RGBA(76, 130, 255, 0.115), At: 0},
 					{Color: ui.RGBA(62, 102, 224, 0.035), At: 0.48},
 					{Color: ui.Transparent, At: 1},
 				},
@@ -61,8 +62,8 @@ func attachAuroraMesh(c *ui.Context, key string, w, h, nx, ny float32) {
 			p.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx3, Y: cy3}, Radius: rad * 0.85, Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(168, 85, 247, 0.085), At: 0},
-					{Color: ui.RGBA(120, 70, 220, 0.02), At: 0.50},
+					{Color: ui.RGBA(168, 85, 247, 0.09), At: 0},
+					{Color: ui.RGBA(120, 70, 220, 0.024), At: 0.50},
 					{Color: ui.Transparent, At: 1},
 				},
 			}, 0)
@@ -70,19 +71,93 @@ func attachAuroraMesh(c *ui.Context, key string, w, h, nx, ny float32) {
 			p.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx1, Y: cy1}, Radius: rad, Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: accent.Alpha(0.06), At: 0},
+					{Color: accent.Alpha(0.065), At: 0},
 					{Color: ui.Transparent, At: 1},
 				},
 			}, 0)
 			p.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: cx2, Y: cy2}, Radius: rad, Oklab: true,
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(96, 145, 255, 0.065), At: 0},
+					{Color: ui.RGBA(96, 145, 255, 0.07), At: 0},
 					{Color: ui.Transparent, At: 1},
 				},
 			}, 0)
 		}
+
+		// Subtle radial-faded micro dot-matrix grid centered around the search hub.
+		const step = float32(34)
+		midX, midY := r.X+r.W/2, r.Y+r.H/2
+		maxDist := min(r.W, r.H) * 0.46
+		if maxDist > 80 {
+			startX := midX - float32(int(maxDist/step))*step
+			startY := midY - float32(int(maxDist/step))*step
+			baseCol := onOff(dark, ui.RGB(255, 255, 255), ui.RGB(15, 23, 42))
+			baseA := onOff[float32](dark, 0.085, 0.065)
+			for y := startY; y <= midY+maxDist; y += step {
+				dy := y - midY
+				for x := startX; x <= midX+maxDist; x += step {
+					dx := x - midX
+					dist := float32(math.Hypot(float64(dx), float64(dy)))
+					if dist >= maxDist {
+						continue
+					}
+					fade := 1 - dist/maxDist
+					a := baseA * fade * fade
+					if a > 0.008 {
+						p.Fill(ui.Rect{X: x - 0.85, Y: y - 0.85, W: 1.7, H: 1.7}, baseCol.Alpha(a), 0.85)
+					}
+				}
+			}
+		}
 	})
+}
+
+// attachRotatingConicBorder paints a hover.dev / orbui.dev 360-degree rotating
+// conic neon shimmer rim around el when active is true.
+func attachRotatingConicBorder(el ui.Element, radius float32, active bool, accent ui.Color) ui.Element {
+	vis := el.AnimateTo("conic-vis", onOff[float32](active, 1, 0), springTactile)
+	if vis <= 0.01 {
+		return el
+	}
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		if r.W <= 4 || r.H <= 4 {
+			return
+		}
+		t := float64(p.Now().UnixNano()) / 1e9
+		p.AnimationFrameRate(24)
+		angle := float32(math.Mod(t*58.0, 360.0))
+		var rim ui.Path
+		// Stroke outer rounded rim with a rotating conic gradient.
+		p.StrokePathConicGradient(roundedRectPath(&rim, r, radius), 1.6, ui.ConicGradient{
+			Center: ui.Point{X: 0.5, Y: 0.5},
+			Angle:  angle,
+			Stops: []ui.GradientStop{
+				{Color: accent.Alpha(0.88 * vis), At: 0},
+				{Color: ui.RGBA(120, 175, 255, 0.72*vis), At: 0.25},
+				{Color: ui.RGBA(255, 255, 255, 0.14*vis), At: 0.52},
+				{Color: ui.RGBA(185, 110, 255, 0.75*vis), At: 0.78},
+				{Color: accent.Alpha(0.88 * vis), At: 1},
+			},
+		})
+	})
+	return el
+}
+
+func roundedRectPath(p *ui.Path, r ui.Rect, rad float32) *ui.Path {
+	rad = min(rad, min(r.W, r.H)/2)
+	x0, y0, x1, y1 := r.X+0.8, r.Y+0.8, r.X+r.W-0.8, r.Y+r.H-0.8
+	p.Reset()
+	p.MoveTo(x0+rad, y0)
+	p.LineTo(x1-rad, y0)
+	p.QuadTo(x1, y0, x1, y0+rad)
+	p.LineTo(x1, y1-rad)
+	p.QuadTo(x1, y1, x1-rad, y1)
+	p.LineTo(x0+rad, y1)
+	p.QuadTo(x0, y1, x0, y1-rad)
+	p.LineTo(x0, y0+rad)
+	p.QuadTo(x0, y0, x0+rad, y0)
+	p.Close()
+	return p
 }
 
 // attachSpotlightSheen overlays a hover.dev-style cursor-following radial
@@ -134,15 +209,12 @@ func drawStatusOrb(c *ui.Context, key string, size float32, color ui.Color, acti
 			pulse = float32(0.5 + 0.5*math.Sin(t*2.6))
 			p.AnimationFrameRate(24)
 		}
-		// Outer breathing halo
 		haloR := (r.W * 0.5) * (0.82 + 0.18*pulse)
 		if active {
 			p.Fill(ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2}, color.Alpha(0.18+0.14*pulse), haloR)
 		}
-		// Mid luminous body
 		coreR := r.W * 0.30
 		p.Fill(ui.Rect{X: cx - coreR, Y: cy - coreR, W: coreR * 2, H: coreR * 2}, onOff(active, color, pal.faint), coreR)
-		// Specular white pinpoint glint
 		if active {
 			gR := coreR * 0.42
 			p.Fill(ui.Rect{X: cx - coreR*0.35 - gR, Y: cy - coreR*0.35 - gR, W: gR * 2, H: gR * 2}, ui.RGBA(255, 255, 255, 0.78), gR)
@@ -150,8 +222,7 @@ func drawStatusOrb(c *ui.Context, key string, size float32, color ui.Color, acti
 	})
 }
 
-// drawMiniRingProgress paints an EvilCharts-style circular completion ring arc
-// for the Watch History Bento KPI tile.
+// drawMiniRingProgress paints an EvilCharts-style circular completion ring arc.
 func drawMiniRingProgress(c *ui.Context, key string, size float32, frac float32, accent ui.Color) {
 	frac = clampF32(frac, 0, 1)
 	ring := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
@@ -164,7 +235,6 @@ func drawMiniRingProgress(c *ui.Context, key string, size float32, frac float32,
 			return
 		}
 		const segs = 28
-		// Full background ring
 		bgPts := make([][2]float32, segs+1)
 		for i := 0; i <= segs; i++ {
 			a := -math.Pi/2 + 2*math.Pi*float64(i)/segs
@@ -172,7 +242,6 @@ func drawMiniRingProgress(c *ui.Context, key string, size float32, frac float32,
 		}
 		p.StrokePolyline(bgPts, 2.4, trackCol)
 
-		// Active glowing arc
 		activeSegs := int(math.Round(float64(clampF32(animFrac, 0, 1)) * segs))
 		if activeSegs >= 1 {
 			fgPts := make([][2]float32, activeSegs+1)
@@ -186,9 +255,35 @@ func drawMiniRingProgress(c *ui.Context, key string, size float32, frac float32,
 	})
 }
 
-// drawHubBentoDashboard renders a BoardUI + EvilCharts inspired Bento KPI
-// overview strip (Today / Unfinished / Completion Ring / Total Duration +
-// 7-Day Neon Area Sparkchart) at the top of Watch History.
+type platformSliceStat struct {
+	Source hub.Source
+	Count  int
+}
+
+func computePlatformBreakdown(items []hub.Item) []platformSliceStat {
+	m := make(map[hub.Source]int, 8)
+	for _, it := range items {
+		if it.Source != "" {
+			m[it.Source]++
+		}
+	}
+	out := make([]platformSliceStat, 0, len(m))
+	for s, c := range m {
+		out = append(out, platformSliceStat{Source: s, Count: c})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Source < out[j].Source
+	})
+	return out
+}
+
+// drawHubBentoDashboard renders a full 2-row BoardUI + EvilCharts Bento
+// Analytics Dashboard at the top of Watch History:
+//   Row 1: 4 Bento KPI Tiles (Today + Orb, Unfinished, Completion Ring, Total Duration)
+//   Row 2: 2 EvilCharts Neon Chart Cards (7-Day Area Trend + Cross-Platform Breakdown)
 func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.Source, now time.Time) {
 	stats := computeHubWatchStats(items, filter, now)
 	if stats.TotalCount == 0 {
@@ -196,8 +291,7 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 	}
 	finRate := float32(0)
 	if stats.TotalCount > 0 {
-		finRate = float32(stats.TotalCount-stats.UnfinishedCount) / float32(stats.TotalCount)
-		finRate = clampF32(finRate, 0, 1)
+		finRate = clampF32(float32(stats.TotalCount-stats.UnfinishedCount)/float32(stats.TotalCount), 0, 1)
 	}
 	counts7 := computeHub7DayCounts(items, filter, now)
 	max7, sum7 := 1, 0
@@ -207,123 +301,259 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 			max7 = v
 		}
 	}
+	breakdown := computePlatformBreakdown(items)
+	totalAll := len(items)
 
-	ui.Row(c.Key("hub-bento-dash")).Padding(10, 18, 4, 18).Gap(10).Wrap().AlignItems(ui.Stretch).Children(func() {
-		kpi := func(k, label, val, sub string, accent ui.Color, active bool, rightExtra func()) {
-			tile := ui.Row(c.Key("bento-kpi:"+k)).Height(54).Padding(8, 12).Gap(10).Radius(14).
-				AlignItems(ui.Center).Grow(1).MinWidth(122)
-			applyLiquidGlassCard(tile, accent, active)
-			tile.Children(func() {
-				ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
-					ui.Text(c, tl(label)).FontSize(10.5).FontWeight(500).TextColor(pal.muted).SingleLine()
-					ui.Row(c).Gap(5).AlignItems(ui.Baseline).Children(func() {
-						ui.Text(c, tl(val)).FontSize(16).FontWeight(700).TextColor(onOff(active, accent, pal.strong)).SingleLine()
-						if sub != "" {
-							ui.Text(c, tl(sub)).FontSize(10.5).TextColor(pal.faint).SingleLine()
+	ui.Column(c.Key("hub-bento-root")).Padding(10, 18, 4, 18).Gap(9).Children(func() {
+		// Row 1: 4 Bento KPI Tiles
+		ui.Row(c.Key("hub-bento-kpi-row")).Gap(9).Wrap().AlignItems(ui.Stretch).Children(func() {
+			kpi := func(k, label, val, sub string, accent ui.Color, active bool, rightExtra func()) {
+				tile := ui.Row(c.Key("bento-kpi:"+k)).Height(52).Padding(8, 12).Gap(10).Radius(14).
+					AlignItems(ui.Center).Grow(1).MinWidth(130)
+				applyLiquidGlassCard(tile, accent, active)
+				tile.Children(func() {
+					ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
+						ui.Text(c, tl(label)).FontSize(10.5).FontWeight(500).TextColor(pal.muted).SingleLine()
+						ui.Row(c).Gap(5).AlignItems(ui.Baseline).Children(func() {
+							ui.Text(c, tl(val)).FontSize(16).FontWeight(700).TextColor(onOff(active, accent, pal.strong)).SingleLine()
+							if sub != "" {
+								ui.Text(c, tl(sub)).FontSize(10.5).TextColor(pal.faint).SingleLine()
+							}
+						})
+					})
+					if rightExtra != nil {
+						rightExtra()
+					}
+				})
+			}
+
+			kpi("today", "今日观看", fmt.Sprintf("%d", stats.TodayCount), "条", pal.accent, stats.TodayCount > 0, func() {
+				drawStatusOrb(c, "bento-today-orb", 16, pal.accent, stats.TodayCount > 0)
+			})
+			kpi("unfin", "待续播", fmt.Sprintf("%d", stats.UnfinishedCount), "条", ui.Hex("#ff9f43"), stats.UnfinishedCount > 0, nil)
+			kpi("rate", "完播率", fmt.Sprintf("%d%%", int(math.Round(float64(finRate*100)))), fmt.Sprintf("共%d条", stats.TotalCount), ui.Hex("#34d399"), finRate >= 0.6, func() {
+				drawMiniRingProgress(c, "bento-fin-ring", 28, finRate, ui.Hex("#34d399"))
+			})
+			durVal := "< 1m"
+			if stats.TotalWatchedDur >= time.Minute {
+				durVal = formatTotalWatchDur(stats.TotalWatchedDur)
+			}
+			kpi("dur", "累计时长", durVal, "", ui.Hex("#60a5fa"), false, nil)
+		})
+
+		// Row 2: Dual EvilCharts Neon Data Visualizations
+		ui.Row(c.Key("hub-bento-charts-row")).Gap(9).Wrap().AlignItems(ui.Stretch).Children(func() {
+			// Card A: EvilCharts 7-Day Neon Area Chart
+			trendCard := ui.Column(c.Key("bento-7day-card")).Padding(10, 14).Gap(6).Radius(14).Grow(1).MinWidth(260)
+			applyLiquidGlassCard(trendCard, pal.accent, sum7 > 0)
+			trendCard.Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						drawStatusOrb(c, "bento-trend-orb", 10, pal.accent, sum7 > 0)
+						ui.Text(c, tl("近 7 天观影趋势")).FontSize(11.5).FontWeight(600).TextColor(pal.strong).SingleLine()
+					})
+					ui.Text(c, tl(fmt.Sprintf("合计 %d 条 · 今日 %d", sum7, counts7[6]))).FontSize(10.5).TextColor(pal.muted).SingleLine()
+				})
+				spark := ui.Box(c.Key("bento-7day-neon")).WidthPercent(100).Height(42)
+				accent := pal.accent
+				gridCol := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.08))
+				spark.Draw(func(p *ui.Painter, r ui.Rect) {
+					if r.W <= 12 || r.H <= 12 {
+						return
+					}
+					const n = 7
+					padX, padY := float32(6), float32(5)
+					gw := r.W - padX*2
+					gh := r.H - padY*2
+					// Reference horizontal guide lines
+					p.Line(r.X+padX, r.Y+padY+gh*0.5, r.X+r.W-padX, r.Y+padY+gh*0.5, 0.75, gridCol)
+					p.Line(r.X+padX, r.Y+padY+gh, r.X+r.W-padX, r.Y+padY+gh, 0.75, gridCol)
+
+					pts := make([][2]float32, n)
+					var area ui.Path
+					for i := 0; i < n; i++ {
+						x := r.X + padX + gw*float32(i)/float32(n-1)
+						frac := float32(counts7[i]) / float32(max7)
+						y := r.Y + padY + gh*(1-frac)
+						pts[i] = [2]float32{x, y}
+						if i == 0 {
+							area.MoveTo(x, r.Y+r.H-padY)
+							area.LineTo(x, y)
+						} else {
+							area.LineTo(x, y)
+						}
+					}
+					area.LineTo(pts[n-1][0], r.Y+r.H-padY)
+					area.Close()
+					p.FillPathGradient(&area, ui.LinearGradient{
+						From:  accent.Alpha(0.34),
+						To:    accent.Alpha(0.02),
+						Angle: 180,
+					})
+					p.StrokePolyline(pts, 5.0, accent.Alpha(0.22))
+					p.StrokePolyline(pts, 2.0, accent)
+					for i, pt := range pts {
+						if i == n-1 {
+							p.Fill(ui.Rect{X: pt[0] - 5, Y: pt[1] - 5, W: 10, H: 10}, accent.Alpha(0.28), 5)
+							p.Fill(ui.Rect{X: pt[0] - 2.5, Y: pt[1] - 2.5, W: 5, H: 5}, ui.RGB(255, 255, 255), 2.5)
+						} else if counts7[i] > 0 {
+							p.Fill(ui.Rect{X: pt[0] - 2.2, Y: pt[1] - 2.2, W: 4.4, H: 4.4}, accent, 2.2)
+						}
+					}
+				})
+			})
+
+			// Card B: EvilCharts Cross-Platform Segmented Distribution Bar
+			if len(breakdown) > 0 && totalAll > 0 {
+				platCard := ui.Column(c.Key("bento-plat-card")).Padding(10, 14).Gap(8).Radius(14).Grow(1).MinWidth(240)
+				applyLiquidGlassCard(platCard, ui.Hex("#60a5fa"), false)
+				platCard.Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, tl("跨平台观看分布")).FontSize(11.5).FontWeight(600).TextColor(pal.strong).SingleLine()
+						ui.Text(c, tl(fmt.Sprintf("%d 个平台", len(breakdown)))).FontSize(10.5).TextColor(pal.muted).SingleLine()
+					})
+					// Multi-segment neon horizontal bar
+					bar := ui.Box(c.Key("bento-plat-bar")).WidthPercent(100).Height(9).Radius(4.5).Clip().
+						Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.08)))
+					bar.Draw(func(p *ui.Painter, r ui.Rect) {
+						if r.W <= 2 {
+							return
+						}
+						x := r.X
+						for i, seg := range breakdown {
+							frac := float32(seg.Count) / float32(totalAll)
+							sw := max(4, r.W*frac)
+							if i == len(breakdown)-1 || x+sw > r.X+r.W {
+								sw = max(0, r.X+r.W-x)
+							}
+							if sw > 0 {
+								p.Fill(ui.Rect{X: x, Y: r.Y, W: sw - 1, H: r.H}, a.hubSourceColor(seg.Source), 3)
+							}
+							x += sw
+						}
+					})
+					// Clickable platform share legend pills
+					ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+						u := &a.hubUI
+						for _, seg := range breakdown[:min(4, len(breakdown))] {
+							src := seg.Source
+							sc := a.hubSourceColor(src)
+							pct := int(math.Round(float64(seg.Count) / float64(totalAll) * 100))
+							on := u.filter == src
+							lb := attachTactileSpring(ui.ButtonBase(c.Key("bento-pl:"+string(src))).Height(20).PaddingX(7).Gap(4).Radius(10).
+								Row().Center().FocusRing(false).Label(tl("筛选平台：" + a.hubSourceLabel(src))), 1.04, 0.95, 1)
+							lb.Background(onOff(on, sc.Alpha(0.20), pal.pillBg)).Border(1, onOff(on, sc.Alpha(0.55), pal.hairline))
+							lb.Children(func() {
+								ui.Box(c).Size(5.5, 5.5).Radius(3).Background(sc)
+								ui.Text(c, tl(fmt.Sprintf("%s %d%%", a.hubSourceLabel(src), pct))).FontSize(10).
+									FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, sc, pal.muted)).SingleLine()
+							})
+							if lb.Clicked() {
+								if on {
+									u.filter = ""
+								} else {
+									u.filter = src
+								}
+							}
 						}
 					})
 				})
-				if rightExtra != nil {
-					rightExtra()
-				}
-			})
-		}
-
-		kpi("today", "今日观看", fmt.Sprintf("%d", stats.TodayCount), "条", pal.accent, stats.TodayCount > 0, func() {
-			drawStatusOrb(c, "bento-today-orb", 16, pal.accent, stats.TodayCount > 0)
-		})
-		kpi("unfin", "待续播", fmt.Sprintf("%d", stats.UnfinishedCount), "条", ui.Hex("#ff9f43"), stats.UnfinishedCount > 0, nil)
-		kpi("rate", "完播率", fmt.Sprintf("%d%%", int(math.Round(float64(finRate*100)))), fmt.Sprintf("共%d条", stats.TotalCount), ui.Hex("#34d399"), finRate >= 0.6, func() {
-			drawMiniRingProgress(c, "bento-fin-ring", 28, finRate, ui.Hex("#34d399"))
-		})
-		durVal := "< 1m"
-		if stats.TotalWatchedDur >= time.Minute {
-			durVal = formatTotalWatchDur(stats.TotalWatchedDur)
-		}
-		kpi("dur", "累计时长", durVal, "", ui.Hex("#60a5fa"), false, nil)
-
-		// EvilCharts-style 7-Day Neon Area Sparkchart Tile
-		chartTile := ui.Row(c.Key("bento-7day-chart")).Height(54).Padding(8, 12).Gap(10).Radius(14).
-			AlignItems(ui.Center).Grow(1).MinWidth(186)
-		applyLiquidGlassCard(chartTile, pal.accent, sum7 > 0)
-		chartTile.Tooltip(tl(fmt.Sprintf("近 7 天累计观看 %d 条（今日 %d 条）", sum7, counts7[6])))
-		chartTile.Children(func() {
-			ui.Column(c).Gap(2).Shrink(0).Children(func() {
-				ui.Text(c, tl("近 7 天趋势")).FontSize(10.5).FontWeight(500).TextColor(pal.muted).SingleLine()
-				ui.Text(c, tl(fmt.Sprintf("%d 条", sum7))).FontSize(14).FontWeight(700).TextColor(pal.strong).SingleLine()
-			})
-			spark := ui.Box(c.Key("bento-7day-neon")).Grow(1).Height(34).MinWidth(84)
-			accent := pal.accent
-			spark.Draw(func(p *ui.Painter, r ui.Rect) {
-				if r.W <= 8 || r.H <= 8 {
-					return
-				}
-				const n = 7
-				padX, padY := float32(4), float32(4)
-				gw := r.W - padX*2
-				gh := r.H - padY*2
-				pts := make([][2]float32, n)
-				var area ui.Path
-				for i := 0; i < n; i++ {
-					x := r.X + padX + gw*float32(i)/float32(n-1)
-					frac := float32(counts7[i]) / float32(max7)
-					y := r.Y + padY + gh*(1-frac)
-					pts[i] = [2]float32{x, y}
-					if i == 0 {
-						area.MoveTo(x, r.Y+r.H-padY)
-						area.LineTo(x, y)
-					} else {
-						area.LineTo(x, y)
-					}
-				}
-				area.LineTo(pts[n-1][0], r.Y+r.H-padY)
-				area.Close()
-				p.FillPathGradient(&area, ui.LinearGradient{
-					From:  accent.Alpha(0.32),
-					To:    accent.Alpha(0.02),
-					Angle: 180,
-				})
-				p.StrokePolyline(pts, 4.5, accent.Alpha(0.22))
-				p.StrokePolyline(pts, 1.8, accent)
-				for i, pt := range pts {
-					if i == n-1 {
-						p.Fill(ui.Rect{X: pt[0] - 4.5, Y: pt[1] - 4.5, W: 9, H: 9}, accent.Alpha(0.28), 4.5)
-						p.Fill(ui.Rect{X: pt[0] - 2.5, Y: pt[1] - 2.5, W: 5, H: 5}, ui.RGB(255, 255, 255), 2.5)
-					} else if counts7[i] > 0 {
-						p.Fill(ui.Rect{X: pt[0] - 2, Y: pt[1] - 2, W: 4, H: 4}, accent, 2)
-					}
-				}
-			})
-		})
-	})
-
-	// Frequent creators quick-filter chips directly below the Bento KPI row
-	if authors := topWatchedAuthors(items, filter, 5); len(authors) > 0 {
-		u := &a.hubUI
-		ui.Row(c.Key("hub-top-authors-row")).Padding(2, 18, 2, 18).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("常看作者")).FontSize(11).TextColor(pal.faint).SingleLine()
-			for _, au := range authors {
-				tag := "@" + au.Name
-				on := u.historyQuery == tag
-				ab := attachTactileSpring(ui.ButtonBase(c.Key("hub-top-au:"+au.Name)).Height(24).PaddingX(9).Gap(4).Radius(12).Row().Center().
-					FocusRing(false).Label(tl("筛选作者："+au.Name)), 1.03, 0.96, 1)
-				if on {
-					ab.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
-				} else {
-					ab.Background(onOff(ab.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
-				}
-				ab.Children(func() {
-					ui.Text(c, tl(fmt.Sprintf("@%s (%d)", au.Name, au.Count))).FontSize(11).
-						FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
-				})
-				if ab.Clicked() {
-					if on {
-						u.historyQuery = ""
-					} else {
-						u.historyQuery = tag
-					}
-				}
 			}
 		})
+
+		// Frequent creators quick-filter chips directly below the Bento Dashboard
+		if authors := topWatchedAuthors(items, filter, 5); len(authors) > 0 {
+			u := &a.hubUI
+			ui.Row(c.Key("hub-top-authors-row")).Padding(1, 0, 0, 0).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, tl("常看作者")).FontSize(11).TextColor(pal.faint).SingleLine()
+				for _, au := range authors {
+					tag := "@" + au.Name
+					on := u.historyQuery == tag
+					ab := attachTactileSpring(ui.ButtonBase(c.Key("hub-top-au:"+au.Name)).Height(24).PaddingX(9).Gap(4).Radius(12).Row().Center().
+						FocusRing(false).Label(tl("筛选作者："+au.Name)), 1.03, 0.96, 1)
+					if on {
+						ab.Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45))
+					} else {
+						ab.Background(onOff(ab.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline)
+					}
+					ab.Children(func() {
+						ui.Text(c, tl(fmt.Sprintf("@%s (%d)", au.Name, au.Count))).FontSize(11).
+							FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
+					})
+					if ab.Clicked() {
+						if on {
+							u.historyQuery = ""
+						} else {
+							u.historyQuery = tag
+						}
+					}
+				}
+			})
+		}
+	})
+}
+
+// drawSettingsBentoHero renders a BoardUI live telemetry Bento strip at the
+// top of Settings showing SuperRes, 10-band EQ, Sleep Timer, and Watch stats.
+func (a *app) drawSettingsBentoHero(c *ui.Context) {
+	srStats := uivideo.ActiveSuperResStats()
+	srActive := uivideo.GetSuperResMode() != uivideo.SuperResOff
+	srVal := "未启用"
+	if srActive {
+		if srStats.Badge != "" {
+			srVal = srStats.Badge
+		} else {
+			srVal = "已开启"
+		}
 	}
+	eqVal := "直通原声"
+	if a.eq.Enabled {
+		eqVal = a.eqPresetName()
+	}
+	sleepVal := "未开启"
+	if s := a.sleepTimerShortLabel(); s != "" {
+		sleepVal = s
+	}
+	todayVal := "0 条"
+	if a.hub != nil && !a.hub.Paused() {
+		st := computeHubWatchStats(a.hub.Recent(200), "", a.clockNow())
+		todayVal = fmt.Sprintf("%d 条", st.TodayCount)
+	}
+
+	ui.Row(c.Key("settings-bento-hero")).Padding(10, 22, 4, 22).Gap(8).Wrap().AlignItems(ui.Stretch).Children(func() {
+		tile := func(k, title, val string, col ui.Color, active bool, onClick func()) {
+			b := attachTactileSpring(ui.ButtonBase(c.Key("set-hero:"+k)).Height(48).Padding(7, 11).Gap(8).Radius(13).
+				Row().AlignItems(ui.Center).Grow(1).MinWidth(132).FocusRing(false).Label(tl(title+"："+val)), 1.02, 0.97, 1.5)
+			applyLiquidGlassCard(b, col, active)
+			b.Children(func() {
+				drawStatusOrb(c, "set-hero-orb:"+k, 13, col, active)
+				ui.Column(c).Gap(1).Grow(1).MinWidth(0).Children(func() {
+					ui.Text(c, tl(title)).FontSize(10).TextColor(pal.muted).SingleLine()
+					ui.Text(c, tl(val)).FontSize(12).FontWeight(700).TextColor(onOff(active, col, pal.text)).SingleLine()
+				})
+			})
+			if b.Clicked() && onClick != nil {
+				onClick()
+			}
+		}
+
+		tile("sr", "GPU 超分", srVal, ui.Hex("#38bdf8"), srActive, func() {
+			a.settingsPage = settingsLook
+		})
+		tile("eq", "10 段 EQ", eqVal, pal.accent, a.eq.Enabled, func() {
+			a.settingsOpen = false
+			a.eqOpen = true
+		})
+		tile("sleep", "睡眠定时", sleepVal, ui.Hex("#a78bfa"), a.sleepTimer.mode != sleepOff, func() {
+			if a.sleepTimer.mode == sleepOff {
+				a.setSleepTimerMinutes(30)
+			} else {
+				a.setSleepTimerMinutes(0)
+			}
+		})
+		tile("hist", "今日观影", todayVal, ui.Hex("#34d399"), todayVal != "0 条", func() {
+			a.settingsOpen = false
+			a.openHubHistory()
+		})
+	})
 }

@@ -82,6 +82,7 @@ func (a *app) eqTopButton(c *ui.Context) {
 func (a *app) drawEQCurve(c *ui.Context) {
 	card := ui.Box(c.Key("eq-curve-box")).WidthPercent(100).Height(152).Radius(16).Clip()
 	applyLiquidGlassCard(card, pal.accent, a.eq.Enabled)
+	attachRotatingConicBorder(card, 16, a.eq.Enabled, pal.accent)
 
 	cfg := a.eq
 	// Morph all 10 EQ bands & preamp smoothly with spring physics whenever the
@@ -188,11 +189,29 @@ func (a *app) drawEQCurve(c *ui.Context) {
 			Angle: 180,
 		})
 
-		// Outer glow + crisp curve core
-		if cfg.Enabled {
-			p.StrokePolyline(pts, 6.0, accent.Alpha(0.22))
+		// Outer glow + EvilCharts multi-stop neon spectrum gradient curve core
+		var curvePath ui.Path
+		for i, pt := range pts {
+			if i == 0 {
+				curvePath.MoveTo(pt[0], pt[1])
+			} else {
+				curvePath.LineTo(pt[0], pt[1])
+			}
 		}
-		p.StrokePolyline(pts, 2.2, lineCol)
+		if cfg.Enabled {
+			p.StrokePolyline(pts, 6.5, accent.Alpha(0.24))
+			p.StrokePathGradient(&curvePath, 2.4, ui.LinearGradient{
+				Angle: 90,
+				Oklab: true,
+				Stops: []ui.GradientStop{
+					{Color: accent, At: 0},
+					{Color: ui.Hex("#38bdf8"), At: 0.52},
+					{Color: ui.Hex("#a855f7"), At: 1},
+				},
+			})
+		} else {
+			p.StrokePolyline(pts, 2.2, lineCol)
+		}
 
 		// EvilCharts-style luminous vertical beam under boosted/cut bands + glowing nodes
 		for i, hz := range media.EQBandFreqs {

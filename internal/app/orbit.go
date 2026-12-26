@@ -1725,6 +1725,7 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 				field.Shadow(0, 16, 40, -8, pal.searchShadow)
 			}
 		}
+		attachRotatingConicBorder(field, 27, focused || field.Hovered(), pal.accent)
 		field.Children(func() {
 			ui.Icon(c, iconSearch).Size(16, 16).TextColor(onOff(focused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("orbit-search"), &a.query).Bind(&a.searchBox).Grow(1).
@@ -1785,8 +1786,8 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			AlignItems(ui.Center).Justify(ui.Center)).Children(func() {
 			for _, s := range orbitSources {
 				on := a.orbit.source == s.id
-				b := ui.ButtonBase(c.Key("src:" + s.label)).Height(28).PaddingX(13).Radius(14).Gap(5).
-					Row().Center().FocusRing(false).Label(tl(s.label))
+				b := attachTactileSpring(ui.ButtonBase(c.Key("src:"+s.label)).Height(28).PaddingX(13).Radius(14).Gap(5).
+					Row().Center().FocusRing(false).Label(tl(s.label)), 1.03, 0.95, 1)
 				bg, tc := ui.Transparent, pal.muted
 				switch {
 				case on:
@@ -1795,7 +1796,7 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 				case b.Hovered():
 					bg, tc = pal.tabHoverBg, pal.text
 				}
-				b.Background(bg).Children(func() {
+				b.Background(b.AnimateColor("src-bg", bg, ui.Animation{Duration: 150 * time.Millisecond, Oklab: true})).Children(func() {
 					if on {
 						ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
 					}

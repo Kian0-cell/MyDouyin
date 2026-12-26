@@ -2222,8 +2222,8 @@ func (a *app) settingsDialog(c *ui.Context) {
 						for _, p := range sec.pages {
 							name := settingsPageNames[p]
 							on := !searching && p == a.settingsPage
-							b := ui.ButtonBase(c.Key("settings-nav-"+name)).Role(ui.RoleTab).AccessSelected(on).Label(tl(name)).
-								Row().Height(38).Padding(0, 10, 0, 4).Gap(9).Radius(11).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false)
+							b := attachTactileSpring(ui.ButtonBase(c.Key("settings-nav-"+name)).Role(ui.RoleTab).AccessSelected(on).Label(tl(name)).
+								Row().Height(38).Padding(0, 10, 0, 4).Gap(9).Radius(11).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false), 1.015, 0.975, 0.5)
 							switch {
 							case on:
 								b.Gradient(pal.accent.Alpha(onOff(pal.dark, float32(0.20), 0.14)), pal.accent.Alpha(onOff(pal.dark, float32(0.06), 0.04)), 90).
@@ -2353,6 +2353,9 @@ func (a *app) settingsDialog(c *ui.Context) {
 						}
 					})
 					ui.Box(c).Height(1).Background(pal.hairline)
+					if !searching {
+						a.drawSettingsBentoHero(c)
+					}
 					if !searching && a.settingsPage == settingsModes {
 						// Strict single-row 6-group capsule dock (zero secondary sub-tabs below).
 						barBg := onOff(pal.dark, ui.RGBA(0, 0, 0, 0.24), ui.RGBA(15, 23, 42, 0.035))
