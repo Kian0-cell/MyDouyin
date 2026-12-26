@@ -399,20 +399,19 @@ func (s *splitAudio) seek(v time.Duration, now time.Time) {
 const splitSettledSpeed = 1 + 1e-9
 
 // setSpeed plays the sound at requested, on its way to target, the user's
-// speed.
+// speed. Updates speed and pitch preservation atomically so long-press boost
+// (1x -> 2x/3x -> 1x) never produces a transient chipmunk pitch burst.
 func (s *splitAudio) setSpeed(requested, target float64) {
 	before := s.speed
-	if speed := splitPlaybackSpeed(s.speed, requested, target); speed != s.speed {
-		s.speed = s.p.SetSpeed(speed).Speed()
-	}
-	pitch := splitPreservesPitch(target, s.speed)
-	if s.p.PreservesPitch() != pitch {
-		s.p.SetPreservesPitch(pitch)
+	nextSpeed := splitPlaybackSpeed(s.speed, requested, target)
+	pitch := splitPreservesPitch(target, nextSpeed)
+	if nextSpeed != s.speed || s.p.PreservesPitch() != pitch {
+		s.speed = s.p.SetSpeedAndPitch(nextSpeed, pitch).Speed()
 	}
 	if s.speed != 1 {
 		s.resampled = s.resampled || !pitch
 	} else if s.resampled && before != 1 {
-		s.p.SetSpeed(splitSettledSpeed)
+		s.p.SetSpeedAndPitch(splitSettledSpeed, false)
 	}
 }
 

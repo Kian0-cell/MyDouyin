@@ -410,8 +410,9 @@ func (v *voice) mix(out []float32, master float64, at, heard int64, rate int) bo
 func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 	v.retarget(v.gains(master))
 	step := v.rate / float64(rate) * v.speed
-	if v.st != nil && v.st.on {
-		// Stretched to the speed already.
+	if v.st != nil && (v.st.on || v.pitch) {
+		// Stretched (or entering stretch on next hop): never resample
+		// remaining buffered frames at 2x/3x chipmunk pitch.
 		step = v.rate / float64(rate)
 	}
 	// The spline reaches 2 frames ahead, the sinc further the faster.

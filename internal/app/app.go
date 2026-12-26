@@ -3020,7 +3020,7 @@ func (a *app) applyRate() {
 	for _, p := range a.pages {
 		for _, sl := range p.list {
 			if sl.ap != nil {
-				sl.ap.SetSpeed(r)
+				sl.ap.SetSpeedAndPitch(r, math.Abs(r-1) > 0.01)
 			}
 			if sl.live != nil && sl.v.Live == nil {
 				sl.live.SetSpeed(r)

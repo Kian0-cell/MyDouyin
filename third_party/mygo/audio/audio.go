@@ -487,6 +487,27 @@ func (p *Player) SetPreservesPitch(on bool) *Player {
 	return p
 }
 
+// SetSpeedAndPitch updates speed and pitch preservation atomically under a
+// single mixer lock so the audio output thread never mixes a transient block
+// at 2x/3x speed before time-stretching is enabled (eliminating chipmunk bursts
+// when toggling long-press fast-forward boost).
+func (p *Player) SetSpeedAndPitch(s float64, preservePitch bool) *Player {
+	mu.Lock()
+	defer mu.Unlock()
+	v := p.v
+	if v.closed {
+		return p
+	}
+	v.pitch = preservePitch
+	if preservePitch && v.st == nil {
+		v.stretch()
+	}
+	if s > 0 && !math.IsInf(s, 0) {
+		v.speed = min(s, 16)
+	}
+	return p
+}
+
 // PreservesPitch reports whether the player keeps its pitch at its speed.
 func (p *Player) PreservesPitch() bool {
 	mu.Lock()
