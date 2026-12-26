@@ -4,12 +4,93 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"douyin/internal/dy"
 	"douyin/internal/hub"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+var orbitReadClipboard = mygo.Clipboard.ReadText
+
+// detectOrbitClipboardLink inspects text for a supported video share URL
+// (Douyin, Bilibili, YouTube, TikTok, Hongguo) and returns (platformLabel, url).
+func detectOrbitClipboardLink(raw string) (platform, link string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 1024 {
+		return "", ""
+	}
+	idx := strings.Index(s, "https://")
+	if idx < 0 {
+		idx = strings.Index(s, "http://")
+	}
+	if idx < 0 {
+		return "", ""
+	}
+	rest := s[idx:]
+	end := strings.IndexAny(rest, " \t\r\n\"'<>，。！？）】》")
+	if end > 0 {
+		rest = rest[:end]
+	}
+	low := strings.ToLower(rest)
+	switch {
+	case strings.Contains(low, "v.douyin.com/") || strings.Contains(low, "douyin.com/video/") || strings.Contains(low, "douyin.com/note/") || strings.Contains(low, "iesdouyin.com/"):
+		return "抖音", rest
+	case strings.Contains(low, "b23.tv/") || strings.Contains(low, "bilibili.com/video/"):
+		return "B 站", rest
+	case strings.Contains(low, "youtu.be/") || strings.Contains(low, "youtube.com/watch") || strings.Contains(low, "youtube.com/shorts/"):
+		return "YouTube", rest
+	case strings.Contains(low, "tiktok.com/"):
+		return "TikTok", rest
+	default:
+		return "", ""
+	}
+}
+
+// orbitClipboardPill checks the clipboard at most every 1.2s while on Gravity
+// Field and surfaces a Liquid Glass one-click playback pill when a supported
+// video share link is detected.
+func (a *app) orbitClipboardPill(c *ui.Context, hw float32) {
+	now := a.clockNow()
+	if now.Sub(a.orbit.clipCheckedAt) >= 1200*time.Millisecond {
+		a.orbit.clipCheckedAt = now
+		if orbitReadClipboard != nil {
+			plat, link := detectOrbitClipboardLink(orbitReadClipboard())
+			if link != "" && link != a.orbit.clipDismissed {
+				a.orbit.clipPlatform, a.orbit.clipLink = plat, link
+			} else if link == "" {
+				a.orbit.clipPlatform, a.orbit.clipLink = "", ""
+			}
+		}
+	}
+	if a.orbit.clipLink == "" || a.orbit.clipLink == a.orbit.clipDismissed {
+		return
+	}
+	link := a.orbit.clipLink
+	plat := a.orbit.clipPlatform
+	applyLiquidGlassChrome(ui.Row(c.Key("orbit-clip-pill")).Margin(10, 0, 0, 0).MaxWidth(min(hw, 440)).
+		Height(32).Padding(0, 6, 0, 11).Gap(7).Radius(16).AlignItems(ui.Center)).Children(func() {
+		ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent).Shrink(0)
+		openBtn := ui.ButtonBase(c.Key("orbit-clip-open")).Height(28).Row().AlignItems(ui.Center).Gap(6).
+			Grow(1).Shrink(1).MinWidth(0).FocusRing(false).Label(tl("打开剪贴板视频链接"))
+		openBtn.Children(func() {
+			ui.Text(c, tl("检测到 "+plat+" 链接")).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine().Shrink(0)
+			ui.Text(c, tl("· 一键直达播放")).FontSize(11.5).FontWeight(500).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0)
+		})
+		if openBtn.Clicked() {
+			a.orbit.clipDismissed = link
+			a.orbit.clipLink = ""
+			a.query = link
+			a.search(link)
+		}
+		if iconButton(c.Key("orbit-clip-close"), iconClose, 10, pal.muted, "忽略此链接").Clicked() {
+			a.orbit.clipDismissed = link
+			a.orbit.clipLink = ""
+		}
+	})
+}
 
 // orbitDepthWeights assigns each of the 8 orbital cards a 3D parallax depth
 // factor (near / mid / far) so pointer movement produces subtle VisionOS-style

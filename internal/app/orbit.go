@@ -50,6 +50,10 @@ type orbitState struct {
 	unwatchedOnly  bool            // 「只看未看过」 filter on orbital cards
 	dismissed      map[string]bool // session-dismissed video IDs (不感兴趣)
 	hoveredIdx     int             // last-frame hovered card index (-1 = none) for Spotlight Focus
+	clipCheckedAt  time.Time       // last clipboard radar poll timestamp
+	clipPlatform   string          // detected clipboard link platform label
+	clipLink       string          // detected clipboard video link
+	clipDismissed  string          // dismissed clipboard link for this session
 	offset         int             // starting index for 「换一批」 cycling
 	pendingAdvance bool            // waiting for a freshly fetched ring before advancing
 	theme          string          // "", "light", or "dark"; "" follows system appearance
@@ -640,6 +644,17 @@ func (a *app) orbitView(c *ui.Context) {
 func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
 	ringNo := (a.orbit.offset / orbitRing) + 1
 	ui.Row(c.Key("orbit-footer-row")).Absolute().Bottom(14).Left(0).Right(0).Justify(ui.Center).Gap(8).ZIndex(18).Children(func() {
+		if a.orbit.offset > 0 {
+			pb := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-prev-pill")).Height(28).PaddingX(10).
+				Radius(14).Row().Center().Gap(4).FocusRing(false)).Label(tl("返回上一批画面"))
+			pb.Children(func() {
+				ui.Text(c, tl("← 上一批")).FontSize(11).FontWeight(500).
+					TextColor(onOff(pb.Hovered(), pal.strong, pal.muted)).SingleLine()
+			})
+			if pb.Clicked() {
+				a.prevOrbit()
+			}
+		}
 		b := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-batch-pill")).Height(28).PaddingX(13).
 			Radius(14).Row().Center().Gap(6).FocusRing(false)).Label(tl("切换下一批画面"))
 		b.Children(func() {
@@ -1871,6 +1886,10 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 		}
 
+		if !focused && !a.orbit.hotOpen {
+			a.orbitClipboardPill(c, hw)
+		}
+
 		a.orbitPopover(c, hw, q, focused)
 	})
 }
@@ -1896,7 +1915,11 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		return
 	}
 
-	applyLiquidGlassChrome(ui.Column(c.Key("orbit-popover")).Width(min(hw, 440)).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18)).
+	popW := min(hw, 440)
+	if isHot && len(words) >= 6 {
+		popW = min(max(hw, 500), 560)
+	}
+	applyLiquidGlassChrome(ui.Column(c.Key("orbit-popover")).Width(popW).Margin(12, 0, 0, 0).Padding(10, 8).Radius(18)).
 		Label(tl("搜索建议")).Children(func() {
 		if showHub && q == "" {
 			a.hubRecentRows(c, history, func(w string) {
@@ -1908,7 +1931,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		if isHot {
 			ui.Row(c).Padding(2, 10, 8, 10).AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
-				ui.Text(c, tl("抖音热搜")).FontSize(11.5).FontWeight(600).TextColor(pal.muted).Grow(1)
+				ui.Text(c, tl("抖音实时热搜榜")).FontSize(11.5).FontWeight(700).TextColor(pal.strong).Grow(1)
 				closeBtn := ui.ButtonBase(c.Key("hot-close")).FocusRing(false).Label(tl("收起热搜"))
 				closeBtn.Children(func() {
 					ui.Text(c, tl("收起")).FontSize(11).TextColor(onOff(closeBtn.Hovered(), pal.text, pal.muted))
@@ -1917,6 +1940,55 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 					a.orbit.hotOpen = false
 				}
 			})
+			half := (len(words) + 1) / 2
+			renderHotItem := func(i int) {
+				word := words[i]
+				row := ui.Row(c.Key(fmt.Sprintf("pop:%d:%s", i, word))).Height(32).PaddingX(8).Gap(7).Radius(9).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(word))
+				row.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						a.query = word
+						a.orbit.hotOpen = false
+						a.search(word)
+						return true
+					}
+					return false
+				})
+				if row.Hovered() {
+					row.Background(pal.popoverHover)
+				}
+				row.Children(func() {
+					rank, col, badgeBg := fmt.Sprint(i+1), pal.faint, ui.Transparent
+					if i == 0 {
+						col, badgeBg = pal.accent, pal.accent.Alpha(0.18)
+					} else if i < 3 {
+						col, badgeBg = ui.Hex("#ff9f43"), ui.RGBA(255, 159, 67, 0.16)
+					}
+					ui.Box(c).Size(18, 18).Radius(5).Background(badgeBg).Center().Shrink(0).Children(func() {
+						ui.Text(c, tl(rank)).FontSize(11).FontWeight(700).TextColor(col)
+					})
+					ui.Text(c, tl(word)).FontSize(12.5).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					if i < len(a.hot) && a.hot[i].Value > 0 {
+						ui.Text(c, tl(count(a.hot[i].Value))).FontSize(10.5).TextColor(pal.faint).Shrink(0)
+					}
+				})
+			}
+			ui.Row(c.Key("hot-2col")).Gap(6).AlignItems(ui.Start).Children(func() {
+				ui.Column(c.Key("hot-left")).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+					for i := 0; i < half; i++ {
+						renderHotItem(i)
+					}
+				})
+				ui.Column(c.Key("hot-right")).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+					for i := half; i < len(words); i++ {
+						renderHotItem(i)
+					}
+				})
+			})
+			if showHub {
+				a.hubEverywhereRow(c, q)
+			}
+			return
 		}
 		for i, word := range words {
 			row := ui.Row(c.Key(fmt.Sprintf("pop:%d:%s", i, word))).Height(34).PaddingX(10).Gap(10).Radius(10).
@@ -1934,24 +2006,8 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 				row.Background(pal.popoverHover)
 			}
 			row.Children(func() {
-				if !isHot {
-					ui.Icon(c, iconSearch).Size(12, 12).TextColor(pal.faint)
-					ui.Text(c, tl(word)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-					return
-				}
-				rank, col, badgeBg := fmt.Sprint(i+1), pal.faint, ui.Transparent
-				if i == 0 {
-					col, badgeBg = pal.accent, pal.accent.Alpha(0.16)
-				} else if i < 3 {
-					col, badgeBg = ui.Hex("#ff9f43"), ui.RGBA(255, 159, 67, 0.16)
-				}
-				ui.Box(c).Size(20, 20).Radius(6).Background(badgeBg).Center().Children(func() {
-					ui.Text(c, tl(rank)).FontSize(11.5).FontWeight(700).TextColor(col)
-				})
+				ui.Icon(c, iconSearch).Size(12, 12).TextColor(pal.faint)
 				ui.Text(c, tl(word)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-				if v := a.hot[i].Value; v > 0 {
-					ui.Text(c, tl(count(v))).FontSize(11).TextColor(pal.faint)
-				}
 			})
 		}
 		if showHub {
@@ -2070,6 +2126,9 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 				ui.Row(c).Absolute().Top(10).Left(10).Height(22).PaddingX(8).Radius(11).
 					AlignItems(ui.Center).Gap(5).Background(ui.RGBA(10, 12, 18, 0.62)).
 					Border(1, ui.RGBA(255, 255, 255, 0.16)).Children(func() {
+					if hovered {
+						ui.Text(c, fmt.Sprintf("#%d", i+1)).FontSize(10).FontWeight(700).TextColor(pal.accent).SingleLine()
+					}
 					ui.Text(c, tl(lengthLabel(v))).FontSize(10.5).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.94))
 					if a.orbit.source == orbitForYou {
 						if reason := a.orbitTasteReason(v); reason != "" {

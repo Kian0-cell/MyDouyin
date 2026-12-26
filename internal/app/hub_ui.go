@@ -379,6 +379,7 @@ type hubUIState struct {
 	mode       hubPanelMode
 	filter           hub.Source // "" lists every source
 	unfinished       bool       // true shows only items with resumable progress
+	statusFilter     string     // "", "unfinished", "finished"
 	longOnly         bool       // true shows only long videos (>= 3 minutes)
 	timeRange        string     // "", "today", "week", "older"
 	sortUnfinished   bool       // true floats unfinished items to the top
@@ -1212,6 +1213,36 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 			}
 		})
 
+		statuses := []struct{ id, label string }{
+			{"", "全部"},
+			{"unfinished", "未看完"},
+			{"finished", "已看完"},
+		}
+		ui.Row(c.Key("hub-status-seg")).Padding(2).Gap(2).Radius(9).AlignItems(ui.Center).
+			Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.24), ui.RGBA(15, 23, 42, 0.05))).
+			Border(1, pal.hairline).Children(func() {
+			for _, st := range statuses {
+				on := u.statusFilter == st.id
+				b := ui.ButtonBase(c.Key("hub-status:"+st.id)).Height(24).PaddingX(8).Radius(7).Center().
+					FocusRing(false).Label(tl("观看状态：" + st.label))
+				if on {
+					b.Background(pal.tabActiveBg).Border(1, pal.tabActiveBd)
+				} else if b.Hovered() {
+					b.Background(pal.hover)
+				}
+				b.Children(func() {
+					ui.Text(c, tl(st.label)).FontSize(11.5).FontWeight(onOff(on, 600, 500)).
+						TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
+				})
+				if b.Clicked() {
+					u.statusFilter = st.id
+					if st.id == "finished" {
+						u.unfinished = false
+					}
+				}
+			}
+		})
+
 		sortBtn := ui.ButtonBase(c.Key("hub-sort-toggle")).Height(26).PaddingX(10).Radius(13).Row().Gap(4).Center().
 			FocusRing(false).Label(tl("切换排序方式"))
 		if u.sortUnfinished {
@@ -1258,11 +1289,20 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 		expBtn := ui.ButtonBase(c.Key("hub-export-md")).Height(26).PaddingX(10).Radius(13).Center().
 			FocusRing(false).Label(tl("导出观看记录为 Markdown"))
 		expBtn.Background(onOff(expBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline).Children(func() {
-			ui.Text(c, tl("导出记录")).FontSize(11.5).FontWeight(500).
+			ui.Text(c, tl("导出 MD")).FontSize(11.5).FontWeight(500).
 				TextColor(onOff(expBtn.Hovered(), pal.text, pal.muted)).SingleLine()
 		})
 		if expBtn.Clicked() {
 			a.exportHubHistoryMarkdown()
+		}
+		jsonBtn := ui.ButtonBase(c.Key("hub-export-json")).Height(26).PaddingX(10).Radius(13).Center().
+			FocusRing(false).Label(tl("导出观看记录为 JSON 备份"))
+		jsonBtn.Background(onOff(jsonBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline).Children(func() {
+			ui.Text(c, tl("备份 JSON")).FontSize(11.5).FontWeight(500).
+				TextColor(onOff(jsonBtn.Hovered(), pal.text, pal.muted)).SingleLine()
+		})
+		if jsonBtn.Clicked() {
+			a.exportHubHistoryJSON()
 		}
 		if finishedCount > 0 && !u.unfinished {
 			cf := ui.ButtonBase(c.Key("hub-clear-finished")).Height(26).PaddingX(10).Radius(13).Center().
@@ -1495,6 +1535,10 @@ func hubMatchesTimeRange(watchedAt, now time.Time, timeRange string) bool {
 }
 
 func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, longOnly bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
+	return hubTimelineFilteredStatus(items, filter, unfinished, "", longOnly, timeRange, sortUnfinished, query, now, cols)
+}
+
+func hubTimelineFilteredStatus(items []hub.Item, filter hub.Source, unfinished bool, statusFilter string, longOnly bool, timeRange string, sortUnfinished bool, query string, now time.Time, cols int) []hubLine {
 	pq := parseSmartQuery(query)
 	filtered := make([]hub.Item, 0, len(items))
 	for _, it := range items {
@@ -1502,6 +1546,9 @@ func hubTimelineFiltered(items []hub.Item, filter hub.Source, unfinished bool, l
 			continue
 		}
 		if unfinished && !it.Unfinished() {
+			continue
+		}
+		if !hubStatusMatch(it, statusFilter) {
 			continue
 		}
 		if longOnly && it.Duration < 3*time.Minute {
@@ -1617,6 +1664,7 @@ type hubTimelineKey struct {
 	rev            uint64
 	filter         hub.Source
 	unfinished     bool
+	statusFilter   string
 	longOnly       bool
 	timeRange      string
 	sortUnfinished bool
@@ -1691,12 +1739,12 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 	u := &a.hubUI
 	y, m, d := now.Date()
 	qNorm := strings.ToLower(strings.TrimSpace(u.historyQuery))
-	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
+	key := hubTimelineKey{u.itemsRev, u.filter, u.unfinished, u.statusFilter, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, cols, time.Date(y, m, d, 0, 0, 0, 0, now.Location())}
 	if prev := u.timeline.key; prev != key {
-		if prev.query != key.query || prev.filter != key.filter || prev.unfinished != key.unfinished || prev.longOnly != key.longOnly || prev.timeRange != key.timeRange || prev.sortUnfinished != key.sortUnfinished {
+		if prev.query != key.query || prev.filter != key.filter || prev.unfinished != key.unfinished || prev.statusFilter != key.statusFilter || prev.longOnly != key.longOnly || prev.timeRange != key.timeRange || prev.sortUnfinished != key.sortUnfinished {
 			u.list = ui.ListState{}
 		}
-		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFiltered(u.items, u.filter, u.unfinished, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
+		u.timeline = hubTimelineCache{key: key, lines: hubTimelineFilteredStatus(u.items, u.filter, u.unfinished, u.statusFilter, u.longOnly, u.timeRange, u.sortUnfinished, qNorm, now, cols)}
 	}
 	lines := u.timeline.lines
 	colW := hubColW(panelW, cols)
@@ -1752,6 +1800,7 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 			if stats.TotalWatchedDur >= time.Minute {
 				statPill("dur", "累计时长", formatTotalWatchDur(stats.TotalWatchedDur), false)
 			}
+			a.drawHub7DaySparkbar(c, u.items, u.filter, now)
 			for _, au := range topWatchedAuthors(u.items, u.filter, 4) {
 				tag := "@" + au.Name
 				on := strings.EqualFold(strings.TrimSpace(u.historyQuery), tag)
@@ -2229,6 +2278,24 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 			})
 			rb.Children(func() {
 				ui.Text(c, tl("从头看")).FontSize(10).FontWeight(600).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
+			})
+
+			db := ui.Box(c.Key("hub-done-item:" + it.Key())).Absolute().Top(6).Right(102).
+				Height(20).PaddingX(7).Radius(10).Center().Cursor(ui.CursorPointer).
+				Background(pal.pillBg).Border(1, pal.hairline).
+				Label(tl("标记已看完 " + title))
+			if db.Hovered() {
+				db.Background(pal.accent.Alpha(0.20)).Border(1, pal.accent.Alpha(0.50))
+			}
+			db.HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+					a.markHubItemFinished(it)
+					return true
+				}
+				return false
+			})
+			db.Children(func() {
+				ui.Text(c, tl("✓ 已看")).FontSize(10).FontWeight(600).TextColor(onOff(db.Hovered(), pal.accent, pal.text)).SingleLine()
 			})
 		}
 		if a.hub != nil {

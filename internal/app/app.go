@@ -2484,7 +2484,17 @@ func (a *app) setVolumeBoost(on bool, pct int) {
 
 // setVolume sets the sound of every video, muted or at v from 0 to maxVolume.
 func (a *app) setVolume(v float64, muted bool) {
+	prevVol, prevMuted := a.volume, a.muted
 	a.volume, a.muted = max(0, min(a.maxVolume(), cleanVolume(v))), muted
+	if a.showsPlayer() && (a.volume != prevVol || a.muted != prevMuted) {
+		if a.muted || a.volume <= 0.001 {
+			a.triggerViewingOSDBar("🔇 已静音", "", 0, 1400*time.Millisecond)
+		} else {
+			pct := int(math.Round(a.volume * 100))
+			frac := float32(a.volume / max(1, a.maxVolume()))
+			a.triggerViewingOSDBar(fmt.Sprintf("🔊 音量 %d%%", pct), "", frac, 1400*time.Millisecond)
+		}
+	}
 	a.refreshTrayMenu()
 	a.videoMuteOn = a.shownVideoMuted()
 	a.videoMuteAppliedKey = a.temporaryMuteKey()
@@ -2891,9 +2901,13 @@ func fastestSpeed(goos string) float64 {
 // and the ones to come; the other modes keep their own (#217). What is not a
 // speed plays at 1x.
 func (a *app) setSpeed(m appMode, s float64) {
+	prev := a.speedOf(m)
 	a.recordSpeed(m, s)
 	a.speedDue = time.Time{}
 	a.applyRate()
+	if cur := a.speedOf(m); cur != prev && a.showsPlayer() {
+		a.triggerViewingOSD(fmt.Sprintf("⚡ 播放倍速 %.2gx", cur), "", 1500*time.Millisecond)
+	}
 }
 
 func (a *app) recordSpeed(m appMode, s float64) {

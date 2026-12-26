@@ -33,19 +33,25 @@ type abLoopState struct {
 }
 
 type viewingOSDState struct {
-	title string
-	sub   string
-	until time.Time
+	title   string
+	sub     string
+	barFrac float32 // <0 = hidden, 0..1 = glowing Liquid Glass progress bar
+	until   time.Time
 }
 
 func (a *app) triggerViewingOSD(title, sub string, dur time.Duration) {
+	a.triggerViewingOSDBar(title, sub, -1, dur)
+}
+
+func (a *app) triggerViewingOSDBar(title, sub string, barFrac float32, dur time.Duration) {
 	if dur <= 0 {
-		dur = 2200 * time.Millisecond
+		dur = 1800 * time.Millisecond
 	}
 	a.viewingOSD = viewingOSDState{
-		title: title,
-		sub:   sub,
-		until: a.clockNow().Add(dur),
+		title:   title,
+		sub:     sub,
+		barFrac: barFrac,
+		until:   a.clockNow().Add(dur),
 	}
 }
 
@@ -259,6 +265,18 @@ func (a *app) abLoopKeys(c *ui.Context, blocked bool) {
 			a.triggerViewingOSD("已关闭 A-B 片段循环", "", 1600*time.Millisecond)
 		}
 	})
+	c.OnShortcut(0, ui.KeyL, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.autoNext = !a.autoNext
+		a.saveSettings()
+		if a.autoNext {
+			a.triggerViewingOSD("▶ 已切换为自动连播", "播完当前视频自动切下一条", 1800*time.Millisecond)
+		} else {
+			a.triggerViewingOSD("🔁 单集循环已开启", "当前视频将循环播放（按 L 切回连播）", 1800*time.Millisecond)
+		}
+	})
 }
 
 // tickABLoop enforces seamless A->B looping on the active short video.
@@ -316,8 +334,15 @@ func (a *app) drawViewingOSD(c *ui.Context) {
 	c.After(left)
 	ui.Row(c.Key("viewing-osd-wrap")).Absolute().Top(64).Left(0).Right(0).Justify(ui.Center).ZIndex(135).
 		HitTest(func(float32, float32, ui.Rect) bool { return false }).Children(func() {
-		applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(2).Radius(16).AlignItems(ui.Center)).Children(func() {
+		applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(5).Radius(16).AlignItems(ui.Center)).Children(func() {
 			ui.Text(c, tl(a.viewingOSD.title)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
+			if a.viewingOSD.barFrac >= 0 {
+				frac := min(1, max(0, a.viewingOSD.barFrac))
+				ui.Box(c.Key("viewing-osd-bar")).Width(148).Height(5).Radius(2.5).
+					Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.16), ui.RGBA(15, 23, 42, 0.14))).Clip().Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(148 * frac).Radius(2.5).Background(pal.accent)
+				})
+			}
 			if a.viewingOSD.sub != "" {
 				ui.Text(c, tl(a.viewingOSD.sub)).FontSize(11).TextColor(pal.muted).SingleLine()
 			}

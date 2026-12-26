@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 )
 
 func TestOrbitV2DismissAndRemainingFormat(t *testing.T) {
@@ -47,5 +48,42 @@ func TestSleepTimerAndViewingOSD(t *testing.T) {
 	a.setSleepTimerMinutes(0)
 	if a.sleepTimer.mode != sleepOff || a.sleepTimerShortLabel() != "" {
 		t.Fatalf("expected sleep timer off, got %+v", a.sleepTimer)
+	}
+}
+
+func TestOrbitClipboardRadarAnd7DayCounts(t *testing.T) {
+	cases := []struct {
+		in   string
+		plat string
+	}{
+		{"快来看 https://v.douyin.com/abc123/ 复制此链接", "抖音"},
+		{"https://www.bilibili.com/video/BV1xx411c7mD?p=1", "B 站"},
+		{"https://youtu.be/dQw4w9WgXcQ", "YouTube"},
+		{"https://www.tiktok.com/@user/video/12345", "TikTok"},
+		{"普通纯文本不含视频链接", ""},
+	}
+	for _, tc := range cases {
+		plat, _ := detectOrbitClipboardLink(tc.in)
+		if plat != tc.plat {
+			t.Fatalf("detectOrbitClipboardLink(%q) = %q, want %q", tc.in, plat, tc.plat)
+		}
+	}
+
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.Local)
+	items := []hub.Item{
+		{Source: hub.Douyin, ID: "1", WatchedAt: now.Add(-1 * time.Hour), Duration: time.Minute, Progress: 20 * time.Second},
+		{Source: hub.Bili, ID: "2", WatchedAt: now.Add(-2 * time.Hour), Duration: time.Minute, Progress: time.Minute},
+		{Source: hub.Douyin, ID: "3", WatchedAt: now.AddDate(0, 0, -3)},
+		{Source: hub.Douyin, ID: "4", WatchedAt: now.AddDate(0, 0, -10)}, // older than 7 days
+	}
+	counts := computeHub7DayCounts(items, "", now)
+	if counts[6] != 2 || counts[3] != 1 {
+		t.Fatalf("unexpected 7-day counts: %v", counts)
+	}
+	if !hubStatusMatch(items[0], "unfinished") || hubStatusMatch(items[0], "finished") {
+		t.Fatal("status filter mismatch for unfinished item")
+	}
+	if !hubStatusMatch(items[1], "finished") || hubStatusMatch(items[1], "unfinished") {
+		t.Fatal("status filter mismatch for finished item")
 	}
 }

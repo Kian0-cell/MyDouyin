@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -291,4 +292,141 @@ func (a *app) exportHubHistoryMarkdown() {
 		return
 	}
 	a.toast = fmt.Sprintf("已导出 %d 条观看记录到 %s", count, name)
+}
+
+// computeHub7DayCounts returns daily watch counts for the last 7 days
+// (index 0 = 6 days ago, index 6 = today).
+func computeHub7DayCounts(items []hub.Item, filter hub.Source, now time.Time) [7]int {
+	var counts [7]int
+	y, m, d := now.Date()
+	todayStart := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	for _, it := range items {
+		if filter != "" && it.Source != filter {
+			continue
+		}
+		if it.WatchedAt.IsZero() {
+			continue
+		}
+		iy, im, id := it.WatchedAt.In(now.Location()).Date()
+		itemDay := time.Date(iy, im, id, 0, 0, 0, 0, now.Location())
+		diffDays := int(todayStart.Sub(itemDay).Hours() / 24)
+		if diffDays >= 0 && diffDays < 7 {
+			counts[6-diffDays]++
+		}
+	}
+	return counts
+}
+
+// drawHub7DaySparkbar renders a compact 7-day watch activity bar chart pill
+// inside the Watch History statistics strip.
+func (a *app) drawHub7DaySparkbar(c *ui.Context, items []hub.Item, filter hub.Source, now time.Time) {
+	counts := computeHub7DayCounts(items, filter, now)
+	maxC, sum7 := 0, 0
+	for _, v := range counts {
+		sum7 += v
+		if v > maxC {
+			maxC = v
+		}
+	}
+	if sum7 == 0 {
+		return
+	}
+	accent := pal.accent
+	barMuted := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.28), ui.RGBA(15, 23, 42, 0.24))
+	ui.Row(c.Key("hub-7day-pill")).Height(24).PaddingX(9).Gap(6).Radius(12).AlignItems(ui.Center).
+		Background(pal.pillBg).Border(1, pal.hairline).
+		Tooltip(tl(fmt.Sprintf("近 7 天累计观看 %d 条（最右列为今日 %d 条）", sum7, counts[6]))).Children(func() {
+		ui.Text(c, tl("近7天")).FontSize(10.5).TextColor(pal.muted).SingleLine()
+		chart := ui.Box(c.Key("hub-7day-bars")).Size(48, 16)
+		chart.Draw(func(p *ui.Painter, r ui.Rect) {
+			const n = 7
+			gap := float32(2)
+			bw := (r.W - gap*(n-1)) / n
+			for i := 0; i < n; i++ {
+				frac := float32(0.18)
+				if maxC > 0 && counts[i] > 0 {
+					frac = max(0.24, float32(counts[i])/float32(maxC))
+				}
+				bh := max(2.5, r.H*frac)
+				x := r.X + float32(i)*(bw+gap)
+				y := r.Y + r.H - bh
+				col := barMuted
+				if i == n-1 && counts[i] > 0 {
+					col = accent
+				}
+				p.Fill(ui.Rect{X: x, Y: y, W: bw, H: bh}, col, bw/2)
+			}
+		})
+		ui.Text(c, tl(fmt.Sprintf("%d", sum7))).FontSize(11).FontWeight(700).TextColor(pal.strong).SingleLine()
+	})
+}
+
+// markHubItemFinished marks an unfinished history item as completed so it leaves
+// the "未看完" queue cleanly.
+func (a *app) markHubItemFinished(it hub.Item) {
+	if a.hub == nil || it.ID == "" {
+		return
+	}
+	if it.Duration > 0 {
+		it.Progress = it.Duration
+	} else if it.Progress <= 0 {
+		it.Progress = time.Second
+		it.Duration = time.Second
+	} else {
+		it.Duration = it.Progress
+	}
+	a.recordItem(it)
+	a.hubUI.items = a.hub.Visible(a.hubUI.items)
+	a.hubUI.itemsRev++
+	a.toast = "已标记为已看完"
+}
+
+// exportHubHistoryJSON exports the filtered watch history as structured JSON.
+func (a *app) exportHubHistoryJSON() {
+	u := &a.hubUI
+	if len(u.items) == 0 {
+		a.toast = "暂无观看记录可备份"
+		return
+	}
+	dir := ""
+	if a.settingsFile != "" {
+		dir = filepath.Dir(a.settingsFile)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		dl := filepath.Join(home, "Downloads")
+		if st, err := os.Stat(dl); err == nil && st.IsDir() {
+			dir = dl
+		}
+	}
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	var out []hub.Item
+	for _, it := range u.items {
+		if u.filter != "" && it.Source != u.filter {
+			continue
+		}
+		if u.unfinished && !it.Unfinished() {
+			continue
+		}
+		if !hubStatusMatch(it, u.statusFilter) {
+			continue
+		}
+		if u.longOnly && it.Duration < 3*time.Minute {
+			continue
+		}
+		out = append(out, it)
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		a.toast = "备份失败：" + err.Error()
+		return
+	}
+	name := fmt.Sprintf("XoDouyin-观看记录-%s.json", time.Now().Format("20060102-150405"))
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		a.toast = "备份失败：" + err.Error()
+		return
+	}
+	a.toast = fmt.Sprintf("已备份 %d 条记录到 %s", len(out), name)
 }
