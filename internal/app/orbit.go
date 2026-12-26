@@ -2069,7 +2069,6 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
 			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
 			AnimatePose(pose, springCard)
-		attachSpotlightSheen(b, 20, pal.accent)
 
 		small := r.w < 200 // a little card, its text smaller
 		qaConsumed := false

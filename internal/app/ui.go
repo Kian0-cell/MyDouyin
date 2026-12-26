@@ -2121,7 +2121,6 @@ func (a *app) card(c *ui.Context, p *page, i int, s *slot, viewport ui.Element) 
 	previewing := a.previews(p, i) && s.vp != nil
 	b.Children(func() {
 		cover := ui.Box(c).AspectRatio(p.covers.ratio()).Radius(10).Clip().Background(pal.well)
-		attachSpotlightSheen(cover, 10, pal.accent)
 		pictureReady := previewing && videoPictureReady(s.vp)
 		if pictureReady && nativePlayer(s.vp) {
 			cover.Background(ui.Color{}) // AVPlayerLayer sits behind the card.

@@ -600,7 +600,6 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 				coverBg, coverFit = ui.RGB(0, 0, 0), ui.Contain
 			}
 			cover := ui.Box(c).AspectRatio(16.0 / 9.0).Radius(8).Clip().Background(coverBg)
-			attachSpotlightSheen(cover, 8, youtubeAccent)
 			cover.Children(func() {
 				if y.img != nil && v.Cover != "" {
 					if bmp := y.img.getSized(v.Cover, coverEdge); bmp != nil {

@@ -2204,7 +2204,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 						}
 					}
 					ui.Box(c).Grow(1)
-					if when != "" {
+					if when != "" && !(onForget != nil && it.Unfinished() && hovered) {
 						ui.Text(c, tl(when)).FontSize(11.5).TextColor(pal.faint).SingleLine().Shrink(0)
 					}
 				})
@@ -2214,42 +2214,42 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 			a.hubOpenItem(it)
 		}
 		if onForget != nil && it.Unfinished() && hovered {
-			rb := ui.Box(c.Key("hub-restart-item:" + it.Key())).Absolute().Top(6).Right(52).
-				Height(20).PaddingX(7).Radius(10).Center().Cursor(ui.CursorPointer).
-				Background(pal.pillBg).Border(1, pal.hairline).
-				Label(tl("从头播放 " + title))
-			if rb.Hovered() {
-				rb.Background(pal.accent.Alpha(0.20)).Border(1, pal.accent.Alpha(0.50))
-			}
-			rb.HandleInput(func(ev ui.InputEvent) bool {
-				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-					fresh := it
-					fresh.Progress = 0
-					a.hubOpenItem(fresh)
-					return true
+			ui.Row(c.Key("hub-hover-actions:" + it.Key())).Absolute().Bottom(8).Right(10).Gap(5).AlignItems(ui.Center).Children(func() {
+				db := ui.Box(c.Key("hub-done-item:" + it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
+					Background(onOff(pal.dark, ui.RGBA(24, 28, 42, 0.92), ui.RGBA(245, 247, 252, 0.96))).Border(1, pal.hairline).
+					Label(tl("标记已看完 " + title))
+				if db.Hovered() {
+					db.Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.55))
 				}
-				return false
-			})
-			rb.Children(func() {
-				ui.Text(c, tl("从头看")).FontSize(10).FontWeight(600).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
-			})
+				db.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						a.markHubItemFinished(it)
+						return true
+					}
+					return false
+				})
+				db.Children(func() {
+					ui.Text(c, tl("✓ 已看")).FontSize(10.5).FontWeight(600).TextColor(onOff(db.Hovered(), pal.accent, pal.text)).SingleLine()
+				})
 
-			db := ui.Box(c.Key("hub-done-item:" + it.Key())).Absolute().Top(6).Right(102).
-				Height(20).PaddingX(7).Radius(10).Center().Cursor(ui.CursorPointer).
-				Background(pal.pillBg).Border(1, pal.hairline).
-				Label(tl("标记已看完 " + title))
-			if db.Hovered() {
-				db.Background(pal.accent.Alpha(0.20)).Border(1, pal.accent.Alpha(0.50))
-			}
-			db.HandleInput(func(ev ui.InputEvent) bool {
-				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-					a.markHubItemFinished(it)
-					return true
+				rb := ui.Box(c.Key("hub-restart-item:" + it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
+					Background(onOff(pal.dark, ui.RGBA(24, 28, 42, 0.92), ui.RGBA(245, 247, 252, 0.96))).Border(1, pal.hairline).
+					Label(tl("从头播放 " + title))
+				if rb.Hovered() {
+					rb.Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.55))
 				}
-				return false
-			})
-			db.Children(func() {
-				ui.Text(c, tl("✓ 已看")).FontSize(10).FontWeight(600).TextColor(onOff(db.Hovered(), pal.accent, pal.text)).SingleLine()
+				rb.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						fresh := it
+						fresh.Progress = 0
+						a.hubOpenItem(fresh)
+						return true
+					}
+					return false
+				})
+				rb.Children(func() {
+					ui.Text(c, tl("从头看")).FontSize(10.5).FontWeight(600).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
+				})
 			})
 		}
 		if a.hub != nil {

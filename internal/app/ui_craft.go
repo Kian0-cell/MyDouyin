@@ -160,43 +160,6 @@ func roundedRectPath(p *ui.Path, r ui.Rect, rad float32) *ui.Path {
 	return p
 }
 
-// attachSpotlightSheen overlays a hover.dev-style cursor-following radial
-// specular sheen across an interactive card or tile when hovered.
-func attachSpotlightSheen(el ui.Element, radius float32, tint ui.Color) ui.Element {
-	hov := el.AnimateTo("spot-hov", onOff[float32](el.Hovered(), 1, 0), springTactile)
-	if hov <= 0.01 {
-		return el
-	}
-	px, py, over := el.PointerPosition()
-	el.Draw(func(p *ui.Painter, r ui.Rect) {
-		if r.W <= 0 || r.H <= 0 || !over {
-			return
-		}
-		cx := clampF32(px/r.W, 0, 1)
-		cy := clampF32(py/r.H, 0, 1)
-		spotRad := max(r.W, r.H) * 0.62
-		sheenCol := ui.RGB(255, 255, 255)
-		if tint.A > 0 {
-			sheenCol = sheenCol.Mix(tint, 0.25)
-		}
-		alpha := float32(0.14) * hov
-		if !pal.dark {
-			alpha = 0.22 * hov
-		}
-		p.FillRadialGradient(r, ui.RadialGradient{
-			Center: ui.Point{X: cx, Y: cy},
-			Radius: spotRad,
-			Oklab:  true,
-			Stops: []ui.GradientStop{
-				{Color: sheenCol.Alpha(alpha), At: 0},
-				{Color: sheenCol.Alpha(alpha * 0.35), At: 0.45},
-				{Color: ui.Transparent, At: 1},
-			},
-		}, radius)
-	})
-	return el
-}
-
 // drawStatusOrb renders an OrbUI-inspired breathing luminous status orb with
 // concentric halo rings and a specular highlight core.
 func drawStatusOrb(c *ui.Context, key string, size float32, color ui.Color, active bool) {

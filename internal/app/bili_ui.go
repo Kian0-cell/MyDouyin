@@ -1414,7 +1414,6 @@ func (a *app) biliVideoCard(c *ui.Context, b *biliApp, v bili.Video, spec biliGr
 
 func (a *app) biliVideoCardWithOpen(c *ui.Context, b *biliApp, v bili.Video, spec biliGridSpec, customOpen func()) ui.Element {
 	wrap := attachTactileSpring(ui.Column(c).AlignItems(ui.Stretch).Gap(onOff(spec.wide, float32(10), 8)), 1.016, 0.985, 2.5)
-	attachSpotlightSheen(wrap, 10, biliAccent)
 	var openInTab func(bool)
 	if a.browser.on && !spec.batchMode && v.Link == "" && (v.BVID != "" || v.EPID > 0) {
 		openInTab = func(bg bool) {
