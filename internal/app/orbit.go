@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -555,6 +556,22 @@ func orbitHaloRings(c *ui.Context, keyPrefix string, w, h float32) {
 	ui.Box(c.Key(keyPrefix+"-ring-inner")).Absolute().
 		Left((w-innerD)/2).Top((h-innerD)/2).Size(innerD, innerD).
 		Radius(innerD/2).Border(1, innerBd).ZIndex(1).HitTest(noHit)
+	// Orbiting luminous satellite dots gliding calmly along the inner & outer rings.
+	accent := pal.accent
+	ui.Box(c.Key(keyPrefix+"-ring-satellites")).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(2).HitTest(noHit).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			t := float64(p.Now().UnixNano()) / 1e9
+			p.AnimationFrameRate(24)
+			cx, cy := r.X+r.W/2, r.Y+r.H/2
+			drawSat := func(rad float32, angle float64, col ui.Color) {
+				sx := cx + rad*float32(math.Cos(angle))
+				sy := cy + rad*float32(math.Sin(angle))
+				p.Fill(ui.Rect{X: sx - 5.5, Y: sy - 5.5, W: 11, H: 11}, col.Alpha(0.22), 5.5)
+				p.Fill(ui.Rect{X: sx - 2.2, Y: sy - 2.2, W: 4.4, H: 4.4}, col.Alpha(0.90), 2.2)
+			}
+			drawSat(innerD/2, t*0.32, accent)
+			drawSat(outerD/2, -t*0.21+2.1, ui.Hex("#60a5fa"))
+		})
 }
 
 // orbitView renders the full-canvas Orbital Home (引力场). The dock and the
@@ -626,6 +643,17 @@ func (a *app) orbitBatchFooter(c *ui.Context, w float32, total int) {
 			ui.Icon(c, iconRefresh).Size(11, 11).TextColor(onOff(a.orbit.pendingAdvance || b.Hovered(), pal.accent, pal.muted))
 			ui.Text(c, tl(fmt.Sprintf("第 %d 批 · 滚轮或 R 换一批", ringNo))).
 				FontSize(11).FontWeight(500).TextColor(onOff(b.Hovered(), pal.text, pal.muted)).SingleLine()
+			// OriginKit-style animated batch indicator dots
+			activeDot := (ringNo - 1) % 4
+			ui.Row(c).Gap(3).AlignItems(ui.Center).Margin(0, 0, 0, 2).Children(func() {
+				for d := 0; d < 4; d++ {
+					isOn := d == activeDot
+					dot := ui.Box(c.Key(fmt.Sprintf("orb-dot-%d", d))).Height(4.5).Radius(2.25).
+						Background(onOff(isOn, pal.accent, pal.faint.Alpha(0.45)))
+					dotW := dot.AnimateTo("dw", onOff[float32](isOn, 13, 4.5), springTactile)
+					dot.Width(dotW)
+				}
+			})
 		})
 		if b.Clicked() && !a.orbit.pendingAdvance {
 			a.cycleOrbit()

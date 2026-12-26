@@ -243,6 +243,32 @@ func computePlatformBreakdown(items []hub.Item) []platformSliceStat {
 	return out
 }
 
+// computeHub24hBuckets aggregates watch counts into 8 three-hour buckets
+// (00-03, 03-06, ..., 21-24) and returns the bucket counts and peak bucket index.
+func computeHub24hBuckets(items []hub.Item, filter hub.Source, loc *time.Location) (buckets [8]int, peakIdx int) {
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, it := range items {
+		if filter != "" && it.Source != filter {
+			continue
+		}
+		if it.WatchedAt.IsZero() {
+			continue
+		}
+		b := it.WatchedAt.In(loc).Hour() / 3
+		if b >= 0 && b < 8 {
+			buckets[b]++
+		}
+	}
+	for i := 1; i < 8; i++ {
+		if buckets[i] > buckets[peakIdx] {
+			peakIdx = i
+		}
+	}
+	return buckets, peakIdx
+}
+
 // drawHubBentoDashboard renders a full 2-row BoardUI + EvilCharts Bento
 // Analytics Dashboard at the top of Watch History:
 //   Row 1: 4 Bento KPI Tiles (Today + Orb, Unfinished, Completion Ring, Total Duration)
@@ -306,32 +332,86 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 
 		// Row 2: Dual EvilCharts Neon Data Visualizations
 		ui.Row(c.Key("hub-bento-charts-row")).Gap(9).Wrap().AlignItems(ui.Stretch).Children(func() {
-			// Card A: EvilCharts 7-Day Neon Area Chart
+			// Card A: Toggleable EvilCharts 7-Day Trend Area Chart <-> 24h Hourly Rhythm Bar Chart
+			u := &a.hubUI
+			buckets24, peakBucket := computeHub24hBuckets(items, filter, now.Location())
+			max24 := 1
+			for _, v := range buckets24 {
+				if v > max24 {
+					max24 = v
+				}
+			}
 			trendCard := ui.Column(c.Key("bento-7day-card")).Padding(10, 14).Gap(6).Radius(14).Grow(1).MinWidth(260)
 			applyLiquidGlassCard(trendCard, pal.accent, sum7 > 0)
 			trendCard.Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						drawStatusOrb(c, "bento-trend-orb", 10, pal.accent, sum7 > 0)
-						ui.Text(c, tl("近 7 天观影趋势")).FontSize(11.5).FontWeight(600).TextColor(pal.strong).SingleLine()
+						modeBtn := ui.Row(c.Key("bento-chart-seg")).Padding(2).Gap(2).Radius(8).
+							Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.28), ui.RGBA(15, 23, 42, 0.06))).
+							Border(1, pal.hairline)
+						modeBtn.Children(func() {
+							for idx, lbl := range []string{"7天趋势", "24h分布"} {
+								on := u.bentoChartMode == idx
+								mb := ui.ButtonBase(c.Key(fmt.Sprintf("bento-cm:%d", idx))).Height(19).PaddingX(7).Radius(6).
+									Center().FocusRing(false).Label(tl("切换图表：" + lbl))
+								if on {
+									mb.Background(pal.tabActiveBg).Border(1, pal.tabActiveBd)
+								}
+								mb.Children(func() {
+									ui.Text(c, tl(lbl)).FontSize(10).FontWeight(onOff(on, 700, 500)).
+										TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
+								})
+								if mb.Clicked() {
+									u.bentoChartMode = idx
+								}
+							}
+						})
 					})
-					ui.Text(c, tl(fmt.Sprintf("合计 %d 条 · 今日 %d", sum7, counts7[6]))).FontSize(10.5).TextColor(pal.muted).SingleLine()
+					if u.bentoChartMode == 0 {
+						ui.Text(c, tl(fmt.Sprintf("合计 %d 条 · 今日 %d", sum7, counts7[6]))).FontSize(10.5).TextColor(pal.muted).SingleLine()
+					} else {
+						peakLabel := fmt.Sprintf("高峰 %02d:00–%02d:00", peakBucket*3, peakBucket*3+3)
+						ui.Text(c, tl(peakLabel)).FontSize(10.5).TextColor(pal.accent).SingleLine()
+					}
 				})
 				spark := ui.Box(c.Key("bento-7day-neon")).WidthPercent(100).Height(42)
 				accent := pal.accent
 				gridCol := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.08))
+				barCol := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.24), ui.RGBA(15, 23, 42, 0.22))
+				chartMode := u.bentoChartMode
 				spark.Draw(func(p *ui.Painter, r ui.Rect) {
 					if r.W <= 12 || r.H <= 12 {
 						return
 					}
-					const n = 7
 					padX, padY := float32(6), float32(5)
 					gw := r.W - padX*2
 					gh := r.H - padY*2
-					// Reference horizontal guide lines
 					p.Line(r.X+padX, r.Y+padY+gh*0.5, r.X+r.W-padX, r.Y+padY+gh*0.5, 0.75, gridCol)
 					p.Line(r.X+padX, r.Y+padY+gh, r.X+r.W-padX, r.Y+padY+gh, 0.75, gridCol)
 
+					if chartMode == 1 {
+						const nb = 8
+						gap := float32(6)
+						bw := (gw - gap*(nb-1)) / nb
+						for i := 0; i < nb; i++ {
+							frac := float32(buckets24[i]) / float32(max24)
+							bh := max(3, gh*frac)
+							x := r.X + padX + float32(i)*(bw+gap)
+							y := r.Y + padY + gh - bh
+							if i == peakBucket && buckets24[i] > 0 {
+								p.Fill(ui.Rect{X: x - 1.5, Y: y - 1.5, W: bw + 3, H: bh + 1.5}, accent.Alpha(0.24), bw/2+1)
+								p.FillGradient(ui.Rect{X: x, Y: y, W: bw, H: bh}, ui.LinearGradient{
+									From: accent, To: ui.Hex("#a855f7"), Angle: 180,
+								}, min(bw/2, 4))
+							} else {
+								p.Fill(ui.Rect{X: x, Y: y, W: bw, H: bh}, barCol, min(bw/2, 4))
+							}
+						}
+						return
+					}
+
+					const n = 7
 					pts := make([][2]float32, n)
 					var area ui.Path
 					for i := 0; i < n; i++ {

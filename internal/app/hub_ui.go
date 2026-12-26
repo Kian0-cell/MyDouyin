@@ -380,6 +380,8 @@ type hubUIState struct {
 	filter           hub.Source // "" lists every source
 	unfinished       bool       // true shows only items with resumable progress
 	statusFilter     string     // "", "unfinished", "finished"
+	bentoChartMode   int        // 0 = 7-day trend, 1 = 24h hourly rhythm
+	bentoCollapsed   bool       // collapse Bento dashboard for full-height list scrolling
 	longOnly         bool       // true shows only long videos (>= 3 minutes)
 	timeRange        string     // "", "today", "week", "older"
 	sortUnfinished   bool       // true floats unfinished items to the top
@@ -1286,6 +1288,16 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 		}
 
 		ui.Box(c).Grow(1)
+		dashBtn := attachTactileSpring(ui.ButtonBase(c.Key("hub-bento-toggle")).Height(26).PaddingX(10).Radius(13).Center().
+			FocusRing(false).Label(tl(onOff(u.bentoCollapsed, "展开数据仪表盘", "收起数据仪表盘"))), 1.03, 0.96, 1)
+		dashBtn.Background(onOff(u.bentoCollapsed, pal.accent.Alpha(0.16), onOff(dashBtn.Hovered(), pal.tabHoverBg, pal.pillBg))).
+			Border(1, onOff(u.bentoCollapsed, pal.accent.Alpha(0.45), pal.hairline)).Children(func() {
+			ui.Text(c, tl(onOff(u.bentoCollapsed, "展开仪表盘", "收起仪表盘"))).FontSize(11.5).FontWeight(500).
+				TextColor(onOff(u.bentoCollapsed, pal.accent, onOff(dashBtn.Hovered(), pal.text, pal.muted))).SingleLine()
+		})
+		if dashBtn.Clicked() {
+			u.bentoCollapsed = !u.bentoCollapsed
+		}
 		expBtn := ui.ButtonBase(c.Key("hub-export-md")).Height(26).PaddingX(10).Radius(13).Center().
 			FocusRing(false).Label(tl("导出观看记录为 Markdown"))
 		expBtn.Background(onOff(expBtn.Hovered(), pal.tabHoverBg, pal.pillBg)).Border(1, pal.hairline).Children(func() {
@@ -1776,8 +1788,10 @@ func (a *app) hubHistoryBody(c *ui.Context, panelW float32, cols int) {
 		})
 		return
 	}
-	// BoardUI Bento KPI Dashboard + EvilCharts 7-Day Neon Sparkchart + Top Authors.
-	a.drawHubBentoDashboard(c, u.items, u.filter, now)
+	// BoardUI Bento KPI Dashboard + EvilCharts 7-Day / 24h Neon Charts + Top Authors.
+	if !u.bentoCollapsed {
+		a.drawHubBentoDashboard(c, u.items, u.filter, now)
+	}
 	// Show a quick one-click "最近正在看" Resume Hero bar when browsing full history with >= 3 records.
 	if len(u.items) >= 3 && !u.unfinished && u.filter == "" && qNorm == "" && u.timeRange == "" {
 		for _, it := range u.items {

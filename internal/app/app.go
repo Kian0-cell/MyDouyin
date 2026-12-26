@@ -2347,11 +2347,30 @@ func (a *app) seek(s *slot, t time.Duration) {
 		return
 	}
 	of := slotDuration(s)
-	s.ranOut = seekRunsOut(a.paused, s.at(), t, of)
+	prevPos := s.at()
+	s.ranOut = seekRunsOut(a.paused, prevPos, t, of)
 	if s.ranOut {
 		t = 0
 	}
 	t = max(0, min(t, of-time.Second))
+	if a.showsPlayer() && of > 0 && !s.ranOut {
+		delta := t - prevPos
+		if delta >= time.Second || delta <= -time.Second {
+			arrow := "⏩"
+			sign := "+"
+			if delta < 0 {
+				arrow = "⏪"
+				sign = "-"
+				delta = -delta
+			}
+			sec := int(math.Round(delta.Seconds()))
+			frac := float32(t) / float32(of)
+			a.triggerViewingOSDBar(
+				fmt.Sprintf("%s %s%ds · %s / %s", arrow, sign, sec, formatResumeClock(t), formatResumeClock(of)),
+				"", frac, 1300*time.Millisecond,
+			)
+		}
+	}
 	if s.live != nil {
 		s.live.Seek(t)
 	} else {
