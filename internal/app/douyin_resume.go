@@ -78,8 +78,8 @@ func (a *app) triggerDouyinResumeNotice(s *slot, at time.Duration) {
 }
 
 // drawDouyinResumeNotice renders a non-intrusive floating pill at the bottom-left
-// above the control bar when a video resumes from saved history progress, with a
-// one-click "从头播放" button.
+// above the control bar when a video resumes from saved history progress, with an
+// OrbUI indicator, a tactile "从头播放" button, and a live countdown drain line.
 func (a *app) drawDouyinResumeNotice(c *ui.Context, p *page) {
 	n := a.resumeNotice
 	if n == nil || !a.isShortVideo() || p == nil || p.idx >= len(p.list) || p.list[p.idx] != n.slot {
@@ -90,25 +90,33 @@ func (a *app) drawDouyinResumeNotice(c *ui.Context, p *page) {
 		a.resumeNotice = nil
 		return
 	}
-	c.After(left)
+	c.After(min(left, 120*time.Millisecond))
+	remFrac := clampF32(float32(left)/float32(douyinResumeNoticeTTL), 0, 1)
 	ui.Box(c.Key("dy-resume-banner")).Absolute().Left(18).Bottom(108).ZIndex(23).Transition(pillTransition).Children(func() {
-		applyLiquidGlassChrome(ui.Row(c).Height(34).Padding(0, 6, 0, 12).Gap(8).Radius(17).AlignItems(ui.Center)).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
-			ui.Text(c, tl("已从 "+formatResumeClock(n.at)+" 续播")).FontSize(12).FontWeight(600).TextColor(pal.text).SingleLine()
-			restartBtn := ui.ButtonBase(c.Key("dy-resume-restart")).Height(24).PaddingX(9).Radius(12).Center().
-				FocusRing(false).Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45)).Label(tl("从头播放"))
-			restartBtn.Children(func() {
-				ui.Text(c, tl("从头播放")).FontSize(11.5).FontWeight(700).TextColor(pal.accent).SingleLine()
+		applyLiquidGlassChrome(ui.Column(c.Key("dy-resume-shell")).Radius(17).Clip()).Children(func() {
+			ui.Row(c).Height(34).Padding(0, 6, 0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+				drawStatusOrb(c, "dy-resume-orb", 11, pal.accent, true)
+				ui.Text(c, tl("已从 "+formatResumeClock(n.at)+" 续播")).FontSize(12).FontWeight(600).TextColor(pal.text).SingleLine()
+				restartBtn := attachTactileSpring(ui.ButtonBase(c.Key("dy-resume-restart")).Height(24).PaddingX(9).Radius(12).Center().
+					FocusRing(false).Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.45)).Label(tl("从头播放")), 1.04, 0.95, 1)
+				restartBtn.Children(func() {
+					ui.Text(c, tl("从头播放")).FontSize(11.5).FontWeight(700).TextColor(pal.accent).SingleLine()
+				})
+				if restartBtn.Clicked() {
+					a.resumeNotice = nil
+					a.seek(n.slot, 0)
+					n.slot.lastAt = 0
+					n.slot.lastHubPos = 0
+				}
+				if iconButton(c.Key("dy-resume-close"), iconClose, 10, pal.muted, "关闭续播提示").Clicked() {
+					a.resumeNotice = nil
+				}
 			})
-			if restartBtn.Clicked() {
-				a.resumeNotice = nil
-				a.seek(n.slot, 0)
-				n.slot.lastAt = 0
-				n.slot.lastHubPos = 0
-			}
-			if iconButton(c.Key("dy-resume-close"), iconClose, 10, pal.muted, "关闭续播提示").Clicked() {
-				a.resumeNotice = nil
-			}
+			ui.Box(c.Key("dy-resume-drain")).WidthPercent(100).Height(2.5).
+				Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.06))).Children(func() {
+				ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).WidthPercent(remFrac * 100).
+					Gradient(pal.accent.Mix(ui.Hex("#a855f7"), 0.3), pal.accent, 90)
+			})
 		})
 	})
 }

@@ -161,7 +161,7 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 			FocusRing(false).Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.45)).
 			Label(tl(tip)).Tooltip(tl(tip)), 1.03, 0.96, 1)
 		btn.Children(func() {
-			drawStatusOrb(c, "sleep-top-orb", 11, pal.accent, true)
+			drawAgentOrb(c, "sleep-top-orb", 13, pal.accent, true, true)
 			ui.Text(c, tl(lbl)).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine()
 		})
 		if btn.Clicked() {
@@ -178,9 +178,17 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 	if a.sleepTimer.menuOpen {
 		ui.PopoverBase(c.Key("sleep-menu"), anchor, &a.sleepTimer.menuOpen, func(panel ui.Element) {
 			applyLiquidGlassChrome(panel.AttachTo(anchor, ui.AnchorBottom, ui.AnchorTop).Margin(6, 0, 0, 0).
-				Width(176).Padding(6).Gap(2).Radius(14)).Transition(popoverTransition)
+				Width(188).Padding(6).Gap(2).Radius(14)).Transition(popoverTransition)
 			panel.Children(func() {
-				ui.Text(c, tl("睡眠定时")).FontSize(11).FontWeight(700).TextColor(pal.muted).Padding(4, 8, 4, 8)
+				ui.Row(c).Padding(4, 8, 4, 8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Text(c, tl("睡眠定时")).FontSize(11).FontWeight(700).TextColor(pal.muted)
+					if a.sleepTimer.mode == sleepCountdown {
+						rem := max(0, a.sleepTimer.deadline.Sub(a.clockNow()))
+						ui.Text(c, tl("剩余 "+formatResumeClock(rem))).FontSize(10.5).FontWeight(700).TextColor(pal.accent)
+					} else if a.sleepTimer.mode == sleepAfterVideo {
+						ui.Text(c, tl("播完即停")).FontSize(10.5).FontWeight(700).TextColor(pal.accent)
+					}
+				})
 				opt := func(key, text string, selected bool, fn func()) {
 					b := ui.ButtonBase(c.Key("sleep-opt:"+key)).Height(30).PaddingX(10).Radius(8).Row().AlignItems(ui.Center).
 						Justify(ui.SpaceBetween).FocusRing(false).Label(tl(text))
@@ -193,7 +201,7 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 						ui.Text(c, tl(text)).FontSize(12.5).FontWeight(onOff(selected, 600, 500)).
 							TextColor(onOff(selected, pal.accent, pal.text)).SingleLine()
 						if selected {
-							ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
+							drawStatusOrb(c, "sleep-sel:"+key, 10, pal.accent, true)
 						}
 					})
 					if b.Clicked() {
@@ -203,6 +211,7 @@ func (a *app) sleepTimerTopButton(c *ui.Context) {
 				}
 				opt("15", "15 分钟后暂停", false, func() { a.setSleepTimerMinutes(15) })
 				opt("30", "30 分钟后暂停", false, func() { a.setSleepTimerMinutes(30) })
+				opt("45", "45 分钟后暂停", false, func() { a.setSleepTimerMinutes(45) })
 				opt("60", "60 分钟后暂停", false, func() { a.setSleepTimerMinutes(60) })
 				opt("after", "播完当前视频停止", a.sleepTimer.mode == sleepAfterVideo, func() { a.setSleepAfterCurrentVideo() })
 				if active {
@@ -296,7 +305,8 @@ func (a *app) tickABLoop() {
 	}
 }
 
-// drawABLoopPill displays a sleek Liquid Glass pill when A-B loop is set.
+// drawABLoopPill displays a sleek Liquid Glass + OrbUI pill when A-B loop is set,
+// complete with a live animated A→B loop progress track and rotating shimmer rim.
 func (a *app) drawABLoopPill(c *ui.Context) {
 	if !a.abLoop.hasA && !a.abLoop.hasB {
 		return
@@ -306,22 +316,37 @@ func (a *app) drawABLoopPill(c *ui.Context) {
 		return
 	}
 	label := "A 点 " + formatResumeClock(a.abLoop.a) + " · 按 ] 设 B 点"
+	loopFrac := float32(-1)
 	if a.abLoop.hasB {
 		label = fmt.Sprintf("A-B 循环 %s → %s", formatResumeClock(a.abLoop.a), formatResumeClock(a.abLoop.b))
+		if span := a.abLoop.b - a.abLoop.a; span > 0 {
+			loopFrac = clampF32(float32(s.at()-a.abLoop.a)/float32(span), 0, 1)
+		}
 	}
 	ui.Box(c.Key("ab-loop-pill")).Absolute().Left(18).Bottom(148).ZIndex(23).Transition(pillTransition).Children(func() {
-		applyLiquidGlassChrome(ui.Row(c).Height(30).Padding(0, 6, 0, 11).Gap(7).Radius(15).AlignItems(ui.Center)).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
-			ui.Text(c, tl(label)).FontSize(11.5).FontWeight(600).TextColor(pal.text).SingleLine()
-			if iconButton(c.Key("ab-loop-clear"), iconClose, 10, pal.muted, "关闭 A-B 循环").Clicked() {
-				a.abLoop = abLoopState{}
+		pill := applyLiquidGlassChrome(ui.Column(c.Key("ab-loop-shell")).Padding(5, 8, 5, 11).Gap(4).Radius(15))
+		attachRotatingConicBorder(pill, 15, a.abLoop.hasB, pal.accent)
+		pill.Children(func() {
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+				drawAgentOrb(c, "ab-loop-orb", 13, pal.accent, true, a.abLoop.hasB && !a.paused)
+				ui.Text(c, tl(label)).FontSize(11.5).FontWeight(600).TextColor(pal.text).SingleLine()
+				if iconButton(c.Key("ab-loop-clear"), iconClose, 10, pal.muted, "关闭 A-B 循环").Clicked() {
+					a.abLoop = abLoopState{}
+				}
+			})
+			if loopFrac >= 0 {
+				ui.Box(c.Key("ab-loop-track")).WidthPercent(100).Height(3).Radius(1.5).
+					Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.14), ui.RGBA(15, 23, 42, 0.12))).Clip().Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).WidthPercent(loopFrac * 100).Radius(1.5).
+						Gradient(pal.accent.Mix(ui.Hex("#38bdf8"), 0.28), pal.accent, 90)
+				})
 			}
 		})
 	})
 }
 
-// drawViewingOSD renders a centered Apple Liquid Glass floating OSD capsule
-// for viewing actions (Sleep Timer, A-B Loop, etc.).
+// drawViewingOSD renders a centered Apple Liquid Glass + OrbUI floating OSD
+// capsule for viewing actions (Volume, Speed, Seek, Sleep Timer, A-B Loop).
 func (a *app) drawViewingOSD(c *ui.Context) {
 	if a.viewingOSD.title == "" {
 		return
@@ -334,16 +359,31 @@ func (a *app) drawViewingOSD(c *ui.Context) {
 	c.After(left)
 	ui.Row(c.Key("viewing-osd-wrap")).Absolute().Top(64).Left(0).Right(0).Justify(ui.Center).ZIndex(135).
 		HitTest(func(float32, float32, ui.Rect) bool { return false }).Children(func() {
-		osd := applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(5).Radius(16).AlignItems(ui.Center)).
+		osd := applyLiquidGlassChrome(ui.Column(c.Key("viewing-osd-card")).Padding(10, 18).Gap(6).Radius(17).AlignItems(ui.Center)).
 			Transition(osdTransition)
+		attachRotatingConicBorder(osd, 17, true, pal.accent)
 		osd.Children(func() {
-			ui.Text(c, tl(a.viewingOSD.title)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+				drawAgentOrb(c, "viewing-osd-orb", 14, pal.accent, true, false)
+				ui.Text(c, tl(a.viewingOSD.title)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
+			})
 			if a.viewingOSD.barFrac >= 0 {
-				targetFrac := min(1, max(0, a.viewingOSD.barFrac))
-				animFrac := osd.AnimateTo("osd-bar-frac", targetFrac, springTactile)
-				ui.Box(c.Key("viewing-osd-bar")).Width(148).Height(5).Radius(2.5).
-					Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.16), ui.RGBA(15, 23, 42, 0.14))).Clip().Children(func() {
-					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(148 * min(1, max(0, animFrac))).Radius(2.5).Background(pal.accent)
+				targetFrac := clampF32(a.viewingOSD.barFrac, 0, 1)
+				animFrac := clampF32(osd.AnimateTo("osd-bar-frac", targetFrac, springTactile), 0, 1)
+				accent := pal.accent
+				trackCol := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.16), ui.RGBA(15, 23, 42, 0.14))
+				ui.Box(c.Key("viewing-osd-bar")).Width(160).Height(6).Radius(3).Draw(func(p *ui.Painter, r ui.Rect) {
+					p.Fill(r, trackCol, 3)
+					fw := r.W * animFrac
+					if fw > 1 {
+						p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: fw, H: r.H}, ui.LinearGradient{
+							From: ui.Hex("#a855f7"), To: accent, Angle: 90, Oklab: true,
+						}, 3)
+						cx := r.X + fw
+						cy := r.Y + r.H/2
+						p.Fill(ui.Rect{X: cx - 3.5, Y: cy - 3.5, W: 7, H: 7}, accent.Alpha(0.35), 3.5)
+						p.Fill(ui.Rect{X: cx - 1.8, Y: cy - 1.8, W: 3.6, H: 3.6}, ui.RGB(255, 255, 255), 1.8)
+					}
 				})
 			}
 			if a.viewingOSD.sub != "" {

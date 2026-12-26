@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1079,7 +1080,10 @@ func (a *app) hubOverlay(c *ui.Context) {
 						}
 					})
 					if a.hubUI.mode == hubPanelHistory && a.hubUI.loading {
-						ui.Text(c, tl("正在同步各站观看记录…")).FontSize(11.5).TextColor(pal.faint).SingleLine()
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							drawAgentOrb(c, "hub-sync-orb", 12, pal.accent, true, true)
+							ui.Text(c, tl("正在同步各站观看记录…")).FontSize(11.5).TextColor(pal.faint).SingleLine()
+						})
 					}
 				})
 				if a.hubUI.mode == hubPanelHistory {
@@ -1112,9 +1116,6 @@ func (a *app) hubOverlay(c *ui.Context) {
 			ui.Box(c).Height(1).Background(pal.hairline)
 			switch a.hubUI.mode {
 			case hubPanelHistory:
-				ui.Row(c.Key("hub-history-search")).Padding(0, 20, 6, 20).Children(func() {
-					historySearchField(c, &a.hubUI.historyQuery, nil)
-				})
 				a.hubFilters(c)
 				a.hubSubToolbar(c, panelW)
 				a.hubUndoBanner(c)
@@ -1288,6 +1289,39 @@ func (a *app) hubSubToolbar(c *ui.Context, panelW float32) {
 		}
 
 		ui.Box(c).Grow(1)
+		if len(u.items) > 0 {
+			rndBtn := attachTactileSpring(ui.ButtonBase(c.Key("hub-random-rewatch")).Height(26).PaddingX(10).Radius(13).Row().Gap(4).Center().
+				FocusRing(false).Label(tl("随机重温一条观看记录")).Tooltip(tl("从当前观看历史中随机挑一条重温")), 1.03, 0.96, 1)
+			rndBtn.Background(onOff(rndBtn.Hovered(), pal.accent.Alpha(0.16), pal.pillBg)).
+				Border(1, onOff(rndBtn.Hovered(), pal.accent.Alpha(0.45), pal.hairline)).Children(func() {
+				ui.Icon(c, iconShuffle).Size(10.5, 10.5).TextColor(onOff(rndBtn.Hovered(), pal.accent, pal.muted))
+				ui.Text(c, tl("随机重温")).FontSize(11.5).FontWeight(500).
+					TextColor(onOff(rndBtn.Hovered(), pal.accent, pal.muted)).SingleLine()
+			})
+			if rndBtn.Clicked() {
+				var pool []hub.Item
+				for _, it := range u.items {
+					if u.filter != "" && it.Source != u.filter {
+						continue
+					}
+					if u.unfinished && !it.Unfinished() {
+						continue
+					}
+					if !hubStatusMatch(it, u.statusFilter) {
+						continue
+					}
+					if u.longOnly && it.Duration < 3*time.Minute {
+						continue
+					}
+					if it.ID != "" {
+						pool = append(pool, it)
+					}
+				}
+				if len(pool) > 0 {
+					a.hubOpenItem(pool[rand.IntN(len(pool))])
+				}
+			}
+		}
 		dashBtn := attachTactileSpring(ui.ButtonBase(c.Key("hub-bento-toggle")).Height(26).PaddingX(10).Radius(13).Center().
 			FocusRing(false).Label(tl(onOff(u.bentoCollapsed, "展开数据仪表盘", "收起数据仪表盘"))), 1.03, 0.96, 1)
 		dashBtn.Background(onOff(u.bentoCollapsed, pal.accent.Alpha(0.16), onOff(dashBtn.Hovered(), pal.tabHoverBg, pal.pillBg))).
@@ -1694,33 +1728,49 @@ func (a *app) hubResumeHero(c *ui.Context, it hub.Item) {
 	srcColor := a.hubSourceColor(it.Source)
 	title := hubItemTitle(it)
 	prog := hubProgressText(it)
+	remTxt := formatWatchRemaining(it.Progress, it.Duration)
+	frac := float32(0)
+	if it.Duration > 0 && it.Progress > 0 {
+		frac = min(1, max(0, float32(it.Progress)/float32(it.Duration)))
+	}
 	ui.Box(c.Key("hub-resume-hero-wrap")).Padding(12, 16, 2, 16).Children(func() {
-		applyLiquidGlassCard(ui.Row(c.Key("hub-resume-hero")).Padding(10, 14).Gap(14).Radius(15).AlignItems(ui.Center), srcColor, true).Children(func() {
-			ui.Box(c).Size(96, 54).Radius(8).Clip().Background(pal.well).Shrink(0).Children(func() {
+		hero := ui.Row(c.Key("hub-resume-hero")).Padding(10, 14).Gap(14).Radius(15).AlignItems(ui.Center)
+		applyLiquidGlassCard(hero, srcColor, true)
+		attachRotatingConicBorder(hero, 15, true, srcColor)
+		hero.Children(func() {
+			ui.Box(c).Size(98, 56).Radius(9).Clip().Background(pal.well).
+				Border(1, ui.RGBA(255, 255, 255, 0.14)).Shrink(0).Children(func() {
 				if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
 					ui.Image(c, bmp).Fill().Fit(ui.Cover)
 				}
-				if it.Duration > 0 && it.Progress > 0 {
-					frac := min(1, float32(it.Progress)/float32(it.Duration))
-					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
-						ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(96 * frac).Background(srcColor)
+				if frac > 0 {
+					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3.5).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
+						ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(98 * frac).
+							Gradient(srcColor.Mix(ui.RGB(255, 255, 255), 0.18), srcColor, 90)
 					})
 				}
 			})
 			ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Height(19).PaddingX(7).Radius(9.5).AlignItems(ui.Center).Background(srcColor.Alpha(0.18)).Children(func() {
+					ui.Row(c).Height(19).Padding(0, 7, 0, 5).Gap(4).Radius(9.5).AlignItems(ui.Center).Background(srcColor.Alpha(0.18)).Children(func() {
+						drawStatusOrb(c, "hub-hero-orb", 9, srcColor, true)
 						ui.Text(c, tl("最近正在看")).FontSize(10.5).FontWeight(700).TextColor(srcColor).SingleLine()
 					})
 					ui.Text(c, tl(a.hubSourceLabel(it.Source))).FontSize(11).FontWeight(600).TextColor(pal.muted).SingleLine()
 					if prog != "" {
 						ui.Text(c, tl("· "+prog)).FontSize(11).TextColor(pal.faint).SingleLine()
 					}
+					if remTxt != "" && remTxt != "已看完" {
+						ui.Text(c, tl("· "+remTxt)).FontSize(10.5).FontWeight(600).TextColor(srcColor).SingleLine()
+					}
 				})
 				ui.Text(c, tl(title)).FontSize(13.5).FontWeight(700).TextColor(pal.strong).SingleLine()
 			})
-			restartHero := ui.ButtonBase(c.Key("hub-resume-hero-restart")).Height(32).PaddingX(11).Radius(16).Center().
-				FocusRing(false).Background(pal.pillBg).Border(1, pal.hairline).Label(tl("从头播放最近记录"))
+			if frac > 0 {
+				drawMiniRingProgress(c, "hub-hero-ring", 28, frac, srcColor)
+			}
+			restartHero := attachTactileSpring(ui.ButtonBase(c.Key("hub-resume-hero-restart")).Height(32).PaddingX(11).Radius(16).Center().
+				FocusRing(false).Background(pal.pillBg).Border(1, pal.hairline).Label(tl("从头播放最近记录")), 1.03, 0.96, 1)
 			restartHero.Children(func() {
 				ui.Text(c, tl("从头看")).FontSize(12).FontWeight(600).TextColor(pal.muted).SingleLine()
 			})
@@ -1729,8 +1779,8 @@ func (a *app) hubResumeHero(c *ui.Context, it hub.Item) {
 				fresh.Progress = 0
 				a.hubOpenItem(fresh)
 			}
-			playBtn := ui.ButtonBase(c.Key("hub-resume-hero-play")).Height(32).PaddingX(14).Radius(16).Row().Gap(6).Center().
-				FocusRing(false).Background(srcColor).Label(tl("继续播放最近记录"))
+			playBtn := attachTactileSpring(ui.ButtonBase(c.Key("hub-resume-hero-play")).Height(32).PaddingX(14).Radius(16).Row().Gap(6).Center().
+				FocusRing(false).Background(srcColor).Shadow(0, 6, 18, -3, srcColor.Alpha(0.45)).Label(tl("继续播放最近记录")), 1.04, 0.95, 1)
 			playBtn.Children(func() {
 				ui.Icon(c, iconPlay).Size(11, 11).TextColor(white)
 				ui.Text(c, tl("继续播放")).FontSize(12).FontWeight(700).TextColor(white).SingleLine()
@@ -2228,10 +2278,10 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 			a.hubOpenItem(it)
 		}
 		if onForget != nil && it.Unfinished() && hovered {
-			ui.Row(c.Key("hub-hover-actions:" + it.Key())).Absolute().Bottom(8).Right(10).Gap(5).AlignItems(ui.Center).Children(func() {
-				db := ui.Box(c.Key("hub-done-item:" + it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
+			ui.Row(c.Key("hub-hover-actions:" + it.Key())).Absolute().Bottom(8).Right(10).Gap(5).AlignItems(ui.Center).Transition(pillTransition).Children(func() {
+				db := attachTactileSpring(ui.Box(c.Key("hub-done-item:"+it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
 					Background(onOff(pal.dark, ui.RGBA(24, 28, 42, 0.92), ui.RGBA(245, 247, 252, 0.96))).Border(1, pal.hairline).
-					Label(tl("标记已看完 " + title))
+					Label(tl("标记已看完 "+title)), 1.04, 0.95, 1)
 				if db.Hovered() {
 					db.Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.55))
 				}
@@ -2246,9 +2296,9 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 					ui.Text(c, tl("✓ 已看")).FontSize(10.5).FontWeight(600).TextColor(onOff(db.Hovered(), pal.accent, pal.text)).SingleLine()
 				})
 
-				rb := ui.Box(c.Key("hub-restart-item:" + it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
+				rb := attachTactileSpring(ui.Box(c.Key("hub-restart-item:"+it.Key())).Height(21).PaddingX(8).Radius(10.5).Center().Cursor(ui.CursorPointer).
 					Background(onOff(pal.dark, ui.RGBA(24, 28, 42, 0.92), ui.RGBA(245, 247, 252, 0.96))).Border(1, pal.hairline).
-					Label(tl("从头播放 " + title))
+					Label(tl("从头播放 "+title)), 1.04, 0.95, 1)
 				if rb.Hovered() {
 					rb.Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.55))
 				}
@@ -2357,8 +2407,12 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 
 func (a *app) hubThumb(c *ui.Context, it hub.Item, hovered bool) {
 	srcColor := a.hubSourceColor(it.Source)
+	bdCol := ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.10), 0.08))
+	if hovered {
+		bdCol = srcColor.Alpha(0.55)
+	}
 	ui.Box(c.Key("thumb")).Width(hubThumbW).Height(hubThumbH).Shrink(0).Radius(10).Clip().
-		Background(pal.well).Border(1, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.10), 0.08))).Children(func() {
+		Background(pal.well).Border(1, bdCol).Children(func() {
 		if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
 			if a.hubPortrait(it.Source) {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Blur(12).Opacity(0.6)
@@ -2369,8 +2423,9 @@ func (a *app) hubThumb(c *ui.Context, it hub.Item, hovered bool) {
 		}
 		// Tactile center play badge fades in smoothly on card hover.
 		ui.Box(c.Key("thumb-play")).Absolute().Left((hubThumbW-32)/2).Top((hubThumbH-32)/2).Size(32, 32).Radius(16).
-			Background(srcColor.Alpha(0.92)).Border(1, ui.RGBA(255, 255, 255, 0.30)).Center().
-			AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.72), Fade: onOff(hovered, float32(0), 1)}, ui.Snappy).
+			Background(srcColor.Alpha(0.92)).Border(1, ui.RGBA(255, 255, 255, 0.34)).
+			Shadow(0, 6, 16, -2, srcColor.Alpha(0.55)).Center().
+			AnimatePose(ui.Pose{Scale: onOff(hovered, float32(1), 0.72), Fade: onOff(hovered, float32(0), 1)}, springTactile).
 			Children(func() { ui.Icon(c, iconPlay).Size(12, 12).TextColor(white) })
 		if it.Source != hub.Fanqie {
 			if it.Live {
@@ -2384,8 +2439,9 @@ func (a *app) hubThumb(c *ui.Context, it hub.Item, hovered bool) {
 			}
 			if it.Progress > 0 && it.Duration > 0 && !it.Live {
 				frac := min(1, float32(it.Progress)/float32(it.Duration))
-				ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3.5).Background(ui.RGBA(0, 0, 0, 0.45)).Children(func() {
-					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).Background(srcColor)
+				ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3.5).Background(ui.RGBA(0, 0, 0, 0.48)).Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(hubThumbW * frac).
+						Gradient(srcColor.Mix(ui.RGB(255, 255, 255), 0.18), srcColor, 90)
 				})
 			}
 		}

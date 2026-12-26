@@ -1841,13 +1841,27 @@ func (a *app) boostBadge(c *ui.Context) {
 	if !a.fwd.boosted {
 		return
 	}
-	var top, height, pad, font float32 = 18, 30, 14, 13
+	var top, height, pad, font float32 = 18, 32, 13, 13
+	compact := false
 	if w, h := c.Size(); w < 300 || h < 250 {
 		top, height, pad, font = 8, 24, 8, 11
+		compact = true
 	}
 	ui.Row(c.Key("boost")).Absolute().Top(top).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
-		ui.Row(c).Height(height).PaddingX(pad).Radius(height / 2).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
-			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(font).FontWeight(600).TextColor(white)
+		pill := applyLiquidGlassChrome(ui.Row(c.Key("boost-shell")).Height(height).PaddingX(pad).Gap(7).Radius(height / 2).AlignItems(ui.Center)).
+			Transition(osdTransition)
+		attachRotatingConicBorder(pill, height/2, true, pal.accent)
+		pill.Children(func() {
+			if !compact {
+				drawAgentOrb(c, "boost-orb", 14, pal.accent, true, true)
+			}
+			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(font).FontWeight(700).TextColor(white).SingleLine()
+			if !compact {
+				ui.Row(c).Height(18).PaddingX(6).Radius(9).AlignItems(ui.Center).
+					Background(pal.accent.Alpha(0.22)).Border(1, pal.accent.Alpha(0.45)).Children(func() {
+					ui.Text(c, tl("原声保调")).FontSize(10).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.92)).SingleLine()
+				})
+			}
 		})
 	})
 }

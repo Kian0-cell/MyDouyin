@@ -159,7 +159,9 @@ func (a *app) drawVideoFeedback(c *ui.Context, p *page) {
 		c.After(left)
 	}
 	ui.Box(c.Key("video-feedback")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().ZIndex(22).PassThrough().Children(func() {
-		applyLiquidGlassChrome(ui.Box(c).Center().MaxWidth(380).Padding(8, 15).Radius(12).PassThrough()).Children(func() {
+		applyLiquidGlassChrome(ui.Row(c.Key("video-feedback-card")).Center().MaxWidth(380).Padding(9, 16).Gap(8).Radius(14).PassThrough()).
+			Transition(osdTransition).Children(func() {
+			drawAgentOrb(c, "video-feedback-orb", 13, pal.accent, true, notice.until.IsZero())
 			ui.Text(c, tl(notice.text)).FontSize(13).FontWeight(600).TextColor(pal.text).MaxLines(3).TextAlign(ui.Center).Role(ui.RoleStatus).PassThrough()
 		})
 	})

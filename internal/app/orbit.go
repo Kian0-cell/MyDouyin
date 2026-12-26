@@ -534,21 +534,25 @@ func orbitLayout(w, h float32) []orbitCardRect {
 	return rects
 }
 
-// orbitHaloRings draws two ultra-fine concentric orbital rings centered on the
-// search hub so surrounding cards read as a cohesive gravitational field.
+// orbitHaloRings draws three ultra-fine concentric gravitational rings centered
+// on the search hub — including a slowly rotating GPU-dashed harmonic ring and
+// three orbiting luminous comet satellites with trimmed arc tails.
 func orbitHaloRings(c *ui.Context, keyPrefix string, w, h float32) {
 	noHit := func(float32, float32, ui.Rect) bool { return false }
 	base := min(w-2*contentLeft, h)
 	if base < 320 {
 		return
 	}
-	innerD := base * 0.54
+	innerD := base * 0.52
+	midD := base * 0.70
 	outerD := base * 0.88
 	innerBd := ui.RGBA(15, 23, 42, 0.055)
 	outerBd := ui.RGBA(15, 23, 42, 0.032)
+	dashCol := ui.RGBA(15, 23, 42, 0.052)
 	if pal.dark {
-		innerBd = ui.RGBA(255, 255, 255, 0.065)
-		outerBd = ui.RGBA(255, 255, 255, 0.036)
+		innerBd = ui.RGBA(255, 255, 255, 0.068)
+		outerBd = ui.RGBA(255, 255, 255, 0.038)
+		dashCol = ui.RGBA(180, 210, 255, 0.058)
 	}
 	ui.Box(c.Key(keyPrefix+"-ring-outer")).Absolute().
 		Left((w-outerD)/2).Top((h-outerD)/2).Size(outerD, outerD).
@@ -556,21 +560,46 @@ func orbitHaloRings(c *ui.Context, keyPrefix string, w, h float32) {
 	ui.Box(c.Key(keyPrefix+"-ring-inner")).Absolute().
 		Left((w-innerD)/2).Top((h-innerD)/2).Size(innerD, innerD).
 		Radius(innerD/2).Border(1, innerBd).ZIndex(1).HitTest(noHit)
-	// Orbiting luminous satellite dots gliding calmly along the inner & outer rings.
+	// Rotating dashed harmonic mid-ring + 3 comet satellites with fading tails.
 	accent := pal.accent
 	ui.Box(c.Key(keyPrefix+"-ring-satellites")).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(2).HitTest(noHit).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			t := float64(p.Now().UnixNano()) / 1e9
 			p.AnimationFrameRate(24)
 			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			drawSat := func(rad float32, angle float64, col ui.Color) {
+
+			// Slowly drifting dashed mid-orbit ring
+			var dashRing ui.Path
+			dashRing.Circle(cx, cy, midD/2).Dash(float32(math.Mod(t*9.0, 20.0)), 4, 14)
+			p.StrokePath(&dashRing, 1.0, dashCol)
+
+			drawComet := func(rad float32, angle, dir float64, col ui.Color) {
+				// Comet arc tail trailing behind the satellite
+				var tail ui.Path
+				const steps = 10
+				const span = 0.28
+				for i := 0; i <= steps; i++ {
+					a := angle - dir*span*float64(steps-i)/float64(steps)
+					tx := cx + rad*float32(math.Cos(a))
+					ty := cy + rad*float32(math.Sin(a))
+					if i == 0 {
+						tail.MoveTo(tx, ty)
+					} else {
+						tail.LineTo(tx, ty)
+					}
+				}
+				tail.Cap(ui.RoundCap)
+				p.StrokePath(&tail, 2.0, col.Alpha(0.28))
+
 				sx := cx + rad*float32(math.Cos(angle))
 				sy := cy + rad*float32(math.Sin(angle))
-				p.Fill(ui.Rect{X: sx - 5.5, Y: sy - 5.5, W: 11, H: 11}, col.Alpha(0.22), 5.5)
-				p.Fill(ui.Rect{X: sx - 2.2, Y: sy - 2.2, W: 4.4, H: 4.4}, col.Alpha(0.90), 2.2)
+				p.Fill(ui.Rect{X: sx - 6.0, Y: sy - 6.0, W: 12, H: 12}, col.Alpha(0.22), 6.0)
+				p.Fill(ui.Rect{X: sx - 2.4, Y: sy - 2.4, W: 4.8, H: 4.8}, col.Alpha(0.92), 2.4)
+				p.Fill(ui.Rect{X: sx - 1.1, Y: sy - 1.1, W: 2.2, H: 2.2}, ui.RGBA(255, 255, 255, 0.90), 1.1)
 			}
-			drawSat(innerD/2, t*0.32, accent)
-			drawSat(outerD/2, -t*0.21+2.1, ui.Hex("#60a5fa"))
+			drawComet(innerD/2, t*0.32, 1, accent)
+			drawComet(midD/2, -t*0.24+1.3, -1, ui.Hex("#a855f7"))
+			drawComet(outerD/2, t*0.18+3.6, 1, ui.Hex("#38bdf8"))
 		})
 }
 
@@ -1826,7 +1855,7 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 				}
 				b.Background(b.AnimateColor("src-bg", bg, ui.Animation{Duration: 150 * time.Millisecond, Oklab: true})).Children(func() {
 					if on {
-						ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
+						drawStatusOrb(c, "src-orb:"+s.label, 9, pal.accent, true)
 					}
 					ui.Text(c, tl(s.label)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
 				})
@@ -1849,9 +1878,11 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 		}
 
-		// Quick Resume Pill in Gravity Field when user has an unfinished watch item
-		// and is not actively typing/viewing the suggestion popover.
-		if !focused && !a.orbit.hotOpen && a.hub != nil && !a.hub.Paused() {
+		// Live Card Telemetry Pill when hovering any orbital card, otherwise
+		// show Quick Resume Pill for unfinished watch history.
+		if !focused && !a.orbit.hotOpen && a.orbitHoverInspectorPill(c, hw) {
+			// Inspector pill shown for the currently inspected orbital card.
+		} else if !focused && !a.orbit.hotOpen && a.hub != nil && !a.hub.Paused() {
 			if recent := a.hub.Recent(6); len(recent) > 0 {
 				for _, it := range recent {
 					if !it.Unfinished() {
@@ -2097,6 +2128,7 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
 			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
 			AnimatePose(pose, springCard)
+		attachRotatingConicBorder(b, 20, hovered, pal.accent)
 
 		small := r.w < 200 // a little card, its text smaller
 		qaConsumed := false

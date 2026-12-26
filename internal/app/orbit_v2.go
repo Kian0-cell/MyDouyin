@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -284,25 +285,30 @@ func orbitTimeGreeting(now time.Time) string {
 	}
 }
 
-// orbitGreetingStrip renders a quiet Liquid Glass status strip above the
-// centered search hub with time greeting, today's watch count/duration
-// (click -> Watch History), and active EQ preset badge (click -> EQ Studio).
+// orbitGreetingStrip renders a quiet Liquid Glass OrbUI status dock above the
+// centered search hub with quantum AI orb, time greeting, today's watch stats +
+// watch streak (click -> Watch History), active EQ / Sleep Timer badges, and a
+// tactile "随缘看" lucky discovery pill.
 func (a *app) orbitGreetingStrip(c *ui.Context) {
 	now := a.clockNow()
 	greet := orbitTimeGreeting(now)
-	var todayCount int
+	var todayCount, streak int
 	var todayDur time.Duration
 	if a.hub != nil && !a.hub.Paused() {
-		st := computeHubWatchStats(a.hub.Recent(200), "", now)
+		recent := a.hub.Recent(240)
+		st := computeHubWatchStats(recent, "", now)
 		todayCount = st.TodayCount
 		todayDur = st.TotalWatchedDur
+		streak = computeHubWatchStreak(recent, "", now)
 	}
-	ui.Row(c.Key("orbit-greeting-strip")).Margin(0, 0, 12, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key("orbit-greeting-strip")).Margin(0, 0, 12, 0).Gap(7).AlignItems(ui.Center).Children(func() {
 		brief := greet
 		if todayCount > 0 {
 			brief += fmt.Sprintf(" · 今日已看 %d 条", todayCount)
-			if todayDur >= time.Minute {
-				brief += " · 累计 " + formatTotalWatchDur(todayDur)
+			if streak >= 2 {
+				brief += fmt.Sprintf(" · 连看 %d 天", streak)
+			} else if todayDur >= time.Minute {
+				brief += " · " + formatTotalWatchDur(todayDur)
 			}
 		} else {
 			brief += " · 探索今天的精彩"
@@ -310,7 +316,7 @@ func (a *app) orbitGreetingStrip(c *ui.Context) {
 		gb := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-greet-btn")).Height(26).PaddingX(11).Radius(13).
 			Row().Center().Gap(6).FocusRing(false)).Label(tl("打开观看记录")), 1.03, 0.96, 1)
 		gb.Children(func() {
-			drawStatusOrb(c, "orbit-greet-orb", 14, pal.accent, true)
+			drawAgentOrb(c, "orbit-greet-orb", 16, pal.accent, true, true)
 			ui.Text(c, tl(brief)).FontSize(11.5).FontWeight(500).
 				TextColor(onOff(gb.Hovered(), pal.strong, pal.muted)).SingleLine()
 		})
@@ -318,9 +324,33 @@ func (a *app) orbitGreetingStrip(c *ui.Context) {
 			a.openHubHistory()
 		}
 
+		// Lucky Discovery pill ("随缘看"): picks a random unseen card from the active ring.
+		if !a.orbit.hidden {
+			if src, slots := a.orbitVisibleSlots(); len(slots) > 0 {
+				lb := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-lucky-pill")).Height(26).PaddingX(10).Radius(13).
+					Row().Center().Gap(5).FocusRing(false)).Label(tl("随缘盲盒播放")).Tooltip(tl("随机挑一条当前引力场视频立即播放")), 1.04, 0.95, 1)
+				lb.Children(func() {
+					ui.Icon(c, iconShuffle).Size(11, 11).TextColor(onOff(lb.Hovered(), pal.accent, pal.muted))
+					ui.Text(c, tl("随缘看")).FontSize(11).FontWeight(600).
+						TextColor(onOff(lb.Hovered(), pal.accent, pal.text)).SingleLine()
+				})
+				if lb.Clicked() {
+					pick := rand.IntN(len(slots))
+					chosen := slots[pick]
+					if src != nil {
+						if realIdx := findSlotIndex(src.list, chosen.v.ID); realIdx >= 0 {
+							a.playFromOrbit(src, realIdx)
+							return
+						}
+					}
+					a.open(&page{title: a.orbitSpec(a.orbit.source).label, list: slots, idx: pick})
+				}
+			}
+		}
+
 		if a.eq.Enabled {
-			eb := applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-eq-pill")).Height(26).PaddingX(10).Radius(13).
-				Row().Center().Gap(5).FocusRing(false)).Label(tl("打开音频均衡器"))
+			eb := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-eq-pill")).Height(26).PaddingX(10).Radius(13).
+				Row().Center().Gap(5).FocusRing(false)).Label(tl("打开音频均衡器")), 1.03, 0.96, 1)
 			eb.Children(func() {
 				ui.Icon(c, iconEQ).Size(11, 11).TextColor(pal.accent)
 				ui.Text(c, tl("EQ · "+a.eqPresetName())).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
@@ -329,7 +359,63 @@ func (a *app) orbitGreetingStrip(c *ui.Context) {
 				a.eqOpen = true
 			}
 		}
+
+		if lbl := a.sleepTimerShortLabel(); lbl != "" {
+			sb := attachTactileSpring(applyLiquidGlassChrome(ui.ButtonBase(c.Key("orbit-sleep-pill")).Height(26).PaddingX(10).Radius(13).
+				Row().Center().Gap(5).FocusRing(false)).Label(tl("睡眠定时："+lbl)), 1.03, 0.96, 1)
+			sb.Children(func() {
+				drawStatusOrb(c, "orbit-sleep-orb", 10, ui.Hex("#a78bfa"), true)
+				ui.Text(c, tl("定时 "+lbl)).FontSize(11).FontWeight(600).TextColor(ui.Hex("#a78bfa")).SingleLine()
+			})
+			if sb.Clicked() {
+				a.sleepTimer.menuOpen = !a.sleepTimer.menuOpen
+			}
+		}
 	})
+}
+
+// orbitHoverInspectorPill renders a sleek Awesmos/BoardUI live telemetry capsule
+// right beneath the source tabs whenever the user hovers an orbital card,
+// revealing full author, likes, duration, taste reason, and numeric shortcut.
+func (a *app) orbitHoverInspectorPill(c *ui.Context, hw float32) bool {
+	idx := a.orbit.hoveredIdx
+	if idx < 0 || a.orbit.hidden {
+		return false
+	}
+	_, slots := a.orbitVisibleSlots()
+	if len(slots) == 0 {
+		return false
+	}
+	slotIdx := (a.orbit.offset + idx) % len(slots)
+	v := slots[slotIdx].v
+	if v.ID == "" {
+		return false
+	}
+	meta := fmt.Sprintf("#%d", idx+1)
+	if v.Author != "" {
+		meta += " · @" + v.Author
+	}
+	if v.Likes > 0 {
+		meta += " · " + count(v.Likes) + "赞"
+	}
+	if v.Duration > 0 {
+		meta += " · " + lengthLabel(v)
+	}
+	if reason := a.orbitTasteReason(v); reason != "" {
+		meta += " · " + reason
+	}
+	title := strings.TrimSpace(v.Desc)
+	pill := applyLiquidGlassChrome(ui.Row(c.Key("orbit-hover-inspector")).Margin(10, 0, 0, 0).
+		MaxWidth(min(hw, 460)).Height(32).Padding(0, 12, 0, 10).Gap(7).Radius(16).
+		AlignItems(ui.Center)).Transition(pillTransition)
+	pill.Children(func() {
+		drawAgentOrb(c, "orbit-insp-orb", 12, pal.accent, true, false)
+		ui.Text(c, tl(meta)).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine().Shrink(0)
+		if title != "" {
+			ui.Text(c, tl("· "+title)).FontSize(11.5).FontWeight(500).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0)
+		}
+	})
+	return true
 }
 
 // orbitKeys registers fast keyboard shortcuts active on the Gravity Field home:

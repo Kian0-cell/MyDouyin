@@ -86,3 +86,18 @@ func attachTactileSpring(el ui.Element, hoverScale, pressScale, hoverLift float3
 	}
 	return el.AnimatePose(pose, springTactile)
 }
+
+// staggerCardTransition returns an OriginKit / Transitions.dev calibrated
+// staggered entrance transition for grid & timeline cards.
+func staggerCardTransition(idx int) ui.ElementTransition {
+	delay := time.Duration(min(idx, 8)) * 18 * time.Millisecond
+	return ui.ElementTransition{
+		Animation: &ui.Animation{
+			Spring: ui.SpringOptions{Duration: 290 * time.Millisecond, Bounce: 0.14},
+			Delay:  delay,
+		},
+		Enter:        &ui.Motion{Opacity: 0, Scale: 0.96, Y: 10},
+		Exit:         &ui.Motion{Opacity: 0, Scale: 0.975},
+		ExitDuration: 120 * time.Millisecond,
+	}
+}

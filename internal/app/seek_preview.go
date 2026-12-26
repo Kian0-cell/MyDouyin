@@ -72,14 +72,35 @@ func (a *app) miniProgress(c *ui.Context, key string, full bool, at func() time.
 	if a.pipOn || full && a.fsHideProgress || dur <= 0 || controlsAlpha >= 0.99 {
 		return
 	}
-	ui.Box(c.Key(key)).Absolute().Left(0).Right(0).Bottom(0).Height(3).
+	var abStart, abEnd float32 = -1, -1
+	if a.abLoop.hasA && a.abLoop.hasB && dur > 0 {
+		if s := a.shownVideo(); s != nil && s.v.ID == a.abLoop.slotID {
+			abStart = clampF32(float32(a.abLoop.a)/float32(dur), 0, 1)
+			abEnd = clampF32(float32(a.abLoop.b)/float32(dur), abStart, 1)
+		}
+	}
+	accent := pal.accent
+	ui.Box(c.Key(key)).Absolute().Left(0).Right(0).Bottom(0).Height(3.5).
 		Opacity(1 - controlsAlpha).PassThrough().Label(tl("迷你进度条")).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			f := max(0, min(1, float32(at())/float32(dur)))
 			if playing {
 				p.AnimationFrameRate(progressFPS)
 			}
-			p.Fill(r, ui.RGBA(255, 255, 255, 0.25), 0)
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * f, H: r.H}, fill, 0)
+			p.Fill(r, ui.RGBA(255, 255, 255, 0.20), 0)
+			if abStart >= 0 && abEnd > abStart {
+				ax := r.X + r.W*abStart
+				aw := max(2, r.W*(abEnd-abStart))
+				p.Fill(ui.Rect{X: ax, Y: r.Y, W: aw, H: r.H}, ui.RGBA(56, 189, 248, 0.55), 0)
+			}
+			fw := r.W * f
+			if fw > 0.5 {
+				p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: fw, H: r.H}, ui.LinearGradient{
+					From: accent.Mix(fill, 0.45), To: fill, Angle: 90, Oklab: true,
+				}, 0)
+				// Subtle luminous leading spark at the playhead
+				headX := r.X + fw
+				p.Fill(ui.Rect{X: headX - 3, Y: r.Y - 0.5, W: 6, H: r.H + 1}, fill.Alpha(0.45), 2)
+			}
 		})
 }

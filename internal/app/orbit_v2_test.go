@@ -87,3 +87,25 @@ func TestOrbitClipboardRadarAnd7DayCounts(t *testing.T) {
 		t.Fatal("status filter mismatch for finished item")
 	}
 }
+
+func TestHubStreakDurationBucketsAndSmoothSpline(t *testing.T) {
+	now := time.Date(2026, 12, 26, 18, 0, 0, 0, time.Local)
+	items := []hub.Item{
+		{Source: hub.Douyin, ID: "a", WatchedAt: now, Duration: 30 * time.Second},
+		{Source: hub.Bili, ID: "b", WatchedAt: now.AddDate(0, 0, -1), Duration: 3 * time.Minute},
+		{Source: hub.Bili, ID: "c", WatchedAt: now.AddDate(0, 0, -2), Duration: 12 * time.Minute},
+		{Source: hub.YouTube, ID: "d", WatchedAt: now.AddDate(0, 0, -2), Duration: 35 * time.Minute},
+		{Source: hub.YouTube, ID: "e", WatchedAt: now.AddDate(0, 0, -5), Duration: 8 * time.Minute},
+	}
+	if got := computeHubWatchStreak(items, "", now); got != 3 {
+		t.Fatalf("computeHubWatchStreak() = %d, want 3", got)
+	}
+	buckets, peak := computeHubDurationBuckets(items, "")
+	if buckets != [4]int{1, 1, 2, 1} || peak != 2 {
+		t.Fatalf("computeHubDurationBuckets() = %v, peak=%d; want [1 1 2 1], peak=2", buckets, peak)
+	}
+	line, area := buildSmoothSplinePath([][2]float32{{0, 40}, {20, 10}, {40, 25}, {60, 5}}, 45)
+	if line.Bounds().W <= 0 || area.Bounds().H <= 0 {
+		t.Fatalf("expected non-empty smooth spline bounds: line=%+v area=%+v", line.Bounds(), area.Bounds())
+	}
+}
