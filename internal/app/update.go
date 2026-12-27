@@ -314,8 +314,8 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
 			case nameLower == "mydouyin.exe" && exeURL == "":
 				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
-			case (strings.HasPrefix(nameLower, "xodouyin-setup-") || strings.HasPrefix(nameLower, "mydouyin-setup-")) && strings.HasSuffix(nameLower, ".exe"):
-				if setupURL == "" || strings.HasSuffix(nameLower, archSuffix) || strings.HasPrefix(nameLower, "xodouyin-setup-") {
+			case (strings.Contains(nameLower, "setup") && strings.HasSuffix(nameLower, ".exe")) || strings.HasSuffix(nameLower, ".msi"):
+				if setupURL == "" || strings.HasSuffix(nameLower, archSuffix) || strings.HasPrefix(nameLower, "xodouyin") {
 					setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
 				}
 			}
@@ -474,15 +474,20 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 		// Only added for real GitHub Releases (never pollutes local httptest unit tests).
 		if isRealGitHub {
 			if r2Base := netproxy.DefaultR2ReleaseBase(); r2Base != "" {
-				r2URL := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+				r2Versioned := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+				r2Direct := r2Base + "/" + url.PathEscape(assetName)
 				sources = append(sources, releaseDownloadSource{
-					url:    r2URL,
+					url:    r2Versioned,
+					client: directMirrorHTTP1Client,
+					isEdge: false,
+				}, releaseDownloadSource{
+					url:    r2Direct,
 					client: directMirrorHTTP1Client,
 					isEdge: false,
 				})
 				if dlDirect != nil && dlDirect != directMirrorHTTP1Client {
 					sources = append(sources, releaseDownloadSource{
-						url:    r2URL,
+						url:    r2Versioned,
 						client: dlDirect,
 						isEdge: false,
 					})
