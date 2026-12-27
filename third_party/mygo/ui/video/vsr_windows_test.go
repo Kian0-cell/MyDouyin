@@ -491,6 +491,33 @@ func TestVSROutputSizeCovers1KAnd2KTo4K(t *testing.T) {
 	if gw, gh := vsrOutputSize(2560, 1440); gw != 2560 || gh != 1440 {
 		t.Fatalf("with 2K upscale disabled: vsrOutputSize(2560,1440) = (%d,%d), want (2560,1440)", gw, gh)
 	}
+
+	// Verify <1K (360P/480P/540P) up to 4x upscaling & 2K / 4KMax target tiers.
+	SetSuperResUpscale2K(true)
+	SetSuperResTarget(SuperResTargetAuto)
+	defer SetSuperResTarget(SuperResTargetAuto)
+	if gw, gh := vsrOutputSize(640, 360); gw != 2560 || gh != 1440 {
+		t.Fatalf("Auto 360P->2K (4x): got (%d,%d), want (2560,1440)", gw, gh)
+	}
+	if gw, gh := vsrOutputSize(960, 540); gw != 2560 || gh != 1440 {
+		t.Fatalf("Auto 540P->2K: got (%d,%d), want (2560,1440)", gw, gh)
+	}
+
+	SetSuperResTarget(SuperResTarget2K)
+	if gw, gh := vsrOutputSize(1920, 1080); gw != 2560 || gh != 1440 {
+		t.Fatalf("Target2K 1080P->2K: got (%d,%d), want (2560,1440)", gw, gh)
+	}
+	if gw, gh := vsrOutputSize(2560, 1440); gw != 2560 || gh != 1440 {
+		t.Fatalf("Target2K 2K stays 2K: got (%d,%d), want (2560,1440)", gw, gh)
+	}
+
+	SetSuperResTarget(SuperResTarget4KMax)
+	if gw, gh := vsrOutputSize(1280, 720); gw != 3840 || gh != 2160 {
+		t.Fatalf("Target4KMax 720P->4K (3x): got (%d,%d), want (3840,2160)", gw, gh)
+	}
+	if gw, gh := vsrOutputSize(960, 540); gw != 3840 || gh != 2160 {
+		t.Fatalf("Target4KMax 540P->4K (4x): got (%d,%d), want (3840,2160)", gw, gh)
+	}
 }
 
 func TestD3D11VideoProcessorBltWithNVIDIAVSR(t *testing.T) {

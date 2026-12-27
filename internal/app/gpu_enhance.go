@@ -294,6 +294,19 @@ func (a *app) applySuperResMode() {
 	default:
 		uivideo.SetSuperResStrength(uivideo.SuperResMedium)
 	}
+	tg := strings.TrimSpace(a.superResTarget)
+	if tg == "" {
+		tg = "auto"
+		a.superResTarget = tg
+	}
+	switch tg {
+	case "2k":
+		uivideo.SetSuperResTarget(uivideo.SuperResTarget2K)
+	case "4kmax":
+		uivideo.SetSuperResTarget(uivideo.SuperResTarget4KMax)
+	default:
+		uivideo.SetSuperResTarget(uivideo.SuperResTargetAuto)
+	}
 	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
 }
 
@@ -392,6 +405,32 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 						a.applySuperResMode()
 						a.saveSettings()
 						a.toast = "超分清晰度档位已切换为：" + opt.label
+						break
+					}
+				}
+			}
+		})
+		targetOpts := []struct{ id, label string }{
+			{"auto", "智能 4K（<1K→2K / 1K·2K→4K）"},
+			{"2k", "2K 均衡（<1K·1K→2K 点对点）"},
+			{"4kmax", "全拉 4K（低清最高4×直拉4K）"},
+		}
+		targetLabels := make([]string, len(targetOpts))
+		curTarget := targetOpts[0].label
+		for i, opt := range targetOpts {
+			targetLabels[i] = opt.label
+			if opt.id == a.superResTarget {
+				curTarget = opt.label
+			}
+		}
+		row("目标超分分辨率", "低清 360P/480P/540P 支持最高 4× 硬件升频与去块噪重建；2K 显示器可选「2K 均衡」实现 1K→2K 点对点高帧省电", func() {
+			if trSelect(c.Key("builtin-vsr-target"), &curTarget, targetLabels).Width(220).Label(tl("目标超分分辨率")).Changed() {
+				for _, opt := range targetOpts {
+					if opt.label == curTarget {
+						a.superResTarget = opt.id
+						a.applySuperResMode()
+						a.saveSettings()
+						a.toast = "目标超分分辨率已切换为：" + opt.label
 						break
 					}
 				}
@@ -630,6 +669,34 @@ func (a *app) superResBadge(c *ui.Context) {
 								a.applySuperResMode()
 								a.saveSettings()
 								a.toast = "超分细节精修：" + s.name
+							}
+						}
+					})
+					ui.Text(c, tl("目标分辨率（<1K 支持最高 4×）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+					targets := []struct{ id, name string }{
+						{"auto", "智能 4K"},
+						{"2k", "2K 点对点"},
+						{"4kmax", "全拉 4K"},
+					}
+					ui.Row(c).Gap(5).Children(func() {
+						for _, tg := range targets {
+							active := a.superResTarget == tg.id || (a.superResTarget == "" && tg.id == "auto")
+							tb := attachTactileSpring(ui.ButtonBase(c.Key("vsr-t:"+tg.id)).Height(23).Grow(1).Radius(7).
+								Center().FocusRing(false).Label(tl("目标分辨率："+tg.name)), 1.03, 0.96, 1)
+							if active {
+								tb.Background(ui.RGBA(34, 211, 238, 0.24)).Border(1, ui.RGBA(34, 211, 238, 0.75))
+							} else {
+								tb.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+							}
+							tb.Children(func() {
+								ui.Text(c, tl(tg.name)).FontSize(10.5).FontWeight(onOff(active, 700, 500)).
+									TextColor(onOff(active, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.80))).SingleLine()
+							})
+							if tb.Clicked() {
+								a.superResTarget = tg.id
+								a.applySuperResMode()
+								a.saveSettings()
+								a.toast = "超分目标分辨率：" + tg.name
 							}
 						}
 					})

@@ -157,7 +157,8 @@ type settings struct {
 	EdgeOptIP             string        `json:"edgeOptIP,omitempty"`             // optional Cloudflare preferred IP for direct Mainland low-latency access
 	EdgeVideoMode         string        `json:"edgeVideoMode,omitempty"`         // "smart", "all", or "off"
 	SuperResMode          string        `json:"superResMode,omitempty"`          // "auto", "rtx", "intel", "hq", or "off"
-	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", or "strong"
+	SuperResStrength      string        `json:"superResStrength,omitempty"`      // "light", "medium", "strong", or "ultra"
+	SuperResTarget        string        `json:"superResTarget,omitempty"`        // "auto" (Smart 4K), "2k" (1K->2K), or "4kmax" (all->4K)
 	SuperResSkip2K         bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
 	SuperResBadgeOpacity   *float64      `json:"superResBadgeOpacity,omitempty"`  // top-right badge opacity 0.0..1.0; nil defaults to 0.85
 	TargetFPS              int           `json:"targetFPS,omitempty"`             // 0=auto (24/25/30/50/60/90/120fps), or 25/30/50/60/90/120
@@ -490,6 +491,7 @@ func (s settings) equal(other settings) bool {
 		s.EdgeVideoMode == other.EdgeVideoMode &&
 		s.SuperResMode == other.SuperResMode &&
 		s.SuperResStrength == other.SuperResStrength &&
+		s.SuperResTarget == other.SuperResTarget &&
 		s.SuperResSkip2K == other.SuperResSkip2K &&
 		eqBadgeOpacityPtr(s.SuperResBadgeOpacity, other.SuperResBadgeOpacity) &&
 		s.TargetFPS == other.TargetFPS &&
@@ -1286,6 +1288,9 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	if s.SuperResStrength != "" {
 		a.superResStrength = s.SuperResStrength
 	}
+	if s.SuperResTarget != "" {
+		a.superResTarget = s.SuperResTarget
+	}
 	a.superResSkip2K = s.SuperResSkip2K
 	if s.SuperResBadgeOpacity != nil {
 		v := *s.SuperResBadgeOpacity
@@ -1520,6 +1525,7 @@ func (a *app) current() settings {
 		EdgeVideoMode:         strings.TrimSpace(a.edgeVideoMode),
 		SuperResMode:          strings.TrimSpace(a.superResMode),
 		SuperResStrength:      strings.TrimSpace(a.superResStrength),
+		SuperResTarget:        strings.TrimSpace(a.superResTarget),
 		SuperResSkip2K:         a.superResSkip2K,
 		SuperResBadgeOpacity:   badgeOpacityPtr,
 		TargetFPS:              uivideo.NormalizeTargetFPS(a.targetFPS),

@@ -266,8 +266,9 @@ float4 main(PSIn i) : SV_Target {
 	float3 e = sampleClamped(uv, uvMax);
 
 	// Fine output-texel pitch captures true 4K micro-detail (hair, text, eyelashes)
-	// while scaling gently on 2x upscaled ramps so soft edges are also caught cleanly.
-	float p1 = lerp(1.0, min(1.45, s1), 0.35);
+	// while scaling adaptively on 2x-4x low-res upscales so soft ramps & blocks are caught cleanly.
+	float p1 = lerp(1.0, min(1.50, s1), 0.33);
+	float lowResBoost = saturate((s1 - 2.0) * 0.5);
 	float2 dx1 = float2(texelSize.x * p1, 0.0);
 	float2 dy1 = float2(0.0, texelSize.y * p1);
 
@@ -317,7 +318,7 @@ float4 main(PSIn i) : SV_Target {
 	float wK = 0.5 * rcp(1.0 + dK * dK * invSigma2);
 	float wSum = 1.5 + wA + wB + wC + wD + wF + wG + wH + wK;
 	float3 bilatRGB = (e * 1.5 + a * wA + b * wB + c * wC + d * wD + f * wF + g * wG + h * wH + k * wK) / wSum;
-	float flatClean = (1.0 - edgeMask) * (1.0 - smoothstep(0.024, 0.060, lumaRange)) * 0.58;
+	float flatClean = (1.0 - edgeMask) * (1.0 - smoothstep(0.024, 0.060, lumaRange)) * (0.58 + lowResBoost * 0.14);
 	float3 cleanBase = lerp(e, bilatRGB, flatClean);
 
 	// Stage 2: Zero-Extra-Tap 2D Hessian Anime4K Edge-Directed Thinning (1 warped tap).
@@ -329,7 +330,7 @@ float4 main(PSIn i) : SV_Target {
 	float dxy = 0.25 * (lK - lG - lC + lA);
 	float d2 = nDir.x * nDir.x * dxx + 2.0 * nDir.x * nDir.y * dxy + nDir.y * nDir.y * dyy;
 	float shock = clamp(-d2 / max(gradMag * 0.45, 0.016), -1.0, 1.0);
-	float warpScale = min(1.85, max(1.0, s1)) * edgeWarp * 0.72;
+	float warpScale = min(2.35, max(1.0, s1)) * edgeWarp * 0.72;
 	float2 warpUV = uv + nDir * texelSize * (warpScale * shock * edgeMask);
 	float3 warpedRGB = sampleClamped(warpUV, uvMax);
 	float3 baseRGB = lerp(cleanBase, warpedRGB, edgeMask * 0.92);
@@ -449,7 +450,8 @@ float4 main(PSIn i) : SV_Target {
 
 	float2 uvMax = max(uvScale - texelSize * 0.5, float2(0.0, 0.0));
 	float2 uv = clamp(i.uv * uvScale, float2(0.0, 0.0), uvMax);
-	float p1 = lerp(1.0, min(1.45, s1), 0.35);
+	float p1 = lerp(1.0, min(1.50, s1), 0.33);
+	float lowResBoost = saturate((s1 - 2.0) * 0.5);
 	float2 dx = float2(texelSize.x * p1, 0.0);
 	float2 dy = float2(0.0, texelSize.y * p1);
 
@@ -481,7 +483,7 @@ float4 main(PSIn i) : SV_Target {
 	float detailMask = smoothstep(0.022, 0.072, max(gradMag * 1.25, lumaRange * 0.62));
 
 	// Zero-extra-tap flat-region bilateral grain suppression.
-	float flatClean = (1.0 - edgeMask) * (1.0 - smoothstep(0.024, 0.060, lumaRange)) * 0.50;
+	float flatClean = (1.0 - edgeMask) * (1.0 - smoothstep(0.024, 0.060, lumaRange)) * (0.50 + lowResBoost * 0.14);
 	float3 avg3 = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + k)) * (1.0 / 16.0);
 	float3 cleanBase = lerp(e, avg3, flatClean);
 
@@ -492,7 +494,7 @@ float4 main(PSIn i) : SV_Target {
 	float dxy = 0.25 * (lK - lG - lC + lA);
 	float d2 = nDir.x * nDir.x * dxx + 2.0 * nDir.x * nDir.y * dxy + nDir.y * nDir.y * dyy;
 	float shock = clamp(-d2 / max(gradMag * 0.45, 0.016), -1.0, 1.0);
-	float2 warpUV = uv + nDir * texelSize * (min(1.80, s1) * edgeWarp * 0.68 * shock * edgeMask);
+	float2 warpUV = uv + nDir * texelSize * (min(2.35, s1) * edgeWarp * 0.68 * shock * edgeMask);
 	float3 baseRGB = lerp(cleanBase, sampleClamped(warpUV, uvMax), edgeMask * 0.90);
 
 	// Full 9-tap Isotropic FidelityFX RCAS.
@@ -536,6 +538,7 @@ float4 main(PSIn i) : SV_Target {
 
 var (
 	d3dCompilerOnce sync.Once
+	d3dCompileMu    sync.Mutex
 	procD3DCompile  *syscall.LazyProc
 )
 
@@ -557,6 +560,8 @@ func compileHLSL(src, entry, target string) ([]byte, error) {
 	if proc == nil {
 		return nil, fmt.Errorf("d3dcompiler_47.dll unavailable")
 	}
+	d3dCompileMu.Lock()
+	defer d3dCompileMu.Unlock()
 	srcBytes := []byte(src)
 	entryBytes := append([]byte(entry), 0)
 	targetBytes := append([]byte(target), 0)
@@ -665,21 +670,22 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 // d3d11VSR holds the per-engine Direct3D 11 VideoProcessor + FidelityFX CAS
 // GPU shader pipeline used to upscale and sharpen decoded frames directly on GPU.
 type d3d11VSR struct {
-	vdev, vctx        uintptr
-	enum, proc        uintptr
-	srcTex, srcIV     uintptr
-	srcSRV            uintptr
+	vdev, vctx         uintptr
+	enum, proc         uintptr
+	srcTex, srcIV      uintptr
+	srcSRV             uintptr
 	upTex, upOV, upSRV uintptr
-	cas               *casShaderPipeline
-	inW, inH          int
-	srcTexW, srcTexH  int
-	upTexW, upTexH    int
-	outW, outH        int
-	mode              SuperResMode
-	strength          SuperResStrength
-	upscaled          bool
-	vendorName        string
-	failed            bool
+	cas                *casShaderPipeline
+	sharedDev          bool // true when vdev/vctx/cas are borrowed from shared videoDevice
+	inW, inH           int
+	srcTexW, srcTexH   int
+	upTexW, upTexH     int
+	outW, outH         int
+	mode               SuperResMode
+	strength           SuperResStrength
+	upscaled           bool
+	vendorName         string
+	failed             bool
 }
 
 func (v *d3d11VSR) close() {
@@ -687,12 +693,18 @@ func (v *d3d11VSR) close() {
 		return
 	}
 	v.resetPipeline()
-	if v.cas != nil {
-		v.cas.close()
+	if !v.sharedDev {
+		if v.cas != nil {
+			v.cas.close()
+			v.cas = nil
+		}
+		free(&v.vctx)
+		free(&v.vdev)
+	} else {
 		v.cas = nil
+		v.vctx = 0
+		v.vdev = 0
 	}
-	free(&v.vctx)
-	free(&v.vdev)
 }
 
 func (v *d3d11VSR) resetPipeline() {
@@ -716,9 +728,18 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	ctx := e.vdev.ctx
 	if e.vsr == nil {
 		v := &d3d11VSR{}
-		_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))
-		_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))
-		v.cas = newCASShaderPipeline(dev)
+		// Borrow process-shared ID3D11VideoDevice/Context & pre-compiled HLSL
+		// shader pipeline from videoDevice when available (0ms per video switch!).
+		if e.vdev.vdev != 0 && e.vdev.vctx != 0 {
+			v.vdev = e.vdev.vdev
+			v.vctx = e.vdev.vctx
+			v.cas = e.vdev.ensureSharedCAS()
+			v.sharedDev = true
+		} else {
+			_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))
+			_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))
+			v.cas = newCASShaderPipeline(dev)
+		}
 		if (v.vdev == 0 || v.vctx == 0) && (v.cas == nil || v.cas.failed) {
 			v.close()
 			v.failed = true
@@ -729,7 +750,30 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	}
 	v := e.vsr
 	wantUpscale := outW > inW || outH > inH
-	if v.srcTex != 0 && v.inW == inW && v.inH == inH && v.outW == outW && v.outH == outH && v.mode == mode && v.strength == strength {
+	if v.srcTex != 0 && v.inW == inW && v.inH == inH && v.outW == outW && v.outH == outH && v.mode == mode {
+		if v.strength != strength {
+			// Zero-teardown in-place strength update: keep 4K textures & VideoProcessor
+			// alive and only adjust the D3D11 edge filter (non-RTX) + live stats!
+			v.strength = strength
+			if v.upscaled && v.vendorName != "RTX超分" && v.enum != 0 && v.proc != 0 {
+				var fr vpFilterRange
+				if !failed(call(v.enum, venumGetFilterRange, vpFilterEdgeEnhancement, uintptr(unsafe.Pointer(&fr)))) && fr.Maximum > fr.Default {
+					frac := float64(0.42)
+					switch strength {
+					case SuperResLight:
+						frac = 0.22
+					case SuperResStrong:
+						frac = 0.62
+					case SuperResUltra:
+						frac = 0.78
+					}
+					level := fr.Default + int32(float64(fr.Maximum-fr.Default)*frac)
+					call(v.vctx, vctxSetStreamFilter, v.proc, 0, vpFilterEdgeEnhancement, 1, uintptr(level))
+				}
+			}
+			casOK := v.cas != nil && !v.cas.failed && ((v.upscaled && v.upSRV != 0) || (!v.upscaled && v.srcSRV != 0))
+			v.publishStats(wantUpscale, casOK)
+		}
 		return v
 	}
 	// Release cached output views on all ring frames before recreating the enumerator.
@@ -903,52 +947,52 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	v.inW, v.inH, v.srcTexW, v.srcTexH, v.upTexW, v.upTexH, v.outW, v.outH = inW, inH, srcTexW, srcTexH, upTexW, upTexH, outW, outH
 	v.mode, v.strength = mode, strength
 	v.vendorName = vendor
+	v.publishStats(wantUpscale, casOK)
+	return v
+}
 
+func (v *d3d11VSR) publishStats(wantUpscale, casOK bool) {
 	var badge, backend string
-	inTag := formatResTag(inW, inH)
-	outTag := formatResTag(outW, outH)
+	inTag := formatResTag(v.inW, v.inH)
+	outTag := formatResTag(v.outW, v.outH)
 	if v.upscaled {
 		if inTag != outTag {
-			badge = fmt.Sprintf("%s %s→%s", vendor, inTag, outTag)
+			badge = fmt.Sprintf("%s %s→%s", v.vendorName, inTag, outTag)
 		} else {
-			badge = fmt.Sprintf("%s %s", vendor, outTag)
+			badge = fmt.Sprintf("%s %s", v.vendorName, outTag)
 		}
 		if casOK {
 			shaderTag := "10-Tap 4K精修"
-			if strength == SuperResUltra || (outW*outH <= 2_500_000 && !(inW*inH >= 2_000_000 && v.upscaled)) {
+			if v.strength == SuperResUltra || (v.outW*v.outH <= 2_500_000 && !(v.inW*v.inH >= 2_000_000 && v.upscaled)) {
 				shaderTag = "14-Tap 双尺度极致"
 			}
-			backend = fmt.Sprintf("%s + %s [%s] (%dx%d → %dx%d)", vendor, shaderTag, strengthLabel(strength), inW, inH, outW, outH)
+			backend = fmt.Sprintf("%s + %s [%s] (%dx%d → %dx%d)", v.vendorName, shaderTag, strengthLabel(v.strength), v.inW, v.inH, v.outW, v.outH)
 		} else {
-			backend = fmt.Sprintf("%s 硬件升频 (%dx%d → %dx%d)", vendor, inW, inH, outW, outH)
+			backend = fmt.Sprintf("%s 硬件升频 (%dx%d → %dx%d)", v.vendorName, v.inW, v.inH, v.outW, v.outH)
 		}
 	} else if wantUpscale && casOK {
-		// Pure 3D D3D11 shader upscale path for non-8-aligned cropped ultrawide
-		// videos: full 2x output resolution with Edge-Directed Thinning + RCAS,
-		// bypassing VideoProcessorBlt completely so row-stride shear never happens.
 		if inTag != outTag {
 			badge = fmt.Sprintf("着色器超分 %s→%s", inTag, outTag)
 		} else {
 			badge = fmt.Sprintf("着色器超分 %s", outTag)
 		}
-		backend = fmt.Sprintf("GPU 边缘收细·RCAS 升频 [%s] (%dx%d → %dx%d)", strengthLabel(strength), inW, inH, outW, outH)
+		backend = fmt.Sprintf("GPU 边缘收细·RCAS 升频 [%s] (%dx%d → %dx%d)", strengthLabel(v.strength), v.inW, v.inH, v.outW, v.outH)
 	} else {
 		badge = fmt.Sprintf("边缘超分 %s", outTag)
-		backend = fmt.Sprintf("双尺度边缘收细 + RCAS [%s] (原片 %dx%d)", strengthLabel(strength), inW, inH)
+		backend = fmt.Sprintf("双尺度边缘收细 + RCAS [%s] (原片 %dx%d)", strengthLabel(v.strength), v.inW, v.inH)
 	}
 	setActiveSuperResStats(SuperResStats{
 		Active:    true,
-		Mode:      mode,
-		Strength:  strength,
-		InW:       inW,
-		InH:       inH,
-		OutW:      outW,
-		OutH:      outH,
+		Mode:      v.mode,
+		Strength:  v.strength,
+		InW:       v.inW,
+		InH:       v.inH,
+		OutW:      v.outW,
+		OutH:      v.outH,
 		CASActive: casOK,
 		Badge:     badge,
 		Backend:   backend,
 	})
-	return v
 }
 
 func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srvH, rawTexW, rawTexH, outW, outH int, strength SuperResStrength, splitCompare bool) {
@@ -956,8 +1000,8 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	scaleStep := float32(1.0)
 	if inW > 0 && outW > inW {
 		scaleStep = float32(outW) / float32(inW)
-		if scaleStep > 2.5 {
-			scaleStep = 2.5
+		if scaleStep > 4.0 {
+			scaleStep = 4.0
 		}
 	}
 	splitVal := float32(0.0)

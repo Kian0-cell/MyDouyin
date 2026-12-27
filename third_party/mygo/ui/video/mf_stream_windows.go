@@ -33,8 +33,17 @@ import (
 // no known length (a live stream) or an HLS or DASH manifest goes to the
 // network source as before.
 
-// rangeStream reads a video at a URL by Range requests with a 256 KiB
-// read-ahead buffer to minimize loopback HTTP syscalls during 2K/4K 60fps decode.
+const (
+	rangeReadBufSize    = 512 << 10 // 512 KiB read-ahead buffer over loopback HTTP
+	rangeHeadCacheLimit = 256 << 10 // cache opening 256 KiB (ftyp + moov + opening GOP) in RAM
+	rangeTailCacheLimit = 512 << 10 // cache trailing 512 KiB (tail moov atom) in RAM
+	rangeHistWinLimit   = 256 << 10 // rolling 256 KiB backward-seek RAM window
+	rangeForwardDrain   = 1 << 20   // drain forward skips up to 1 MiB without reopening HTTP
+)
+
+// rangeStream reads a video at a URL by Range requests with a 512 KiB
+// read-ahead buffer plus head/tail/rolling RAM caches so MP4 moov parsing,
+// split-audio interleaved reads, and rapid seeks avoid redundant HTTP reopens.
 type rangeStream struct {
 	url  string
 	size int64
@@ -44,19 +53,28 @@ type rangeStream struct {
 	mu   sync.Mutex
 	pos  int64         // where the next Read reads
 	body io.ReadCloser // the response being read, at at
-	br   *bufio.Reader // 256 KiB buffered reader over body
+	br   *bufio.Reader // 512 KiB buffered reader over body
 	at   int64
+
+	// Opening [0..len(head)) RAM cache (populated lazily on sequential reads from 0).
+	head []byte
+	// Trailing [tailStart..tailStart+len(tail)) RAM cache for tail-placed MP4 moov atoms.
+	tailStart int64
+	tail      []byte
+	// Rolling backward-seek history window [histStart..histStart+len(hist)).
+	histStart int64
+	hist      []byte
 }
 
 // rangeClient reaches servers on this computer, so never through a proxy.
-// Large read/write buffers cut loopback syscalls ~64x on high-bitrate 4K streams.
+// Large read/write buffers cut loopback syscalls drastically on 2K/4K 60fps streams.
 var rangeClient = &http.Client{Transport: &http.Transport{
 	Proxy:                 nil,
 	DisableCompression:    true,
-	MaxIdleConnsPerHost:   8,
-	ReadBufferSize:        256 << 10,
+	MaxIdleConnsPerHost:   16,
+	ReadBufferSize:        512 << 10,
 	WriteBufferSize:       64 << 10,
-	IdleConnTimeout:       30 * time.Second,
+	IdleConnTimeout:       45 * time.Second,
 	ResponseHeaderTimeout: 30 * time.Second,
 }}
 
@@ -95,7 +113,7 @@ func openRangeStream(rawURL string) *rangeStream {
 		stop()
 		return nil
 	}
-	s.size, s.body, s.br = size, resp.Body, bufio.NewReaderSize(resp.Body, 256<<10)
+	s.size, s.body, s.br = size, resp.Body, bufio.NewReaderSize(resp.Body, rangeReadBufSize)
 	return s
 }
 
@@ -129,6 +147,92 @@ func contentRangeTotal(v string) int64 {
 	return n
 }
 
+// serveFromCache serves as many bytes as possible at s.pos from the head, tail,
+// or rolling history RAM caches without touching HTTP.
+func (s *rangeStream) serveFromCache(p []byte) int {
+	if len(p) == 0 {
+		return 0
+	}
+	if s.pos < int64(len(s.head)) {
+		n := copy(p, s.head[s.pos:])
+		s.pos += int64(n)
+		return n
+	}
+	if len(s.tail) > 0 && s.pos >= s.tailStart && s.pos < s.tailStart+int64(len(s.tail)) {
+		n := copy(p, s.tail[s.pos-s.tailStart:])
+		s.pos += int64(n)
+		return n
+	}
+	if len(s.hist) > 0 && s.pos >= s.histStart && s.pos < s.histStart+int64(len(s.hist)) {
+		n := copy(p, s.hist[s.pos-s.histStart:])
+		s.pos += int64(n)
+		return n
+	}
+	return 0
+}
+
+// recordCache stores newly read bytes [off..off+len(chunk)) into the head, tail,
+// and rolling history RAM caches for instant zero-reopen backward/moov seeks.
+func (s *rangeStream) recordCache(off int64, chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	// 1. Head cache: extend contiguously from offset 0 up to rangeHeadCacheLimit.
+	if off <= int64(len(s.head)) && len(s.head) < rangeHeadCacheLimit {
+		overlap := int64(len(s.head)) - off
+		if overlap >= 0 && overlap < int64(len(chunk)) {
+			add := chunk[overlap:]
+			room := rangeHeadCacheLimit - len(s.head)
+			if len(add) > room {
+				add = add[:room]
+			}
+			s.head = append(s.head, add...)
+		}
+	}
+	// 2. Tail cache: keep trailing moov bytes within the last rangeTailCacheLimit.
+	if s.size > rangeHeadCacheLimit && off >= s.size-rangeTailCacheLimit {
+		if len(s.tail) == 0 {
+			s.tailStart = off
+			s.tail = append(s.tail[:0], chunk...)
+		} else if off >= s.tailStart && off <= s.tailStart+int64(len(s.tail)) {
+			overlap := (s.tailStart + int64(len(s.tail))) - off
+			if overlap >= 0 && overlap < int64(len(chunk)) {
+				add := chunk[overlap:]
+				if len(s.tail)+len(add) <= rangeTailCacheLimit {
+					s.tail = append(s.tail, add...)
+				}
+			}
+		} else if off < s.tailStart && off+int64(len(chunk)) >= s.tailStart && int64(len(s.tail))+(s.tailStart-off) <= rangeTailCacheLimit {
+			prefix := chunk[:s.tailStart-off]
+			merged := make([]byte, len(prefix)+len(s.tail))
+			copy(merged, prefix)
+			copy(merged[len(prefix):], s.tail)
+			s.tailStart = off
+			s.tail = merged
+		}
+	}
+	// 3. Rolling history window for small backward seeks during decode/scrubbing.
+	if len(chunk) >= rangeHistWinLimit {
+		s.histStart = off + int64(len(chunk)-rangeHistWinLimit)
+		s.hist = append(s.hist[:0], chunk[len(chunk)-rangeHistWinLimit:]...)
+		return
+	}
+	if len(s.hist) > 0 && off >= s.histStart && off <= s.histStart+int64(len(s.hist)) {
+		overlap := (s.histStart + int64(len(s.hist))) - off
+		if overlap >= 0 && overlap < int64(len(chunk)) {
+			s.hist = append(s.hist, chunk[overlap:]...)
+			if excess := len(s.hist) - rangeHistWinLimit; excess > 0 {
+				copy(s.hist, s.hist[excess:])
+				s.hist = s.hist[:rangeHistWinLimit]
+				s.histStart += int64(excess)
+			}
+		}
+		return
+	}
+	s.histStart = off
+	s.hist = append(s.hist[:0], chunk...)
+}
+
 // read fills p from the stream's position, short only at the end.
 func (s *rangeStream) read(p []byte) (int, error) {
 	s.mu.Lock()
@@ -137,20 +241,24 @@ func (s *rangeStream) read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	p = p[:min(int64(len(p)), s.size-s.pos)]
-	if s.body != nil && s.pos != s.at {
-		// A little way ahead (e.g. skipping an interleaved audio chunk in split-audio
-		// MP4 or an unused box) drains from the 256 KiB RAM buffer without reopening HTTP.
-		if skip := s.pos - s.at; skip > 0 && skip <= 512<<10 {
-			if _, err := s.br.Discard(int(skip)); err == nil {
-				s.at = s.pos
-			}
-		}
-		if s.pos != s.at {
-			s.closeBody()
-		}
-	}
 	n := 0
 	for n < len(p) {
+		if c := s.serveFromCache(p[n:]); c > 0 {
+			n += c
+			continue
+		}
+		if s.body != nil && s.pos != s.at {
+			// Drain small forward skips (e.g. interleaved audio chunks in split-audio
+			// MP4 or skipped boxes) through the 512 KiB RAM buffer without reopening HTTP.
+			if skip := s.pos - s.at; skip > 0 && skip <= rangeForwardDrain {
+				if _, err := s.br.Discard(int(skip)); err == nil {
+					s.at = s.pos
+				}
+			}
+			if s.pos != s.at {
+				s.closeBody()
+			}
+		}
 		fresh := s.body == nil
 		if fresh {
 			resp, err := s.get(s.pos)
@@ -159,15 +267,19 @@ func (s *rangeStream) read(p []byte) (int, error) {
 			}
 			s.body, s.at = resp.Body, s.pos
 			if s.br == nil {
-				s.br = bufio.NewReaderSize(resp.Body, 256<<10)
+				s.br = bufio.NewReaderSize(resp.Body, rangeReadBufSize)
 			} else {
 				s.br.Reset(resp.Body)
 			}
 		}
+		readOff := s.pos
 		m, err := io.ReadFull(s.br, p[n:])
-		n += m
-		s.pos += int64(m)
-		s.at += int64(m)
+		if m > 0 {
+			s.recordCache(readOff, p[n:n+m])
+			n += m
+			s.pos += int64(m)
+			s.at += int64(m)
+		}
 		if err != nil {
 			// The server let go, as of a response left waiting: ask again
 			// from where it got to, unless one asked anew brought nothing.

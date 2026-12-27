@@ -1020,8 +1020,9 @@ type app struct {
 	edgeVideoMode        string
 	edgeStatusLine       string
 	edgeBusy             bool
-	superResMode         string
-	superResStrength     string
+	superResMode            string
+	superResStrength        string
+	superResTarget          string
 	superResSkip2K          bool
 	superResMenuOpen        bool
 	superResBadgeOpacity    float64

@@ -457,6 +457,9 @@ type videoDevice struct {
 	ctxMu             sync.Mutex
 	dev, ctx, manager uintptr
 	mt                uintptr
+	vdev, vctx        uintptr            // shared ID3D11VideoDevice / ID3D11VideoContext across all engines
+	casOnce           sync.Once          // compiles HLSL shaders once per D3D11 device (0ms per video switch!)
+	cas               *casShaderPipeline // shared compiled GPU SR shaders & immutable states
 	refs              int
 }
 
@@ -504,10 +507,33 @@ func acquireVideoDevice() (*videoDevice, error) {
 			d.freeNative()
 			return nil, fmt.Errorf("video: IMFDXGIDeviceManager.ResetDevice: %#x", uint32(hr))
 		}
+		// Cache shared ID3D11VideoDevice / ID3D11VideoContext and pre-compile
+		// HLSL super-resolution shaders once asynchronously so every new video
+		// starts super-resolution in 0ms with zero D3DCompile hitch on the UI thread.
+		_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&d.vdev)))
+		_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&d.vctx)))
+		d.refs++ // keep device alive until background shader warmup finishes
+		go func(vd *videoDevice) {
+			vd.ensureSharedCAS()
+			vd.put()
+		}(d)
 		videoPool.cur = d
 	}
 	d.refs++
 	return d, nil
+}
+
+// ensureSharedCAS compiles and caches the D3D11 GPU Super-Resolution HLSL
+// shader pipeline once per shared videoDevice, eliminating the 80-220ms
+// D3DCompile stall on every video switch.
+func (d *videoDevice) ensureSharedCAS() *casShaderPipeline {
+	if d == nil || d.dev == 0 {
+		return nil
+	}
+	d.casOnce.Do(func() {
+		d.cas = newCASShaderPipeline(d.dev)
+	})
+	return d.cas
 }
 
 func (d *videoDevice) put() {
@@ -534,6 +560,12 @@ func (d *videoDevice) freeNative() {
 		call(d.ctx, ctxClearState)
 		call(d.ctx, ctxFlush)
 	}
+	if d.cas != nil {
+		d.cas.close()
+		d.cas = nil
+	}
+	free(&d.vctx)
+	free(&d.vdev)
 	free(&d.manager)
 	free(&d.mt)
 	free(&d.ctx)
@@ -771,7 +803,19 @@ func (e *mfEngine) event(event uint32, param1 uintptr, param2 uint32) {
 		e.stepped = true
 	case eventLoadedData:
 		e.loaded = true
-	case eventLoadedMetadata, eventDurationChange:
+	case eventLoadedMetadata:
+		// Early non-8-aligned detection right at metadata load (before DXVA
+		// wastes a frame decoding a sheared NV12 surface on ultrawide mobile clips).
+		if !e.swDecode && !e.swTried && !e.src.empty() && e.engine != 0 {
+			var nw, nh uint32
+			call(e.engine, engineGetNativeVideoSize, uintptr(unsafe.Pointer(&nw)), uintptr(unsafe.Pointer(&nh)))
+			if nw > 0 && nh > 0 && (nw%8 != 0 || nh%8 != 0) {
+				e.mu.Unlock()
+				go e.switchToSWDecode(int(nw), int(nh))
+				return
+			}
+		}
+	case eventDurationChange:
 	default:
 		e.mu.Unlock()
 		return
@@ -917,11 +961,11 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 			transferred := e.transfer(i, int(w), int(h))
 			if !transferred && ringSize > 2 {
 				// If the next ring slot's keyed mutex is momentarily held by the
-				// compositor (e.g. 4K 60fps VSR), advance to the following free slot
-				// instead of stalling or dropping the frame.
-				alt := (i + 1) % ringSize
-				if alt != e.shown {
-					if e.transfer(alt, int(w), int(h)) {
+				// compositor (e.g. 4K 60-120fps VSR), scan remaining free ring slots
+				// instead of stalling or dropping a frame.
+				for step := 1; step < ringSize-1 && !transferred; step++ {
+					alt := (i + step) % ringSize
+					if alt != e.shown && e.transfer(alt, int(w), int(h)) {
 						i, transferred = alt, true
 					}
 				}
@@ -992,9 +1036,9 @@ func (e *mfEngine) pollFirst() {
 		return
 	}
 	e.polling = true
-	// Cap first-frame poll interval to 8ms so the opening frame renders with
+	// Cap first-frame poll interval to 4ms so the opening frame renders with
 	// minimal startup latency even on 24/25fps streams.
-	pollWait := min(e.Interval(), 8*time.Millisecond)
+	pollWait := min(e.Interval(), 4*time.Millisecond)
 	time.AfterFunc(pollWait, func() {
 		e.mu.Lock()
 		e.polling = false

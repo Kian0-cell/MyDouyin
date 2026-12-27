@@ -159,3 +159,57 @@ func TestLoopbackVideoClosesWhileStalled(t *testing.T) {
 		t.Fatal("the stalled request still open 3 s after Close")
 	}
 }
+
+// TestRangeStreamCachesHeadTailAndBackwardSeeks verifies that MP4 moov parsing
+// patterns (read head -> jump to tail moov -> seek back into head/mdat -> small
+// backward seeks) are served directly from RAM caches without reopening HTTP.
+func TestRangeStreamCachesHeadTailAndBackwardSeeks(t *testing.T) {
+	const total = 1024 * 1024 // 1 MiB synthetic MP4
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*31 + i/257) & 0xFF)
+	}
+	var reqCount int
+	url := serveLoopback(t, func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		http.ServeContent(w, r, "stream.mp4", time.Time{}, bytes.NewReader(payload))
+	})
+	rs := openRangeStream(url)
+	if rs == nil {
+		t.Fatal("openRangeStream returned nil")
+	}
+	defer rs.close()
+
+	readAt := func(off int64, n int) []byte {
+		rs.mu.Lock()
+		rs.pos = off
+		rs.mu.Unlock()
+		buf := make([]byte, n)
+		got, err := rs.read(buf)
+		if err != nil || got != n {
+			t.Fatalf("read(off=%d, n=%d) = (%d, %v)", off, n, got, err)
+		}
+		if !bytes.Equal(buf, payload[off:off+int64(n)]) {
+			t.Fatalf("data mismatch at off=%d len=%d", off, n)
+		}
+		return buf
+	}
+
+	// 1. Read opening 64 KiB (head moov/ftyp probe) -> populates head cache.
+	readAt(0, 64<<10)
+	if reqCount != 1 {
+		t.Fatalf("after opening read: reqCount=%d, want 1", reqCount)
+	}
+	// 2. Jump to trailing moov atom (last 64 KiB) -> opens 1 tail request & caches it.
+	tailOff := int64(total - (64 << 10))
+	readAt(tailOff, 64<<10)
+	reqsAfterTail := reqCount
+	// 3. Re-read multiple sub-atoms inside tail moov + jump back to offset 0..64 KiB -> ZERO extra HTTP requests!
+	readAt(tailOff+4096, 8192)
+	readAt(tailOff+128, 4096)
+	readAt(0, 16<<10)
+	readAt(32<<10, 32<<10)
+	if reqCount != reqsAfterTail {
+		t.Fatalf("head/tail RAM cache missed: reqCount grew from %d to %d", reqsAfterTail, reqCount)
+	}
+}

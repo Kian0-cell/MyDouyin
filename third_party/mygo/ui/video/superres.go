@@ -47,9 +47,25 @@ type SuperResStats struct {
 	Backend   string
 }
 
+// SuperResTarget controls the hardware upscaling output resolution ceiling.
+type SuperResTarget int32
+
+const (
+	// SuperResTargetAuto (default): <720P upscales up to 4x->2K, 720P->2K (2x),
+	// 1080P->4K (2x), and 2K->4K (1.5x when 2K upscale is enabled).
+	SuperResTargetAuto SuperResTarget = iota
+	// SuperResTarget2K caps output at 2K (2560x1440): <1K upscales up to 4x->2K,
+	// 1080P->2K (1.33x crisp 1:1 on 2K monitors), >=2K stays native + 1x RCAS.
+	SuperResTarget2K
+	// SuperResTarget4KMax pushes every <4K source (including 480P/540P/720P/1K/2K)
+	// up to 4x capped at 4K (3840x2160).
+	SuperResTarget4KMax
+)
+
 var (
 	superResMode     atomic.Int32
 	superResStrength atomic.Int32
+	superResTarget   atomic.Int32
 	superRes2K       atomic.Bool
 	superResSplit    atomic.Bool
 	superResGen      atomic.Uint64
@@ -58,9 +74,25 @@ var (
 
 func init() {
 	superResStrength.Store(int32(SuperResMedium))
+	superResTarget.Store(int32(SuperResTargetAuto))
 	superRes2K.Store(true) // Default ON: upscale 1K/1080P AND 2K (1440P) all the way to 4K!
 	superResGen.Store(1)
 	superResStats.Store(SuperResStats{Backend: "未启用"})
+}
+
+// SetSuperResTarget changes the live output resolution target (Auto 4K / 2K / 4K Max).
+func SetSuperResTarget(t SuperResTarget) {
+	if t < SuperResTargetAuto || t > SuperResTarget4KMax {
+		t = SuperResTargetAuto
+	}
+	if SuperResTarget(superResTarget.Swap(int32(t))) != t {
+		bumpSuperResGen()
+	}
+}
+
+// GetSuperResTarget returns the current super-resolution target ceiling.
+func GetSuperResTarget() SuperResTarget {
+	return SuperResTarget(superResTarget.Load())
 }
 
 func bumpSuperResGen() {
@@ -196,30 +228,52 @@ func formatResTag(w, h int) string {
 	}
 }
 
-// vsrOutputSize computes a hardware-upscaled output size capped at 4K
-// (3840x2160 / 2160x3840) while keeping even dimensions and exact aspect ratio.
-// Supports BOTH <=1080P (up to 2x -> 2K/4K) AND 2K/1440P (1.5x -> 4K) when
-// SetSuperResUpscale2K(true) (the default). Already-4K sources stay at native
-// 4K and receive lightweight 1x GPU FidelityFX CAS detail sharpening.
+// vsrOutputSize computes a hardware-upscaled output size honoring the active
+// SuperResTarget (Auto 4K / 2K / 4K Max), supporting up to 4x upscaling for
+// <720P low-res sources (360P/480P/540P -> 2K/4K), 1K->2K or 1K->4K, and
+// 2K->4K while maintaining 16-pixel macroblock alignment and exact aspect ratio.
 func vsrOutputSize(w, h int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return w, h
 	}
-	maxLong := 3840
-	maxShort := 2160
+	target := GetSuperResTarget()
+	maxLong, maxShort := 3840, 2160
+	if target == SuperResTarget2K {
+		maxLong, maxShort = 2560, 1440
+	}
 	long, short := w, h
 	if h > w {
 		long, short = h, w
 	}
-	// Already 4K or above: keep native 4K resolution (+ 1x GPU CAS sharpening).
+	// Already at or above target resolution: keep native + 1x GPU RCAS sharpening.
 	if long >= maxLong || short >= maxShort {
 		return w, h
 	}
-	// Optional 1080P-only cap for low-power integrated GPUs when user disables 2K->4K.
-	if !superRes2K.Load() && (long >= 2200 || short >= 1200) {
+	// Optional 1080P-only cap for low-power integrated GPUs when user disables 2K->4K in Auto mode.
+	if target == SuperResTargetAuto && !superRes2K.Load() && (long >= 2200 || short >= 1200) {
 		return w, h
 	}
-	scale := 2.0
+
+	var scale float64
+	switch target {
+	case SuperResTarget2K:
+		// Scale any <2K source (360P/480P/540P/720P/1080P) up to 4x capped at 2K (2560x1440).
+		scale = 4.0
+	case SuperResTarget4KMax:
+		// Scale every <4K source (including 480P/540P/720P/1K/2K) up to 4x capped at 4K.
+		scale = 4.0
+	default:
+		// Smart Auto 4K:
+		// - Low-res (<720P: 360P/480P/540P): up to 4x capped at 2K (2560x1440) so
+		//   blurry SD/mobile clips jump straight to crisp 1080P/2K!
+		// - 720P: 2x -> 2K (2560x1440); 1080P: 2x -> 4K; 2K: 1.5x -> 4K.
+		if long < 1100 && short < 680 {
+			maxLong, maxShort = 2560, 1440
+			scale = 4.0
+		} else {
+			scale = 2.0
+		}
+	}
 	if float64(long)*scale > float64(maxLong) {
 		scale = float64(maxLong) / float64(long)
 	}
