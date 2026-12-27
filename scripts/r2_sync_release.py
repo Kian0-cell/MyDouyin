@@ -104,11 +104,14 @@ def upload_file(account_id: str, token: str, bucket: str, key: str, file_path: P
         env = os.environ.copy()
         env["CLOUDFLARE_API_TOKEN"] = token
         env["CLOUDFLARE_ACCOUNT_ID"] = account_id
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if res.returncode == 0:
-            print(f"[R2 PUT wrangler] {bucket}/{key} ({file_path.stat().st_size} bytes)")
-            return
-        print(f"[R2 WARN] wrangler failed ({res.stderr.strip()[:200]}), falling back to REST API")
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if res.returncode == 0:
+                print(f"[R2 PUT wrangler] {bucket}/{key} ({file_path.stat().st_size} bytes)")
+                return
+            print(f"[R2 WARN] wrangler failed ({res.stderr.strip()[:200]}), falling back to REST API")
+        except OSError as exc:
+            print(f"[R2 WARN] npx unavailable ({exc}), falling back to REST API")
 
     encoded_key = urllib.parse.quote(key, safe="/")
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/r2/buckets/{bucket}/objects/{encoded_key}"

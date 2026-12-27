@@ -95,11 +95,16 @@ jobs:
           files: dist/*.ipa
 
       - name: Sync iOS IPA to Cloudflare R2 (keep latest 5 versions)
-        if: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') && secrets.CLOUDFLARE_API_TOKEN != '' && (secrets.CLOUDFLARE_ACCOUNT_ID != '' || vars.CLOUDFLARE_ACCOUNT_ID != '') }}
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'xodouyin' }}
           R2_KEEP_VERSIONS: ${{ vars.R2_KEEP_VERSIONS || '5' }}
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-        run: python3 scripts/r2_sync_release.py dist "$RELEASE_TAG"
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            python3 scripts/r2_sync_release.py dist "$RELEASE_TAG"
+          else
+            echo "[R2 SKIP] CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not configured."
+          fi
