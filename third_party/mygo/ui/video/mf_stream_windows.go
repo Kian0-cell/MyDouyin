@@ -294,6 +294,19 @@ func (s *rangeStream) read(p []byte) (int, error) {
 
 func (s *rangeStream) closeBody() {
 	if s.body != nil {
+		// Before discarding the open HTTP stream on a seek-away, harvest any
+		// already-downloaded bytes sitting in s.br into the head RAM cache
+		// (zero network I/O!) so jumping back to moov/mdat hits RAM at 0ms.
+		if s.br != nil && s.at < rangeHeadCacheLimit {
+			if avail := s.br.Buffered(); avail > 0 {
+				want := min(avail, int(rangeHeadCacheLimit-s.at))
+				if want > 0 {
+					if peeked, err := s.br.Peek(want); err == nil && len(peeked) > 0 {
+						s.recordCache(s.at, peeked)
+					}
+				}
+			}
+		}
 		s.body.Close()
 		s.body = nil
 	}

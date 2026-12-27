@@ -727,26 +727,32 @@ func (e *mfEngine) ensureVSR(inW, inH, outW, outH int, mode SuperResMode, streng
 	dev := e.vdev.dev
 	ctx := e.vdev.ctx
 	if e.vsr == nil {
-		v := &d3d11VSR{}
-		// Borrow process-shared ID3D11VideoDevice/Context & pre-compiled HLSL
-		// shader pipeline from videoDevice when available (0ms per video switch!).
-		if e.vdev.vdev != 0 && e.vdev.vctx != 0 {
-			v.vdev = e.vdev.vdev
-			v.vctx = e.vdev.vctx
-			v.cas = e.vdev.ensureSharedCAS()
-			v.sharedDev = true
+		// First try borrowing a warm same-resolution VSR pipeline from the shared
+		// videoDevice cache (0ms VRAM + RTX Tensor Core reuse on Douyin feed swipes!).
+		if recycled := e.vdev.takeRecycledVSR(inW, inH, outW, outH, mode); recycled != nil {
+			e.vsr = recycled
 		} else {
-			_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))
-			_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))
-			v.cas = newCASShaderPipeline(dev)
-		}
-		if (v.vdev == 0 || v.vctx == 0) && (v.cas == nil || v.cas.failed) {
-			v.close()
-			v.failed = true
+			v := &d3d11VSR{}
+			// Borrow process-shared ID3D11VideoDevice/Context & pre-compiled HLSL
+			// shader pipeline from videoDevice when available (0ms per video switch!).
+			if e.vdev.vdev != 0 && e.vdev.vctx != 0 {
+				v.vdev = e.vdev.vdev
+				v.vctx = e.vdev.vctx
+				v.cas = e.vdev.ensureSharedCAS()
+				v.sharedDev = true
+			} else {
+				_ = call(dev, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoDevice)), uintptr(unsafe.Pointer(&v.vdev)))
+				_ = call(ctx, comQueryInterface, uintptr(unsafe.Pointer(&iidID3D11VideoContext)), uintptr(unsafe.Pointer(&v.vctx)))
+				v.cas = newCASShaderPipeline(dev)
+			}
+			if (v.vdev == 0 || v.vctx == 0) && (v.cas == nil || v.cas.failed) {
+				v.close()
+				v.failed = true
+				e.vsr = v
+				return nil
+			}
 			e.vsr = v
-			return nil
 		}
-		e.vsr = v
 	}
 	v := e.vsr
 	wantUpscale := outW > inW || outH > inH
@@ -1035,6 +1041,12 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	if texH <= 0 {
 		texH = outH
 	}
+	// Refine sharpening slightly on native 4K masters (scaleStep == 1.0) so
+	// crisp 4K sources gain clarity without looking over-processed.
+	if scaleStep <= 1.02 && (inW >= 3400 || inH >= 3400) {
+		sharp *= 0.84
+		detailGain *= 0.78
+	}
 	params := casParams{
 		TexelW:       1.0 / float32(texW),
 		TexelH:       1.0 / float32(texH),
@@ -1060,10 +1072,11 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	call(ctx, ctxIASetInputLayout, 0)
 	call(ctx, ctxIASetPrimTopology, d3dTopologyTriangleList)
 	// Shader dispatch:
-	// - SuperResUltra or <=2.5M px outputs: full 14-tap Dual-Scale Anime4K + 9-Tap RCAS + Wide Clarity.
-	// - High-pixel-rate 4K/60fps outputs (Light/Medium/Strong): 10-tap 4K Edge-Thinning + 9-Tap RCAS + Micro-Clarity.
+	// - SuperResUltra or <=2.5M px (non-HFR) outputs: full 14-tap Dual-Scale Anime4K + 9-Tap RCAS + Wide Clarity.
+	// - High-pixel-rate 4K/60fps OR 90-120fps 2K+ outputs (Light/Medium/Strong): 10-tap 4K Edge-Thinning + 9-Tap RCAS + Micro-Clarity.
 	ps := v.cas.ps
-	if strength != SuperResUltra && v.cas.psFast != 0 && (outW*outH > 2_500_000 || (inW*inH >= 2_000_000 && v.upscaled)) {
+	highFPS := ActiveVideoFPS() >= 85 && outW*outH > 2_000_000
+	if strength != SuperResUltra && v.cas.psFast != 0 && (outW*outH > 2_500_000 || highFPS || (inW*inH >= 2_000_000 && v.upscaled)) {
 		ps = v.cas.psFast
 	}
 	call(ctx, ctxVSSetShader, v.cas.vs, 0, 0)

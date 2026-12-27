@@ -2644,17 +2644,39 @@ func (a *app) stage(c *ui.Context, p *page) {
 		}
 		if p.idx >= len(p.list) {
 			f, text := p, "载入中…"
+			isLoading := true
 			if p.from != nil { // its source fetches
 				f = p.from
 			}
 			switch {
 			case f.msg != "":
 				text = f.msg
+				isLoading = false
 			case f.done:
 				text = "没有结果"
+				isLoading = false
 			}
 			picture.Center().Children(func() {
-				ui.Text(c, tl(text)).FontSize(13).TextColor(vid.muted)
+				card := applyVideoLiquidGlassChrome(ui.Column(c.Key("stage-loading-card")).Padding(16, 24).Gap(8).Radius(18).AlignItems(ui.Center)).
+					Transition(osdTransition)
+				if isLoading {
+					attachRotatingConicBorder(card, 18, true, pal.accent)
+				}
+				card.Children(func() {
+					ui.Row(c).Gap(9).AlignItems(ui.Center).Children(func() {
+						if isLoading {
+							drawAgentOrb(c, "stage-load-orb", 18, pal.accent, true, true)
+						}
+						ui.Text(c, tl(text)).FontSize(13.5).FontWeight(600).TextColor(white)
+					})
+					if isLoading {
+						sub := "硬件解码与 GPU 超分管线就绪"
+						if a.superResMode == "off" {
+							sub = "原生硬件解码管线就绪"
+						}
+						ui.Text(c, tl(sub)).FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.62)).SingleLine()
+					}
+				})
 			})
 			return
 		}
@@ -3126,7 +3148,11 @@ func (a *app) drawSeekBuffering(c *ui.Context, s *slot, at time.Duration) {
 		return
 	}
 	ui.Column(c.Key("seek-buffering")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
-		ui.Row(c).Height(34).PaddingX(16).Radius(17).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+		pill := applyVideoLiquidGlassChrome(ui.Row(c.Key("seek-buffering-pill")).Height(36).PaddingX(16).Gap(8).Radius(18).AlignItems(ui.Center)).
+			Transition(osdTransition)
+		attachRotatingConicBorder(pill, 18, true, pal.accent)
+		pill.Children(func() {
+			drawAgentOrb(c, "seek-buf-orb", 14, pal.accent, true, true)
 			ui.Text(c, tl("正在缓冲…")).FontSize(13).FontWeight(600).TextColor(white)
 		})
 	})

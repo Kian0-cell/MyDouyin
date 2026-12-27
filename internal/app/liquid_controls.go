@@ -234,6 +234,28 @@ func applyLiquidGlassCard(el ui.Element, accent ui.Color, active bool) ui.Elemen
 	return el
 }
 
+// applyVideoLiquidGlassChrome styles floating overlays rendered directly over a
+// video stage (Super-Res popover, Boost capsule, Buffering/Loading capsules)
+// using deep obsidian translucent Liquid Glass regardless of Light/Dark app
+// theme so white & cyan typography always stays razor-sharp and legible.
+func applyVideoLiquidGlassChrome(el ui.Element) ui.Element {
+	return el.LinearGradient(ui.LinearGradient{
+		Angle: 150,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(20, 24, 38, 0.90), At: 0},
+			{Color: ui.RGBA(11, 13, 22, 0.94), At: 1},
+		},
+	}).BorderWidth(1).BorderLinearGradient(ui.LinearGradient{
+		Angle: 135,
+		Stops: []ui.GradientStop{
+			{Color: ui.RGBA(255, 255, 255, 0.34), At: 0},
+			{Color: ui.RGBA(255, 255, 255, 0.10), At: 0.48},
+			{Color: ui.RGBA(56, 224, 248, 0.34), At: 1},
+		},
+	}).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
+		Shadow(0, 18, 44, -6, ui.RGBA(0, 0, 0, 0.82))
+}
+
 // applyLiquidGlassChrome styles floating chrome shells (Side Dock, Resume Pill,
 // Feedback Toast, Danmaku Popover, Floating Control Capsules) with luminous
 // refractive glass edges.

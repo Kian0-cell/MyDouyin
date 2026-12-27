@@ -594,24 +594,29 @@ func (a *app) superResBadge(c *ui.Context) {
 		}
 
 		if a.superResMenuOpen {
-			panel := applyLiquidGlassChrome(ui.Column(c.Key("vsr-badge-menu")).Width(264).Padding(11, 13).Gap(9).Radius(15)).
+			panel := applyVideoLiquidGlassChrome(ui.Column(c.Key("vsr-badge-menu")).Width(272).Padding(12, 14).Gap(9).Radius(16)).
 				Transition(popoverTransition)
+			attachRotatingConicBorder(panel, 16, enabled && st.Active, ui.RGB(34, 211, 238))
 			panel.Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					drawAgentOrb(c, "vsr-menu-orb", 14, ui.RGB(34, 211, 238), enabled && st.Active, enabled && st.Active)
-					ui.Text(c, tl("D3D11 内置显卡超分 v3")).FontSize(12).FontWeight(700).TextColor(white).Grow(1)
-					closeBtn := ui.ButtonBase(c.Key("vsr-menu-close")).Padding(2, 6).Radius(6).
-						Background(ui.RGBA(255, 255, 255, 0.08)).FocusRing(false).Label(tl("关闭超分菜单"))
+				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
+					drawAgentOrb(c, "vsr-menu-orb", 15, ui.RGB(34, 211, 238), enabled && st.Active, enabled && st.Active)
+					ui.Text(c, tl("D3D11 内置显卡超分 v3")).FontSize(12.5).FontWeight(700).TextColor(white).Grow(1)
+					closeBtn := attachTactileSpring(ui.ButtonBase(c.Key("vsr-menu-close")).Height(22).PaddingX(8).Radius(7).
+						Center().Background(ui.RGBA(255, 255, 255, 0.10)).Border(1, ui.RGBA(255, 255, 255, 0.12)).
+						FocusRing(false).Label(tl("关闭超分菜单")), 1.03, 0.96, 0.5)
 					closeBtn.Children(func() {
-						ui.Text(c, tl("收起")).FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
+						ui.Text(c, tl("收起")).FontSize(11).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.84))
 					})
 					if closeBtn.Clicked() {
 						a.superResMenuOpen = false
 					}
 				})
-				ui.Text(c, tl(st.Backend)).FontSize(10.5).TextColor(ui.RGB(103, 232, 249))
+				ui.Row(c).Padding(5, 8).Radius(8).Background(ui.RGBA(34, 211, 238, 0.10)).
+					Border(1, ui.RGBA(34, 211, 238, 0.22)).Children(func() {
+					ui.Text(c, tl(st.Backend)).FontSize(10.5).FontWeight(600).TextColor(ui.RGB(125, 236, 252))
+				})
 
-				ui.Text(c, tl("超分引擎")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+				ui.Text(c, tl("超分引擎")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.78))
 				modes := []struct{ id, name string }{
 					{"auto", "自动 (推荐)"},
 					{"rtx", "RTX VSR"},
@@ -643,7 +648,7 @@ func (a *app) superResBadge(c *ui.Context) {
 				})
 
 				if a.superResMode != "off" {
-					ui.Text(c, tl("清晰度与边缘细节精修")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+					ui.Text(c, tl("清晰度与边缘细节精修")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.78))
 					strengths := []struct{ id, name string }{
 						{"light", "轻度"},
 						{"medium", "标准"},
@@ -672,7 +677,7 @@ func (a *app) superResBadge(c *ui.Context) {
 							}
 						}
 					})
-					ui.Text(c, tl("目标分辨率（<1K 支持最高 4×）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.65))
+					ui.Text(c, tl("目标分辨率（<1K 支持最高 4×）")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.78))
 					targets := []struct{ id, name string }{
 						{"auto", "智能 4K"},
 						{"2k", "2K 点对点"},
@@ -742,18 +747,20 @@ func (a *app) superResBadge(c *ui.Context) {
 					})
 				}
 
-				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.10))
-				ui.Column(c).Gap(5).Children(func() {
+				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
+				ui.Column(c).Gap(6).Children(func() {
 					pct := float64(int(a.badgeOpacity()*100 + 0.5))
 					pctText := fmt.Sprintf("%d%%", int(pct))
 					if int(pct) == 0 {
 						pctText = "隐藏 (悬停显示)"
 					}
 					ui.Row(c).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, tl("徽章透明度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.72)).Grow(1)
-						ui.Text(c, tl(pctText)).FontSize(10.5).FontWeight(600).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+						ui.Text(c, tl("徽章透明度")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.80)).Grow(1)
+						ui.Text(c, tl(pctText)).FontSize(10.5).FontWeight(700).TextColor(ui.RGB(103, 232, 249)).SingleLine()
 					})
-					if ui.Slider(c.Key("vsr-badge-opacity-pop"), &pct, 0, 100).Step(5).FillWidth().Label(tl("右上角徽章透明度")).Changed() {
+					opSlider := ui.SliderBase(c.Key("vsr-badge-opacity-pop"), &pct, 0, 100).Step(5).FillWidth().Height(22).Label(tl("右上角徽章透明度"))
+					attachLiquidSliderH(opSlider, float32(pct/100.0), ui.RGB(34, 211, 238))
+					if opSlider.Changed() {
 						a.setBadgeOpacity(pct / 100.0)
 						a.saveSettings()
 					}

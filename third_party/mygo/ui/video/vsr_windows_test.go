@@ -554,6 +554,39 @@ func TestD3D11VideoProcessorBltWithNVIDIAVSR(t *testing.T) {
 	stream2 := vpStream{Enable: 1, pInputSurface: v2.srcIV}
 	hr2 := call(v2.vctx, vctxVideoProcessorBlt, v2.proc, v2.upOV, 0, 1, uintptr(unsafe.Pointer(&stream2)))
 	t.Logf("VideoProcessorBlt 2560x1440->3840x2160 hr=0x%x (failed=%v)", uint32(hr2), failed(hr2))
+
+	// Verify 1-slot warm VSR pipeline recycling across back-to-back videos of the same resolution.
+	vdev, err := acquireVideoDevice()
+	if err != nil {
+		t.Skipf("acquireVideoDevice unavailable: %v", err)
+	}
+	defer vdev.put()
+	e1 := &mfEngine{vdev: vdev}
+	vdev.ctxMu.Lock()
+	p1 := e1.ensureVSR(1920, 1080, 3840, 2160, SuperResAuto, SuperResMedium)
+	if p1 == nil || !p1.sharedDev {
+		vdev.ctxMu.Unlock()
+		t.Fatalf("expected shared-device VSR pipeline, got %+v", p1)
+	}
+	origSrcTex, origUpTex := p1.srcTex, p1.upTex
+	vdev.ctxMu.Unlock()
+	vdev.recycleVSR(p1)
+	e1.vsr = nil
+
+	e2 := &mfEngine{vdev: vdev}
+	defer func() {
+		if e2.vsr != nil {
+			vdev.recycleVSR(e2.vsr)
+			e2.vsr = nil
+		}
+	}()
+	vdev.ctxMu.Lock()
+	p2 := e2.ensureVSR(1920, 1080, 3840, 2160, SuperResAuto, SuperResStrong)
+	vdev.ctxMu.Unlock()
+	if p2 != p1 || p2.srcTex != origSrcTex || p2.upTex != origUpTex || p2.strength != SuperResStrong {
+		t.Fatalf("expected 0ms warm VSR recycle + in-place strength update: p1=%p p2=%p strength=%v", p1, p2, p2.strength)
+	}
+	t.Logf("Warm VSR recycle verified: reused srcTex=0x%x upTex=0x%x with in-place strength=%v", p2.srcTex, p2.upTex, p2.strength)
 }
 
 func TestVSRUltrawideStrideIntegrity(t *testing.T) {

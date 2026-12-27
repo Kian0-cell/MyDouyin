@@ -111,10 +111,15 @@ func (b *mp4Block) bytesAt(ctx context.Context, offset int) []byte {
 }
 
 // fill publishes samples to both native readers as soon as the CDN sends them.
-// A short preflight response can be continued at exactly the last byte read.
+// First 64 KiB publishes immediately for lowest first-frame latency, then 128 KiB
+// chunks cut mutex/channel churn 4x on high-bitrate 2K/4K streams.
 func (b *mp4Block) fill(body io.Reader, offset int, onProgress func(int)) (int, error) {
 	for offset < len(b.data) {
-		n, err := body.Read(b.data[offset:min(offset+(32<<10), len(b.data))])
+		chunk := 128 << 10
+		if offset < 64<<10 {
+			chunk = 64 << 10
+		}
+		n, err := body.Read(b.data[offset:min(offset+chunk, len(b.data))])
 		if n > 0 {
 			offset += n
 			b.mu.Lock()
@@ -358,6 +363,8 @@ func (s *mp4Split) serve(w http.ResponseWriter, r *http.Request, leaf string) bo
 		}
 	}
 	fl, canFlush := w.(http.Flusher)
+	unflushed := 0
+	firstFlushed := false
 	for start <= end && ctx.Err() == nil {
 		index := (start - headLen) / mp4SplitBlock
 		block := s.block(index)
@@ -369,13 +376,17 @@ func (s *mp4Split) serve(w http.ResponseWriter, r *http.Request, leaf string) bo
 			break
 		}
 		to := min(end+1, start+int64(len(data)))
-		if _, err := w.Write(data[:to-start]); err != nil {
+		nw, err := w.Write(data[:to-start])
+		if err != nil {
 			break
 		}
-		if canFlush {
-			fl.Flush()
-		}
+		unflushed += nw
 		start = to
+		if canFlush && (!firstFlushed || unflushed >= 128<<10 || start > end) {
+			fl.Flush()
+			firstFlushed = true
+			unflushed = 0
+		}
 		if start == min(headLen+(index+1)*mp4SplitBlock, total) {
 			s.done(block, leaf)
 		}

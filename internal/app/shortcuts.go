@@ -1848,7 +1848,7 @@ func (a *app) boostBadge(c *ui.Context) {
 		compact = true
 	}
 	ui.Row(c.Key("boost")).Absolute().Top(top).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
-		pill := applyLiquidGlassChrome(ui.Row(c.Key("boost-shell")).Height(height).PaddingX(pad).Gap(7).Radius(height / 2).AlignItems(ui.Center)).
+		pill := applyVideoLiquidGlassChrome(ui.Row(c.Key("boost-shell")).Height(height).PaddingX(pad).Gap(7).Radius(height / 2).AlignItems(ui.Center)).
 			Transition(osdTransition)
 		attachRotatingConicBorder(pill, height/2, true, pal.accent)
 		pill.Children(func() {

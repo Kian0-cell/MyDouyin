@@ -460,6 +460,7 @@ type videoDevice struct {
 	vdev, vctx        uintptr            // shared ID3D11VideoDevice / ID3D11VideoContext across all engines
 	casOnce           sync.Once          // compiles HLSL shaders once per D3D11 device (0ms per video switch!)
 	cas               *casShaderPipeline // shared compiled GPU SR shaders & immutable states
+	recycledVSR       *d3d11VSR          // 1-slot warm VSR pipeline cache for instant 0ms same-res feed swipes
 	refs              int
 }
 
@@ -554,11 +555,49 @@ func (d *videoDevice) flush() {
 	d.ctxMu.Unlock()
 }
 
+// recycleVSR parks a warm, working d3d11VSR pipeline onto the shared device
+// (keeping at most 1 slot) so swiping to the next video of the same resolution
+// reuses VRAM textures & RTX VSR Tensor Core kernels in 0ms.
+func (d *videoDevice) recycleVSR(v *d3d11VSR) {
+	if d == nil || v == nil {
+		return
+	}
+	if v.failed || !v.sharedDev || v.srcTex == 0 {
+		v.close()
+		return
+	}
+	d.ctxMu.Lock()
+	old := d.recycledVSR
+	d.recycledVSR = v
+	d.ctxMu.Unlock()
+	if old != nil {
+		old.close()
+	}
+}
+
+// takeRecycledVSR pops the parked warm VSR pipeline when it matches (inW,inH,outW,outH,mode).
+// Must be called with d.ctxMu held.
+func (d *videoDevice) takeRecycledVSR(inW, inH, outW, outH int, mode SuperResMode) *d3d11VSR {
+	if d == nil || d.recycledVSR == nil {
+		return nil
+	}
+	v := d.recycledVSR
+	if !v.failed && v.srcTex != 0 && v.inW == inW && v.inH == inH && v.outW == outW && v.outH == outH && v.mode == mode {
+		d.recycledVSR = nil
+		return v
+	}
+	return nil
+}
+
 func (d *videoDevice) freeNative() {
 	d.ctxMu.Lock()
 	if d.ctx != 0 {
 		call(d.ctx, ctxClearState)
 		call(d.ctx, ctxFlush)
+	}
+	if d.recycledVSR != nil {
+		d.recycledVSR.close()
+		d.recycledVSR = nil
 	}
 	if d.cas != nil {
 		d.cas.close()
@@ -803,19 +842,7 @@ func (e *mfEngine) event(event uint32, param1 uintptr, param2 uint32) {
 		e.stepped = true
 	case eventLoadedData:
 		e.loaded = true
-	case eventLoadedMetadata:
-		// Early non-8-aligned detection right at metadata load (before DXVA
-		// wastes a frame decoding a sheared NV12 surface on ultrawide mobile clips).
-		if !e.swDecode && !e.swTried && !e.src.empty() && e.engine != 0 {
-			var nw, nh uint32
-			call(e.engine, engineGetNativeVideoSize, uintptr(unsafe.Pointer(&nw)), uintptr(unsafe.Pointer(&nh)))
-			if nw > 0 && nh > 0 && (nw%8 != 0 || nh%8 != 0) {
-				e.mu.Unlock()
-				go e.switchToSWDecode(int(nw), int(nh))
-				return
-			}
-		}
-	case eventDurationChange:
+	case eventLoadedMetadata, eventDurationChange:
 	default:
 		e.mu.Unlock()
 		return
@@ -1507,7 +1534,11 @@ func (e *mfEngine) release() {
 		e.freeFrame(&e.ring[i])
 	}
 	if e.vsr != nil {
-		e.vsr.close()
+		if e.vdev != nil && !videoDeviceRemoved(e.vdev.dev) {
+			e.vdev.recycleVSR(e.vsr)
+		} else {
+			e.vsr.close()
+		}
 		e.vsr = nil
 	}
 	free(&e.wicBmp)

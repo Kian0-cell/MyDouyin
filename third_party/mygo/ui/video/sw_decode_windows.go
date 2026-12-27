@@ -159,7 +159,7 @@ func (e *mfEngine) switchToSWDecode(w, h int) bool {
 	curTime := callGetDouble(e.engine, engineGetCurrentTime)
 
 	e.mu.Lock()
-	playing, rate, vol, muted, closed := e.playing, e.rate, e.vol, e.muted, e.closed
+	closed := e.closed
 	e.mu.Unlock()
 	if closed {
 		return false
@@ -173,12 +173,28 @@ func (e *mfEngine) switchToSWDecode(w, h int) bool {
 
 	e.life.Lock()
 	e.tickMu.Lock()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		e.tickMu.Unlock()
+		e.life.Unlock()
+		call(newEng, engineShutdown)
+		free(&newEx)
+		free(&newEng)
+		return false
+	}
+	// Read the latest playback state AFTER swapping so any Play()/SetRate()/SetVolume()
+	// call that raced with buildEngineInstance is never lost on the new engine.
+	playing, rate, vol, muted, wake := e.playing, e.rate, e.vol, e.muted, e.wake
 	oldEng, oldEx := e.engine, e.ex
 	e.engine, e.ex = newEng, newEx
 	e.swDecode = true
 	e.pictured = false
 	e.lastPTS = 0
 	e.lastPresentedPTS = 0
+	e.state = media.Loading
+	e.loaded = false
+	e.mu.Unlock()
 	e.tickMu.Unlock()
 	e.life.Unlock()
 
@@ -197,12 +213,11 @@ func (e *mfEngine) switchToSWDecode(w, h int) bool {
 	if curTime > 0.05 {
 		callSetDouble(e.engine, engineSetCurrentTime, curTime)
 	}
-	e.mu.Lock()
-	e.state = media.Loading
-	e.loaded = false
-	e.mu.Unlock()
 	if playing {
 		call(e.engine, enginePlay)
+	}
+	if wake != nil {
+		wake()
 	}
 	log.Printf("mygo: non-8-aligned video %dx%d detected; switched to software MFT decode (WIC) to avoid DXVA NV12 stride shear", w, h)
 	return true
