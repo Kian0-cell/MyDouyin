@@ -313,6 +313,9 @@ func (a *app) biliSponsorSkip(bp *biliPlayer, st sponsorStep, at, dur time.Durat
 	}
 	sp.offer = ""
 	sp.undo = sponsorUndo{back: at, name: st.name, until: time.Now().Add(sponsorUndoFor)}
+	if st.skipTo > at {
+		a.recordAdSkipStat(st.skipTo - at)
+	}
 	if dur > 0 && st.skipTo >= dur-sponsorEndMargin {
 		a.biliFinish(bp, at, dur) // the next part plays, as when it ends
 		return
@@ -424,22 +427,27 @@ type biliSponsorMark struct {
 }
 
 func (a *app) biliSponsorMarks(bp *biliPlayer, dur time.Duration) []biliSponsorMark {
-	if !a.sponsor.ready() || dur <= 0 {
+	if dur <= 0 {
 		return nil
 	}
 	var out []biliSponsorMark
-	for _, sg := range bp.sponsorPart() {
-		cat, ok := sponsorCategoryOf(sg.Category)
-		if !ok || sg.Action == "full" || a.sponsor.policyOf(sg.Category) == sponsorOff {
-			continue
+	if a.sponsor.ready() {
+		for _, sg := range bp.sponsorPart() {
+			cat, ok := sponsorCategoryOf(sg.Category)
+			if !ok || sg.Action == "full" || a.sponsor.policyOf(sg.Category) == sponsorOff {
+				continue
+			}
+			out = append(out, biliSponsorMark{
+				from:  min(1, float32(sg.Start)/float32(dur)),
+				to:    min(1, float32(sg.End)/float32(dur)),
+				color: cat.color,
+				poi:   sg.Action == "poi",
+				name:  cat.name,
+			})
 		}
-		out = append(out, biliSponsorMark{
-			from:  min(1, float32(sg.Start)/float32(dur)),
-			to:    min(1, float32(sg.End)/float32(dur)),
-			color: cat.color,
-			poi:   sg.Action == "poi",
-			name:  cat.name,
-		})
+	}
+	if extra := a.biliExtraAdSegments(bp, dur); len(extra) > 0 {
+		out = append(out, adSegmentsToSponsorMarks(extra, dur)...)
 	}
 	return out
 }

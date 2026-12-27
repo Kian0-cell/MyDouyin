@@ -175,7 +175,7 @@ type d3dViewport struct {
 	MaxDepth float32
 }
 
-// casParams matches cbuffer CASParams in HLSL (48-byte / 16-byte aligned).
+// casParams matches cbuffer CASParams in HLSL (64-byte / 16-byte aligned).
 type casParams struct {
 	TexelW       float32
 	TexelH       float32
@@ -189,6 +189,10 @@ type casParams struct {
 	UVScaleY     float32
 	RawUVScaleX  float32
 	RawUVScaleY  float32
+	ColorPreset  float32
+	_pad0        float32
+	_pad1        float32
+	_pad2        float32
 }
 
 // Fullscreen triangle vertex shader (no vertex buffer needed).
@@ -229,6 +233,8 @@ cbuffer CASParams : register(b0) {
 	float splitCompare;
 	float2 uvScale;
 	float2 rawUVScale;
+	float colorPreset;
+	float3 _padColor;
 };
 
 struct PSIn {
@@ -238,6 +244,32 @@ struct PSIn {
 
 float luma(float3 c) {
 	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 applyColorPreset(float3 rgb, float mode) {
+	if (mode < 0.5) {
+		return rgb;
+	}
+	if (mode < 1.5) {
+		// Vivid: clean contrast curve + protected chroma boost.
+		float l = luma(rgb);
+		float3 satRGB = lerp(float3(l, l, l), rgb, 1.16);
+		float3 ctr = saturate((satRGB - 0.5) * 1.07 + 0.505);
+		return ctr;
+	}
+	if (mode < 2.5) {
+		// Cinema: deeper shadows, gently warm highlights, refined filmic contrast.
+		float l = luma(rgb);
+		float3 c = saturate((rgb - 0.5) * 1.09 + 0.492);
+		float3 warmHi = float3(1.03, 1.005, 0.96);
+		float3 coolSh = float3(0.97, 0.99, 1.03);
+		c *= lerp(coolSh, warmHi, smoothstep(0.18, 0.78, l));
+		return saturate(c);
+	}
+	// Eye-Care: gentle warm blue-light filter + soft highlight comfort.
+	float3 eye = rgb * float3(1.02, 0.955, 0.79);
+	eye = pow(saturate(eye), float3(1.03, 1.03, 1.03)) * 0.93;
+	return saturate(eye);
 }
 
 float3 sampleClamped(float2 p, float2 uvMax) {
@@ -393,6 +425,7 @@ float4 main(PSIn i) : SV_Target {
 	float vibWeight = vibrance * (1.0 - sat) * midMask;
 	float lumOut = luma(outRGB);
 	outRGB = saturate(lerp(float3(lumOut, lumOut, lumOut), outRGB, 1.0 + vibWeight));
+	outRGB = applyColorPreset(outRGB, colorPreset);
 
 	return float4(outRGB, 1.0);
 }
@@ -420,6 +453,8 @@ cbuffer CASParams : register(b0) {
 	float splitCompare;
 	float2 uvScale;
 	float2 rawUVScale;
+	float colorPreset;
+	float3 _padColor;
 };
 
 struct PSIn {
@@ -429,6 +464,32 @@ struct PSIn {
 
 float luma(float3 c) {
 	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 applyColorPreset(float3 rgb, float mode) {
+	if (mode < 0.5) {
+		return rgb;
+	}
+	if (mode < 1.5) {
+		// Vivid: clean contrast curve + protected chroma boost.
+		float l = luma(rgb);
+		float3 satRGB = lerp(float3(l, l, l), rgb, 1.16);
+		float3 ctr = saturate((satRGB - 0.5) * 1.07 + 0.505);
+		return ctr;
+	}
+	if (mode < 2.5) {
+		// Cinema: deeper shadows, gently warm highlights, refined filmic contrast.
+		float l = luma(rgb);
+		float3 c = saturate((rgb - 0.5) * 1.09 + 0.492);
+		float3 warmHi = float3(1.03, 1.005, 0.96);
+		float3 coolSh = float3(0.97, 0.99, 1.03);
+		c *= lerp(coolSh, warmHi, smoothstep(0.18, 0.78, l));
+		return saturate(c);
+	}
+	// Eye-Care: gentle warm blue-light filter + soft highlight comfort.
+	float3 eye = rgb * float3(1.02, 0.955, 0.79);
+	eye = pow(saturate(eye), float3(1.03, 1.03, 1.03)) * 0.93;
+	return saturate(eye);
 }
 
 float3 sampleClamped(float2 p, float2 uvMax) {
@@ -531,6 +592,7 @@ float4 main(PSIn i) : SV_Target {
 	float midMask = smoothstep(0.06, 0.20, lumOut) * (1.0 - smoothstep(0.80, 0.96, lumOut));
 	float sat = max(outRGB.r, max(outRGB.g, outRGB.b)) - min(outRGB.r, min(outRGB.g, outRGB.b));
 	outRGB = saturate(lerp(float3(lumOut, lumOut, lumOut), outRGB, 1.0 + vibrance * (1.0 - sat) * midMask));
+	outRGB = applyColorPreset(outRGB, colorPreset);
 
 	return float4(outRGB, 1.0);
 }
@@ -657,8 +719,8 @@ func newCASShaderPipeline(dev uintptr) *casShaderPipeline {
 		p.failed = true
 		return p
 	}
-	// Constant buffer for casParams (48 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
-	bdesc := d3dBufferDesc{ByteWidth: 48, Usage: 0, BindFlags: 4}
+	// Constant buffer for casParams (64 bytes, D3D11_BIND_CONSTANT_BUFFER = 4).
+	bdesc := d3dBufferDesc{ByteWidth: 64, Usage: 0, BindFlags: 4}
 	if failed(call(dev, devCreateBuffer, uintptr(unsafe.Pointer(&bdesc)), 0, uintptr(unsafe.Pointer(&p.cbuf)))) {
 		p.close()
 		p.failed = true
@@ -1003,6 +1065,9 @@ func (v *d3d11VSR) publishStats(wantUpscale, casOK bool) {
 
 func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srvH, rawTexW, rawTexH, outW, outH int, strength SuperResStrength, splitCompare bool) {
 	sharp, detailGain, edgeWarp, vibrance := strengthCASParams(strength)
+	if v.mode == SuperResOff {
+		sharp, detailGain, edgeWarp, vibrance = 0, 0, 0, 0
+	}
 	scaleStep := float32(1.0)
 	if inW > 0 && outW > inW {
 		scaleStep = float32(outW) / float32(inW)
@@ -1060,6 +1125,7 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 		UVScaleY:     uvScaleY,
 		RawUVScaleX:  rawUVScaleX,
 		RawUVScaleY:  rawUVScaleY,
+		ColorPreset:  float32(GetVideoColorPreset()),
 	}
 	call(ctx, ctxUpdateSubresource, v.cas.cbuf, 0, 0, uintptr(unsafe.Pointer(&params)), 0, 0)
 

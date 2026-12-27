@@ -62,15 +62,42 @@ const (
 	SuperResTarget4KMax
 )
 
+// VideoColorPreset selects lightweight GPU color & eye-care grading applied
+// in the same zero-overhead shader pass as D3D11 super-resolution.
+type VideoColorPreset int32
+
+const (
+	VideoColorStandard VideoColorPreset = iota // 标准原色
+	VideoColorVivid                            // 鲜艳通透
+	VideoColorCinema                           // 电影质感
+	VideoColorEyeCare                          // 深夜护眼（暖色滤蓝光）
+)
+
 var (
 	superResMode     atomic.Int32
 	superResStrength atomic.Int32
 	superResTarget   atomic.Int32
+	videoColorPreset atomic.Int32
 	superRes2K       atomic.Bool
 	superResSplit    atomic.Bool
 	superResGen      atomic.Uint64
 	superResStats    atomic.Value // SuperResStats
 )
+
+// SetVideoColorPreset changes the live GPU video color & eye-care preset.
+func SetVideoColorPreset(p VideoColorPreset) {
+	if p < VideoColorStandard || p > VideoColorEyeCare {
+		p = VideoColorStandard
+	}
+	if VideoColorPreset(videoColorPreset.Swap(int32(p))) != p {
+		bumpSuperResGen()
+	}
+}
+
+// GetVideoColorPreset returns the active GPU video color preset.
+func GetVideoColorPreset() VideoColorPreset {
+	return VideoColorPreset(videoColorPreset.Load())
+}
 
 func init() {
 	superResStrength.Store(int32(SuperResMedium))

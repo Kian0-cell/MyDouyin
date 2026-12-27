@@ -695,7 +695,11 @@ func (a *app) ytUpdatePlayback(yp *ytPlayer, at, dur time.Duration) {
 	}
 	yp.lastAt = at
 	yp.resume = at
+	a.syncAuthorSpeed("yt:" + yp.video.ID)
 	if a.ytSponsorTick(yp, at) {
+		return
+	}
+	if a.tickYTExtraAdSkip(yp, at, dur) {
 		return
 	}
 	if yp.ended(at, dur) {
@@ -1855,6 +1859,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		}
 		if !a.clear {
 			a.ytSponsorOverlay(c, yp, at, alpha > 0.05)
+			a.drawYTExtraAdSkipOverlay(c, yp, at, yp.duration(), alpha > 0.05)
 		}
 		a.boostBadge(c)
 		a.stageIndicator(c)

@@ -1926,7 +1926,11 @@ func (a *app) biliTick(bp *biliPlayer, at, dur time.Duration) {
 	if bp.paused || bp.finished {
 		return
 	}
+	a.syncAuthorSpeed(fmt.Sprintf("bili:%s:%d", bp.video.BVID, bp.currentCID()))
 	if a.biliSponsorTick(bp, at, dur) {
+		return
+	}
+	if a.tickBiliExtraAdSkip(bp, at, dur) {
 		return
 	}
 	if bp.ended(at, dur) {
@@ -2590,6 +2594,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		}
 		a.drawStageClock(c, full, alpha)
 		a.biliSponsorOverlay(c, bp, at, wantControls)
+		a.drawBiliExtraAdSkipOverlay(c, bp, at, bp.duration(), wantControls)
 		a.biliResumeHintOverlay(c, bp, wantControls)
 		subBottom := onOff(wantControls, float32(78), 28)
 		hasNative := bp.activeSubIdx >= 0 && (bp.subLoading || len(bp.subCues) > 0)

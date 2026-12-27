@@ -575,6 +575,7 @@ func (a *app) view(c *ui.Context) {
 		a.tabMuteKeys(c) // #1173
 		a.orbitKeys(c, modalOpen || textFocused)
 		a.abLoopKeys(c, modalOpen || textFocused)
+		a.playerEnhanceKeys(c, modalOpen || textFocused)
 		c.OnShortcut(ui.Alt, ui.KeyE, func() {
 			if !c.ShortcutRepeated() {
 				a.eqOpen = !a.eqOpen
@@ -2702,7 +2703,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 		overBar := over && bounds.H > 0 && py >= bounds.H-barH-6
 		overOverlay := over && !a.clear && a.stageHUD.overlayHovered
 		pinned := (!a.clear && (a.keepOverlay || s.descOpen)) || a.paused || a.dragging || a.listen || a.pipOn ||
-			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.subtitleOpen || a.chaptersOpen || a.scaleOpen || a.barMoreOpen || a.moreOpen || a.shareOpen ||
+			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.subtitleOpen || a.chaptersOpen || a.scaleOpen || a.adSkip.menuOpen || a.adSkip.hovered || a.barMoreOpen || a.moreOpen || a.shareOpen ||
 			a.collectFolders != nil && a.collectFolders.open || a.lv.catOpen ||
 			c.Focused(a.dmBox) || overBar || overOverlay
 		wantControls, hideIn := a.stageHUD.want(now, px, py, over, pinned, a.clear)
@@ -2904,12 +2905,20 @@ func (a *app) stage(c *ui.Context, p *page) {
 			c.After(controlsHideAfter)
 		}
 		if !s.v.IsAlbum() && s.v.Live == nil {
+			of := slotDuration(s)
+			curAt := at
+			if s.vp != nil {
+				curAt = s.at()
+			}
+			a.syncAuthorSpeed("dy:" + s.v.ID)
+			a.tickDouyinAdSkip(s, curAt, of)
+			a.drawDouyinAdSkipOverlay(c, s, curAt, of, alpha > 0.05)
 			a.miniProgress(c, "mini-progress", a.fullScreen(), func() time.Duration {
 				if s.vp != nil {
 					return s.at()
 				}
 				return at
-			}, slotDuration(s), s.vp != nil && !a.paused, alpha, white)
+			}, of, s.vp != nil && !a.paused, alpha, white)
 		}
 		a.boostBadge(c)
 		a.stageIndicator(c)
@@ -3685,6 +3694,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					a.subtitleMenu(c, s)
 				})
 				if !live {
+					a.douyinAdSkipBarButton(c, s, shown, of)
 					a.speedMenu(c)
 				}
 				a.barFolderButton(c, s)
@@ -3699,6 +3709,9 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 						} else if b.Clicked() {
 							a.toggleLater(s.v)
 						}
+					}
+					if shotBtn := iconButton(c.Key("dy-shot"), iconCameraShot, 16, white, "高清截图 (Shift+S)").Tooltip(tl("高清截图 (Shift+S)")); shotBtn.Clicked() {
+						a.takeVideoScreenshot()
 					}
 					pip := onOff(a.pipOn, "关闭小窗", "小窗")
 					if iconButton(c.Key("pip"), iconPip, 17, onOff(a.pipOn, vid.accent, white), pip).Tooltip(tl(pip)).Clicked() {
@@ -5149,6 +5162,7 @@ func (a *app) progress(c *ui.Context, s *slot, at, of time.Duration) {
 	if a.dragging {
 		pointer = a.dragAt
 	}
+	adSegs := a.ensureDouyinAdSegments(s, of)
 	bar.Draw(func(p *ui.Painter, r ui.Rect) {
 		f := f
 		if s.vp != nil && !a.dragging && of > 0 { // the clock as it paints, gliding without building the view
@@ -5169,6 +5183,8 @@ func (a *app) progress(c *ui.Context, s *slot, at, of time.Duration) {
 			p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
 		}
 		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * f, H: h}, white, h/2)
+		// Highlight detected ad / sponsor / intro / outro spans on the progress bar.
+		drawAdSegmentsOnBar(p, r, y, h, of, adSegs)
 		// The chapters' dots: white, a dark ring keeping them seen on the
 		// played (white) stretch; none at 0, where the line begins anyway.
 		if of > 0 {
@@ -5193,6 +5209,9 @@ func (a *app) progress(c *ui.Context, s *slot, at, of time.Duration) {
 			text := clock(t)
 			if ch, ok := s.v.ChapterAt(t); ok {
 				text += " · " + ch.Title
+			}
+			if sg, ok := adSegmentAtTime(adSegs, t); ok {
+				text += " · ⚡ " + sg.Label
 			}
 			var fr *media.Frames
 			if !a.pipOn {

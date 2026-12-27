@@ -749,6 +749,47 @@ func (a *app) superResBadge(c *ui.Context) {
 
 				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
 				ui.Column(c).Gap(6).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tl("画面色彩与深夜护眼")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.80)).Grow(1)
+						ui.Text(c, tl(videoColorPresetLabel(a.videoColorPreset))).FontSize(10.5).FontWeight(700).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+					})
+					colorOpts := []struct{ id, name string }{
+						{colorPresetStandard, "标准"},
+						{colorPresetVivid, "鲜艳"},
+						{colorPresetCinema, "电影"},
+						{colorPresetEyeCare, "护眼"},
+					}
+					ui.Row(c).Gap(5).Children(func() {
+						curPreset := normalizeVideoColorPreset(a.videoColorPreset)
+						for _, opt := range colorOpts {
+							active := curPreset == opt.id
+							cb := attachTactileSpring(ui.ButtonBase(c.Key("vsr-col:"+opt.id)).Height(23).Grow(1).Radius(6).
+								Center().FocusRing(false).Label(tl("画面色彩："+opt.name)), 1.03, 0.96, 1)
+							if active {
+								colAccent := ui.RGB(34, 211, 238)
+								if opt.id == colorPresetEyeCare {
+									colAccent = ui.Hex("#f59e0b")
+								}
+								cb.Background(colAccent.Alpha(0.28)).Border(1, colAccent.Alpha(0.85))
+							} else {
+								cb.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+							}
+							cb.Children(func() {
+								ui.Text(c, tl(opt.name)).FontSize(10.5).FontWeight(onOff(active, 700, 500)).
+									TextColor(onOff(active, white, ui.RGBA(255, 255, 255, 0.78))).SingleLine()
+							})
+							if cb.Clicked() {
+								a.videoColorPreset = opt.id
+								a.applyVideoColorPreset()
+								a.saveSettings()
+								a.toast = "画面色彩预设：" + videoColorPresetLabel(opt.id)
+							}
+						}
+					})
+				})
+
+				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
+				ui.Column(c).Gap(6).Children(func() {
 					pct := float64(int(a.badgeOpacity()*100 + 0.5))
 					pctText := fmt.Sprintf("%d%%", int(pct))
 					if int(pct) == 0 {

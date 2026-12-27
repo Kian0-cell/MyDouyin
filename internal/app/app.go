@@ -764,7 +764,15 @@ type app struct {
 	globalPausedSide, globalPausedBoth bool
 	globalKeys                         globalShortcutHost // nil uses mygo.GlobalShortcut when a.win != nil
 	systemMediaControlsOff             bool               // system media controls are disabled (#1106)
+	smtcArtworkMode                    string             // "logo" (default, Smooth brand logo), "mode_logo", or "cover"
 	nowPlaying                         nowPlayingShown    // what the system's media controls show (#786)
+	adSkip                             adSkipState        // 4-layer marked + unmarked ad/sponsor skip engine
+	videoColorPreset                   string             // "standard", "vivid", "cinema", "eyecare"
+	authorSpeedOn                      bool               // remember playback speed per author
+	authorSpeeds                       map[string]float64 // authorMemoryKey -> preferred speed
+	lastAuthorSpeedVid                 string             // last video ID for which author speed was restored
+	subtitleOffsetMs                   int                // ±100ms subtitle timing offset
+	screenshotBusy                     bool               // async lossless screenshot in flight
 	dmText                             string             // the bullet comment being written
 	dmBox                              ui.Handle
 	later                              map[string]bool // the videos in 稍后再看, by ID, as far as known
@@ -2354,6 +2362,7 @@ func (a *app) seek(s *slot, t time.Duration) {
 		t = 0
 	}
 	t = max(0, min(t, of-time.Second))
+	a.adSkip.seekedTo(t)
 	if a.showsPlayer() && of > 0 && !s.ranOut {
 		delta := t - prevPos
 		if delta >= time.Second || delta <= -time.Second {
@@ -2923,6 +2932,7 @@ func fastestSpeed(goos string) float64 {
 func (a *app) setSpeed(m appMode, s float64) {
 	prev := a.speedOf(m)
 	a.recordSpeed(m, s)
+	a.rememberAuthorSpeed(s)
 	a.speedDue = time.Time{}
 	a.applyRate()
 	if cur := a.speedOf(m); cur != prev && a.showsPlayer() {

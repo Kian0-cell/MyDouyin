@@ -1,21 +1,47 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
+	_ "golang.org/x/image/webp"
 )
 
-// The system's media controls (#786): the media keys of keyboards and
-// headsets, Windows' media flyout and lock screen, macOS's Now Playing and
-// Linux's MPRIS clients show and drive one session, the player the app's
-// own 播放/暂停 key goes to. mygo.NowPlaying is one per app, so only this
-// file talks to it.
+// SMTC / Smooth artwork modes: users can pick XoDouyin's brand logo (default,
+// guarantees Smooth and Windows SMTC show our logo instead of a fallback "X"),
+// follow the active platform's logo, or display the live video cover with
+// instant logo fallback.
+const (
+	smtcArtLogo     = "logo"
+	smtcArtModeLogo = "mode_logo"
+	smtcArtCover    = "cover"
+)
+
+func normalizeSMTCArtworkMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case smtcArtModeLogo:
+		return smtcArtModeLogo
+	case smtcArtCover:
+		return smtcArtCover
+	default:
+		return smtcArtLogo
+	}
+}
 
 // mediaSession is a player as the system's media controls show and drive it.
 type mediaSession struct {
 	title, artist, album string
+	artworkURL           string // optional video/show cover URL for SMTC / Smooth cover mode
 	at, dur              time.Duration // dur is 0 for a live stream, which shows no progress
 	rate                 float64
 	playing              bool
@@ -25,6 +51,17 @@ type mediaSession struct {
 	canPrev, canNext     bool                // where step goes
 	seek                 func(time.Duration) // nil for a live stream
 }
+
+// nowPlayingCoverCache keeps the most recently fetched SMTC cover image bytes
+// off the UI thread so cover mode upgrades seamlessly without blocking frames.
+type nowPlayingCoverCache struct {
+	mu       sync.Mutex
+	url      string
+	bytes    []byte
+	fetching string
+}
+
+var nowPlayingCoverHTTP = &http.Client{Timeout: 6 * time.Second}
 
 // nowPlayingHost is the subset of *mygo.NowPlayingModule the app uses, which
 // a test replaces.
@@ -47,10 +84,12 @@ type nowPlayingShown struct {
 	state mygo.PlaybackState
 	at    time.Duration // the position as told, at since
 	since time.Time
+	cover nowPlayingCoverCache
 }
 
 type nowPlayingMeta struct {
 	title, artist, album string
+	artworkKey           string
 	dur                  time.Duration
 	rate                 float64
 	commands             mygo.MediaCommand
@@ -95,7 +134,8 @@ func (a *app) syncNowPlaying() {
 		return
 	}
 	state := onOff(s.playing, mygo.PlaybackPlaying, mygo.PlaybackPaused)
-	meta := nowPlayingMeta{title: s.title, artist: s.artist, album: s.album, dur: s.dur, rate: s.rate, commands: s.commands()}
+	artKey, artBytes := a.nowPlayingArtwork(s)
+	meta := nowPlayingMeta{title: s.title, artist: s.artist, album: s.album, artworkKey: artKey, dur: s.dur, rate: s.rate, commands: s.commands()}
 	now := a.clockNow()
 	switch {
 	case n.off == nil || meta != n.meta:
@@ -104,6 +144,7 @@ func (a *app) syncNowPlaying() {
 		}
 		host.Set(mygo.NowPlayingInfo{
 			Title: rawStr(s.title), Artist: s.artist, Album: s.album,
+			Artwork:  artBytes,
 			Duration: s.dur, Position: s.at, Rate: s.rate, State: state, Commands: meta.commands,
 		})
 	case state != n.state || s.dur > 0 && absDuration(s.at-n.counted(now)) > nowPlayingDrift:
@@ -112,6 +153,148 @@ func (a *app) syncNowPlaying() {
 		return
 	}
 	n.meta, n.state, n.at, n.since = meta, state, s.at, now
+}
+
+// nowPlayingModeLogoPNG returns the embedded PNG logo for mode m, always
+// falling back to XoDouyin's main logoPNG so SMTC / Smooth never renders "X".
+func nowPlayingModeLogoPNG(m appMode) (string, []byte) {
+	switch m {
+	case modeBili:
+		return "mode:bili", biliLogoPNG
+	case modeYouTube:
+		return "mode:youtube", youtubeLogoPNG
+	case modeHongguo:
+		return "mode:hongguo", hongguoLogoPNG
+	case modeTikTok:
+		return "mode:tiktok", tiktokLogoPNG
+	case modeTVBox:
+		return "mode:tvbox", tvboxLogoPNG
+	case modeXimalaya:
+		return "mode:ximalaya", ximalayaLogoPNG
+	case modeRenren:
+		return "mode:renren", renrenLogoPNG
+	case modeFanqie:
+		return "mode:fanqie", fanqieLogoPNG
+	default:
+		return "logo:app", logoPNG
+	}
+}
+
+// nowPlayingArtwork resolves the PNG/JPEG bytes sent to Windows SMTC / Smooth,
+// macOS Now Playing, and Linux MPRIS according to the user's chosen artwork mode.
+func (a *app) nowPlayingArtwork(s mediaSession) (string, []byte) {
+	switch normalizeSMTCArtworkMode(a.smtcArtworkMode) {
+	case smtcArtModeLogo:
+		return nowPlayingModeLogoPNG(a.mode)
+	case smtcArtCover:
+		u := strings.TrimSpace(s.artworkURL)
+		if u != "" && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
+			cc := &a.nowPlaying.cover
+			cc.mu.Lock()
+			if cc.url == u && len(cc.bytes) > 0 {
+				b := cc.bytes
+				cc.mu.Unlock()
+				return "cover:" + u, b
+			}
+			needFetch := cc.fetching != u
+			if needFetch {
+				cc.fetching = u
+			}
+			cc.mu.Unlock()
+			if needFetch {
+				a.fetchNowPlayingCover(u)
+			}
+		}
+		return "logo:app", logoPNG
+	default:
+		return "logo:app", logoPNG
+	}
+}
+
+// fetchNowPlayingCover downloads a cover URL off the UI thread and normalizes
+// WebP/GIF/other formats to standard PNG so Windows WIC (used by Smooth and
+// Windows SMTC) always decodes it cleanly.
+func (a *app) fetchNowPlayingCover(u string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		resp, err := nowPlayingCoverHTTP.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil || len(raw) < 16 {
+			return
+		}
+		out := normalizeSMTCImageBytes(raw)
+		if len(out) == 0 {
+			return
+		}
+		cc := &a.nowPlaying.cover
+		cc.mu.Lock()
+		if cc.fetching == u {
+			cc.url = u
+			cc.bytes = out
+		}
+		cc.mu.Unlock()
+		a.post(func() {
+			if normalizeSMTCArtworkMode(a.smtcArtworkMode) == smtcArtCover {
+				a.syncNowPlaying()
+			}
+		})
+	}()
+}
+
+// normalizeSMTCImageBytes keeps native PNG/JPEG bytes as-is and transcodes
+// WebP/GIF into PNG so Windows WIC & Smooth decode every cover reliably.
+func normalizeSMTCImageBytes(raw []byte) []byte {
+	if len(raw) >= 8 && bytes.Equal(raw[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return raw
+	}
+	if len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff {
+		return raw
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func (a *app) setSMTCArtworkMode(mode string) {
+	a.smtcArtworkMode = normalizeSMTCArtworkMode(mode)
+	a.syncNowPlaying()
+}
+
+func (a *app) modeCoverURL() string {
+	switch a.mode {
+	case modeBili:
+		if a.bili != nil && a.bili.player != nil {
+			return a.bili.player.video.Cover
+		}
+	case modeYouTube:
+		if a.yt != nil && a.yt.player != nil {
+			return a.yt.player.video.Cover
+		}
+	case modeHongguo:
+		if a.hg != nil && a.hg.player != nil {
+			return a.hg.player.series.CoverURL
+		}
+	}
+	return ""
 }
 
 // counted is where the system counts playback to be now.
@@ -217,6 +400,7 @@ func (a *app) videoSession() (mediaSession, bool) {
 	album := a.modeTitle(a.mode)
 	s := mediaSession{
 		title: firstNonEmptyStr(sp.title, album), artist: firstNonEmptyStr(sp.artist, album), album: album,
+		artworkURL: a.modeCoverURL(),
 		playing: !sp.paused, toggle: sp.toggle, step: sp.step, canPrev: sp.canPrev, canNext: sp.canNext, rate: 1,
 	}
 	if !sp.live {
@@ -246,12 +430,13 @@ func (a *app) shortVideoSession() (mediaSession, bool) {
 	album := a.modeTitle(a.mode)
 	v := s.v
 	ms := mediaSession{
-		title:   firstNonEmptyStr(strings.Join(strings.Fields(v.Desc), " "), album),
-		artist:  firstNonEmptyStr(v.Author, album),
-		album:   album,
-		rate:    1,
-		playing: !a.paused,
-		toggle:  a.toggle,
+		title:      firstNonEmptyStr(strings.Join(strings.Fields(v.Desc), " "), album),
+		artist:     firstNonEmptyStr(v.Author, album),
+		album:      album,
+		artworkURL: v.Cover,
+		rate:       1,
+		playing:    !a.paused,
+		toggle:     a.toggle,
 	}
 	if v.Live == nil && !v.IsAlbum() {
 		ms.at, ms.dur, ms.rate = s.at(), v.Duration, a.rateOf(a.mode)

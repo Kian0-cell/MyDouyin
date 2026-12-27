@@ -57,6 +57,7 @@ func (a *app) subtitleSizeRow(c *ui.Context, key string) {
 			}
 		}
 	})
+	a.subtitleOffsetRow(c, key+"-offset")
 }
 
 func (a *app) preferredSubtitleLang() string {
@@ -398,7 +399,7 @@ func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomIn
 	if !a.nativeSubs(s) || a.subtitlesOff || a.clear || a.listen || len(cues) == 0 {
 		return
 	}
-	text := tiktok.ActiveSubtitle(cues, at)
+	text := tiktok.ActiveSubtitle(cues, max(0, at+a.subtitleOffsetDuration()))
 	if text == "" {
 		return
 	}

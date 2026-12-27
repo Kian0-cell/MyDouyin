@@ -87,6 +87,12 @@ type settings struct {
 	StartupVolumePct      int           `json:"startupVolumePct,omitempty"`
 	PlaybackSpeed         float64       `json:"playbackSpeed"`
 	SystemMediaControls   *bool         `json:"systemMediaControls,omitempty"` // nil or true reports playback to SMTC / Now Playing / MPRIS (#1106)
+	SMTCArtworkMode       string        `json:"smtcArtworkMode,omitempty"`     // "logo" (default), "mode_logo", or "cover"
+	AdSkip                adSkipConfig  `json:"adSkip,omitempty"`              // 4-layer marked + unmarked ad skip settings & stats
+	VideoColorPreset      string        `json:"videoColorPreset,omitempty"`    // "standard", "vivid", "cinema", "eyecare"
+	AuthorSpeedOn         bool          `json:"authorSpeedOn,omitempty"`
+	AuthorSpeeds          map[string]float64 `json:"authorSpeeds,omitempty"`
+	SubtitleOffsetMs      int           `json:"subtitleOffsetMs,omitempty"`
 	DouyinDoubleClick     dyDoubleClick `json:"douyinDoubleClick,omitempty"`
 	DoubleSpaceLike       *bool         `json:"doubleSpaceLike,omitempty"`    // nil or true keeps double-tapping Space as like (#1179)
 	DouyinDefaultSpeed    float64       `json:"douyinDefaultSpeed,omitempty"` // 抖音全局默认倍速 (#576); 0 = 记住上次
@@ -423,6 +429,12 @@ func (s settings) equal(other settings) bool {
 		maps.Equal(s.LiveVolumes, other.LiveVolumes) &&
 		s.PlaybackSpeed == other.PlaybackSpeed &&
 		eqBoolPtr(s.SystemMediaControls, other.SystemMediaControls, true) &&
+		normalizeSMTCArtworkMode(s.SMTCArtworkMode) == normalizeSMTCArtworkMode(other.SMTCArtworkMode) &&
+		eqAdSkipConfig(s.AdSkip, other.AdSkip) &&
+		normalizeVideoColorPreset(s.VideoColorPreset) == normalizeVideoColorPreset(other.VideoColorPreset) &&
+		s.AuthorSpeedOn == other.AuthorSpeedOn &&
+		maps.Equal(s.AuthorSpeeds, other.AuthorSpeeds) &&
+		s.SubtitleOffsetMs == other.SubtitleOffsetMs &&
 		s.DouyinDoubleClick == other.DouyinDoubleClick &&
 		eqBoolPtr(s.DoubleSpaceLike, other.DoubleSpaceLike, true) &&
 		s.DouyinDefaultSpeed == other.DouyinDefaultSpeed &&
@@ -891,6 +903,14 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	}
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
 	a.systemMediaControlsOff = s.SystemMediaControls != nil && !*s.SystemMediaControls
+	a.smtcArtworkMode = normalizeSMTCArtworkMode(s.SMTCArtworkMode)
+	a.adSkip.cfg = cloneAdSkipConfig(s.AdSkip)
+	a.adSkip.configGen++
+	a.videoColorPreset = normalizeVideoColorPreset(s.VideoColorPreset)
+	a.applyVideoColorPreset()
+	a.authorSpeedOn = s.AuthorSpeedOn
+	a.authorSpeeds = cloneAuthorSpeeds(s.AuthorSpeeds)
+	a.subtitleOffsetMs = s.SubtitleOffsetMs
 	a.upd.autoDownload = s.AutoDownloadUpdate
 	a.setReleaseSource(s.ReleaseSource)
 	a.biliAutoNext = s.biliAutoNext()
@@ -1453,6 +1473,12 @@ func (a *app) current() settings {
 			off := false
 			return &off
 		}(),
+		SMTCArtworkMode:  normalizeSMTCArtworkMode(a.smtcArtworkMode),
+		AdSkip:           cloneAdSkipConfig(a.adSkip.cfg),
+		VideoColorPreset: normalizeVideoColorPreset(a.videoColorPreset),
+		AuthorSpeedOn:    a.authorSpeedOn,
+		AuthorSpeeds:     cloneAuthorSpeeds(a.authorSpeeds),
+		SubtitleOffsetMs: a.subtitleOffsetMs,
 		DouyinDoubleClick:     a.douyinDoubleClick,
 		DoubleSpaceLike:       onOff(a.doubleSpaceLikeEnabled(), (*bool)(nil), new(false)),
 		DouyinDefaultSpeed:    a.defaultSpeedOf(modeDouyin),
@@ -3616,6 +3642,8 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 		a.settingsWatchEngineStrip(c)
 	}
 	a.builtinSuperResSettings(c, s.group, s.row)
+	a.adSkipSettingsSection(c, s.group, s.row, s.seg)
+	a.playerEnhanceSettingsSection(c, s.group, s.row, s.seg)
 	a.edgeTurboSettings(c, s.group, s.row)
 
 	s.group("画面与交互", func() {
@@ -4205,6 +4233,29 @@ func (a *app) settingsLookBody(s *settingsUI) {
 				a.setSystemMediaControls(on)
 			}
 		})
+		if !a.systemMediaControlsOff {
+			smtcLabels := []string{"XoDouyin Logo", "跟随平台 Logo", "视频封面（缺省回退 Logo）"}
+			curLabel := smtcLabels[0]
+			switch normalizeSMTCArtworkMode(a.smtcArtworkMode) {
+			case smtcArtModeLogo:
+				curLabel = smtcLabels[1]
+			case smtcArtCover:
+				curLabel = smtcLabels[2]
+			}
+			s.row("系统媒体封面 / Smooth 适配", "主动向 Windows SMTC（兼容 fursonek/smooth 悬浮卡片）与系统控制中心推送高清 PNG 图标或封面，彻底消除默认「X」占位符并支持玻璃卡片自适应取色", func() {
+				s.seg("smtc-artwork-mode", "系统媒体封面模式", curLabel, smtcLabels, func(v string) {
+					switch v {
+					case smtcLabels[1]:
+						a.setSMTCArtworkMode(smtcArtModeLogo)
+					case smtcLabels[2]:
+						a.setSMTCArtworkMode(smtcArtCover)
+					default:
+						a.setSMTCArtworkMode(smtcArtLogo)
+					}
+					a.saveSettings()
+				})
+			})
+		}
 	})
 
 	s.group("浏览器标签页模式", func() {

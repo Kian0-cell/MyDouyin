@@ -73,10 +73,16 @@ func (a *app) miniProgress(c *ui.Context, key string, full bool, at func() time.
 		return
 	}
 	var abStart, abEnd float32 = -1, -1
-	if a.abLoop.hasA && a.abLoop.hasB && dur > 0 {
-		if s := a.shownVideo(); s != nil && s.v.ID == a.abLoop.slotID {
-			abStart = clampF32(float32(a.abLoop.a)/float32(dur), 0, 1)
-			abEnd = clampF32(float32(a.abLoop.b)/float32(dur), abStart, 1)
+	var adSegs []adSegment
+	if dur > 0 {
+		if a.abLoop.hasA && a.abLoop.hasB {
+			if s := a.shownVideo(); s != nil && s.v.ID == a.abLoop.slotID {
+				abStart = clampF32(float32(a.abLoop.a)/float32(dur), 0, 1)
+				abEnd = clampF32(float32(a.abLoop.b)/float32(dur), abStart, 1)
+			}
+		}
+		if a.adSkip.cfg.isEnabled() && len(a.adSkip.segs) > 0 {
+			adSegs = a.adSkip.segs
 		}
 	}
 	accent := pal.accent
@@ -93,6 +99,7 @@ func (a *app) miniProgress(c *ui.Context, key string, full bool, at func() time.
 				aw := max(2, r.W*(abEnd-abStart))
 				p.Fill(ui.Rect{X: ax, Y: r.Y, W: aw, H: r.H}, ui.RGBA(56, 189, 248, 0.55), 0)
 			}
+			drawAdSegmentsOnBar(p, r, r.Y, r.H, dur, adSegs)
 			fw := r.W * f
 			if fw > 0.5 {
 				p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: fw, H: r.H}, ui.LinearGradient{

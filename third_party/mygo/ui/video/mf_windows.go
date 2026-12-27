@@ -1081,8 +1081,13 @@ func (e *mfEngine) pollFirst() {
 // makes, or makes again at another size, under its keyed mutex.
 func (e *mfEngine) transfer(i, w, h int) bool {
 	f := &e.ring[i]
-	if mode := GetSuperResMode(); mode != SuperResOff {
-		outW, outH := vsrOutputSize(w, h)
+	mode := GetSuperResMode()
+	colorPreset := GetVideoColorPreset()
+	if mode != SuperResOff || colorPreset != VideoColorStandard {
+		outW, outH := w, h
+		if mode != SuperResOff {
+			outW, outH = vsrOutputSize(w, h)
+		}
 		if e.transferWithVSR(f, w, h, outW, outH, mode, GetSuperResStrength()) {
 			return true
 		}

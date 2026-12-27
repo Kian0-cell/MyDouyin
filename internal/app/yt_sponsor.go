@@ -88,6 +88,9 @@ func (a *app) ytSponsorSkip(yp *ytPlayer, st sponsorStep, at time.Duration) {
 	}
 	sp.offer = ""
 	sp.undo = sponsorUndo{back: at, name: st.name, until: time.Now().Add(sponsorUndoFor)}
+	if st.skipTo > at {
+		a.recordAdSkipStat(st.skipTo - at)
+	}
 	to := st.skipTo
 	if dur := yp.duration(); dur > 0 {
 		to = min(to, dur)
@@ -163,19 +166,24 @@ func (a *app) ytSponsorOverlay(c *ui.Context, yp *ytPlayer, at time.Duration, co
 
 // ytSponsorMarks are the colors yp's progress bar shows.
 func (a *app) ytSponsorMarks(yp *ytPlayer, dur time.Duration) []biliSponsorMark {
-	if !a.ytSponsorOn() || dur <= 0 {
+	if dur <= 0 {
 		return nil
 	}
 	var out []biliSponsorMark
-	for _, sg := range yp.sponsor.segs {
-		cat, ok := sponsorCategoryOf(sg.Category)
-		if !ok || sg.Action == "full" || a.sponsor.policyOf(sg.Category) == sponsorOff {
-			continue
+	if a.ytSponsorOn() {
+		for _, sg := range yp.sponsor.segs {
+			cat, ok := sponsorCategoryOf(sg.Category)
+			if !ok || sg.Action == "full" || a.sponsor.policyOf(sg.Category) == sponsorOff {
+				continue
+			}
+			out = append(out, biliSponsorMark{
+				from: min(1, float32(sg.Start)/float32(dur)), to: min(1, float32(sg.End)/float32(dur)),
+				color: cat.color, poi: sg.Action == "poi", name: cat.name,
+			})
 		}
-		out = append(out, biliSponsorMark{
-			from: min(1, float32(sg.Start)/float32(dur)), to: min(1, float32(sg.End)/float32(dur)),
-			color: cat.color, poi: sg.Action == "poi", name: cat.name,
-		})
+	}
+	if extra := a.ytExtraAdSegments(yp, dur); len(extra) > 0 {
+		out = append(out, adSegmentsToSponsorMarks(extra, dur)...)
 	}
 	return out
 }

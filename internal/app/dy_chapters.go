@@ -215,6 +215,14 @@ func (a *app) drawChaptersControl(c *ui.Context, cfg chapterMenuConfig) {
 						TextColor(onOff(active, vid.accent, vid.muted)).SingleLine().Shrink(0)
 					rawText(c, title).FontSize(12.5).FontWeight(onOff(active, 600, 500)).
 						TextColor(onOff(active, white, vid.text)).MaxLines(2).Grow(1).Shrink(1).MinWidth(0)
+					if a.adSkip.cfg.isEnabled() && a.adSkip.cfg.useChapters() {
+						lowT := strings.ToLower(title)
+						if _, hit := containsAnyLower(lowT, defaultChapterAdKeywords); hit || matchExactTokenWord(lowT, "ad") || hasCustomMatch(lowT, splitCustomKeywords(a.adSkip.cfg.CustomKeywords)) {
+							ui.Box(c).Padding(1, 5).Radius(4).Background(ui.Hex("#f59e0b").Alpha(0.24)).Shrink(0).Children(func() {
+								ui.Text(c, tl("广告")).FontSize(9.5).FontWeight(700).TextColor(ui.Hex("#fbbf24")).SingleLine()
+							})
+						}
+					}
 				})
 				if active && cfg.reveal != nil && *cfg.reveal {
 					row.ScrollIntoView()
