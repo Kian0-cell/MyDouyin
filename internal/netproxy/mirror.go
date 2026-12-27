@@ -69,11 +69,33 @@ func isReleaseHost(host string) bool {
 // manifests that only the index vouches for.
 // wget.la runs on a non-Cloudflare mainland OpenResty node so a Cloudflare-wide
 // outage or ISP block still leaves a working no-proxy upgrade route.
-var defaultGitHubProxyMirrors = []string{
-	"https://wget.la/",
-	"https://gh-proxy.org/",
-	"https://gh-proxy.com/",
-	"https://hk.gh-proxy.org/",
+var (
+	defaultGitHubProxyMirrors = []string{
+		"https://wget.la/",
+		"https://gh-proxy.org/",
+		"https://gh-proxy.com/",
+		"https://hk.gh-proxy.org/",
+	}
+
+	customReleaseBase atomic.Pointer[string]
+)
+
+// SetCustomReleaseBase sets a runtime Cloudflare R2 / Cloudflare Pages base URL
+// (e.g. "https://xodouyin.pages.dev/r2" or "https://dl.example.com/mydouyin")
+// from user Settings so update manifests and installers race R2 first.
+func SetCustomReleaseBase(raw string) {
+	s := strings.TrimSpace(raw)
+	customReleaseBase.Store(&s)
+}
+
+func effectiveReleaseBase() string {
+	if v := strings.TrimSpace(os.Getenv(envReleaseBase)); v != "" {
+		return v
+	}
+	if p := customReleaseBase.Load(); p != nil {
+		return strings.TrimSpace(*p)
+	}
+	return ""
 }
 
 // releaseMirrors maps a file name prefix to the GitHub repository and release
@@ -225,7 +247,7 @@ func ReleaseBaseURLs(defaultURL string) []string {
 	}
 	name := strings.TrimPrefix(u.Path, releasePath)
 	var out []string
-	if base, ok := parseReleaseBase(os.Getenv(envReleaseBase)); ok {
+	if base, ok := parseReleaseBase(effectiveReleaseBase()); ok {
 		out = append(out, joinReleaseBase(base, name, u.RawQuery).String())
 	}
 	for _, base := range parseReleaseMirrors(os.Getenv(envReleaseMirrors)) {
@@ -736,7 +758,7 @@ func releaseCandidates(f releaseFile, x *ReleaseIndex, rawQuery string) []mirror
 			cands = append(cands, c)
 		}
 	}
-	if base, ok := parseReleaseBase(os.Getenv(envReleaseBase)); ok {
+	if base, ok := parseReleaseBase(effectiveReleaseBase()); ok {
 		add(mirrorCandidate{id: "primary", url: joinReleaseBase(base, f.name, "")})
 	}
 	for _, base := range parseReleaseMirrors(os.Getenv(envReleaseMirrors)) {

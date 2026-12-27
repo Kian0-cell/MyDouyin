@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -93,7 +96,7 @@ func (a *app) ensureSubtitle(s *slot) {
 	if sc := a.localSidecars(s); sc != nil && s.v.Subtitles == nil {
 		s.v.Subtitles = sc.tracks
 	}
-	if a.subtitlesOff || !a.nativeSubs(s) {
+	if a.subtitlesOff || !a.nativeSubs(s) || normalizeSubDetectMode(a.subDetectMode) == subDetectOff {
 		return
 	}
 	if s.subTrack < 0 || s.subTrack >= len(s.v.Subtitles) || (s.subLoadedURL == "" && !s.subPicked) {
@@ -119,14 +122,14 @@ func (a *app) ensureSubtitle(s *slot) {
 		return
 	}
 	fetch := a.fetchSubtitle
-	if fetch == nil && a.tt != nil {
+	if fetch == nil && a.isTikTok() && a.tt != nil {
 		fetch = a.tt.FetchSubtitle
 	}
 	if sc := s.sidecars; sc != nil && strings.HasPrefix(track.URL, localSubtitleScheme) {
 		fetch = func(url string) ([]tiktok.SubtitleCue, error) { return sc.cuesOf(url), nil }
 	}
 	if fetch == nil {
-		return
+		fetch = fetchOfficialSubtitleTrack
 	}
 	s.subLoading = true
 	targetURL := track.URL
@@ -150,10 +153,85 @@ func (a *app) ensureSubtitle(s *slot) {
 	}()
 }
 
-// nativeSubs reports whether s has subtitle tracks of its own: TikTok's, or
-// the .srt files beside a local video. Only TikTok's translate.
+// nativeSubs reports whether s has official server subtitle tracks (Douyin
+// cla_info, TikTok subtitleInfos) or local .srt sidecars beside the video file.
 func (a *app) nativeSubs(s *slot) bool {
-	return s != nil && s.v.Live == nil && len(s.v.Subtitles) > 0 && (a.isTikTok() || isLocalVideo(s.v))
+	return s != nil && s.v.Live == nil && len(s.v.Subtitles) > 0
+}
+
+var officialSubtitleHTTP = &http.Client{Timeout: 8 * time.Second}
+
+// fetchOfficialSubtitleTrack downloads and parses official server subtitle
+// tracks in WebVTT, SRT, or Douyin JSON utterance format without any AI/external tool.
+func fetchOfficialSubtitleTrack(rawURL string) ([]tiktok.SubtitleCue, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := officialSubtitleHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+		if cues := parseDouyinJSONSubtitles(body); len(cues) > 0 {
+			return cues, nil
+		}
+	}
+	// Normalize SRT comma decimals to WebVTT dots so ParseWebVTT handles both cleanly.
+	if !strings.HasPrefix(strings.ToUpper(text), "WEBVTT") {
+		text = "WEBVTT\n\n" + strings.ReplaceAll(text, ",", ".")
+	}
+	return tiktok.ParseWebVTT(text), nil
+}
+
+func parseDouyinJSONSubtitles(body []byte) []tiktok.SubtitleCue {
+	var payload struct {
+		Utterances []struct {
+			Text      string `json:"text"`
+			StartTime int64  `json:"start_time"` // ms
+			EndTime   int64  `json:"end_time"`   // ms
+		} `json:"utterances"`
+		Body []struct {
+			Content string  `json:"content"`
+			From    float64 `json:"from"` // sec
+			To      float64 `json:"to"`   // sec
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil
+	}
+	var out []tiktok.SubtitleCue
+	for _, u := range payload.Utterances {
+		t := strings.TrimSpace(u.Text)
+		if t != "" && u.EndTime > u.StartTime {
+			out = append(out, tiktok.SubtitleCue{
+				Start: time.Duration(u.StartTime) * time.Millisecond,
+				End:   time.Duration(u.EndTime) * time.Millisecond,
+				Text:  t,
+			})
+		}
+	}
+	for _, b := range payload.Body {
+		t := strings.TrimSpace(b.Content)
+		if t != "" && b.To > b.From {
+			out = append(out, tiktok.SubtitleCue{
+				Start: time.Duration(b.From * float64(time.Second)),
+				End:   time.Duration(b.To * float64(time.Second)),
+				Text:  t,
+			})
+		}
+	}
+	return out
 }
 
 func originalSubtitleID(tracks []dy.SubtitleTrack, selected int) string {

@@ -1441,6 +1441,25 @@ type aweme struct {
 			Addr   addr `json:"play_addr"`
 		} `json:"bit_rate"`
 		Thumbs []media.BigThumb `json:"big_thumbs"` // read 2026-12-07: a 5:57 video had 119 frames of 136×240 every 3.003 s on 5 sheets of 5×5
+		CLA    struct {
+			CaptionInfos []struct {
+				Lang      string   `json:"lang"`
+				Language  string   `json:"language_code"`
+				URL       string   `json:"url"`
+				URLList   []string `json:"url_list"`
+				Format    string   `json:"caption_format"`
+				SubID     flexID   `json:"sub_id"`
+				Version   string   `json:"sub_version"`
+				IsAutoGen bool     `json:"is_auto_generated"`
+			} `json:"caption_infos"`
+			SubtitleInfos []struct {
+				Lang     string   `json:"LanguageCodeName"`
+				URL      string   `json:"Url"`
+				URLList  []string `json:"UrlList"`
+				Format   string   `json:"Format"`
+				SubID    flexID   `json:"LanguageID"`
+			} `json:"subtitle_infos"`
+		} `json:"cla_info"`
 	}
 	Mix *struct {
 		ID     string `json:"mix_id"`
@@ -1517,6 +1536,60 @@ func (a aweme) coCreators() (out []CoCreator, authorRole string) {
 }
 
 // chapters is a's chapter_list in order of time, the untitled left out.
+func (a aweme) subtitles() []SubtitleTrack {
+	var out []SubtitleTrack
+	seen := map[string]bool{}
+	add := func(id, lang, rawURL, format string, original bool) {
+		u := strings.TrimSpace(rawURL)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		code := strings.TrimSpace(lang)
+		if code == "" {
+			code = "zh-Hans"
+		}
+		label := code
+		low := strings.ToLower(code)
+		switch {
+		case strings.HasPrefix(low, "zh-hant") || strings.Contains(low, "tw") || strings.Contains(low, "hk"):
+			label = "中文 (繁體)"
+		case strings.HasPrefix(low, "zh") || strings.Contains(low, "cmn"):
+			label = "中文 (官方字幕)"
+		case strings.HasPrefix(low, "en"):
+			label = "English"
+		case strings.HasPrefix(low, "ja"):
+			label = "日本語"
+		case strings.HasPrefix(low, "ko"):
+			label = "한국어"
+		}
+		out = append(out, SubtitleTrack{
+			ID:       id,
+			Lang:     code,
+			Label:    label,
+			URL:      u,
+			Format:   strings.ToLower(strings.TrimSpace(format)),
+			Original: original,
+		})
+	}
+	for i, ci := range a.Video.CLA.CaptionInfos {
+		u := ci.URL
+		if u == "" && len(ci.URLList) > 0 {
+			u = ci.URLList[0]
+		}
+		lang := firstNonEmpty(ci.Lang, ci.Language)
+		add(string(ci.SubID), lang, u, ci.Format, i == 0)
+	}
+	for i, si := range a.Video.CLA.SubtitleInfos {
+		u := si.URL
+		if u == "" && len(si.URLList) > 0 {
+			u = si.URLList[0]
+		}
+		add(string(si.SubID), si.Lang, u, si.Format, i == 0 && len(out) == 0)
+	}
+	return out
+}
+
 func (a aweme) chapters() []Chapter {
 	var out []Chapter
 	for _, c := range a.ChapterList {
@@ -1634,7 +1707,7 @@ func videos(list []aweme) []Video {
 			Cover: a.Video.Cover.first(), Poster: firstNonEmpty(a.Video.Origin.first(), a.Video.Cover.first()), WideCover: a.Video.Wide.first(),
 			Avatar: a.Author.Avatar.first(), Created: time.Unix(a.Created, 0), Place: strings.TrimPrefix(a.Place, "IP属地："),
 			Liked: a.Digged == 1, Saved: a.Saved == 1, Recommended: a.Recommended == 2, Pinned: a.Top == 1, CommentSearch: a.commentSearchPrompt(), SearchWords: a.searchWords(),
-			Mentions: a.mentions(), Chapters: a.chapters(), Thumbs: media.BigThumbFrames(a.Video.Thumbs),
+			Mentions: a.mentions(), Chapters: a.chapters(), Subtitles: a.subtitles(), Thumbs: media.BigThumbFrames(a.Video.Thumbs),
 			Commerce: a.commerce(), Music: a.Music.music()}
 		v.CoCreators, v.AuthorRole = a.coCreators()
 		if album := a.album(); album != nil {

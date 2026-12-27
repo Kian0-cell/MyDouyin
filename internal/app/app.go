@@ -772,6 +772,10 @@ type app struct {
 	authorSpeeds                       map[string]float64 // authorMemoryKey -> preferred speed
 	lastAuthorSpeedVid                 string             // last video ID for which author speed was restored
 	subtitleOffsetMs                   int                // ±100ms subtitle timing offset
+	subDetectMode                      string             // "official" (default), "auto_ocr", or "off"
+	ocrSub                             ocrSubState        // zero-AI native WinRT hard-subtitle OCR
+	r2ReleaseBase                      string             // optional custom Cloudflare R2 / Pages base URL for fast updates
+	r2ReleaseBox                       ui.Handle
 	screenshotBusy                     bool               // async lossless screenshot in flight
 	dmText                             string             // the bullet comment being written
 	dmBox                              ui.Handle

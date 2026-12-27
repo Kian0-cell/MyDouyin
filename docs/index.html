@@ -543,10 +543,14 @@
 
           <div id="dl-assets" class="dl-assets"></div>
 
-          <label class="mirror-row" style="cursor:pointer">
-            <span>启用国内 GitHub 加速代理通道（如直连 GitHub 较慢建议保持开启）</span>
-            <input id="dl-mirror-toggle" type="checkbox" checked style="accent-color:var(--crimson);width:16px;height:16px" />
-          </label>
+          <div class="mirror-row" style="flex-wrap:wrap">
+            <span><strong>下载加速通道：</strong>支持 Cloudflare R2 同域直连（免流量费满速）、国内镜像与 GitHub 直链</span>
+            <div class="preset-row">
+              <button class="seg-btn active" type="button" data-dl-channel="r2">Cloudflare R2 极速</button>
+              <button class="seg-btn" type="button" data-dl-channel="mirror">国内镜像</button>
+              <button class="seg-btn" type="button" data-dl-channel="github">GitHub 直链</button>
+            </div>
+          </div>
         </div>
 
         <div class="dl-box">

@@ -1,0 +1,8 @@
+name = "xodouyin"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "docs"
+
+# Cloudflare R2 存储桶绑定（在 CF Pages 后台 Settings -> Bindings 中绑定同名 R2_BUCKET 即可生效）
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "xodouyin-releases"

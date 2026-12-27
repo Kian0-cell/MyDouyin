@@ -22,7 +22,8 @@ func (a *app) ensureDouyinAdSegments(s *slot, dur time.Duration) []adSegment {
 		cmtCount = len(s.comments.items)
 	}
 	subCount := len(s.subRawCues)
-	sig := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d", vidKey, dur/time.Second, len(s.v.Chapters), len(s.danmaku), cmtCount, subCount, a.adSkip.configGen)
+	ocrCues := a.ocrCuesForAdSkip(vidKey)
+	sig := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%d", vidKey, dur/time.Second, len(s.v.Chapters), len(s.danmaku), cmtCount, subCount, len(ocrCues), a.adSkip.configGen)
 	if a.adSkip.videoKey == vidKey && a.adSkip.cacheSig == sig {
 		return a.adSkip.segs
 	}
@@ -67,6 +68,9 @@ func (a *app) ensureDouyinAdSegments(s *slot, dur time.Duration) []adSegment {
 			in.Subtitles[i] = adSubCue{Start: cue.Start, End: cue.End, Text: cue.Text}
 		}
 	}
+	if len(ocrCues) > 0 {
+		in.Subtitles = append(in.Subtitles, ocrCues...)
+	}
 
 	a.adSkip.segs = detectAllAdSegments(a.adSkip.cfg, in)
 	a.adSkip.cacheSig = sig
@@ -80,7 +84,8 @@ func (a *app) biliExtraAdSegments(bp *biliPlayer, dur time.Duration) []adSegment
 		return nil
 	}
 	vidKey := fmt.Sprintf("bili:%s:%d", bp.video.BVID, bp.currentCID())
-	sig := fmt.Sprintf("%s|%d|%d|%d|%d|%d", vidKey, dur/time.Second, len(bp.chapters), len(bp.danmaku), len(bp.subCues), a.adSkip.configGen)
+	ocrCues := a.ocrCuesForAdSkip(vidKey)
+	sig := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d", vidKey, dur/time.Second, len(bp.chapters), len(bp.danmaku), len(bp.subCues), len(ocrCues), a.adSkip.configGen)
 	if a.adSkip.videoKey == vidKey && a.adSkip.cacheSig == sig {
 		return a.adSkip.segs
 	}
@@ -115,6 +120,9 @@ func (a *app) biliExtraAdSegments(bp *biliPlayer, dur time.Duration) []adSegment
 		for i, cue := range bp.subCues {
 			in.Subtitles[i] = adSubCue{Start: cue.From, End: cue.To, Text: cue.Text}
 		}
+	}
+	if len(ocrCues) > 0 {
+		in.Subtitles = append(in.Subtitles, ocrCues...)
 	}
 
 	a.adSkip.segs = detectAllAdSegments(a.adSkip.cfg, in)

@@ -95,3 +95,37 @@ jobs:
           name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           body_path: RELEASE_NOTES.md
           files: all-dist/*
+
+      - name: Sync Release Assets to Cloudflare R2 (when configured)
+        if: ${{ secrets.CF_R2_ACCOUNT_ID != '' && secrets.CF_R2_ACCESS_KEY_ID != '' && secrets.CF_R2_SECRET_ACCESS_KEY != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          CF_R2_ACCOUNT_ID: ${{ secrets.CF_R2_ACCOUNT_ID }}
+          CF_R2_BUCKET: ${{ secrets.CF_R2_BUCKET || 'xodouyin-releases' }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://${CF_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          python3 - <<'PY'
+          import json, os, time
+          tag = os.environ["RELEASE_TAG"]
+          assets = []
+          for name in sorted(os.listdir("all-dist")):
+              p = os.path.join("all-dist", name)
+              if not os.path.isfile(p):
+                  continue
+              assets.append({
+                  "name": name,
+                  "size": os.path.getsize(p),
+                  "browser_download_url": f"https://github.com/Kian0-cell/MyDouyin/releases/download/{tag}/{name}"
+              })
+          with open("all-dist/release-latest.json", "w", encoding="utf-8") as f:
+              json.dump({"ok": True, "tag_name": tag, "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "assets": assets}, f, ensure_ascii=False, indent=2)
+          PY
+          aws s3 sync all-dist "s3://${CF_R2_BUCKET}/mydouyin/" \
+            --endpoint-url "${ENDPOINT}" \
+            --no-progress
+          echo "Synced release ${RELEASE_TAG} to Cloudflare R2 bucket ${CF_R2_BUCKET}/mydouyin/"

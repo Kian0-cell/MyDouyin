@@ -93,6 +93,9 @@ type settings struct {
 	AuthorSpeedOn         bool          `json:"authorSpeedOn,omitempty"`
 	AuthorSpeeds          map[string]float64 `json:"authorSpeeds,omitempty"`
 	SubtitleOffsetMs      int           `json:"subtitleOffsetMs,omitempty"`
+	SubDetectMode         string        `json:"subDetectMode,omitempty"` // "official" (default), "auto_ocr", or "off"
+	OCRSubTranslate       bool          `json:"ocrSubTranslate,omitempty"`
+	R2ReleaseBase         string        `json:"r2ReleaseBase,omitempty"` // custom Cloudflare R2 / Pages /r2 URL for fast updates
 	DouyinDoubleClick     dyDoubleClick `json:"douyinDoubleClick,omitempty"`
 	DoubleSpaceLike       *bool         `json:"doubleSpaceLike,omitempty"`    // nil or true keeps double-tapping Space as like (#1179)
 	DouyinDefaultSpeed    float64       `json:"douyinDefaultSpeed,omitempty"` // 抖音全局默认倍速 (#576); 0 = 记住上次
@@ -435,6 +438,9 @@ func (s settings) equal(other settings) bool {
 		s.AuthorSpeedOn == other.AuthorSpeedOn &&
 		maps.Equal(s.AuthorSpeeds, other.AuthorSpeeds) &&
 		s.SubtitleOffsetMs == other.SubtitleOffsetMs &&
+		normalizeSubDetectMode(s.SubDetectMode) == normalizeSubDetectMode(other.SubDetectMode) &&
+		s.OCRSubTranslate == other.OCRSubTranslate &&
+		strings.TrimSpace(s.R2ReleaseBase) == strings.TrimSpace(other.R2ReleaseBase) &&
 		s.DouyinDoubleClick == other.DouyinDoubleClick &&
 		eqBoolPtr(s.DoubleSpaceLike, other.DoubleSpaceLike, true) &&
 		s.DouyinDefaultSpeed == other.DouyinDefaultSpeed &&
@@ -911,6 +917,10 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.authorSpeedOn = s.AuthorSpeedOn
 	a.authorSpeeds = cloneAuthorSpeeds(s.AuthorSpeeds)
 	a.subtitleOffsetMs = s.SubtitleOffsetMs
+	a.subDetectMode = normalizeSubDetectMode(s.SubDetectMode)
+	a.ocrSub.translateOn = s.OCRSubTranslate
+	a.r2ReleaseBase = strings.TrimSpace(s.R2ReleaseBase)
+	netproxy.SetCustomReleaseBase(a.r2ReleaseBase)
 	a.upd.autoDownload = s.AutoDownloadUpdate
 	a.setReleaseSource(s.ReleaseSource)
 	a.biliAutoNext = s.biliAutoNext()
@@ -1479,6 +1489,9 @@ func (a *app) current() settings {
 		AuthorSpeedOn:    a.authorSpeedOn,
 		AuthorSpeeds:     cloneAuthorSpeeds(a.authorSpeeds),
 		SubtitleOffsetMs: a.subtitleOffsetMs,
+		SubDetectMode:    normalizeSubDetectMode(a.subDetectMode),
+		OCRSubTranslate:  a.ocrSub.translateOn,
+		R2ReleaseBase:    strings.TrimSpace(a.r2ReleaseBase),
 		DouyinDoubleClick:     a.douyinDoubleClick,
 		DoubleSpaceLike:       onOff(a.doubleSpaceLikeEnabled(), (*bool)(nil), new(false)),
 		DouyinDefaultSpeed:    a.defaultSpeedOf(modeDouyin),
@@ -3643,8 +3656,29 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 	}
 	a.builtinSuperResSettings(c, s.group, s.row)
 	a.adSkipSettingsSection(c, s.group, s.row, s.seg)
+	a.subtitleDetectSettingsSection(c, s.group, s.row, s.seg)
 	a.playerEnhanceSettingsSection(c, s.group, s.row, s.seg)
 	a.edgeTurboSettings(c, s.group, s.row)
+	s.group("Cloudflare R2 更新与下载直连加速", func() {
+		s.row("自定义 Cloudflare R2 更新源", "填入部署在 Cloudflare Pages 的 /r2 地址（如 https://xodouyin.pages.dev/r2）或自定义 R2 域名；客户端检查与下载热更新时将优先直连 R2 满速拉取", func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Row(c.Key("r2-release-wrap")).Width(240).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
+					Background(pal.searchTint).Border(1, onOff(c.Focused(a.r2ReleaseBox), pal.focusBorder, pal.searchBorder)).Children(func() {
+					if ui.TextInputBase(c.Key("r2-release-input"), &a.r2ReleaseBase).Bind(&a.r2ReleaseBox).Grow(1).
+						Placeholder("https://你的CF域名/r2").FontSize(12.5).Label(tl("Cloudflare R2 更新源地址")).Changed() {
+						netproxy.SetCustomReleaseBase(a.r2ReleaseBase)
+					}
+				})
+				if strings.TrimSpace(a.r2ReleaseBase) != "" {
+					if ui.Button(c.Key("r2-release-clear"), tl("清空")).Clicked() {
+						a.r2ReleaseBase = ""
+						netproxy.SetCustomReleaseBase("")
+						a.saveSettings()
+					}
+				}
+			})
+		})
+	})
 
 	s.group("画面与交互", func() {
 		s.row("沉浸播放", "鼠标静止 2.5 秒后自动隐藏控制栏与按钮", func() {

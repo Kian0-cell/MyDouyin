@@ -922,16 +922,19 @@
     }
   }
 
-  /* ---------- 10. Live GitHub Releases & Download Center ---------- */
+  /* ---------- 10. Live GitHub Releases + Cloudflare R2 Download Center ---------- */
   function initDownloadCenter() {
     const assetsEl = document.getElementById("dl-assets");
     const verEls = document.querySelectorAll("[data-live-ver]");
     const starEl = document.getElementById("gh-stars");
-    const mirrorCb = document.getElementById("dl-mirror-toggle");
+    const channelBtns = document.querySelectorAll("[data-dl-channel]");
     const osBtns = document.querySelectorAll("[data-dl-os]");
 
+    const isHostedHTTP = window.location.protocol === "http:" || window.location.protocol === "https:";
+    const originR2Base = isHostedHTTP ? `${window.location.origin}/r2` : "";
+
     let activeOS = "windows";
-    let useMirror = true;
+    let activeChannel = isHostedHTTP ? "r2" : "mirror";
     let releaseTag = DEFAULT_VER;
     let releaseAssets = [
       { name: "XoDouyin-Windows-amd64-Setup.exe", size: 42 * 1048576, os: "windows", url: `https://github.com/${REPO}/releases/latest` },
@@ -950,20 +953,24 @@
       return "other";
     }
 
-    function wrapUrl(url) {
-      if (!useMirror || !url.startsWith("https://github.com/")) return url;
-      if (!url.includes("/releases/download/")) return url;
-      return MIRROR_PREFIX + url;
+    function resolveDownload(a) {
+      if (activeChannel === "r2" && originR2Base && a.os !== "all") {
+        return { href: a.r2Url || `${originR2Base}/${encodeURIComponent(a.name)}`, badge: "Cloudflare R2 极速" };
+      }
+      if (activeChannel === "mirror" && a.url.includes("/releases/download/")) {
+        return { href: MIRROR_PREFIX + a.url, badge: "国内镜像加速" };
+      }
+      return { href: a.url, badge: "GitHub 直链" };
     }
 
     function renderAssets() {
       if (!assetsEl) return;
+      channelBtns.forEach((b) => b.classList.toggle("active", b.dataset.dlChannel === activeChannel));
       const filtered = releaseAssets.filter((a) => a.os === activeOS || a.os === "all");
       const list = filtered.length ? filtered : releaseAssets.slice(0, 4);
       assetsEl.innerHTML = list.map((a) => {
         const mb = a.size > 0 ? `${(a.size / 1048576).toFixed(1)} MB` : "完整发布页";
-        const href = wrapUrl(a.url);
-        const badge = useMirror && href.startsWith(MIRROR_PREFIX) ? "国内加速通道" : "GitHub 直链";
+        const { href, badge } = resolveDownload(a);
         return `<a class="asset-card" href="${href}" target="_blank" rel="noopener">
           <div class="asset-name">${a.name}</div>
           <div class="asset-meta"><span>${mb}</span><span style="color:var(--crimson)">${badge} ↗</span></div>
@@ -979,47 +986,61 @@
       });
     });
 
-    if (mirrorCb) {
-      mirrorCb.addEventListener("change", () => {
-        useMirror = mirrorCb.checked;
+    channelBtns.forEach((b) => {
+      b.addEventListener("click", () => {
+        activeChannel = b.dataset.dlChannel;
         renderAssets();
       });
-    }
+    });
 
     renderAssets();
 
-    // Fetch live latest release & stars from Kian0-cell/MyDouyin
-    fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => {
-        if (!j || !j.tag_name) return;
-        releaseTag = j.tag_name;
-        verEls.forEach((el) => { el.textContent = releaseTag; });
-        if (Array.isArray(j.assets) && j.assets.length > 0) {
-          const parsed = j.assets
-            .filter((a) => !a.name.endsWith(".sig") && !a.name.includes("delta") && !a.name.endsWith(".json"))
-            .map((a) => ({
-              name: a.name,
-              size: a.size || 0,
-              os: classifyAsset(a.name),
-              url: a.browser_download_url
-            }));
-          if (parsed.length > 0) {
-            releaseAssets = parsed;
-            renderAssets();
-          }
+    function applyReleasePayload(j) {
+      if (!j || !j.tag_name) return false;
+      releaseTag = j.tag_name;
+      verEls.forEach((el) => { el.textContent = releaseTag; });
+      if (typeof j.stars === "number" && starEl) {
+        starEl.textContent = `★ ${j.stars}`;
+      }
+      if (Array.isArray(j.assets) && j.assets.length > 0) {
+        const parsed = j.assets
+          .filter((a) => !a.name.endsWith(".sig") && !a.name.includes("delta") && !a.name.endsWith(".json"))
+          .map((a) => ({
+            name: a.name,
+            size: a.size || 0,
+            os: classifyAsset(a.name),
+            url: a.browser_download_url,
+            r2Url: a.r2_url || ""
+          }));
+        if (parsed.length > 0) {
+          releaseAssets = parsed;
+          renderAssets();
         }
-      })
-      .catch(() => {});
+      }
+      return true;
+    }
 
-    fetch(`https://api.github.com/repos/${REPO}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => {
-        if (j && typeof j.stargazers_count === "number" && starEl) {
-          starEl.textContent = `★ ${j.stargazers_count}`;
-        }
-      })
-      .catch(() => {});
+    // Prefer same-origin Cloudflare Pages Edge API (/api/latest -> R2 / cached GitHub),
+    // falling back seamlessly to direct GitHub API when previewed locally.
+    const edgeFetch = isHostedHTTP
+      ? fetch("/api/latest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      : Promise.resolve(null);
+
+    edgeFetch.then((edgeData) => {
+      if (applyReleasePayload(edgeData)) return;
+      fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => applyReleasePayload(j))
+        .catch(() => {});
+      fetch(`https://api.github.com/repos/${REPO}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (j && typeof j.stargazers_count === "number" && starEl) {
+            starEl.textContent = `★ ${j.stargazers_count}`;
+          }
+        })
+        .catch(() => {});
+    });
   }
 
   /* ---------- 11. Transitions.dev Scroll Choreography & Counter Micro-Interactions ---------- */

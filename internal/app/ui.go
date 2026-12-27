@@ -2911,6 +2911,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 				curAt = s.at()
 			}
 			a.syncAuthorSpeed("dy:" + s.v.ID)
+			a.tickOCRSubtitle(len(s.subRawCues) > 0)
 			a.tickDouyinAdSkip(s, curAt, of)
 			a.drawDouyinAdSkipOverlay(c, s, curAt, of, alpha > 0.05)
 			a.miniProgress(c, "mini-progress", a.fullScreen(), func() time.Duration {
