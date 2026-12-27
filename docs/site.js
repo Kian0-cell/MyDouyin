@@ -922,7 +922,7 @@
     }
   }
 
-  /* ---------- 10. Live GitHub Releases + Cloudflare R2 Download Center ---------- */
+  /* ---------- 10. Live Cloudflare R2 (xo.976896.xyz) + GitHub Releases Auto-Detect Download Center ---------- */
   function initDownloadCenter() {
     const assetsEl = document.getElementById("dl-assets");
     const verEls = document.querySelectorAll("[data-live-ver]");
@@ -930,32 +930,59 @@
     const channelBtns = document.querySelectorAll("[data-dl-channel]");
     const osBtns = document.querySelectorAll("[data-dl-os]");
 
+    const R2_PUBLIC_BASE = "https://xo.976896.xyz/mydouyin";
     const isHostedHTTP = window.location.protocol === "http:" || window.location.protocol === "https:";
-    const originR2Base = isHostedHTTP ? `${window.location.origin}/r2` : "";
 
     let activeOS = "windows";
-    let activeChannel = isHostedHTTP ? "r2" : "mirror";
+    let activeChannel = "r2";
     let releaseTag = DEFAULT_VER;
     let releaseAssets = [
-      { name: "XoDouyin-Windows-amd64-Setup.exe", size: 42 * 1048576, os: "windows", url: `https://github.com/${REPO}/releases/latest` },
-      { name: "XoDouyin-Windows-amd64-Portable.zip", size: 39 * 1048576, os: "windows", url: `https://github.com/${REPO}/releases/latest` },
-      { name: "XoDouyin-macOS-arm64.dmg", size: 36 * 1048576, os: "macos", url: `https://github.com/${REPO}/releases/latest` },
-      { name: "XoDouyin-macOS-amd64.dmg", size: 37 * 1048576, os: "macos", url: `https://github.com/${REPO}/releases/latest` },
-      { name: "XoDouyin-iOS-arm64-Unsigned.ipa", size: 28 * 1048576, os: "mobile", url: `https://github.com/${REPO}/releases/latest` },
-      { name: "GitHub Releases 全部安装包列表", size: 0, os: "all", url: `https://github.com/${REPO}/releases/latest` }
+      { name: "XoDouyin.exe", size: 0, os: "windows", ext: ".exe", url: `https://github.com/${REPO}/releases/latest/download/XoDouyin.exe`, r2Url: `${R2_PUBLIC_BASE}/XoDouyin.exe` },
+      { name: "GitHub Releases 全部安装包列表", size: 0, os: "all", ext: "", url: `https://github.com/${REPO}/releases/latest`, r2Url: `https://github.com/${REPO}/releases/latest` }
     ];
 
-    function classifyAsset(name) {
+    function getExt(name) {
       const low = name.toLowerCase();
-      if (low.includes("win") || low.endsWith(".exe") || low.endsWith(".msi")) return "windows";
-      if (low.includes("mac") || low.includes("darwin") || low.endsWith(".dmg")) return "macos";
-      if (low.includes("ios") || low.includes("android") || low.endsWith(".ipa") || low.endsWith(".apk")) return "mobile";
+      if (low.endsWith(".tar.gz")) return ".tar.gz";
+      const idx = low.lastIndexOf(".");
+      return idx >= 0 ? low.slice(idx) : "";
+    }
+
+    function classifyAsset(name, serverPlatform) {
+      if (serverPlatform && ["windows", "macos", "linux", "mobile"].includes(serverPlatform)) {
+        return serverPlatform;
+      }
+      const low = name.toLowerCase();
+      const ext = getExt(name);
+      if (ext === ".exe" || ext === ".msi" || low.includes("win")) return "windows";
+      if (ext === ".dmg" || ext === ".pkg" || low.includes("mac") || low.includes("darwin")) return "macos";
+      if (ext === ".deb" || ext === ".rpm" || ext === ".appimage" || low.includes("linux")) return "linux";
+      if (ext === ".ipa" || ext === ".apk" || low.includes("ios") || low.includes("android")) return "mobile";
+      if (ext === ".zip" || ext === ".tar.gz") {
+        if (low.includes("arm64") || low.includes("amd64") || low.includes("x64")) {
+          if (low.includes("darwin") || low.includes("mac")) return "macos";
+          if (low.includes("linux")) return "linux";
+          return "windows";
+        }
+      }
       return "other";
     }
 
+    function assetTagLabel(name) {
+      const low = name.toLowerCase();
+      const ext = getExt(name).toUpperCase();
+      if (low.includes("setup") || ext === ".MSI") return `安装版 ${ext}`;
+      if (low.includes("arm64") && ext === ".DMG") return `Apple Silicon ${ext}`;
+      if ((low.includes("amd64") || low.includes("intel")) && ext === ".DMG") return `Intel Mac ${ext}`;
+      if (ext === ".IPA") return "iOS 未签名 .IPA";
+      if (ext === ".EXE") return "便携直跑 .EXE";
+      if (ext === ".APPIMAGE") return "Linux .AppImage";
+      return ext ? `安装包 ${ext}` : "完整发布页";
+    }
+
     function resolveDownload(a) {
-      if (activeChannel === "r2" && originR2Base && a.os !== "all") {
-        return { href: a.r2Url || `${originR2Base}/${encodeURIComponent(a.name)}`, badge: "Cloudflare R2 极速" };
+      if (activeChannel === "r2" && a.os !== "all") {
+        return { href: a.r2Url || `${R2_PUBLIC_BASE}/${encodeURIComponent(a.name)}`, badge: "R2 极速直连" };
       }
       if (activeChannel === "mirror" && a.url.includes("/releases/download/")) {
         return { href: MIRROR_PREFIX + a.url, badge: "国内镜像加速" };
@@ -969,11 +996,12 @@
       const filtered = releaseAssets.filter((a) => a.os === activeOS || a.os === "all");
       const list = filtered.length ? filtered : releaseAssets.slice(0, 4);
       assetsEl.innerHTML = list.map((a) => {
-        const mb = a.size > 0 ? `${(a.size / 1048576).toFixed(1)} MB` : "完整发布页";
+        const mb = a.size > 0 ? `${(a.size / 1048576).toFixed(1)} MB` : assetTagLabel(a.name);
+        const kindTag = a.size > 0 ? `${assetTagLabel(a.name)} · ${mb}` : mb;
         const { href, badge } = resolveDownload(a);
         return `<a class="asset-card" href="${href}" target="_blank" rel="noopener">
           <div class="asset-name">${a.name}</div>
-          <div class="asset-meta"><span>${mb}</span><span style="color:var(--crimson)">${badge} ↗</span></div>
+          <div class="asset-meta"><span>${kindTag}</span><span style="color:var(--crimson)">${badge} ↗</span></div>
         </a>`;
       }).join("");
     }
@@ -1003,15 +1031,29 @@
         starEl.textContent = `★ ${j.stars}`;
       }
       if (Array.isArray(j.assets) && j.assets.length > 0) {
+        const namesLower = new Set(j.assets.map((x) => (x.name || "").toLowerCase()));
+        const hasXoExe = namesLower.has("xodouyin.exe");
+        const hasXoSetup = [...namesLower].some((n) => n.startsWith("xodouyin-setup-"));
         const parsed = j.assets
-          .filter((a) => !a.name.endsWith(".sig") && !a.name.includes("delta") && !a.name.endsWith(".json"))
-          .map((a) => ({
-            name: a.name,
-            size: a.size || 0,
-            os: classifyAsset(a.name),
-            url: a.browser_download_url,
-            r2Url: a.r2_url || ""
-          }));
+          .filter((a) => {
+            const n = (a.name || "").toLowerCase();
+            if (!n || n.endsWith(".sig") || n.includes("delta") || n.endsWith(".json") || n === "sha256sums") return false;
+            // Hide legacy bridge duplicates when XoDouyin equivalents are present
+            if (hasXoExe && n === "mydouyin.exe") return false;
+            if (hasXoSetup && n.startsWith("mydouyin-setup-")) return false;
+            return true;
+          })
+          .map((a) => {
+            const r2Base = (j.r2_base || R2_PUBLIC_BASE).replace(/\/$/, "");
+            return {
+              name: a.name,
+              size: a.size || 0,
+              os: classifyAsset(a.name, a.platform),
+              ext: a.ext || getExt(a.name),
+              url: a.browser_download_url || `https://github.com/${REPO}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(a.name)}`,
+              r2Url: a.r2_url || `${r2Base}/${encodeURIComponent(a.name)}`
+            };
+          });
         if (parsed.length > 0) {
           releaseAssets = parsed;
           renderAssets();
@@ -1020,18 +1062,24 @@
       return true;
     }
 
-    // Prefer same-origin Cloudflare Pages Edge API (/api/latest -> R2 / cached GitHub),
-    // falling back seamlessly to direct GitHub API when previewed locally.
-    const edgeFetch = isHostedHTTP
-      ? fetch("/api/latest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
-      : Promise.resolve(null);
-
-    edgeFetch.then((edgeData) => {
-      if (applyReleasePayload(edgeData)) return;
-      fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((j) => applyReleasePayload(j))
-        .catch(() => {});
+    // Auto-detect real assets in priority order:
+    // 1. Same-origin Cloudflare Pages Edge API (/api/latest -> reads R2 bucket/xo.976896.xyz server-side, zero CORS)
+    // 2. Direct Cloudflare R2 manifest (https://xo.976896.xyz/mydouyin/release-latest.json)
+    // 3. GitHub Releases API (Kian0-cell/MyDouyin)
+    async function loadLiveRelease() {
+      const candidates = [
+        ...(isHostedHTTP ? ["/api/latest"] : []),
+        `${R2_PUBLIC_BASE}/release-latest.json`,
+        `https://api.github.com/repos/${REPO}/releases/latest`
+      ];
+      for (const ep of candidates) {
+        try {
+          const r = await fetch(ep, { cache: "no-cache" });
+          if (!r.ok) continue;
+          const j = await r.json();
+          if (applyReleasePayload(j)) break;
+        } catch (_) {}
+      }
       fetch(`https://api.github.com/repos/${REPO}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((j) => {
@@ -1040,7 +1088,8 @@
           }
         })
         .catch(() => {});
-    });
+    }
+    loadLiveRelease();
   }
 
   /* ---------- 11. Transitions.dev Scroll Choreography & Counter Micro-Interactions ---------- */

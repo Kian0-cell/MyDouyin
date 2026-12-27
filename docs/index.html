@@ -537,6 +537,7 @@
             <div class="preset-row">
               <button class="seg-btn active" type="button" data-dl-os="windows">Windows</button>
               <button class="seg-btn" type="button" data-dl-os="macos">macOS</button>
+              <button class="seg-btn" type="button" data-dl-os="linux">Linux</button>
               <button class="seg-btn" type="button" data-dl-os="mobile">iOS / 移动端</button>
             </div>
           </div>
@@ -544,9 +545,9 @@
           <div id="dl-assets" class="dl-assets"></div>
 
           <div class="mirror-row" style="flex-wrap:wrap">
-            <span><strong>下载加速通道：</strong>支持 Cloudflare R2 同域直连（免流量费满速）、国内镜像与 GitHub 直链</span>
+            <span><strong>下载加速通道：</strong>自动检测 GitHub Actions 推送的真实文件名与后缀，默认走 <code class="mono">xo.976896.xyz</code> R2 极速直连</span>
             <div class="preset-row">
-              <button class="seg-btn active" type="button" data-dl-channel="r2">Cloudflare R2 极速</button>
+              <button class="seg-btn active" type="button" data-dl-channel="r2">R2 极速 (xo.976896.xyz)</button>
               <button class="seg-btn" type="button" data-dl-channel="mirror">国内镜像</button>
               <button class="seg-btn" type="button" data-dl-channel="github">GitHub 直链</button>
             </div>

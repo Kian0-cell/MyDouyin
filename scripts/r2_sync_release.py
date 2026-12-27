@@ -200,6 +200,7 @@ def main() -> int:
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     bucket = os.environ.get("R2_BUCKET", "xodouyin").strip() or "xodouyin"
     prefix = os.environ.get("R2_PREFIX", "mydouyin").strip().strip("/") or "mydouyin"
+    public_base = os.environ.get("R2_PUBLIC_BASE", "https://xo.976896.xyz").strip().rstrip("/") or "https://xo.976896.xyz"
     keep_versions = int(os.environ.get("R2_KEEP_VERSIONS", "5") or "5")
     repo = os.environ.get("GITHUB_REPOSITORY", "Kian0-cell/MyDouyin").strip() or "Kian0-cell/MyDouyin"
 
@@ -225,10 +226,33 @@ def main() -> int:
         upload_file(account_id, token, bucket, latest_key, f)
         if f.name.lower() not in NEVER_PRUNE_NAMES and not f.name.lower().startswith("update-"):
             upload_file(account_id, token, bucket, ver_key, f)
+        enc_name = urllib.parse.quote(f.name)
+        low_name = f.name.lower()
+        ext = ".tar.gz" if low_name.endswith(".tar.gz") else f.suffix.lower()
+        plat = "other"
+        if ext in {".exe", ".msi"} or "win" in low_name:
+            plat = "windows"
+        elif ext in {".dmg", ".pkg"} or "mac" in low_name or "darwin" in low_name:
+            plat = "macos"
+        elif ext in {".deb", ".rpm", ".appimage"} or "linux" in low_name:
+            plat = "linux"
+        elif ext in {".ipa", ".apk"} or "ios" in low_name or "android" in low_name:
+            plat = "mobile"
+        elif ext in {".zip", ".tar.gz"}:
+            if "mac" in low_name or "darwin" in low_name:
+                plat = "macos"
+            elif "linux" in low_name:
+                plat = "linux"
+            else:
+                plat = "windows"
         new_assets[f.name] = {
             "name": f.name,
             "size": f.stat().st_size,
-            "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{f.name}",
+            "ext": ext,
+            "platform": plat,
+            "r2_url": f"{public_base}/{prefix}/{enc_name}",
+            "r2_versioned_url": f"{public_base}/{prefix}/releases/{tag}/{enc_name}",
+            "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{enc_name}",
         }
 
     # 2. Merge release-latest.json (preserves desktop + iOS assets when both workflows publish the same tag).
@@ -241,10 +265,18 @@ def main() -> int:
                 merged_assets[a["name"]] = a
     merged_assets.update(new_assets)
 
+    notes_body = ""
+    notes_path = Path("RELEASE_NOTES.md")
+    if notes_path.is_file():
+        notes_body = notes_path.read_text(encoding="utf-8", errors="ignore").strip()
+
     latest_payload = {
         "ok": True,
         "tag_name": tag,
+        "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "body": notes_body,
         "bucket": bucket,
+        "r2_base": f"{public_base}/{prefix}",
         "keep_versions": keep_versions,
         "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "assets": [merged_assets[k] for k in sorted(merged_assets.keys())],

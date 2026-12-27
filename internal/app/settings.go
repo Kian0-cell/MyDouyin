@@ -3660,17 +3660,17 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 	a.playerEnhanceSettingsSection(c, s.group, s.row, s.seg)
 	a.edgeTurboSettings(c, s.group, s.row)
 	s.group("Cloudflare R2 更新与下载直连加速", func() {
-		s.row("自定义 Cloudflare R2 更新源", "填入部署在 Cloudflare Pages 的 /r2 地址（如 https://xodouyin.pages.dev/r2）或自定义 R2 域名；客户端检查与下载热更新时将优先直连 R2 满速拉取", func() {
+		s.row("Cloudflare R2 更新加速源", "已默认内置官方 R2 节点（https://xo.976896.xyz/mydouyin），热更新与安装包下载第一时间直连 R2 满速拉取；如需更换自己的 R2 域名可在此覆盖", func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Row(c.Key("r2-release-wrap")).Width(240).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
+				ui.Row(c.Key("r2-release-wrap")).Width(250).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
 					Background(pal.searchTint).Border(1, onOff(c.Focused(a.r2ReleaseBox), pal.focusBorder, pal.searchBorder)).Children(func() {
 					if ui.TextInputBase(c.Key("r2-release-input"), &a.r2ReleaseBase).Bind(&a.r2ReleaseBox).Grow(1).
-						Placeholder("https://你的CF域名/r2").FontSize(12.5).Label(tl("Cloudflare R2 更新源地址")).Changed() {
+						Placeholder("默认 https://xo.976896.xyz/mydouyin").FontSize(12.5).Label(tl("Cloudflare R2 更新源地址")).Changed() {
 						netproxy.SetCustomReleaseBase(a.r2ReleaseBase)
 					}
 				})
 				if strings.TrimSpace(a.r2ReleaseBase) != "" {
-					if ui.Button(c.Key("r2-release-clear"), tl("清空")).Clicked() {
+					if ui.Button(c.Key("r2-release-clear"), tl("恢复默认")).Clicked() {
 						a.r2ReleaseBase = ""
 						netproxy.SetCustomReleaseBase("")
 						a.saveSettings()

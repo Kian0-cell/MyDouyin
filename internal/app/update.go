@@ -219,23 +219,35 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 	var status int
 
 	if apiURL == forkLatestReleaseAPI {
-		if enabled, edgeLatest, _ := media.EdgeReleaseEndpoints("", ""); enabled && edgeLatest != "" {
-			// Race Edge Turbo /gh/latest (direct AND via system proxy) against
-			// api.github.com so both Mainland direct users and global-proxy users
-			// avoid GitHub API 403 rate limits and stalls.
-			type checkRes struct {
-				p      *githubReleasePayload
-				status int
-				err    error
-			}
-			raceCtx, cancelRace := context.WithCancel(ctx)
-			defer cancelRace()
-			racers := 2
-			useProxyEdge := client != nil && client != media.EdgeHTTPClient()
+		// Race Cloudflare R2 (xo.976896.xyz/mydouyin/release-latest.json),
+		// Edge Turbo /gh/latest, and api.github.com so Mainland & global users
+		// get instant release discovery without GitHub API rate limits.
+		type checkRes struct {
+			p      *githubReleasePayload
+			status int
+			err    error
+		}
+		raceCtx, cancelRace := context.WithCancel(ctx)
+		defer cancelRace()
+		r2Latest := netproxy.DefaultR2ReleaseBase() + "/release-latest.json"
+		enabledEdge, edgeLatest, _ := media.EdgeReleaseEndpoints("", "")
+		useProxyEdge := client != nil && client != media.EdgeHTTPClient()
+
+		racers := 2 // R2 direct + GitHub API
+		if enabledEdge && edgeLatest != "" {
+			racers++
 			if useProxyEdge {
-				racers = 3
+				racers++
 			}
-			ch := make(chan checkRes, racers)
+		}
+		ch := make(chan checkRes, racers)
+		go func() {
+			rCtx, rCancel := context.WithTimeout(raceCtx, 4500*time.Millisecond)
+			defer rCancel()
+			p, st, e := fetchGitHubReleasePayload(rCtx, directMirrorHTTP1Client, r2Latest, false)
+			ch <- checkRes{p, st, e}
+		}()
+		if enabledEdge && edgeLatest != "" {
 			go func() {
 				eCtx, eCancel := context.WithTimeout(raceCtx, 4500*time.Millisecond)
 				defer eCancel()
@@ -250,22 +262,22 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 					ch <- checkRes{p, st, e}
 				}()
 			}
-			go func() {
-				p, st, e := fetchGitHubReleasePayload(raceCtx, client, apiURL, false)
-				ch <- checkRes{p, st, e}
-			}()
-			for i := 0; i < racers; i++ {
-				res := <-ch
-				if res.err == nil && res.p != nil && res.p.TagName != "" {
-					payload, status, err = res.p, res.status, nil
-					cancelRace()
-					break
-				}
-				if i == 0 {
-					payload, status, err = res.p, res.status, res.err
-				} else if payload == nil && (res.err == nil || err == nil) {
-					payload, status, err = res.p, res.status, res.err
-				}
+		}
+		go func() {
+			p, st, e := fetchGitHubReleasePayload(raceCtx, client, apiURL, false)
+			ch <- checkRes{p, st, e}
+		}()
+		for i := 0; i < racers; i++ {
+			res := <-ch
+			if res.err == nil && res.p != nil && res.p.TagName != "" {
+				payload, status, err = res.p, res.status, nil
+				cancelRace()
+				break
+			}
+			if i == 0 {
+				payload, status, err = res.p, res.status, res.err
+			} else if payload == nil && (res.err == nil || err == nil) {
+				payload, status, err = res.p, res.status, res.err
 			}
 		}
 	}
@@ -451,7 +463,32 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 	}
 	dlDirect := cloneHTTP1DownloadClient(directClient)
 	var sources []releaseDownloadSource
+	isRealGitHub := false
+	if directURL != "" {
+		if u, err := url.Parse(directURL); err == nil && strings.EqualFold(u.Hostname(), "github.com") {
+			isRealGitHub = true
+		}
+	}
 	if tag != "" && assetName != "" {
+		// #1 Fastest source: Cloudflare R2 custom domain (default https://xo.976896.xyz/mydouyin)
+		// Only added for real GitHub Releases (never pollutes local httptest unit tests).
+		if isRealGitHub {
+			if r2Base := netproxy.DefaultR2ReleaseBase(); r2Base != "" {
+				r2URL := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+				sources = append(sources, releaseDownloadSource{
+					url:    r2URL,
+					client: directMirrorHTTP1Client,
+					isEdge: false,
+				})
+				if dlDirect != nil && dlDirect != directMirrorHTTP1Client {
+					sources = append(sources, releaseDownloadSource{
+						url:    r2URL,
+						client: dlDirect,
+						isEdge: false,
+					})
+				}
+			}
+		}
 		if enabled, _, edgeDL := media.EdgeReleaseEndpoints(tag, assetName); enabled && edgeDL != "" {
 			sources = append(sources, releaseDownloadSource{
 				url:    edgeDL,

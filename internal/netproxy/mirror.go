@@ -80,9 +80,22 @@ var (
 	customReleaseBase atomic.Pointer[string]
 )
 
+const defaultR2PublicBase = "https://xo.976896.xyz/mydouyin"
+
+// DefaultR2ReleaseBase returns the active Cloudflare R2 release base URL
+// (custom Settings override if configured, else the built-in xo.976896.xyz R2 bucket).
+func DefaultR2ReleaseBase() string {
+	if p := customReleaseBase.Load(); p != nil {
+		if v := strings.TrimSpace(*p); v != "" {
+			return strings.TrimRight(v, "/")
+		}
+	}
+	return defaultR2PublicBase
+}
+
 // SetCustomReleaseBase sets a runtime Cloudflare R2 / Cloudflare Pages base URL
-// (e.g. "https://xodouyin.pages.dev/r2" or "https://dl.example.com/mydouyin")
-// from user Settings so update manifests and installers race R2 first.
+// (e.g. "https://xo.976896.xyz/mydouyin") from user Settings so update manifests
+// and installers race R2 first.
 func SetCustomReleaseBase(raw string) {
 	s := strings.TrimSpace(raw)
 	customReleaseBase.Store(&s)
