@@ -10,7 +10,7 @@ function jsonResp(data, status = 200, extra = {}) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": "*",
-      "Cache-Control": "public, max-age=120, stale-while-revalidate=300",
+      "Cache-Control": "public, max-age=15, stale-while-revalidate=30",
       ...extra
     }
   });

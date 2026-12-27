@@ -8,7 +8,7 @@
   "use strict";
 
   const REPO = "Kian0-cell/MyDouyin";
-  const DEFAULT_VER = "v0.3.51";
+  const DEFAULT_VER = "v0.3.52";
   const MIRROR_PREFIX = "https://gh-proxy.com/";
 
   /* ---------- 1. Theme Toggle (Solid Obsidian Dark / Pure Editorial Light) ---------- */
@@ -1030,6 +1030,25 @@
       if (typeof j.stars === "number" && starEl) {
         starEl.textContent = `★ ${j.stars}`;
       }
+      // Dynamically prepend newer release into changelog list when a brand-new tag ships
+      const clList = document.querySelector(".changelog-list");
+      if (clList) {
+        const firstVer = clList.querySelector(".cl-ver");
+        if (firstVer && firstVer.textContent.trim() !== releaseTag && !clList.querySelector(`[data-live-cl="${releaseTag}"]`)) {
+          const item = document.createElement("div");
+          item.className = "cl-item";
+          item.setAttribute("data-live-cl", releaseTag);
+          const dateStr = j.published_at ? String(j.published_at).slice(0, 10) : new Date().toISOString().slice(0, 10);
+          const summary = (j.body || "已同步最新版本安装包至 Cloudflare R2 全球边缘节点，支持全平台极速直连与客户端内增量热更新。")
+            .replace(/^#+\s.*$/gm, "")
+            .replace(/[*_`>#-]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 140);
+          item.innerHTML = `<div class="cl-head"><span class="cl-ver">${releaseTag}</span><span class="cl-date">${dateStr}</span></div><p>${summary}</p>`;
+          clList.prepend(item);
+        }
+      }
       if (Array.isArray(j.assets) && j.assets.length > 0) {
         const namesLower = new Set(j.assets.map((x) => (x.name || "").toLowerCase()));
         const hasXoExe = namesLower.has("xodouyin.exe");
@@ -1063,18 +1082,21 @@
     }
 
     // Auto-detect real assets in priority order:
-    // 1. Same-origin Cloudflare Pages Edge API (/api/latest -> reads R2 bucket/xo.976896.xyz server-side, zero CORS)
-    // 2. Direct Cloudflare R2 manifest (https://xo.976896.xyz/mydouyin/release-latest.json)
-    // 3. GitHub Releases API (Kian0-cell/MyDouyin)
+    // 1. Same-origin Cloudflare Pages Edge API (/api/latest -> reads R2 bucket server-side, zero CORS)
+    // 2. Public Cloudflare Pages Edge API (works from GitHub Pages / custom domains / local preview, CORS=*)
+    // 3. Direct Cloudflare R2 manifest (https://xo.976896.xyz/mydouyin/release-latest.json)
+    // 4. GitHub Releases API (Kian0-cell/MyDouyin)
     async function loadLiveRelease() {
+      const bust = Math.floor(Date.now() / 30000);
       const candidates = [
-        ...(isHostedHTTP ? ["/api/latest"] : []),
+        ...(isHostedHTTP ? [`/api/latest?t=${bust}`] : []),
+        `https://xodouyin.pages.dev/api/latest?t=${bust}`,
         `${R2_PUBLIC_BASE}/release-latest.json`,
         `https://api.github.com/repos/${REPO}/releases/latest`
       ];
       for (const ep of candidates) {
         try {
-          const r = await fetch(ep, { cache: "no-cache" });
+          const r = await fetch(ep, { cache: "no-store" });
           if (!r.ok) continue;
           const j = await r.json();
           if (applyReleasePayload(j)) break;

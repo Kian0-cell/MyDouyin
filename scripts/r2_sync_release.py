@@ -90,9 +90,9 @@ def infer_content_type(name: str) -> str:
 
 def upload_file(account_id: str, token: str, bucket: str, key: str, file_path: Path):
     ctype = infer_content_type(file_path.name)
-    # Use wrangler when available (handles large multipart uploads seamlessly),
-    # otherwise fall back to Cloudflare's R2 REST API.
-    use_wrangler = os.environ.get("R2_USE_WRANGLER", "1") != "0"
+    # Prefer direct Cloudflare R2 REST API (zero npx/wrangler dependency, clean & fast);
+    # set R2_USE_WRANGLER=1 to opt into wrangler CLI uploads.
+    use_wrangler = os.environ.get("R2_USE_WRANGLER", "0") == "1"
     if use_wrangler:
         cmd = [
             "npx", "--yes", "wrangler@3", "r2", "object", "put",
