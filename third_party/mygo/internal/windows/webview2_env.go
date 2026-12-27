@@ -230,7 +230,15 @@ func (b *Backend) startEnvironment(o *platform.WindowOptions) error {
 	// What the first page asked for counts from now, so that a page shown
 	// while the environment is being made isn't told it is too late.
 	b.envUnthrottled, b.envAutoplay = unthrottled, autoplay
-	err := createEnvironment(userData, language, browserArguments(unthrottled, autoplay), func(env uintptr, withArgs bool, err error) {
+	args := browserArguments(unthrottled, autoplay)
+	if extra := platform.DefaultWebViewArgs(); extra != "" {
+		if args == "" {
+			args = extra
+		} else {
+			args += " " + extra
+		}
+	}
+	err := createEnvironment(userData, language, args, func(env uintptr, withArgs bool, err error) {
 		b.env, b.envErr = env, err
 		if err != nil || !withArgs {
 			b.envUnthrottled, b.envAutoplay = false, false

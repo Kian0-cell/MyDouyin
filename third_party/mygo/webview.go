@@ -9,6 +9,13 @@ import (
 	"github.com/egoist/mygo/internal/surface"
 )
 
+// SetDefaultWebViewArgs configures extra browser arguments appended only when
+// creating the default (non-proxied) WebView environment. Must be called before
+// the first WebView is created.
+func SetDefaultWebViewArgs(args string) {
+	platform.SetDefaultWebViewArgs(args)
+}
+
 // WebView is a web page inside a window's native UI, which the window's
 // view places with ui.WebView: a document the web engine renders beside
 // native controls, a page per tab, a preview of HTML the app makes.

@@ -7365,6 +7365,8 @@ func Run() error {
 	mygo.App.OnSecondInstance(func(args []string, _ string) { cliQueue.push(args) })
 	previous := startLog(logDir()) // after the lock: a second instance would rotate the first's log
 	media.SyncLoopbackProxy()
+	stopWebViewProxy := startDefaultWebViewSmartProxy()
+	defer stopWebViewProxy()
 	var (
 		c   *dy.Client
 		err error
