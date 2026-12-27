@@ -123,11 +123,38 @@ func TestD3D11CASShaderCompileAndRender(t *testing.T) {
 	lL, rL := measure(SuperResLight)
 	lM, rM := measure(SuperResMedium)
 	lS, rS := measure(SuperResStrong)
-	dL, dM, dS := rL-lL, rM-lM, rS-lS
-	t.Logf("Multi-Scale GPU SR edge contrast (inDiff=%d, 120->136): Light=%d (%d->%d), Medium=%d (%d->%d), Strong=%d (%d->%d)",
-		inDiff, dL, lL, rL, dM, lM, rM, dS, lS, rS)
-	if !(dL > inDiff && dM > dL && dS > dM) {
-		t.Fatalf("expected strictly increasing clarity Light(%d) < Medium(%d) < Strong(%d) above input(%d)", dL, dM, dS, inDiff)
+	lU, rU := measure(SuperResUltra)
+	dL, dM, dS, dU := rL-lL, rM-lM, rS-lS, rU-lU
+	t.Logf("Multi-Scale GPU SR edge contrast (inDiff=%d, 120->136): Light=%d (%d->%d), Medium=%d (%d->%d), Strong=%d (%d->%d), Ultra=%d (%d->%d)",
+		inDiff, dL, lL, rL, dM, lM, rM, dS, lS, rS, dU, lU, rU)
+	if !(dL > inDiff && dM > dL && dS > dM && dU >= dS) {
+		t.Fatalf("expected strictly increasing clarity Light(%d) < Medium(%d) < Strong(%d) <= Ultra(%d) above input(%d)", dL, dM, dS, dU, inDiff)
+	}
+
+	// Also verify the 10-Tap 4K Fast shader directly (used for 1080p->4K & 2K->4K 60fps):
+	// it must also deliver strong edge thinning + RCAS clarity, not weak 5-tap blur.
+	fastOnlyPipe := &casShaderPipeline{
+		vs: pipe.vs, ps: pipe.psFast, psFast: pipe.psFast,
+		sampler: pipe.sampler, raster: pipe.raster, cbuf: pipe.cbuf,
+	}
+	vFast := &d3d11VSR{cas: fastOnlyPipe}
+	vFast.runCASPass(ctx, srcSRV, srcSRV, dstRTV, 20, 20, w, h, w, h, w, h, SuperResStrong, false)
+	call(ctx, ctxCopyResource, stgTex, dstTex)
+	var mappedFast struct {
+		data               uintptr
+		rowPitch, depthPit uint32
+	}
+	if failed(call(ctx, ctxMap, stgTex, 0, 1, 0, uintptr(unsafe.Pointer(&mappedFast)))) {
+		t.Fatal("Map staging fast failed")
+	}
+	rowFast := unsafe.Slice((*byte)(cptr(mappedFast.data)), int(mappedFast.rowPitch)*h)
+	fL := int(rowFast[16*int(mappedFast.rowPitch)+15*4])
+	fR := int(rowFast[16*int(mappedFast.rowPitch)+16*4])
+	call(ctx, ctxUnmap, stgTex, 0)
+	fDiff := fR - fL
+	t.Logf("10-Tap 4K Fast SR edge contrast (inDiff=%d): Strong=%d (%d->%d)", inDiff, fDiff, fL, fR)
+	if fDiff <= inDiff+10 {
+		t.Fatalf("10-Tap 4K Fast SR contrast too weak: %d (inDiff=%d)", fDiff, inDiff)
 	}
 
 	// Verify Split-Screen Compare keeps left untouched (x=10), draws cyan divider at center (x=16),

@@ -31,6 +31,7 @@ const (
 	SuperResLight SuperResStrength = iota
 	SuperResMedium
 	SuperResStrong
+	SuperResUltra
 )
 
 // SuperResStats describes the live hardware super-resolution pipeline currently
@@ -118,7 +119,7 @@ func GetSuperResMode() SuperResMode {
 
 // SetSuperResStrength changes the live GPU CAS sharpening & detail recovery intensity.
 func SetSuperResStrength(s SuperResStrength) {
-	if s < SuperResLight || s > SuperResStrong {
+	if s < SuperResLight || s > SuperResUltra {
 		s = SuperResMedium
 	}
 	if SuperResStrength(superResStrength.Swap(int32(s))) != s {
@@ -159,6 +160,8 @@ func strengthLabel(s SuperResStrength) string {
 		return "轻度"
 	case SuperResStrong:
 		return "强效"
+	case SuperResUltra:
+		return "极致"
 	default:
 		return "标准"
 	}
@@ -167,11 +170,13 @@ func strengthLabel(s SuperResStrength) string {
 func strengthCASParams(s SuperResStrength) (sharpness, detailGain, edgeWarp, vibrance float32) {
 	switch s {
 	case SuperResLight:
-		return 0.42, 0.34, 0.55, 0.03
+		return 0.50, 0.45, 0.65, 0.04
 	case SuperResStrong:
-		return 0.85, 0.88, 1.35, 0.09
+		return 0.94, 1.25, 1.50, 0.10
+	case SuperResUltra:
+		return 1.08, 1.65, 1.85, 0.12
 	default:
-		return 0.65, 0.58, 0.95, 0.06
+		return 0.76, 0.85, 1.12, 0.07
 	}
 }
 
