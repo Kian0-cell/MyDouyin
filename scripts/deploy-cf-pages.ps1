@@ -1,6 +1,6 @@
 ﻿param(
     [string]$ProjectName = "xodouyin",
-    [string]$R2Bucket = "xodouyin-releases",
+    [string]$R2Bucket = "xodouyin",
     [switch]$CreateBucket
 )
 

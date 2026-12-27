@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo=${MYDOUYIN_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 build_root="$repo/build.noindex"
-bucket=${R2_BUCKET:-xodouyin-releases}
+bucket=${R2_BUCKET:-xodouyin}
 prefix=${R2_PREFIX:-mydouyin}
 public_url=${R2_PUBLIC_URL:-https://xodouyin.pages.dev/r2}
 gh_repo=${GH_REPO:-Kian0-cell/MyDouyin}
