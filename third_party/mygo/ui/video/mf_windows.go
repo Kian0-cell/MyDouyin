@@ -263,7 +263,13 @@ func call(obj uintptr, i int, args ...uintptr) uintptr {
 }
 
 func callRaw(obj uintptr, i int, args ...uintptr) (uintptr, uintptr) {
+	if obj == 0 {
+		return 0x80004003, 0 // E_POINTER: never dereference a nil COM interface
+	}
 	fn := method(obj, i)
+	if fn == 0 {
+		return 0x80004003, 0
+	}
 	a := make([]uintptr, 0, len(args)+1)
 	a = append(a, obj)
 	a = append(a, args...)
@@ -272,7 +278,13 @@ func callRaw(obj uintptr, i int, args ...uintptr) (uintptr, uintptr) {
 }
 
 func method(obj uintptr, i int) uintptr {
+	if obj == 0 {
+		return 0
+	}
 	vtbl := *(*uintptr)(cptr(obj))
+	if vtbl == 0 {
+		return 0
+	}
 	return *(*uintptr)(cptr(vtbl + uintptr(i)*unsafe.Sizeof(uintptr(0))))
 }
 

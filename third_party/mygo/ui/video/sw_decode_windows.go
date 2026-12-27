@@ -156,14 +156,14 @@ func (e *mfEngine) switchToSWDecode(w, h int) bool {
 	defer runtime.UnlockOSThread()
 	procCoInitializeEx.Call(0, 2)
 
-	curTime := callGetDouble(e.engine, engineGetCurrentTime)
-
 	e.mu.Lock()
 	closed := e.closed
+	curEng := e.engine
 	e.mu.Unlock()
-	if closed {
+	if closed || curEng == 0 {
 		return false
 	}
+	curTime := callGetDouble(curEng, engineGetCurrentTime)
 
 	newEng, newEx, err := e.buildEngineInstance(e.src, true)
 	if err != nil {
@@ -260,33 +260,32 @@ func (e *mfEngine) buildEngineInstance(s source, swDecode bool) (engine, ex uint
 		return 0, 0, fmt.Errorf("%w: no media engine: %#x", ErrUnsupported, uint32(hr))
 	}
 	defer free(&factory)
-	if hr := call(factory, factoryCreateInstance, 0, attrs, uintptr(unsafe.Pointer(&engine))); failed(hr) {
+	if hr := call(factory, factoryCreateInstance, 0, attrs, uintptr(unsafe.Pointer(&engine))); failed(hr) || engine == 0 {
 		return 0, 0, fmt.Errorf("video: IMFMediaEngineClassFactory.CreateInstance: %#x", uint32(hr))
 	}
 	call(engine, engineSetPreload, mfMediaEnginePreloadAuto)
 	call(engine, comQueryInterface, uintptr(unsafe.Pointer(&iidIMFMediaEngineEx)), uintptr(unsafe.Pointer(&ex)))
 
-	// Temporarily bind to bind source via existing helpers.
-	prevEng, prevEx := e.engine, e.ex
-	e.engine, e.ex = engine, ex
+	// Bind source on a temporary receiver so live e.engine/e.ex are never mutated
+	// without holding e.mu while Close()/tick() may run concurrently.
+	tmp := &mfEngine{engine: engine, ex: ex}
 	var srcErr error
 	if s.data != nil {
-		srcErr = e.setData(s.data)
+		srcErr = tmp.setData(s.data)
 	} else if rs := openRangeStream(s.url); rs != nil {
-		srcErr = e.setStream(rs, s.url)
+		srcErr = tmp.setStream(rs, s.url)
 	} else {
 		src := s.url
 		if s.path != "" {
 			src = s.path
 		}
 		u := bstr(src)
-		hr := call(e.engine, engineSetSource, u)
+		hr := call(engine, engineSetSource, u)
 		procSysFreeString.Call(u)
 		if failed(hr) {
 			srcErr = fmt.Errorf("video: cannot open %s: %#x", s.url, uint32(hr))
 		}
 	}
-	e.engine, e.ex = prevEng, prevEx
 	if srcErr != nil {
 		call(engine, engineShutdown)
 		free(&ex)

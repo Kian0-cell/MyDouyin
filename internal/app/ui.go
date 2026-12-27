@@ -762,8 +762,8 @@ func (a *app) view(c *ui.Context) {
 			ui.WebView(c.Key("live-web"), chat.view).Absolute().Top(0).Left(0).Size(4, 4).ZIndex(-3)
 		}
 		if a.web.v != nil && a.web.layout && !a.loginOpen { // the login lays it out itself
-			// Laid out for a script, under the app: the rows paint over it.
-			ui.WebView(c.Key("bg-web"), a.web.v).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(-2)
+			// Laid out for a script, under the app: hidden strictly so it never bleeds through translucent panels.
+			ui.WebView(c.Key("bg-web"), a.web.v).Absolute().Top(0).Left(0).Right(0).Bottom(0).Opacity(0).ZIndex(-2)
 		}
 		if a.ttWeb.v != nil && a.ttWeb.layout {
 			title := a.ttWeb.title

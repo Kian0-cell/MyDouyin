@@ -325,6 +325,9 @@ func (w *web) Eval(ctx context.Context, js string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p == nil {
+		return nil, errors.New("抖音页面已关闭")
+	}
 	v, err := p.EvalContext(ctx, "return JSON.stringify(await (async () => {\n"+js+"\n})())")
 	s, _ := v.(string)
 	return []byte(s), err
@@ -343,9 +346,15 @@ func (w *web) evalFullPageNow(ctx context.Context, js string) ([]byte, error) {
 		default:
 			w.touch()
 			p = w.v.Page()
+			if p == nil {
+				err = errors.New("抖音页面已关闭")
+			}
 		}
 	})
-	if err != nil {
+	if err != nil || p == nil {
+		if err == nil {
+			err = errors.New("抖音页面已关闭")
+		}
 		return nil, err
 	}
 	v, err := p.EvalContext(ctx, "return JSON.stringify(await (async () => {\n"+js+"\n})())")
@@ -372,8 +381,10 @@ func (w *web) Load(ctx context.Context, url string, layout bool) error {
 		// There already, as a video's page is once its share panel opened or
 		// after one friend it went to (#134): Eval waits for it, not a reload.
 		if url != "" && w.v != nil && !w.signOnly {
-			at, _, _ := strings.Cut(w.v.Page().URL(), "?") // the page may add a query of its own
-			there = at == url
+			if p := w.v.Page(); p != nil {
+				at, _, _ := strings.Cut(p.URL(), "?") // the page may add a query of its own
+				there = at == url
+			}
 		}
 		if !there {
 			err = w.open(url)
@@ -1040,10 +1051,10 @@ func (a *app) loginPanel(c *ui.Context) {
 			return
 		}
 		panel.Width(340).Height(430)
-		if a.web.v != nil { // Douyin's page, laid out for its code to show, under what covers it
-			ui.WebView(c, a.web.v).Absolute().Top(0).Left(0).Right(0).Bottom(0)
+		if a.web.v != nil { // Douyin's page, laid out for its code to show, hidden strictly behind the opaque QR card
+			ui.WebView(c, a.web.v).Absolute().Top(0).Left(0).Right(0).Bottom(0).Opacity(0).ZIndex(-3)
 		}
-		ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(pal.popover).
+		ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(pal.popover.R, pal.popover.G, pal.popover.B)).
 			Padding(22, 24, 20, 24).Gap(14).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl("扫码登录抖音")).FontSize(17).FontWeight(700).TextColor(pal.strong)
 			ui.Box(c).Size(220, 220).Radius(12).Background(white).Border(1, pal.hairline).Center().Children(func() {
