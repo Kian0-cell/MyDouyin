@@ -1,12 +1,10 @@
-## v0.3.53
+## v0.3.54
 
-- **彻底根治 Windows 登录页 `ERR_PROXY_CONNECTION_FAILED` 代理白屏**：
-  - 新增默认 WebView2 本地智能分流直连代理（`webview_smart_proxy_windows.go` + `mygo.SetDefaultWebViewArgs`），对抖音、字节系、B站、红果短剧、直播、喜马拉雅与极验验证码等全部国内登录域名通过 `--proxy-bypass-list` 原生强制直连，彻底不受系统代理切换/断连/残留影响，登录提速 3× 并避免代理触发异常风控验证码；
-  - 对海外域名继续实时读取 Windows 系统代理，且当系统代理关闭或端口不可达时自动回退直连，不再白屏；原有 `DefaultSession` Cookie 与 `overseas` 独立代理会话完全保留。
-- **修复抖音扫码登录弹窗底层网页透穿重影（`internal/app/web.go` + `ui.go`）**：
-  - 将扫码登录卡片背后用于抓取二维码的隐藏 WebView2 设为 `Opacity(0).ZIndex(-3)`，并为扫码卡片覆层改用 100% 不透明背景色，彻底消除底层抖音网页（「Get APP / 精选 / 推荐 / 请使用…」）透过半透明玻璃弹窗叠字重影的问题。
-- **修复 2 处真实空指针闪退（`0xc0000005`）**：
-  - **修复登录收尾竞态闪退（`internal/app/web.go`）**：在 `evalFullPageNow`、`Eval` 与 `Load` 中对 `w.v.Page()` 增加空指针校验，防止登录页关闭瞬间回调触发 `(*Page).EvalContext` 崩溃；
-  - **修复视频切软解 COM 空指针闪退（`sw_decode_windows.go` + `mf_windows.go`）**：重构 `buildEngineInstance` 不再无锁临时覆盖 `e.engine`/`e.ex`（杜绝与 `Close()` 并发竞态），并在 `callRaw`/`method` 中增加空 COM 指针保护（安全返回 `E_POINTER`）。
-- **官网与 R2 更新源优化**：
-  - Cloudflare Pages `/api/latest` 缓存缩短至 15 秒并补充跨站 CORS 兜底，新版本发布后官网版本号与更新日志秒级自动刷新；R2 同步脚本默认直走 Cloudflare R2 REST API，无 `wrangler` 警告且上传更快。
+- **彻底根治「每 5~10 分钟自动掉登录 / 频繁弹出正在确认登录」问题**：
+  - **补齐 `signPage` 安全脚本全域名国内直连绕过（`webview_smart_proxy_windows.go`）**：将 `douyinstatic.com`（`ucSecureConsumerSDK` / `DTraitSDK`）、`yhgfb-cn-static.com`（`verifyCenter` 验证码脚本）与 `bytedanceapi.com` 等全部国内安全/CDN 域名纳入直连绕过列表，杜绝「主站国内直连 + 安全 SDK 绕代理」导致的签名失配与超时；
+  - **补齐后台观看历史上报与全部写接口的 `bd-ticket-guard` / `DTrait` 签名（`signpage.go` + `write.go`）**：将 `/aweme/v1/web/history/write`、`/aweme/v2/web/aweme/stats`、`/aweme/v1/web/user/profile/self`、`/aweme/v1/web/comment/digg`、`/aweme/v1/web/aweme/collect`、`/aweme/v1/web/watchlater/*` 等全部写路径接入安全签名并在 `signPage` 上严格等待 `localStorage` 票据就绪，彻底消除后台每 5 分钟上报观看历史触发服务端踢号的问题；
+  - **轻量签名页 20 分钟温热保活 + 写域名 Cookie 完整镜像（`web.go`）**：已登录轻量 `signPage` 空闲保活从 10 秒升级为 20 分钟（避免反复冷启动握手），并补齐 `www-hj.douyin.com` 写域名所需的 `uid_tt` / `sid_ucp_v1` / `d_ticket` / `odin_tt` / `_bd_ticket_crypt_cookie`。
+- **升级长效登录存储与 12 小时跨重启验证持久化系统（`verify_store.go` + `client.go`）**：
+  - **新增 `verify-state.json` 跨重启持久化（按账号隔离）**：搜索、看评论、展开二级回复的验证通行窗口从 **10 分钟升级为 12 小时**，活跃阅读自动滑动续期，并持久化最新 `verifyFp`（`s_v_web_id`）与 `msToken`（最长 7 天兜底补齐），重启软件后无需反复重新验证；
+  - **HTTP `Set-Cookie` 实时吸收与防抖落盘**：自动捕获 Go 直连请求响应头刷新的 `msToken`、`s_v_web_id`、`ttwid`、`UIFID`、`odin_tt`、`sid_guard` 等并原子落盘至 `cookies.json`（严禁空值或过期头误清 `sessionid`），退出时自动刷盘；
+  - **防误判退登与 WebView Cookie 自动自愈（`app.go` + `web_login.go`）**：`LoginCheckJS` 与 `LoginOwner` 遇到 `verify_data` / `x-vc-bdturing-parameters` 风控不再误判为退登；`recheckLogin` 改为 WebView 与 `cookies.json` 交叉校验，WebView 单侧掉 Cookie 时自动从本地 `cookies.json` 静默回填自愈。

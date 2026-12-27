@@ -45,8 +45,10 @@ type Client struct {
 	login        atomic.Pointer[login] // the cookies, which the app's page renews as it writes
 	anonMu       sync.Mutex
 	needAnon     atomic.Bool
-	cookieSaveMu sync.Mutex
-	savedCookies []byte       // last JSON written to cookies.json, to skip unchanged writes
+	cookieSaveMu    sync.Mutex
+	savedCookies    []byte    // last JSON written to cookies.json, to skip unchanged writes
+	memCookies      []Cookie  // active cookies in memory, kept in sync with Set-Cookie renewals
+	lastCookieFlush time.Time // last debounced Set-Cookie flush timestamp
 	web          Web          // the app's Douyin page, which writes go through (write.go)
 	imSeq        atomic.Int32 // the IM requests' sequence
 	imRefreshFor string       // session whose next manual send needs fresh identity, under writeGate
@@ -71,7 +73,10 @@ type Client struct {
 	appFeed   *appFeed // the App's recommendations (appfeed.go), built on first use
 }
 
-const replyPageCooldown = 10 * time.Minute
+const (
+	replyPageCooldown     = 12 * time.Hour
+	generalVerifyCooldown = 10 * time.Minute
+)
 
 func (c *Client) now() time.Time {
 	if c.nowFunc != nil {
@@ -87,12 +92,22 @@ func (c *Client) cooldown() time.Duration {
 	return replyPageCooldown
 }
 
+func (c *Client) generalCooldown() time.Duration {
+	if c.replyCooldown > 0 {
+		return c.replyCooldown
+	}
+	return generalVerifyCooldown
+}
+
 // KeepReplyPage routes Replies through pageGet for the cooldown window, and
 // reads held back for verification to the page, e.g. after completing page
 // verification: Douyin keeps holding back the client's then, not the page's.
+// Persisted to verify-state.json across restarts for the same login session.
 func (c *Client) KeepReplyPage() {
-	c.replyPageUntil.Store(c.now().Add(c.cooldown()).UnixNano())
+	until := c.now().Add(c.cooldown()).UnixNano()
+	c.replyPageUntil.Store(until)
 	c.generalVerifyUntil.Store(0)
+	c.saveVerifyState(until)
 }
 
 // onPage tells whether reads go through the page (KeepReplyPage). Out of
@@ -109,6 +124,7 @@ func (c *Client) RepliesOnPage() bool { return c.onPage() }
 func (c *Client) ResetReplyPage() {
 	c.replyPageUntil.Store(0)
 	c.generalVerifyUntil.Store(0)
+	c.clearVerifyState()
 }
 
 func (c *Client) generalBlocked() bool {
@@ -121,7 +137,7 @@ func (c *Client) GeneralBlocked() bool {
 }
 
 func (c *Client) markGeneralVerify() {
-	c.generalVerifyUntil.Store(c.now().Add(c.cooldown()).UnixNano())
+	c.generalVerifyUntil.Store(c.now().Add(c.generalCooldown()).UnixNano())
 }
 
 // Video is one entry of a feed: a playable video, a live room (Live), or a
@@ -928,13 +944,18 @@ func (c *Client) SavedCookies() ([]Cookie, error) {
 	return cookies, nil
 }
 
-// ReloadCookies reads the login's cookies again, as SaveCookies leaves them.
+// ReloadCookies reads the login's cookies again, as SaveCookies leaves them,
+// and restores any unexpired verification window from verify-state.json.
 func (c *Client) ReloadCookies() error {
 	cookies, err := c.SavedCookies()
 	if err != nil {
 		return err
 	}
+	c.cookieSaveMu.Lock()
+	c.memCookies = slices.Clone(cookies)
+	c.cookieSaveMu.Unlock()
 	l := loginFromCookies(cookies)
+	c.restoreVerifyState(&l)
 	c.login.Store(&l)
 	c.needAnon.Store(l.cookie == "")
 	return nil
@@ -1133,6 +1154,7 @@ func (c *Client) callWithLoginContext(ctx context.Context, l login, method, path
 		return nil, err
 	}
 	defer resp.Body.Close()
+	c.absorbResponseCookies(resp.Cookies())
 	if path == imUploadConfigPath {
 		if pe := passportDecision(resp.Header.Get("X-Tt-Verify-Passport-Decision")); pe != nil {
 			return nil, pe
@@ -1205,14 +1227,18 @@ func (c *Client) LoginOwner(cs []Cookie) (User, error) {
 		return User{}, errors.New("dy: empty login check reply")
 	}
 	var r struct {
-		Code *int `json:"status_code"`
-		User profile
+		Code       *int            `json:"status_code"`
+		VerifyData json.RawMessage `json:"verify_data"`
+		User       profile
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return User{}, err
 	}
 	if r.Code == nil {
 		return User{}, errors.New("dy: login check missing status_code")
+	}
+	if hasVerifyData(r.VerifyData) || *r.Code == 2154 {
+		return User{}, ErrVerify
 	}
 	switch {
 	case *r.Code == 0 && r.User.SecUID != "":
@@ -1902,11 +1928,19 @@ func (c *Client) getJSONOrPageTracked(path, q string, v interface{ code() int })
 		pb, perr := c.pageGet(path, q)
 		if perr == nil {
 			reflect.ValueOf(v).Elem().SetZero() // nothing of the refusal shows through the page's answer
-			return true, decodeReply(path, pb, nil, v)
+			derr := decodeReply(path, pb, nil, v)
+			if derr == nil && c.onPage() {
+				c.KeepReplyPage()
+			}
+			return true, derr
 		}
 		if v.code() == statusSearchNeedsLogin && errors.Is(perr, ErrVerify) {
 			return true, perr // the page is held back, not signed out: the verification settles it
 		}
+	}
+	if err == nil && usedPage && c.onPage() {
+		// Sliding renewal: keep the verified page window alive while actively reading.
+		c.KeepReplyPage()
 	}
 	return usedPage, err
 }

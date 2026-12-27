@@ -16,7 +16,11 @@ import (
 func TestIsDomesticDirectHost(t *testing.T) {
 	direct := []string{
 		"www.douyin.com:443",
+		"www-hj.douyin.com:443",
 		"sso.douyin.com",
+		"lf-douyin-pc-web.douyinstatic.com:443",
+		"lf-rc1.yhgfb-cn-static.com:443",
+		"imagex.bytedanceapi.com:443",
 		"verify.snssdk.com:443",
 		"lf-cdn-tos.bytescm.com",
 		"passport.bilibili.com:443",

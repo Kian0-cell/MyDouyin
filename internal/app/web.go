@@ -52,8 +52,10 @@ type web struct {
 var errPageHeld = errors.New("抖音页面正在登录或验证，请完成后再试")
 
 const (
-	douyinHome = dy.LoginURL // no video plays there; logged out, it shows the login
-	webIdle    = 10 * time.Second
+	douyinHome   = dy.LoginURL // no video plays there; logged out, it shows the login
+	webIdle      = 10 * time.Second
+	fullWebIdle  = 30 * time.Second
+	signPageIdle = 20 * time.Minute // keep lightweight signPage warm across 5-min watch flushes & writes
 )
 
 // safariUA ends WebKit's own user agent as Safari's, which Douyin's pages
@@ -142,8 +144,16 @@ func (w *web) touch() {
 	if w.v == nil || w.closed {
 		return
 	}
+	ttl := webIdle
+	if w.a != nil && w.a.signedIn {
+		if w.signOnly {
+			ttl = signPageIdle
+		} else {
+			ttl = fullWebIdle
+		}
+	}
 	gen := w.idleGen
-	w.idle = time.AfterFunc(webIdle, func() {
+	w.idle = time.AfterFunc(ttl, func() {
 		w.a.post(func() { w.expire(gen) })
 	})
 }
@@ -510,10 +520,43 @@ func (w *web) PrepareDouyinWrite() error {
 
 func douyinWriteCookie(name string) bool {
 	switch name {
-	case "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "passport_csrf_token", "passport_csrf_token_default":
+	case "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
+		"uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1",
+		"d_ticket", "odin_tt", "_bd_ticket_crypt_cookie",
+		"passport_csrf_token", "passport_csrf_token_default":
 		return true
 	}
 	return false
+}
+
+// seedSavedCookiesIntoWebView restores unexpired douyin.com cookies from
+// cookies.json back into the active WebView2 session when WebView2 lost or
+// desynced its cookie jar while the disk session is still live.
+func (a *app) seedSavedCookiesIntoWebView(saved []dy.Cookie) error {
+	var site []mygo.Cookie
+	for _, ck := range saved {
+		host := strings.TrimPrefix(strings.ToLower(ck.Domain), ".")
+		if host != "douyin.com" && !strings.HasSuffix(host, ".douyin.com") {
+			continue
+		}
+		var exp time.Time
+		if ck.Expires > 0 {
+			exp = time.Unix(ck.Expires, 0)
+		}
+		site = append(site, mygo.Cookie{
+			Name:     ck.Name,
+			Value:    ck.Value,
+			Domain:   ck.Domain,
+			Path:     ck.Path,
+			Expires:  exp,
+			Secure:   ck.Secure,
+			HTTPOnly: ck.HTTPOnly,
+		})
+	}
+	if len(site) == 0 {
+		return nil
+	}
+	return writeWebCookies(a.web.session.Load(), site)
 }
 
 func (w *web) Cookies() ([]dy.Cookie, error) {
@@ -1193,6 +1236,7 @@ func (a *app) verifyPanelMode(key any, userInitiated bool, retry, onCancel func(
 			a.loginOpen, a.web.layout, a.login = false, false, login{}
 			a.loginGen++
 			if passed {
+				a.saveAccounts()
 				a.web.touch()
 				for _, r := range retries {
 					if r.run != nil {

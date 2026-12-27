@@ -224,8 +224,10 @@ return { src: qrSrc, scanned, expired, verify, signedIn, captchaHidden };`
 // LoginCheckJS asks Douyin whether the WebView’s session can access its profile.
 const LoginCheckJS = `try {
 	const resp = await fetch("/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web", { credentials: "include" });
+	if (resp.headers && resp.headers.get && resp.headers.get("x-vc-bdturing-parameters")) return "unknown";
 	const r = await resp.json();
 	if (!r || typeof r.status_code !== "number") return "unknown";
+	if (r.status_code === 2154 || (r.verify_data && String(r.verify_data) !== "" && String(r.verify_data) !== "null" && String(r.verify_data) !== "{}")) return "unknown";
 	if (r.status_code === 0 && r.user && r.user.sec_uid) return "valid";
 	if (r.status_code === 8 || (r.status_code === 0 && (!r.user || !r.user.sec_uid))) return "invalid";
 	return "unknown";

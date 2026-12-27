@@ -2052,12 +2052,35 @@ func (a *app) toggleCommentLike(sh *sheet, id string, reply bool) {
 
 func (a *app) recheckLogin(what string) {
 	// A rejection from the write host alone does not invalidate the page.
-	a.toast = "正在确认登录…"
+	// Cross-check both WebView and saved HTTP session before ever signing out,
+	// and self-heal WebView cookies from cookies.json if only WebView desynced.
 	gen := a.acctGen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		st := a.web.checkSignedIn(ctx)
 		cancel()
+		switch {
+		case st == loginCheckValid && a.c != nil:
+			a.c.SyncCookies()
+			_ = a.web.PrepareDouyinWrite()
+			go a.c.RefreshGuard()
+		case st == loginCheckInvalid && a.c != nil:
+			if saved, err := a.c.SavedCookies(); err == nil && dy.LoggedIn(saved) {
+				ok, checkErr := a.c.CheckLogin(saved)
+				switch {
+				case checkErr != nil:
+					// Verification challenge or network hiccup: never mistake for logout.
+					st = loginCheckUnknown
+				case ok:
+					// Disk session is still alive on Douyin: heal WebView cookie store silently.
+					log.Print("dy: WebView session desynced while cookies.json is valid; self-healing WebView cookies")
+					_ = a.seedSavedCookiesIntoWebView(saved)
+					_ = a.web.PrepareDouyinWrite()
+					go a.c.RefreshGuard()
+					st = loginCheckValid
+				}
+			}
+		}
 		a.post(func() {
 			if a.acctGen == gen && !a.isTikTok() {
 				a.applyLoginRecheck(what, st)
@@ -7199,6 +7222,9 @@ func (a *app) shutdown(source string) {
 		log.Printf("settings: flush on close: %v", err)
 	}
 	a.flushDiskWriters()
+	if a.c != nil {
+		a.c.FlushCookies()
+	}
 	for _, w := range a.windows {
 		w.closeWindow()
 	}

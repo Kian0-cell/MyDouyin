@@ -72,6 +72,7 @@ func (c *Client) SaveCookies(cs []Cookie) error {
 }
 
 func (c *Client) saveCookiesLocked(cs []Cookie) error {
+	prevHash := sessionHashForLogin(c.cookies())
 	b, _ := json.Marshal(cs)
 	if bytes.Equal(b, c.savedCookies) && c.login.Load() != nil {
 		return nil
@@ -84,7 +85,20 @@ func (c *Client) saveCookiesLocked(cs []Cookie) error {
 		return err
 	}
 	c.savedCookies = b
+	c.memCookies = slices.Clone(cs)
+	c.lastCookieFlush = c.now()
 	l := loginFromCookies(cs)
+	newHash := sessionHashForLogin(l)
+	if prevHash != "" && prevHash != "guest" && prevHash != newHash {
+		c.replyPageUntil.Store(0)
+		c.clearVerifyState()
+	} else {
+		c.restoreVerifyState(&l)
+		if until := c.replyPageUntil.Load(); until > c.now().UnixNano() {
+			c.login.Store(&l)
+			c.saveVerifyState(until)
+		}
+	}
 	c.login.Store(&l)
 	c.needAnon.Store(false)
 	c.generalVerifyUntil.Store(0)
@@ -97,6 +111,9 @@ func (c *Client) Logout() error {
 	c.cookieSaveMu.Lock()
 	defer c.cookieSaveMu.Unlock()
 	c.savedCookies = nil
+	c.memCookies = nil
+	c.replyPageUntil.Store(0)
+	c.clearVerifyState()
 	for _, f := range []func() (string, error){c.cookieFilePath, c.guardFilePath} {
 		if p, err := f(); err == nil {
 			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -317,7 +334,9 @@ const signingReady = await (async () => {
   for (const start = Date.now(); ;) {
     const sdk = window.ucSecureConsumerSDK;
     const status = sdk && typeof sdk.getStatus === "function" && sdk.getStatus();
-    if (document.readyState === "complete" && window.bdms && window.DTraitSDK && (!status || status.state === "ready")) {
+    const guardReady = window.__mdSignPage ? Boolean(status && status.state === "ready") : (!status || status.state === "ready");
+    const ticketReady = !window.__mdSignPage || typeof localStorage === "undefined" || Boolean(localStorage.getItem("security-sdk/s_sdk_sign_data_key/web_protect")) || Date.now() - start >= 1500;
+    if (document.readyState === "complete" && window.bdms && window.DTraitSDK && guardReady && ticketReady) {
       if (!window.__mdSigningSince) window.__mdSigningSince = Date.now();
       if (window.__mdSignReady || Date.now() - window.__mdSigningSince >= 500) return true;
     }
@@ -542,7 +561,8 @@ func (c *Client) syncCookies() {
 	c.cookieSaveMu.Lock()
 	defer c.cookieSaveMu.Unlock()
 	if imSession(c.cookies()) == before {
-		_ = c.saveCookiesLocked(cs) // not kept, the next read saves them
+		merged := mergeSyncedCookies(c.memCookies, cs, c.now().Unix())
+		_ = c.saveCookiesLocked(merged) // not kept, the next read saves them
 	}
 }
 
@@ -656,7 +676,7 @@ func (c *Client) SetCommentLiked(videoID, cid string, reply, on bool) error {
 // Video.AwemeType.
 func (c *Client) Watched(id, authorUID string, awemeType int) error {
 	q := url.Values{"author_id": {authorUID}, "aweme_id": {id}}
-	if err := c.sendOpt("/aweme/v1/web/history/write/", "", q.Encode(), form, 3, false, false); err != nil {
+	if err := c.sendOpt("/aweme/v1/web/history/write/", "", q.Encode(), form, 3, false, true); err != nil {
 		return err
 	}
 	// Best effort, once: Douyin answers most videos' play with nothing, its
