@@ -162,7 +162,7 @@ func (a *app) drawVideoFeedback(c *ui.Context, p *page) {
 		applyLiquidGlassChrome(ui.Row(c.Key("video-feedback-card")).Center().MaxWidth(380).Padding(9, 16).Gap(8).Radius(14).PassThrough()).
 			Transition(osdTransition).Children(func() {
 			drawAgentOrb(c, "video-feedback-orb", 13, pal.accent, true, notice.until.IsZero())
-			ui.Text(c, tl(notice.text)).FontSize(13).FontWeight(600).TextColor(pal.text).MaxLines(3).TextAlign(ui.Center).Role(ui.RoleStatus).PassThrough()
+			ui.Text(c, tl(notice.text)).FontSize(13).FontWeight(boldWeight(600)).TextColor(pal.text).MaxLines(3).TextAlign(ui.Center).Role(ui.RoleStatus).PassThrough()
 		})
 	})
 }

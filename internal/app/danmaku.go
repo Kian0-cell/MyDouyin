@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -27,7 +28,7 @@ const (
 	dmTop, dmLaneH = 14, 30 // default first lane offset and lane height
 	dmSize         = 18     // default font size in DIPs
 	dmWeightBold   = 700    // Bilibili-style bold default
-	dmWeightNormal = 500
+	dmWeightMedium = 500
 	dmAreaDefault  = 0.5 // half screen
 )
 
@@ -103,11 +104,18 @@ func dmBulletFromKey(k any) dmBullet {
 type danmakuStyle struct {
 	Speed   float64 // crossing speed multiplier relative to 1x (0.5..1.5)
 	Size    float32 // font size in DIPs (12..32)
-	Weight  int     // font weight: dmWeightBold (700) or dmWeightNormal (500)
+	Weight  int     // font weight, one of dmWeightChoices
 	Stroke  string  // dmStrokeThick, dmStrokeThin, dmStrokeShadow, dmStrokeNone
 	Opacity float32 // group opacity (dmMinOpacity..1.0)
 	Area    float32 // display height fraction (dmMinArea..1.0)
+	// OffSubs keeps every comment above dmSubtitleShare: Area alone leaves
+	// the bottom-pinned ones at the picture's foot, on the subtitles (#1682).
+	OffSubs bool
 }
+
+// dmSubtitleShare is how much of the picture's height, from its foot,
+// 防挡字幕 leaves to subtitles: two lines of them, burnt in or drawn over it.
+const dmSubtitleShare = 0.2
 
 // The sliders' ends (#349): what 弹幕设置 offers past its old steps.
 const (
@@ -132,9 +140,11 @@ type dmChoice[T comparable] struct {
 }
 
 var (
-	dmWeightChoices = []dmChoice[int]{
+	dmWeightChoices = []dmChoice[int]{ // lightest first; 500 and 700 were all there was before #1560
+		{400, "常规"},
+		{dmWeightMedium, "中等"},
+		{600, "较粗"},
 		{dmWeightBold, "粗体"},
-		{dmWeightNormal, "常规"},
 	}
 	dmStrokeChoices = []dmChoice[string]{
 		{dmStrokeThick, "重墨"},
@@ -155,11 +165,8 @@ func normalizeDanmakuStyle(s danmakuStyle) danmakuStyle {
 	} else {
 		s.Size = max(dmMinSize, min(dmMaxSize, s.Size))
 	}
-	switch {
-	case s.Weight <= 0, s.Weight >= 600:
-		s.Weight = dmWeightBold
-	default:
-		s.Weight = dmWeightNormal
+	if !slices.ContainsFunc(dmWeightChoices, func(ch dmChoice[int]) bool { return ch.val == s.Weight }) {
+		s.Weight = defaultDanmakuStyle.Weight
 	}
 	switch s.Stroke {
 	case dmStrokeThick, dmStrokeThin, dmStrokeShadow, dmStrokeNone:
@@ -242,11 +249,19 @@ func (a *app) dmLaneCount(h float32) int {
 	if h <= 0 {
 		return max(2, int(math.Round(float64(dmLanes*2)*float64(st.Area))))
 	}
-	usable := h*st.Area - dmTop
+	usable := min(h*st.Area, a.dmFoot(h)) - dmTop
 	if usable <= 0 {
 		return 2
 	}
 	return max(2, int(usable)/max(1, a.dmLaneHeight()))
+}
+
+// dmFoot is how far down a picture h high the comments may reach.
+func (a *app) dmFoot(h float32) float32 {
+	if a.dmStyle.OffSubs {
+		return h * (1 - dmSubtitleShare)
+	}
+	return h
 }
 
 func dmChoiceLabels[T comparable](choices []dmChoice[T]) []string {
@@ -1316,7 +1331,7 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 			}
 		}
 	}
-	laneH := a.dmLaneHeight()
+	laneH, foot := a.dmLaneHeight(), a.dmFoot(h)
 	fly := func(b dmBullet, mk any, l int, age time.Duration) {
 		d := dy.Danmaku{At: b.At, Text: b.Text}
 		mode := dmEffectiveMode(b.Mode)
@@ -1327,7 +1342,7 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 					d:      d,
 					bullet: b,
 					x:      (w - tw) / 2,
-					y:      dmPinnedLaneY(mode, l, lanes, laneH, h),
+					y:      dmPinnedLaneY(mode, l, lanes, laneH, foot),
 					n:      1,
 				})
 			}
@@ -1357,7 +1372,7 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 						d:      dy.Danmaku{At: c.bullet.At, Text: c.bullet.Text},
 						bullet: c.bullet,
 						x:      (w - a.danmakuWidth(c.bullet.Text, c.n)) / 2,
-						y:      dmPinnedLaneY(mode, c.lane, lanes, laneH, h),
+						y:      dmPinnedLaneY(mode, c.lane, lanes, laneH, foot),
 						n:      c.n,
 					})
 					kept = append(kept, c)
@@ -2129,6 +2144,9 @@ func (a *app) shortMode() appMode { return onOff(a.mode == modeTikTok, modeTikTo
 // paints up to a frame's length after that (9 ms measured at 144 Hz), so a
 // clock read in fly, set back by late, places each frame's comments at the
 // frame's own time and they move evenly, not by how late their layer painted.
+// On Windows late is 0: a frame paints just after the refresh it waited for,
+// but its time is when the frame before asked for it. Placed by that, comments
+// took the step of a skipped refresh one frame late (#1661).
 // During a pending seek, fly skips layout because the player clock can still
 // report the old position and fill the lanes that the seek just reset.
 func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
@@ -2143,7 +2161,9 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 		var late time.Duration
 		var pt dmPointer
 		if moving {
-			late = a.clockNow().Sub(p.Now())
+			if runtime.GOOS != "windows" {
+				late = a.clockNow().Sub(p.Now())
+			}
 			pt.x, pt.y, pt.over = canvas.PointerPosition()
 		}
 		a.dmSprites.layerNow = p.Now()
@@ -2222,7 +2242,12 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 // danmakuSettingsButton draws the compact gear trigger beside the 弹幕 chip
 // and rises a popover to tune speed, size, weight, stroke, opacity, and area live.
 func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpen func()) {
-	b := iconButton(c.Key(key), iconSettings, 14, onOff(*open, vid.accent, ui.RGBA(255, 255, 255, 0.78)), "弹幕设置").Tooltip(tl("弹幕设置"))
+	a.danmakuSettingsButtonIn(c, key, open, onOpen, vid.accent, white)
+}
+
+// danmakuSettingsButtonIn colors the gear as toggleChipIn does its chip.
+func (a *app) danmakuSettingsButtonIn(c *ui.Context, key string, open *bool, onOpen func(), accent, ink ui.Color) {
+	b := iconButton(c.Key(key), iconSettings, 14, onOff(*open, accent, ink.Alpha(0.78)), "弹幕设置").Tooltip(tl("弹幕设置"))
 	if b.Clicked() {
 		*open = !*open
 		if *open && onOpen != nil {
@@ -2238,7 +2263,7 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 	st := a.danmakuStyle()
 	ui.Column(c).Padding(6, 8).Gap(9).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(700).TextColor(white).Grow(1)
+			ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(boldWeight(700)).TextColor(white).Grow(1)
 			if st != defaultDanmakuStyle {
 				r := ui.ButtonBase(c.Key(key + "-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl("重置弹幕设置"))
 				if r.Hovered() {
@@ -2258,23 +2283,18 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 		})
 		ui.Column(c.Key(key + "-size")).Gap(5).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+				ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
 				ui.Text(c, strconv.Itoa(int(st.Size))).FontSize(11.5).TextColor(vid.text)
-				bold := st.Weight >= dmWeightBold
-				if dmToggle(c, key+"-bold", "粗体", "字重：粗体", bold).Clicked() {
-					if bold {
-						st.Weight = dmWeightNormal
-					} else {
-						st.Weight = dmWeightBold
-					}
-					a.setDanmakuStyle(st)
-				}
 			})
 			size := float64(st.Size)
 			if dmSlider(c, key+"-size", "弹幕字号", &size, dmMinSize, dmMaxSize, 1) {
 				st.Size = float32(size)
 				a.setDanmakuStyle(st)
 			}
+		})
+		dmOptionRow(c, key+"-weight", "粗细", dmWeightChoices, st.Weight, func(v int) {
+			st.Weight = v
+			a.setDanmakuStyle(st)
 		})
 		var overBars func() // where danmakuBand places the comments: B站's, 人人's and MyTV's wide pictures
 		if a.mode == modeBili || a.mode == modeRenren || a.mode == modeTVBox || a.mode.isPlugin() {
@@ -2303,6 +2323,13 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 				}
 			})
 		}
+		ui.Row(c.Key(key + "-subs")).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl("防挡字幕")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
+			if dmToggle(c, key+"-off-subs", "底部留空", "弹幕防挡字幕", st.OffSubs).Clicked() {
+				st.OffSubs = !st.OffSubs
+				a.setDanmakuStyle(st)
+			}
+		})
 		ui.Column(c.Key(key + "-speed")).Gap(5).Children(func() {
 			dmSliderTitle(c, "速度", strconv.FormatFloat(st.Speed, 'f', -1, 64)+"x", nil)
 			if dmSlider(c, key+"-speed", "弹幕速度", &st.Speed, dmMinSpeed, dmMaxSpeed, 0.05) {
@@ -2340,7 +2367,13 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 			})
 		})
 		ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
+			if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
+				a.dmMergeOff = !a.dmMergeOff
+			}
+			if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
+				a.dmMergeText = !a.dmMergeText
+			}
 			block := "屏蔽词"
 			if n := len(a.dmBlock); n > 0 {
 				block += " " + strconv.Itoa(n)
@@ -2369,7 +2402,7 @@ func dmToggle(c *ui.Context, key, text, label string, on bool) ui.Element {
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08))
 	}
 	return b.Children(func() {
-		ui.Text(c, tl(text)).FontSize(11).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.muted)).SingleLine()
+		ui.Text(c, tl(text)).FontSize(11).FontWeight(boldWeight(onOff(on, 700, 500))).TextColor(onOff(on, white, vid.muted)).SingleLine()
 	})
 }
 
@@ -2378,7 +2411,7 @@ func dmPercent(v float32) string { return strconv.Itoa(int(math.Round(float64(v)
 // dmSliderTitle is a slider's title in the danmaku popover, its value at the right.
 func dmSliderTitle(c *ui.Context, title, value string, extra func()) {
 	ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
 		ui.Text(c, tl(value)).FontSize(11.5).TextColor(vid.text)
 		if extra != nil {
 			extra()
@@ -2403,7 +2436,7 @@ func dmSlider(c *ui.Context, key, label string, v *float64, lo, hi, step float64
 
 func dmOptionRow[T comparable](c *ui.Context, key, title string, choices []dmChoice[T], cur T, onPick func(T)) {
 	ui.Column(c.Key(key)).Gap(5).Children(func() {
-		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(600).TextColor(vid.muted)
+		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted)
 		dmOptionButtons(c, key, title, choices, cur, onPick)
 	})
 }
@@ -2426,7 +2459,7 @@ func dmOptionButtons[T comparable](c *ui.Context, key, title string, choices []d
 				b.Background(ui.RGBA(255, 255, 255, 0.12))
 			}
 			b.Children(func() {
-				ui.Text(c, tl(ch.label)).FontSize(11.5).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.text)).SingleLine()
+				ui.Text(c, tl(ch.label)).FontSize(11.5).FontWeight(boldWeight(onOff(on, 700, 500))).TextColor(onOff(on, white, vid.text)).SingleLine()
 			})
 			if b.Clicked() && !on {
 				onPick(ch.val)

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -150,6 +151,7 @@ type pluginPlayer struct {
 	detailGen     int
 
 	stream           plugin.ResolvedStream
+	activeTransform  *media.ResponseTransform
 	lines            []plugin.LineOption
 	linesExpanded    bool
 	switchingLineKey string
@@ -182,6 +184,7 @@ type pluginPlayer struct {
 
 	hud            hgStageHUD
 	skip           dramaSkip
+	marks          skipMarks
 	lineOpen       bool
 	audioMenuOpen  bool
 	speedOpen      bool
@@ -281,6 +284,10 @@ func openPluginAudioPlayers(ctx context.Context, rawURL string, live bool, opts 
 	return players{vp: &pluginAudioPlayer{m: m}}, nil
 }
 
+// pluginSoftDecodeNow is whether plugins' videos decode on the CPU
+// (插件视频软件解码, #1441): read as they open, off the UI thread.
+var pluginSoftDecodeNow atomic.Bool
+
 func (a *app) openPluginResolvedStream(
 	ctx context.Context,
 	rawURL, urlKind string,
@@ -291,6 +298,7 @@ func (a *app) openPluginResolvedStream(
 	live := isLive || plugin.IsLiveURLKind(urlKind)
 	audioOnly := plugin.IsAudioURLKind(urlKind) || (live && isAudioCard)
 	opts = pluginSplitOptions(opts, rawURL, urlKind, live, audioOnly || isAudioCard)
+	opts.SoftwareDecode = pluginSoftDecodeNow.Load() && !live && !audioOnly && !isAudioCard
 	if a.openPluginStream != nil {
 		return a.openPluginStream(ctx, rawURL, opts, native)
 	}
@@ -344,6 +352,7 @@ func (a *app) openPluginResolvedStream(
 // Retry mirrors of this quality before switching to another menu entry.
 func (a *app) openPluginLine(ctx context.Context, line plugin.LineOption, live, audio bool, opts media.StreamOptions, native bool) (players, string, error) {
 	opts.OneReader = line.Transcoded
+	opts.ResponseTransform = cmp.Or(line.MediaTransform, opts.ResponseTransform)
 	pl, err := a.openPluginResolvedStream(ctx, line.URL, line.URLKind, live, audio, opts, native)
 	if err == nil {
 		return pl, line.URL, nil
@@ -939,7 +948,7 @@ func (a *app) pluginStopPlayerFor(p *pluginApp) {
 	}
 	if a.activePlugin() == p {
 		a.clearDanmakuCanvases()
-		if a.theater || a.fullScreen() {
+		if a.enlarged() {
 			a.setFullScreen(false)
 		}
 	}
@@ -1007,7 +1016,7 @@ func (a *app) pluginCheckpointFor(p *pluginApp, force bool) {
 		(pl.finished || plugin.PlayedThrough(pos.Seconds(), dur.Seconds())) {
 		watched = map[string]bool{ep.HistoryKey(): true}
 	}
-	if p.hist != nil && (isLive || pos > 0 || pl.currentEpisodeToken() != "") {
+	if p.hist != nil && !a.incognitoFor(p.hubSource()) && (isLive || pos > 0 || pl.currentEpisodeToken() != "") {
 		p.historyPage = 0
 		p.hist.Put(plugin.HistoryEntry{
 			VariantID:    pl.card.ID,
@@ -1077,7 +1086,6 @@ func (a *app) pluginTogglePlayFor(p *pluginApp) {
 		pl.pauseMedia()
 		a.pluginEmitPlayProgress(p, pl, plugin.PlayEventPause, pl.currentPos(), pl.duration(), true)
 	} else {
-		volumeNow.Store(a.loudness())
 		pl.playMedia(a.sound(p.mode()))
 		pl.lastProgressSentAt = a.clockNow()
 		a.pluginEmitPlayProgress(p, pl, plugin.PlayEventProgress, pl.currentPos(), pl.duration(), false)
@@ -1126,8 +1134,11 @@ func (a *app) pluginStepEpisodeFor(p *pluginApp, delta int) {
 		next := pl.epIdx + delta
 		if next >= 0 && next < len(pl.episodes) {
 			a.pluginPlayEpisodeFor(p, next)
+			return
 		}
-		return
+		if !p.playsVertically() {
+			return
+		}
 	}
 	if delta == 1 && len(pl.episodes) == 0 && strings.TrimSpace(pl.stream.NextEpisodeToken) != "" {
 		nextTok := strings.TrimSpace(pl.stream.NextEpisodeToken)
@@ -1139,7 +1150,7 @@ func (a *app) pluginStepEpisodeFor(p *pluginApp, delta int) {
 		a.pluginResolveAndPlay(p, pl, nextTok, pl.wantProviderID, 0)
 		return
 	}
-	if pluginIsWaterfall(p) {
+	if pluginIsWaterfall(p) || p.playsVertically() {
 		a.pluginNoteStep(p, pl.card.ID, delta)
 	}
 }
@@ -1450,7 +1461,7 @@ func (a *app) pluginLoadDetailAndEpisodes(p *pluginApp, pl *pluginPlayer, startP
 				needFullFetch = firstPage.HasMore || initOffset > 0 || (firstPage.TotalCount > len(firstPage.Episodes))
 				initSnap := slices.Clone(eps)
 				launchedPlay = true
-				a.post(func() {
+				a.postTab(p, func() {
 					if !a.pluginAlive(p) || p.player != pl || pl.detailGen != gen {
 						return
 					}
@@ -1502,7 +1513,7 @@ func (a *app) pluginLoadDetailAndEpisodes(p *pluginApp, pl *pluginPlayer, startP
 		dres := <-detailCh
 		detail, detailErr := dres.detail, dres.err
 
-		a.post(func() {
+		a.postTab(p, func() {
 			if !a.pluginAlive(p) || p.player != pl || pl.detailGen != gen {
 				return
 			}
@@ -1686,23 +1697,27 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 		rcancel()
 
 		var mediaPlayers players
+		var activeTransform *media.ResponseTransform
 		if err == nil {
 			if strings.TrimSpace(stream.StreamURL) == "" {
 				err = errors.New("未解析到有效视频流地址")
 			} else {
 				mc := inst.MediaClient()
 				opts := media.StreamOptions{
-					Headers:   stream.Headers,
-					Client:    mc,
-					FilterAds: !stream.IsLiveStream() && !isAudioCard,
+					Headers:           stream.Headers,
+					ResponseTransform: stream.MediaTransform,
+					Client:            mc,
+					FilterAds:         !stream.IsLiveStream() && !isAudioCard,
 				}
 				primary := plugin.LineOption{URL: stream.StreamURL, URLKind: stream.URLKind, Transcoded: stream.Transcoded}
 				for _, line := range stream.Lines {
 					if line.URL == primary.URL {
 						primary.BackupURLs = line.BackupURLs
+						primary.MediaTransform = line.MediaTransform
 						break
 					}
 				}
+				activeTransform = cmp.Or(primary.MediaTransform, stream.MediaTransform)
 				mediaPlayers, stream.StreamURL, err = a.openPluginLine(ctx, primary, stream.IsLiveStream(), isAudioCard, opts, native)
 				// A live or audio stream tries its other lines as before; a
 				// 影视 one each of them once, while 自动换线路 is on (#1064).
@@ -1727,7 +1742,7 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 							}
 						}
 						label := pluginLineOptionLabel(ln)
-						a.post(func() {
+						a.postTab(p, func() {
 							if a.pluginAlive(p) && p.player == pl && pl.loadGen == gen {
 								pl.status = autoLineStatus(label)
 							}
@@ -1753,6 +1768,7 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 								resolved.Label = ln.Label
 							}
 							resolved.Transcoded = resolved.Transcoded || ln.Transcoded
+							resolved.MediaTransform = cmp.Or(resolved.MediaTransform, ln.MediaTransform)
 							cand = resolved
 						} else {
 							if strings.TrimSpace(cand.URL) == triedURL {
@@ -1776,6 +1792,7 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 							mediaPlayers = candPl
 							err = nil
 							stream.StreamURL, stream.Transcoded = openedURL, cand.Transcoded
+							activeTransform = cmp.Or(cand.MediaTransform, opts.ResponseTransform)
 							if cand.URLKind != "" {
 								stream.URLKind = cand.URLKind
 							}
@@ -1795,7 +1812,7 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			}
 		}
 
-		a.post(func() {
+		a.postTab(p, func() {
 			if !a.pluginAlive(p) || p.player != pl || pl.loadGen != gen || ctx.Err() != nil {
 				mediaPlayers.close()
 				cancel()
@@ -1820,6 +1837,7 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			pl.watch = pictureWatch{}
 
 			pl.stream = stream
+			pl.activeTransform = activeTransform
 			if len(pl.lines) > 0 {
 				pl.stream.Lines = pl.lines
 			}
@@ -1872,7 +1890,6 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 					pl.resume = 0
 				}
 			}
-			volumeNow.Store(a.loudness())
 			pl.paused = pauseOnOpen(pl.isLive())
 			if pl.paused {
 				pl.pauseMedia()
@@ -2029,6 +2046,7 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 		mc = inst.MediaClient()
 	}
 	headers := pl.stream.Headers
+	transform := pl.activeTransform
 	cachedOpt, hasCached := pl.lookupCachedLine(lineKey)
 
 	pref := pl.linePreference(line)
@@ -2064,6 +2082,7 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 						ProviderID:     pluginFirstNonEmpty(stream.ProviderID, line.ProviderID),
 						Label:          pluginFirstNonEmpty(stream.Label, lbl),
 						URL:            stream.StreamURL,
+						MediaTransform: stream.EffectiveMediaTransform(),
 						URLKind:        stream.URLKind,
 						Transcoded:     stream.Transcoded,
 						PreviewSprites: stream.EffectivePreviewSprites(),
@@ -2116,6 +2135,7 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 					ProviderID:     pluginFirstNonEmpty(stream.ProviderID, line.ProviderID),
 					Label:          pluginFirstNonEmpty(stream.Label, lbl),
 					URL:            stream.StreamURL,
+					MediaTransform: stream.EffectiveMediaTransform(),
 					URLKind:        stream.URLKind,
 					Transcoded:     stream.Transcoded,
 					PreviewSprites: stream.EffectivePreviewSprites(),
@@ -2138,11 +2158,12 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 				err = errors.New("未解析到有效视频流地址")
 			} else {
 				targetLine.URL = rawURL
+				targetLine.MediaTransform = cmp.Or(targetLine.MediaTransform, line.MediaTransform, transform)
 				mediaPlayers, rawURL, err = a.openPluginLine(ctx, targetLine, targetLive, isAudioCard, media.StreamOptions{Headers: headers, Client: mc, FilterAds: !targetLive && !isAudioCard}, native)
 			}
 		}
 
-		a.post(func() {
+		a.postTab(p, func() {
 			if !a.pluginAlive(p) || p.player != pl || pl.loadGen != gen || ctx.Err() != nil {
 				mediaPlayers.close()
 				cancel()
@@ -2210,6 +2231,7 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 			pl.watch = pictureWatch{}
 
 			pl.stream.StreamURL, pl.stream.Transcoded = rawURL, targetLine.Transcoded
+			pl.activeTransform = targetLine.MediaTransform
 			if targetLine.URLKind != "" {
 				pl.stream.URLKind = targetLine.URLKind
 			}
@@ -2256,7 +2278,6 @@ func (a *app) pluginSwitchLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 					pl.seekMedia(swapPos)
 				}
 			}
-			volumeNow.Store(a.loudness())
 			if keepAliveVideo {
 				pl.paused = wasPaused
 			} else {
@@ -2370,7 +2391,9 @@ func (a *app) pluginLoadDanmaku(p *pluginApp, pl *pluginPlayer, req plugin.Danma
 	gen := pl.dmGen
 	inst := p.inst
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		// Danmaku show as they come, so a slow line may take its time over the
+		// later parts of the episode.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		var (
 			merged   []dmBullet
 			seq      uint64
@@ -2386,7 +2409,7 @@ func (a *app) pluginLoadDanmaku(p *pluginApp, pl *pluginPlayer, req plugin.Danma
 				streamed = true
 				merged = appendPluginDanmakuBullets(merged, batch, &seq)
 				snap := slices.Clone(merged)
-				a.post(func() {
+				a.postTab(p, func() {
 					if !a.pluginAlive(p) || p.player != pl || pl.dmGen != gen {
 						return
 					}
@@ -2402,7 +2425,7 @@ func (a *app) pluginLoadDanmaku(p *pluginApp, pl *pluginPlayer, req plugin.Danma
 		}
 		finalBullets := slices.Clone(merged)
 		wasStreamed := streamed
-		a.post(func() {
+		a.postTab(p, func() {
 			if !a.pluginAlive(p) || p.player != pl || pl.dmGen != gen {
 				return
 			}
@@ -2535,14 +2558,14 @@ func (a *app) pluginFinish(p *pluginApp, pl *pluginPlayer) {
 	}
 	if len(pl.episodes) > 1 && pl.epIdx >= 0 && pl.epIdx+1 < len(pl.episodes) {
 		nextIdx := pl.epIdx + 1
-		a.post(func() {
+		a.postTab(p, func() {
 			if a.pluginAlive(p) && p.player == pl && pl.epIdx+1 == nextIdx {
 				a.pluginPlayEpisodeFor(p, nextIdx)
 			}
 		})
 	} else if len(pl.episodes) == 0 && strings.TrimSpace(pl.stream.NextEpisodeToken) != "" {
 		nextTok := strings.TrimSpace(pl.stream.NextEpisodeToken)
-		a.post(func() {
+		a.postTab(p, func() {
 			if a.pluginAlive(p) && p.player == pl {
 				pl.wantEpID = ""
 				pl.wantEpToken = nextTok
@@ -2555,6 +2578,13 @@ func (a *app) pluginFinish(p *pluginApp, pl *pluginPlayer) {
 	} else {
 		pl.paused = true
 		pl.pauseMedia()
+		if p.playsVertically() {
+			a.postTab(p, func() {
+				if a.pluginAlive(p) && p.player == pl {
+					a.pluginNoteStep(p, pl.card.ID, 1)
+				}
+			})
+		}
 	}
 }
 
@@ -2581,7 +2611,7 @@ func (a *app) pluginHandoffFor(p *pluginApp) {
 	}
 	a.extHandoff(extStream{
 		url:   streamURL,
-		opts:  media.StreamOptions{Headers: headers, Client: mc, FilterAds: !pl.isLive()},
+		opts:  media.StreamOptions{Headers: headers, Client: mc, FilterAds: !pl.isLive(), ResponseTransform: pl.activeTransform},
 		title: title,
 		at:    pl.at(),
 	}, func() {
@@ -2737,7 +2767,7 @@ func (a *app) pluginPlayerInteract(p *pluginApp, pl *pluginPlayer, action string
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := inter.Interact(ctx, workID, action, wantOn)
 		cancel()
-		a.post(func() {
+		a.postTab(p, func() {
 			if !a.pluginAlive(p) || p.player != pl {
 				return
 			}
@@ -2775,10 +2805,17 @@ func (a *app) pluginWatchHeader(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 	showInteract := p.hasCap(plugin.CapInteract) && canInteract
 	ui.Column(c.Key(prefix+"-watch-head")).Padding(0, 2, 10, 2).Gap(5).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			rawText(c, title).FontSize(18.5).FontWeight(700).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			switch p.manifest.Player.Title {
+			case plugin.PlayerTitleHidden:
+				ui.Spacer(c)
+			case plugin.PlayerTitleWrap:
+				rawText(c, title).FontSize(18.5).FontWeight(boldWeight(700)).TextColor(pal.strong).MaxLines(4).Grow(1).Shrink(1).MinWidth(0)
+			default:
+				rawText(c, title).FontSize(18.5).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			}
 			if epTitle := pl.currentEpisodeTitle(); epTitle != "" {
 				ui.Row(c).Height(22).PaddingX(8).Radius(6).AlignItems(ui.Center).Background(pal.accent.Alpha(0.14)).Children(func() {
-					rawText(c, epTitle).FontSize(11.5).FontWeight(600).TextColor(pal.accent).SingleLine().MaxWidth(240)
+					rawText(c, epTitle).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine().MaxWidth(240)
 				})
 			}
 			a.localBookmarkPill(c, prefix+"-head-local-fav", pluginPlayerBookmarkItem(p, pl), 26, false)
@@ -2793,7 +2830,7 @@ func (a *app) pluginWatchHeader(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 					colBtn.Background(onOff(colBtn.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
 				}
 				colBtn.Children(func() {
-					ui.Text(c, tl(colLbl)).FontSize(11.5).FontWeight(600).TextColor(onOff(collected, pal.accent, pal.text)).SingleLine()
+					ui.Text(c, tl(colLbl)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(onOff(collected, pal.accent, pal.text)).SingleLine()
 				})
 				if colBtn.Clicked() {
 					a.pluginPlayerInteract(p, pl, plugin.InteractCollect)
@@ -2810,7 +2847,7 @@ func (a *app) pluginWatchHeader(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 					watchBtn.Background(onOff(watchBtn.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
 				}
 				watchBtn.Children(func() {
-					ui.Text(c, tl(watchLbl)).FontSize(11.5).FontWeight(600).TextColor(onOff(watched, ui.Hex("#10B981"), pal.text)).SingleLine()
+					ui.Text(c, tl(watchLbl)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(onOff(watched, ui.Hex("#10B981"), pal.text)).SingleLine()
 				})
 				if watchBtn.Clicked() {
 					a.pluginPlayerInteract(p, pl, plugin.InteractWatched)
@@ -2824,7 +2861,7 @@ func (a *app) pluginWatchHeader(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 					nb.Background(pal.pillHoverBg)
 				}
 				nb.Children(func() {
-					ui.Text(c, tl("下一集")).FontSize(11.5).FontWeight(600).TextColor(pal.text).SingleLine()
+					ui.Text(c, tl("下一集")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine()
 					ui.Icon(c, iconNext).Size(12, 12).TextColor(pal.text)
 				})
 				if nb.Clicked() {
@@ -2834,7 +2871,7 @@ func (a *app) pluginWatchHeader(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if s := strings.TrimSpace(card.Score); s != "" && s != "0" && s != "0.0" {
-				rawText(c, "★ "+s).FontSize(12).FontWeight(600).TextColor(ui.Hex("#ff9f43")).SingleLine()
+				rawText(c, "★ "+s).FontSize(12).FontWeight(boldWeight(600)).TextColor(ui.Hex("#ff9f43")).SingleLine()
 			}
 			if kindLbl := pluginCardKindLabel(card); kindLbl != "" {
 				ui.Row(c).Height(19).PaddingX(7).Radius(4).AlignItems(ui.Center).Background(pal.pillBg).Children(func() {
@@ -2865,7 +2902,7 @@ func (a *app) pluginLineAndDanmakuBar(c *ui.Context, p *pluginApp, pl *pluginPla
 		if len(pl.lines) > 0 {
 			linesRow := func() {
 				ui.Row(c.Key(prefix+"-lines-row")).Padding(8, 12).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					ui.Text(c, tl("播放线路")).FontSize(12).FontWeight(600).TextColor(pal.muted).Shrink(0)
+					ui.Text(c, tl("播放线路")).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.muted).Shrink(0)
 					maxShow := len(pl.lines)
 					if !pl.linesExpanded {
 						maxShow = min(12, len(pl.lines))
@@ -2892,7 +2929,7 @@ func (a *app) pluginLineAndDanmakuBar(c *ui.Context, p *pluginApp, pl *pluginPla
 							textCol = pal.faint
 						}
 						btn.Children(func() {
-							rawText(c, lbl).FontSize(11.5).FontWeight(onOff(selected, 600, 500)).
+							rawText(c, lbl).FontSize(11.5).FontWeight(boldWeight(onOff(selected, 600, 500))).
 								TextColor(textCol).SingleLine()
 						})
 						if btn.Clicked() {
@@ -2960,7 +2997,7 @@ func (a *app) pluginLineAndDanmakuBar(c *ui.Context, p *pluginApp, pl *pluginPla
 					dmToggle.Background(onOff(dmToggle.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
 				}
 				dmToggle.Children(func() {
-					ui.Text(c, tl(onOff(on, "弹 开", "弹 关"))).FontSize(11.5).FontWeight(600).
+					ui.Text(c, tl(onOff(on, "弹 开", "弹 关"))).FontSize(11.5).FontWeight(boldWeight(600)).
 						TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
 				})
 				if dmToggle.Clicked() {
@@ -3061,7 +3098,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 	ui.Column(c.Key(prefix+"-drawer")).Width(drawerW).Shrink(0).MinHeight(0).Radius(12).
 		Background(pal.raised).Border(1, pal.cardBorder).Clip().Children(func() {
 		ui.Row(c.Key(prefix+"-drawer-head")).Height(44).Padding(0, 10, 0, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("选集与季数")).FontSize(14).FontWeight(700).TextColor(pal.strong).Grow(1)
+			ui.Text(c, tl("选集与季数")).FontSize(14).FontWeight(boldWeight(700)).TextColor(pal.strong).Grow(1)
 			if len(pl.episodes) > 0 && pl.detail.Card.ContentKind != "movie" {
 				ui.Text(c, tl(fmt.Sprintf("共 %d 集", len(pl.episodes)))).FontSize(12).TextColor(pal.muted)
 			}
@@ -3085,7 +3122,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 			}
 			if len(pl.detail.Variants) > 1 {
 				ui.Column(c.Key(prefix + "-variants")).Gap(8).Children(func() {
-					ui.Text(c, tl("多季 / 版本切换")).FontSize(12).FontWeight(600).TextColor(pal.muted)
+					ui.Text(c, tl("多季 / 版本切换")).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.muted)
 					ui.Row(c).Gap(6).Wrap().Children(func() {
 						for i, v := range pl.detail.Variants {
 							sv := v
@@ -3099,7 +3136,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 								btn.Background(onOff(btn.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
 							}
 							btn.Children(func() {
-								rawText(c, lbl).FontSize(12).FontWeight(onOff(active, 600, 500)).
+								rawText(c, lbl).FontSize(12).FontWeight(boldWeight(onOff(active, 600, 500))).
 									TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
 							})
 							if btn.Clicked() {
@@ -3121,6 +3158,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 			}
 			if len(pl.episodes) == 0 {
 				ui.Text(c, tl("当前片源为单集或剧集列表为空")).FontSize(12.5).TextColor(pal.muted)
+				a.pluginRelatedSection(c, p, pl, drawerW)
 				return
 			}
 
@@ -3137,7 +3175,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 							sb.Background(onOff(sb.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
 						}
 						sb.Children(func() {
-							rawText(c, sName).FontSize(12).FontWeight(onOff(active, 600, 500)).
+							rawText(c, sName).FontSize(12).FontWeight(boldWeight(onOff(active, 600, 500))).
 								TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
 						})
 						if sb.Clicked() && !active {
@@ -3175,7 +3213,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 							rb.Background(onOff(rb.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
 						}
 						rb.Children(func() {
-							rawText(c, rangeLbl).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
+							rawText(c, rangeLbl).FontSize(11.5).FontWeight(boldWeight(onOff(active, 600, 500))).
 								TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
 						})
 						if rb.Clicked() {
@@ -3227,7 +3265,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 								tc = pal.muted
 								watchedEpisodeDot(c)
 							}
-							rawText(c, shortLbl).FontSize(12.5).FontWeight(onOff(active || watched, 700, 500)).
+							rawText(c, shortLbl).FontSize(12.5).FontWeight(boldWeight(onOff(active || watched, 700, 500))).
 								TextColor(tc).SingleLine()
 						})
 						if eb.Clicked() {
@@ -3237,6 +3275,7 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 				})
 			}
 
+			a.pluginRelatedSection(c, p, pl, drawerW)
 			if _, ok := p.commentsCapable(); ok {
 				if pl.comments == nil {
 					pl.comments = newPluginComments(pl.card.ID)
@@ -3246,6 +3285,16 @@ func (a *app) pluginDrawer(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawer
 			}
 		})
 	})
+}
+
+// pluginRelatedSection lists the works the plugin's detail names to watch next.
+func (a *app) pluginRelatedSection(c *ui.Context, p *pluginApp, pl *pluginPlayer, drawerW float32) {
+	if len(pl.detail.Related) == 0 {
+		return
+	}
+	const cols = 2
+	ui.Text(c, tl("相关推荐")).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.muted)
+	a.pluginCardGrid(c, p, "pl-"+p.id+"-related", pl.detail.Related, cols, (drawerW-24-barGutter-pluginPosterGap)/cols)
 }
 
 func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachFooter bool) {
@@ -3272,11 +3321,20 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		input := a.videoInput(func() { a.pluginTogglePlayFor(p) })
 		step := a.pluginStageWheelStep(p, pl)
 		wheelMode := a.pluginEffectiveWheelMode(p)
+		inPost := pluginIsTimeline(p) && !a.theater
 		video := input
 		input = func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputScroll {
-				wantStep := (wheelMode == pluginInputStep) != (ev.Mods&ui.Alt != 0)
-				if wantStep {
+				alt := ev.Mods&ui.Alt != 0
+				// In a post Alt trades scrolling for the sound; left unhandled, the
+				// wheel goes on to the post's scroll box (#1539).
+				if inPost && wheelMode != pluginInputStep {
+					if (wheelMode == pluginInputScroll) != alt {
+						return a.windowWheel(ev)
+					}
+					return video(ev)
+				}
+				if (wheelMode == pluginInputStep) != alt {
 					return step(ev)
 				}
 			}
@@ -3304,9 +3362,10 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		}
 
 		posterURL := pluginFirstNonEmpty(pl.detail.Card.PosterURL, pl.card.PosterURL)
+		fit := a.pluginVideoFit(p)
 		picture.Children(func() {
 			if pl.pl.vp != nil && !isPluginAudioPlayer(pl.pl.vp) {
-				a.mainVideo.video(c, pl.pl.vp, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
+				a.mainVideo.video(c, pl.pl.vp, false, ui.Element{}, radius).Fill().Fit(fit)
 			}
 			if isAudioStage {
 				a.pluginAudioStageCard(c, p, pl, posterURL)
@@ -3314,7 +3373,7 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 				if !videoPictureReady(pl.pl.vp) {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(0, 0, 0)).PassThrough().Children(func() {
 						if bmp := pluginStagePosterBitmap(p, pl, posterURL); bmp != nil {
-							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Contain).PassThrough()
+							ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(fit).PassThrough()
 						}
 					})
 				}
@@ -3329,10 +3388,14 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		at := pl.at()
 		dur := pl.duration()
 		a.pluginTick(p, pl, at, dur)
+		a.pluginDropSeekPeek(c)
 
 		if pluginHasDanmaku(p, pl) && !a.dmHidden(p.mode()) { // 清屏 leaves danmaku to 弹 (#1438)
 			a.pluginFeedCommentDanmaku(p, pl, dur)
 			top, height := a.danmakuBand(pl.pl.vp, bounds)
+			if fit == ui.Cover {
+				top, height = 0, bounds.H
+			}
 			ui.Box(c.Key(prefix + "-danmaku-band")).Absolute().Top(top).Left(0).Right(0).Height(height).PassThrough().Children(func() {
 				a.danmakuLayer(c, prefix+"-danmaku-layer", !pl.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 					if overBar || pl.hud.overlayHovered || !wantControls { // a hidden cursor holds none (#889)
@@ -3358,7 +3421,7 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 			ui.Box(c.Key(prefix + "-theater-drag")).Absolute().Top(0).Left(0).Right(0).Height(theaterDragH).DragWindow()
 		}
 		overlayHovered := false
-		if !a.clear && (a.theater || a.fullScreen()) {
+		if !a.clear && a.enlarged() {
 			overlayHovered = a.pluginStageTopOverlay(c, p, pl, alpha, wantControls)
 		}
 		pl.hud.overlayHovered = overlayHovered
@@ -3367,6 +3430,9 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		}
 
 		a.pluginControls(c, p, pl, pl.currentPos(), dur, bounds.W, alpha, wantControls)
+		if !overBar { // the seek bar's preview picture comes up there
+			a.pluginSkipButton(c, p, pl, at, dur)
+		}
 		if !a.clear && pl.pl.vp != nil {
 			a.miniProgress(c, prefix+"-mini-progress", a.fullScreen(), pl.at, dur, !pl.paused, alpha, pal.accent)
 		}
@@ -3459,11 +3525,11 @@ func (a *app) pluginAudioStageCard(c *ui.Context, p *pluginApp, pl *pluginPlayer
 				ui.Row(c.Key(prefix+"-audio-live-badge")).Height(24).PaddingX(10).Gap(6).Radius(12).AlignItems(ui.Center).
 					Background(pillBg).Border(1, pillBorder).PassThrough().Children(func() {
 					ui.Box(c).Size(7, 7).Radius(4).Background(dotColor).PassThrough()
-					ui.Text(c, tl(badgeText)).FontSize(11.5).FontWeight(700).TextColor(white).SingleLine().PassThrough()
+					ui.Text(c, tl(badgeText)).FontSize(11.5).FontWeight(boldWeight(700)).TextColor(white).SingleLine().PassThrough()
 				})
 			}
 
-			rawText(c, title).FontSize(19.5).FontWeight(700).TextColor(white).MaxLines(2).TextAlign(ui.Center).PassThrough()
+			rawText(c, title).FontSize(19.5).FontWeight(boldWeight(700)).TextColor(white).MaxLines(2).TextAlign(ui.Center).PassThrough()
 
 			if subtitle != "" {
 				rawText(c, subtitle).FontSize(12.5).TextColor(ui.RGBA(226, 232, 240, 0.8)).MaxLines(2).TextAlign(ui.Center).PassThrough()
@@ -3529,10 +3595,12 @@ func (a *app) pluginStageTopOverlay(c *ui.Context, p *pluginApp, pl *pluginPlaye
 				a.setFullScreen(false)
 			}
 		}
-		rawText(c, title).FontSize(15).FontWeight(700).TextColor(white).SingleLine().Shrink(1).MinWidth(0)
+		if p.manifest.Player.Title != plugin.PlayerTitleHidden {
+			rawText(c, title).FontSize(15).FontWeight(boldWeight(700)).TextColor(white).SingleLine().Shrink(1).MinWidth(0)
+		}
 		if epTitle := pl.currentEpisodeTitle(); epTitle != "" {
 			ui.Row(c).Height(24).PaddingX(9).Radius(12).AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.16)).Children(func() {
-				rawText(c, epTitle).FontSize(12).FontWeight(600).TextColor(white).SingleLine().MaxWidth(240)
+				rawText(c, epTitle).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).SingleLine().MaxWidth(240)
 			})
 		}
 		ui.Spacer(c)
@@ -3601,7 +3669,7 @@ func (a *app) pluginStageStatusOverlay(c *ui.Context, p *pluginApp, pl *pluginPl
 		if pl.pl.vp != nil && pl.pl.vp.Err() == nil && pl.switchingLineKey != "" {
 			ui.Row(c.Key(prefix+"-player-switching")).Absolute().Top(14).Right(14).Padding(7, 12).Radius(8).
 				Background(ui.RGBA(0, 0, 0, 0.66)).PassThrough().ZIndex(13).Children(func() {
-				ui.Text(c, tl(statusTxt)).FontSize(12).FontWeight(600).TextColor(white).PassThrough()
+				ui.Text(c, tl(statusTxt)).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).PassThrough()
 			})
 		} else {
 			ui.Column(c.Key(prefix + "-player-loading")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().ZIndex(13).Children(func() {
@@ -3700,7 +3768,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 				ui.Row(c.Key(prefix+"-live-pill")).Height(22).PaddingX(8).Gap(5).Radius(11).Margin(0, 6, 0, 4).
 					AlignItems(ui.Center).Background(ui.RGBA(239, 68, 68, 0.22)).Children(func() {
 					ui.Box(c).Size(6, 6).Radius(3).Background(ui.Hex("#EF4444"))
-					ui.Text(c, tl("直播")).FontSize(11.5).FontWeight(700).TextColor(white).SingleLine()
+					ui.Text(c, tl("直播")).FontSize(11.5).FontWeight(boldWeight(700)).TextColor(white).SingleLine()
 				})
 			} else {
 				shown := at
@@ -3739,7 +3807,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 				a.pluginSpeedMenu(c, p, pl)
 			}
 			if canSkip {
-				a.dramaSkipMenu(c, show[pluginPlayerBarSkip], prefix+"-skip", &pl.skip, at, dur, 0)
+				a.dramaSkipMenu(c, show[pluginPlayerBarSkip], prefix+"-skip", &pl.skip, at, dur, pl.skipHint(dur))
 			}
 			a.pluginVolumeButton(c, p, pl)
 			a.fitButton(c, prefix+"-fit", fit)
@@ -3756,7 +3824,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 			if iconButton(c.Key(prefix+"-theater"), onOff(a.theater && !a.fullScreen(), iconUnfill, iconFillWindow), 16, white, onOff(a.theater && !a.fullScreen(), "退出网页全屏", "网页全屏")).Clicked() {
 				a.toggleTheater()
 			}
-			full := a.fullScreen()
+			full := a.videoFull()
 			if show[pluginPlayerBarRotate] {
 				a.rotateVideoButton(c)
 			}
@@ -3841,6 +3909,9 @@ func (a *app) pluginProgress(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
 			im, fr := a.pluginSeekPreviewFor(p, pl, hoverAt, dur)
 			seekTip(c, im, fr, w, pointer, hoverAt, biliClock(hoverAt))
+			if vp := a.pluginSeekPeek(c, p, pl, hoverAt); vp != nil {
+				seekPeekBox(c, vp, w, pointer)
+			}
 		})
 	}
 }
@@ -3854,7 +3925,7 @@ func (a *app) pluginLineMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 		btn.Background(ui.RGBA(255, 255, 255, 0.24))
 	}
 	btn.Children(func() {
-		rawText(c, lbl).FontSize(12).FontWeight(600).TextColor(white).SingleLine().MaxWidth(112)
+		rawText(c, lbl).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).SingleLine().MaxWidth(112)
 	})
 	menuW := float32(196)
 	if slices.ContainsFunc(pl.lines, func(l plugin.LineOption) bool { return len([]rune(pluginLineOptionLabel(l))) > 18 }) {
@@ -3879,7 +3950,7 @@ func (a *app) pluginLineMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 					textCol = vid.faint
 				}
 				row.Children(func() {
-					rawText(c, optLbl).FontSize(12.5).FontWeight(onOff(active, 700, 500)).
+					rawText(c, optLbl).FontSize(12.5).FontWeight(boldWeight(onOff(active, 700, 500))).
 						TextColor(textCol).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				})
 				if row.Clicked() {
@@ -3931,7 +4002,7 @@ func (a *app) pluginSubtitleMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) 
 						row.Background(vid.press)
 					}
 					row.Children(func() {
-						rawText(c, lbl).FontSize(12.5).FontWeight(onOff(on, 700, 500)).
+						rawText(c, lbl).FontSize(12.5).FontWeight(boldWeight(onOff(on, 700, 500))).
 							TextColor(onOff(on, vid.accent, vid.text)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					})
 					if row.Clicked() {
@@ -3960,9 +4031,9 @@ func (a *app) pluginSubtitleMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) 
 					row.Children(func() {
 						ui.Row(c).Height(18).PaddingX(5).Radius(4).AlignItems(ui.Center).
 							Background(onOff(on, vid.accent.Alpha(0.22), ui.RGBA(255, 255, 255, 0.12))).Children(func() {
-							ui.Text(c, tl("内嵌")).FontSize(10.5).FontWeight(700).TextColor(onOff(on, vid.accent, vid.text.Alpha(0.75))).SingleLine()
+							ui.Text(c, tl("内嵌")).FontSize(10.5).FontWeight(boldWeight(700)).TextColor(onOff(on, vid.accent, vid.text.Alpha(0.75))).SingleLine()
 						})
-						rawText(c, title).FontSize(12.5).FontWeight(onOff(on, 700, 500)).
+						rawText(c, title).FontSize(12.5).FontWeight(boldWeight(onOff(on, 700, 500))).
 							TextColor(onOff(on, vid.accent, vid.text)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					})
 					if row.Clicked() {
@@ -4010,7 +4081,7 @@ func (a *app) pluginVolumeButton(c *ui.Context, p *pluginApp, pl *pluginPlayer) 
 	btn := iconButton(c.Key(prefix+"-volume"), icon, 17, white, "音量").HandleInput(a.volumeWheel(a.nudgeVolume))
 	a.volumeMenu(c, prefix+"-volume-menu", btn, &pl.volumeOpen, a.nudgeVolume, func() {
 		if v, ok := a.volumeControl(c, prefix+"-volume", "音量大小", a.loudness(), &a.bar().held); ok {
-			a.setVolume(v, false)
+			a.setVolumeManually(v, false)
 		}
 	})
 }

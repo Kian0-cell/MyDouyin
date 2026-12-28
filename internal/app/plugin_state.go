@@ -28,6 +28,7 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/netproxy"
 	"douyin/internal/plugin"
+	"douyin/internal/yt"
 )
 
 const (
@@ -149,7 +150,7 @@ func decodePluginLogoBitmap(raw []byte) *ui.Bitmap {
 		if existing != nil {
 			return existing
 		}
-		if bmp, err := ui.DecodeBitmap(raw); err == nil && bmp != nil {
+		if bmp, err := ui.DecodeBitmap(plugin.NormalizeIconPNG(raw)); err == nil && bmp != nil {
 			pluginModesMu.Lock()
 			if cur := pluginBitmapsByHash[sum]; cur != nil {
 				pluginModesMu.Unlock()
@@ -605,6 +606,7 @@ type pluginApp struct {
 	id       string
 	manifest plugin.Manifest
 	inst     plugin.Instance
+	openErr  string // why inst is nil
 	hist     *plugin.HistoryStore
 	proxyURL string
 	img      *images
@@ -1025,6 +1027,9 @@ func (p *pluginApp) initImages(a *app) {
 		Transport: tr,
 		Timeout:   15 * time.Second,
 	}
+	if pluginIsRedditTimeline(p) && !testing.Testing() {
+		p.tl.host.svc = yt.New(yt.Config{HTTPClient: hc})
+	}
 	referer := strings.TrimSpace(p.manifest.Network.ImageReferer)
 	pid := p.id
 	im := newImages(func(ref string) ([]byte, error) {
@@ -1052,6 +1057,10 @@ func (p *pluginApp) initImages(a *app) {
 			if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 				return nil, fmt.Errorf("plugin %s: external image disabled in unit test", pid)
 			}
+		}
+		referer := referer
+		if hostMatchesDomain(strings.ToLower(u.Hostname()), "hdslb.com") {
+			referer = "" // Bilibili's pictures, in a link's card, refuse another site's
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1136,8 +1145,9 @@ func (a *app) ensurePlugin(id string) *pluginApp {
 		return a.plugins[id]
 	}
 	inst, err := reg.Open(id)
+	openErr := ""
 	if err != nil {
-		inst = nil
+		inst, openErr = nil, err.Error()
 	}
 	var hist *plugin.HistoryStore
 	if inst != nil {
@@ -1150,7 +1160,7 @@ func (a *app) ensurePlugin(id string) *pluginApp {
 		a.plugins = map[string]*pluginApp{}
 	}
 	if existing := a.plugins[id]; existing != nil {
-		existing.manifest = m
+		existing.manifest, existing.openErr = m, openErr
 		if inst != nil && existing.inst != inst {
 			if existing.webSession != nil {
 				existing.closeWebLogin()
@@ -1164,6 +1174,8 @@ func (a *app) ensurePlugin(id string) *pluginApp {
 		return existing
 	}
 	p := newPluginApp(id, m, inst, hist, a.proxyURL)
+	p.openErr = openErr
+	a.startInstance(p)
 	p.initImages(a)
 	a.plugins[id] = p
 	return p
@@ -1367,7 +1379,7 @@ func (a *app) pluginEscape() bool {
 			}
 		}
 	}
-	if a.theater || a.fullScreen() {
+	if a.enlarged() {
 		a.setFullScreen(false)
 		return true
 	}
@@ -2395,6 +2407,7 @@ func (a *app) pluginReloadAfterAuth(p *pluginApp) {
 		p.tl.transFetched = nil
 		p.tl.transBusy = nil
 		p.tl.transErr = nil
+		p.tl.host.queue = nil
 	} else if p.catalog != nil {
 		p.catalog.reset()
 	}

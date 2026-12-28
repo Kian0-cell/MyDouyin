@@ -27,7 +27,6 @@ const (
 	sabrMaxRedirectChain = 5  // max redirects before forcing fallback/reload
 	sabrMaxReloadsCall   = 2
 	sabrMaxReloadsPlan   = 6
-	sabrMaxPoRefreshes   = 2
 	sabrMaxNetRetries    = 2
 	sabrMaxFetchSteps    = 6
 
@@ -43,6 +42,12 @@ const (
 // on its sidx timeline, which a broadcast does not have. The MPEG-TS bridge
 // remuxes a broadcast segment by segment (serveLiveTSSegment).
 var ErrSABRLiveUnsupported = errors.New("media: SABR live streams need the fMP4 or MPEG-TS bridge")
+
+// SourceError is a stream its server did not give, before any decoder saw it.
+type SourceError struct{ Err error }
+
+func (e *SourceError) Error() string { return e.Err.Error() }
+func (e *SourceError) Unwrap() error { return e.Err }
 
 // SABRTrack describes one elementary YouTube SABR stream (video or audio).
 type SABRTrack struct {
@@ -94,7 +99,9 @@ type SABRSource struct {
 	// playlists list the newest segments fetched instead of a fixed timeline.
 	Live bool
 
-	OnReload  func(ctx context.Context, reloadToken string) (SABRReloadResult, error)
+	// OnReload fetches the stream anew. rejected tells that YouTube turned
+	// away its proof and a fresh one, so the same stream again would not help.
+	OnReload  func(ctx context.Context, rejected bool) (SABRReloadResult, error)
 	OnMintPo  func(ctx context.Context) ([]byte, error)
 	OnSolveN  func(ctx context.Context, origN string) (string, error)
 	OnBackoff func(wait time.Duration)
@@ -351,6 +358,7 @@ type sabrPlan struct {
 	lastSolvedN      string
 	ustreamerCfg     []byte
 	poToken          []byte
+	poRenewed        bool // a fresh poToken was asked for since YouTube last accepted one
 	playbackCookie   []byte
 	sabrContexts     map[int][]byte
 	activeCtxTypes   map[int]bool
@@ -881,22 +889,22 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 	}
 
 	var (
-		reloads     int
-		poRefreshes int
-		redirects   int
-		netRetries  int
-		ctxRetries  int
-		trace       []string
+		reloads    int
+		minted     bool
+		redirects  int
+		netRetries int
+		ctxRetries int
+		trace      []string
 	)
 	seenRedirects := map[string]int{}
 
-	tryReload := func(token string) (bool, error) {
+	tryReload := func(rejected bool) (bool, error) {
 		if p.src.OnReload == nil || reloads >= sabrMaxReloadsCall || p.reloadCount >= sabrMaxReloadsPlan {
 			return false, nil
 		}
 		reloads++
 		p.reloadCount++
-		reloaded, rerr := p.src.OnReload(ctx, token)
+		reloaded, rerr := p.src.OnReload(ctx, rejected)
 		if rerr != nil {
 			return false, fmt.Errorf("media: SABR reload failed: %w", rerr)
 		}
@@ -983,7 +991,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 		}
 		if resp.StatusCode == http.StatusForbidden {
 			trace = append(trace, "http403")
-			if ok, reloadErr := tryReload(""); reloadErr == nil && ok {
+			if ok, reloadErr := tryReload(false); reloadErr == nil && ok {
 				continue
 			}
 			return nil, fmt.Errorf("media: SABR upstream HTTP %d", resp.StatusCode)
@@ -1045,6 +1053,13 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 			}
 		}
 
+		switch parsed.protectionState {
+		case sabrProtectionOK:
+			p.poRenewed = false
+		case sabrProtectionPending:
+			p.renewPoLocked()
+		}
+
 		// Apply all control state updates from UMP response before branching.
 		if len(parsed.playbackCookie) > 0 {
 			p.playbackCookie = parsed.playbackCookie
@@ -1096,7 +1111,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 		if parsed.sabrError != "" {
 			trace = append(trace, "err:"+parsed.sabrError)
 			if reloads == 0 {
-				if ok, reloadErr := tryReload(""); reloadErr == nil && ok {
+				if ok, reloadErr := tryReload(false); reloadErr == nil && ok {
 					continue
 				}
 			}
@@ -1104,7 +1119,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 		}
 		if parsed.reloadToken != "" {
 			trace = append(trace, "reload")
-			ok, reloadErr := tryReload(parsed.reloadToken)
+			ok, reloadErr := tryReload(false)
 			if reloadErr != nil {
 				return nil, reloadErr
 			}
@@ -1117,12 +1132,8 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 			if parsed.redirectURL != "" {
 				p.applyRedirectLocked(ctx, parsed.redirectURL)
 			}
-			maxPo := sabrMaxPoRefreshes
-			if parsed.protectionMaxRetry > 0 && parsed.protectionMaxRetry < maxPo {
-				maxPo = parsed.protectionMaxRetry
-			}
-			if p.src.OnMintPo != nil && poRefreshes < maxPo {
-				poRefreshes++
+			if p.src.OnMintPo != nil && !minted {
+				minted = true
 				if tok, merr := p.src.OnMintPo(ctx); merr == nil && len(tok) > 0 {
 					p.poToken = tok
 					if parsed.backoffMs > 0 {
@@ -1133,7 +1144,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 					continue
 				}
 			}
-			if ok, reloadErr := tryReload(""); reloadErr == nil && ok {
+			if ok, reloadErr := tryReload(true); reloadErr == nil && ok {
 				continue
 			}
 			return nil, errors.New("media: YouTube SABR stream protection rejected (status=3)")
@@ -1145,7 +1156,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 			trace = append(trace, "redir")
 			if seenRedirects[hostKey] >= 2 || redirects > sabrMaxRedirectChain {
 				trace = append(trace, "redir-loop")
-				if ok, reloadErr := tryReload(""); reloadErr == nil && ok {
+				if ok, reloadErr := tryReload(false); reloadErr == nil && ok {
 					continue
 				}
 				if fb, ok := sabrNextFallbackURL(p.sabrURL); ok {
@@ -1203,7 +1214,7 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 		}
 		if reloads == 0 && !p.src.Live { // an empty answer at a broadcast's head is no fault
 			trace = append(trace, "empty-reload")
-			if ok, reloadErr := tryReload(""); reloadErr == nil && ok {
+			if ok, reloadErr := tryReload(false); reloadErr == nil && ok {
 				continue
 			}
 		}
@@ -1212,7 +1223,31 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 	return nil, fmt.Errorf("media: SABR exceeded redirect/retry limit (%s)", strings.Join(trace, " -> "))
 }
 
+// renewPoLocked mints a fresh poToken behind the playback. Status 2 is YouTube
+// playing on without having accepted the one sent: about a minute into the
+// video it turns to status 3 and sends no more media (#1642). Caller holds
+// p.fetchMu.
+func (p *sabrPlan) renewPoLocked() {
+	if p.poRenewed || p.src.OnMintPo == nil {
+		return
+	}
+	p.poRenewed = true
+	stream := p.ustreamerCfg
+	go func() {
+		tok, err := p.src.OnMintPo(p.life)
+		if err != nil || len(tok) == 0 {
+			return
+		}
+		p.fetchMu.Lock()
+		defer p.unlockFetch()
+		if &stream[0] == &p.ustreamerCfg[0] { // not reloaded meanwhile, which brings its own
+			p.poToken = tok
+		}
+	}()
+}
+
 func (p *sabrPlan) applyReloadLocked(r SABRReloadResult) {
+	p.poRenewed = false
 	if r.StreamingURL != "" {
 		p.sabrURL = r.StreamingURL
 		if u, err := url.Parse(r.StreamingURL); err == nil {

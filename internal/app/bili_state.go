@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -594,6 +595,8 @@ func (a *app) biliOpenMineTab(tab int) {
 			}
 		case biliMineTabWatchLater:
 			a.biliLoadWatchLater()
+		case biliMineTabFollowings:
+			a.biliLoadFollowings(true)
 		}
 		return
 	}
@@ -684,8 +687,9 @@ func (a *app) biliLoadHome(tid int, reset bool) {
 			if tid == 0 {
 				pull := alreadyHave == 0 && tries == 0
 				if recSrc == biliRecSourceApp {
-					raw, pageErr = svc.AppRecommend(ctx, nextPage, pull)
+					raw, pageErr = svc.AppRecommend(ctx, 0, pull)
 					if pageErr != nil || len(raw) == 0 {
+						log.Printf("bili: app recommend fallback to web (err=%v, items=%d)", pageErr, len(raw))
 						webRaw, webErr := svc.Recommend(ctx, nextPage)
 						if webErr == nil && len(webRaw) > 0 {
 							raw, pageErr = webRaw, nil
@@ -1154,7 +1158,15 @@ func (a *app) biliLoadSearchUsers(p *biliPage, reset bool) {
 	if b == nil || b.svc == nil || p == nil || p.userResults == nil {
 		return
 	}
-	l := p.userResults
+	svc, q := b.svc, p.query
+	a.biliLoadUsers(p.userResults, reset, func(ctx context.Context, page int) ([]bili.SearchUser, bool, error) {
+		return svc.SearchUsers(ctx, q, page)
+	})
+}
+
+// biliLoadUsers adds the next page fetch gives to l, or its first after a reset.
+func (a *app) biliLoadUsers(l *biliUserList, reset bool, fetch func(ctx context.Context, page int) ([]bili.SearchUser, bool, error)) {
+	b := a.bili
 	if reset {
 		l.reset()
 	}
@@ -1163,10 +1175,10 @@ func (a *app) biliLoadSearchUsers(p *biliPage, reset bool) {
 	}
 	l.loading = true
 	l.err = ""
-	gen, reqPage, q, svc := l.gen, max(1, l.page), p.query, b.svc
+	gen, reqPage := l.gen, max(1, l.page)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		items, hasMore, err := svc.SearchUsers(ctx, q, reqPage)
+		items, hasMore, err := fetch(ctx, reqPage)
 		cancel()
 		a.post(func() {
 			if !a.ownsBili(b) || l.gen != gen {

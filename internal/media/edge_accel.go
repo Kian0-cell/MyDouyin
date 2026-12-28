@@ -132,15 +132,13 @@ var (
 	}
 
 	// Large-file updater/asset client without whole-request timeout (per-chunk stall watchdog guards stalls).
-	// Explicitly disables HTTP/2 (TLSNextProto empty map + ForceAttemptHTTP2: false) so parallel
-	// Range download workers each get an independent TCP connection instead of suffering HTTP/2
-	// single-connection head-of-line blocking on cross-ocean Cloudflare links.
+	// Uses HTTP/2 multiplexing so concurrent Range workers share warm TLS connections without
+	// repeated handshake overhead on Cloudflare edges.
 	edgeDownloadClient = &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 edgeProxyFunc,
 			DialContext:           edgeDialContext,
-			ForceAttemptHTTP2:     false,
-			TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,
 			MaxConnsPerHost:       16,

@@ -567,6 +567,9 @@ func (s *scriptInstance) hostGlobals(w *runtimeWorker) map[string]any {
 				"proxyUrl": proxyURL,
 				"direct":   direct,
 			}
+			if ua := s.manifest.Network.UserAgent; ua != "" {
+				cfg["userAgent"] = ua
+			}
 			if !s.legacyHostConfig {
 				cfg["hevcAudioProbe"] = true
 				cfg["cctvH5E"] = media.H5EAvailable()
@@ -601,6 +604,13 @@ func (s *scriptInstance) hostGlobals(w *runtimeWorker) map[string]any {
 			}
 			sum := md5.Sum([]byte(msg))
 			return moejs.String(hex.EncodeToString(sum[:])), nil
+		}),
+		"toSimplifiedChinese": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			text, err := jsArgToString(r, args, 0)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			return moejs.String(toSimplifiedChinese(text)), nil
 		}),
 		"randomHex": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			n := int32(16)
@@ -1422,6 +1432,7 @@ func (s *scriptInstance) Comments(ctx context.Context, workID, cursor, rootComme
 		return []moejs.Value{
 			moejs.String(workID), moejs.String(cursor),
 			moejs.String(rootCommentID), moejs.String(replyCursor),
+			moejs.Bool(ctx.Value(avatarsLaterKey{}) != nil),
 		}, nil
 	}, &out)
 	if err != nil {

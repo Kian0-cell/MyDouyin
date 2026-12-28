@@ -124,6 +124,9 @@ var releaseMirrors = []struct {
 	{"mydouyin-ios-", "Kian0-cell/MyDouyin", "mobile-latest", false},
 	{"companion-latest.json", "Kian0-cell/MyDouyin", "", true},
 	{"update-", "Kian0-cell/MyDouyin", "", false},
+	{"XoDouyin", "Kian0-cell/MyDouyin", "", false},
+	{"xodouyin-", "Kian0-cell/MyDouyin", "", false},
+	{"xodouyin_", "Kian0-cell/MyDouyin", "", false},
 	{"mydouyin-", "Kian0-cell/MyDouyin", "", false},
 	{"mydouyin_", "Kian0-cell/MyDouyin", "", false},  // .deb
 	{"SHA256SUMS", "Kian0-cell/MyDouyin", "", false}, // the TV's legacy update check (#304)
@@ -780,7 +783,7 @@ func releaseCandidates(f releaseFile, x *ReleaseIndex, rawQuery string) []mirror
 	gh := *f.github
 	add(mirrorCandidate{id: "github", url: &gh, isDirectGitHub: true})
 	if f.cdn != nil {
-		add(mirrorCandidate{id: "jsdelivr", url: f.cdn})
+		add(mirrorCandidate{id: "jsdelivr", url: f.cdn, foreign: true})
 	}
 	mirrors := defaultGitHubProxyMirrors
 	if x != nil {

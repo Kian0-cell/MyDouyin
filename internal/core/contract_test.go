@@ -16,6 +16,7 @@ import (
 	"douyin/internal/bili"
 	"douyin/internal/comic"
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 	"douyin/internal/plugin"
 )
 
@@ -47,6 +48,7 @@ func contractFixtures() map[string]any {
 	}
 	settings := defaultSettings
 	settings.DanmakuBlock = []string{"剧透"}
+	settings.DanmakuBelowHeader = true
 	settings.PreferredQuality = "1080P"
 	settings.BiliAudioQuality = "flac"
 	settings.YouTubeQuality = 1440
@@ -58,6 +60,7 @@ func contractFixtures() map[string]any {
 	settings.DouyinFilter.Commerce, settings.DouyinFilter.AdsInPicks = true, true
 	settings.DouyinFilter.BlockedAuthors = []dy.BlockedAuthor{{SecUID: "sec-ad", UID: "9", Name: "官方号"}}
 	settings.DouyinFilter.Keywords = []string{"广告"}
+	settings.DouyinFilter.SkipPhotos = true
 	settings.HideDouyinHot = true
 	settings.HideTVBoxDisk = true
 	settings.HiddenModes = []Mode{ModeTikTok}
@@ -68,8 +71,11 @@ func contractFixtures() map[string]any {
 	settings.DoubleTapSeek = false
 	settings.BackgroundPlayback = true
 	settings.Incognito = true
+	settings.IncognitoSources = map[hub.Source]bool{hub.Bili: false}
 	settings.ReleaseSource = "wget.la"
+	settings.PluginMarketURLs = []string{"https://plugins.example.com/index.json"}
 	settings.RefreshOnEnter = true
+	settings.AutoTranslate = true
 	settings.BiliSponsor = true
 	settings.BiliSponsorServer = "https://bsb.example.com"
 	return map[string]any{
@@ -105,6 +111,7 @@ func contractFixtures() map[string]any {
 				Verify: &VerifyChallenge{
 					PageURL:  "https://www.douyin.com/user/self",
 					ProbeURL: "https://www.douyin.com/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id=1&comment_id=2&cut_version=1&cursor=0&count=20&item_type=0",
+					ProbeHeaders: map[string]string{"bd-ticket-guard-version": "2"},
 				},
 			},
 		},
@@ -148,6 +155,7 @@ func contractFixtures() map[string]any {
 			IconURL:      "/api/v1/modes/notes/icon",
 			IsPlugin:     true,
 			Layout:       plugin.LayoutWaterfall,
+			Player:       plugin.PlayerSpec{Flow: plugin.PlayerFlowVertical, Fit: plugin.PlayerFitCover, Title: plugin.PlayerTitleHidden},
 		},
 		"mediaCard": card,
 		"channelsResponse": map[string]any{
@@ -269,6 +277,7 @@ func contractFixtures() map[string]any {
 			Subtitle:          "第1集",
 			PubTime:           "2026-12-13",
 			IPLabel:           "广东",
+			AINotice:          "作者声明：内容由 AI 生成",
 			Author:            "UP主",
 			AuthorID:          "12345",
 			AuthorAvatar:      "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg&source=bili",
@@ -351,7 +360,7 @@ func contractFixtures() map[string]any {
 			Items: []Comment{
 				{
 					ID: "c1", Author: "观众", Text: "不错", TimeText: "刚刚", Location: "广东", ReplyTo: "作者",
-					LikeCount: 3, Liked: true, ReplyCount: 1, Pinned: true, Level: 6, VIP: true, IsAuthor: true,
+					LikeCount: 3, Liked: true, ReplyCount: 1, Pinned: true, Level: 6, VIP: true, IsAuthor: true, Translatable: true,
 					Images: []string{"https://example.com/comment.jpg"},
 					Segments: []CommentSegment{
 						{Kind: "text", Text: "不错"},
@@ -368,10 +377,13 @@ func contractFixtures() map[string]any {
 			NextCursor: "p2",
 			HasMore:    true,
 			Total:      26000,
+			SearchWord: "行者书单",
 		},
 		"commentPostRequest": CommentPostRequest{ID: "BV1xx411c7mD", Text: "回复一下", ReplyID: "c1", ReplyToReplyID: "r1"},
 		"commentLikeRequest": CommentLikeRequest{ID: "BV1xx411c7mD", CommentID: "c1", Like: true},
 		"commentLikeResult":  map[string]bool{"liked": true},
+		"fanqieSources":      FanqieSources{Sources: []FanqieSource{{ID: "demo", Name: "演示书源", BaseURL: "https://books.example", Enabled: true, Readable: true}}, Added: 1},
+		"commentTranslation": CommentTranslation{Texts: []string{"讲得真透彻！"}},
 		"liveCommentRequest": LiveCommentRequest{Source: ModeLive, ID: "douyin:123456", Text: "主播好"},
 		"liveCommentResult":  LiveCommentResult{Item: DanmakuItem{Text: "主播好", User: "我", Mode: 1}},
 		"liveFollowRequest":  LiveFollowRequest{Input: "https://www.huya.com/660000"},
@@ -492,6 +504,7 @@ func contractFixtures() map[string]any {
 			"engineUrl":     "http://192.168.1.10:43221",
 			"filterAds":     true,
 		},
+		"tvSkipRule":       TVSkipRule{ID: "site::42", IntroSec: 90, OutroSec: 60},
 		"addSourceRequest": TVSourceInput{Kind: "disk", Name: "家里 NAS", URL: "http://192.168.1.20:5005", Type: "webdav", Username: "admin", Password: "secret", Token: ""},
 		"importSourcesRequest": TVImportInput{
 			Text: `{"urls":[{"name":"主源","url":"https://example.com/a.json"}]}`,
@@ -512,8 +525,10 @@ func contractFixtures() map[string]any {
 			Cover: "https://example.com/cover.jpg", Aspect: "16:9", EpisodeIndex: 0, EpisodeID: "ep1", Quality: "80",
 			MediaType: "video", StreamType: "progressive", Status: DownloadCompleted, Progress: 1,
 			BytesDone: 52428800, BytesTotal: 52428800,
-			FilePath:  "/data/user/0/dev.margbug.mydouyin.tv/files/core/downloads/dl-1.mp4",
-			FileURL:   "http://127.0.0.1:43210/api/v1/downloads/dl-1/file?token=abc",
+			FilePath:        "/data/user/0/dev.margbug.mydouyin.tv/files/core/downloads/dl-1.mp4",
+			FileURL:         "http://127.0.0.1:43210/api/v1/downloads/dl-1/file?token=abc",
+			DanmakuEndpoint: "/api/v1/downloads/dl-1/danmaku",
+			TotalEpisodes:   12, PositionSec: 145, DurationSec: 620, Watched: true, SkipIntroSec: 90, SkipOutroSec: 60,
 			CreatedAt: "2026-12-03T18:00:00Z", UpdatedAt: "2026-12-03T18:05:00Z",
 		}}},
 		"eventDownloadUpdated": Event{
@@ -525,6 +540,14 @@ func contractFixtures() map[string]any {
 			},
 		},
 		"companionSyncResult": syncResult{Files: 3, History: 42},
+		"hongguoUpdatesResult": hgUpdatesResult{Checked: 4, Updated: 2},
+		"companionSyncSkipped": syncResult{Files: 3, SkippedPlugins: []string{"mine（脚本有错）"}},
+		"pluginInstallResult": map[string]any{"ok": true, "plugin": PluginInfo{ID: "mine", Name: "Mine", Label: "我的插件", Version: "1.0.0"}},
+		"castStatus": castStatus{
+			Devices: []CastDevice{{ID: "uuid:tv", Name: "客厅电视"}},
+			Casting: &CastSession{Device: CastDevice{ID: "uuid:tv", Name: "客厅电视"}, Title: "片名 · 第1集"},
+		},
+		"castRequest": castRequest{SessionID: "sess-1", DeviceID: "uuid:tv", Title: "片名 · 第1集"},
 		"diskListing": map[string]any{
 			"entries": []map[string]any{
 				{"id": "remote:d1:/a.mp4", "cover": "", "name": "a.mp4", "path": "/a.mp4", "isDir": false, "size": 1024, "isVideo": true, "url": ""},
@@ -724,11 +747,18 @@ func contractFixtures() map[string]any {
 			User:          "me@example.com",
 			PasswordSet:   true,
 			PassphraseSet: true,
+			AutoSync:      true,
+			SyncedAt:      1798300800000,
+			SyncUp:        3,
+			SyncDown:      2,
+			SyncError:     "WebDAV 用户名或密码不对",
 		},
 		"webdavPatch": WebDAVPatch{
 			URL:        new("https://dav.jianguoyun.com/dav/MyDouyin/"),
 			Passphrase: new("correct horse"),
+			AutoSync:   new(true),
 		},
+		"webdavSync": map[string]any{"resumed": true},
 		"webdavResult": WebDAVResult{Logins: 3, TVBoxSubscriptions: 2},
 		"diagnosticsSnapshot": DiagnosticsSnapshot{
 			Report:    "MyDouyin 0.3.12-tv (312)\n设备  Dangbei B3\nAndroid 9  SDK=28",

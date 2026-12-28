@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,11 +109,11 @@ func installerName(goos, arch, version string) string {
 	case version == "":
 		return ""
 	case goos == "windows":
-		return "mydouyin-setup-" + version + "-" + arch + ".exe"
+		return "xodouyin-setup-" + version + "-" + arch + ".exe"
 	case goos == "darwin":
-		return "mydouyin-" + version + "-" + arch + ".dmg"
+		return "xodouyin-" + version + "-" + arch + ".dmg"
 	case goos == "linux" && arch == "amd64":
-		return "mydouyin_" + version + "_amd64.deb"
+		return "xodouyin_" + version + "_amd64.deb"
 	}
 	return ""
 }
@@ -127,12 +126,14 @@ func (a *app) manualUpdateButtons(c *ui.Context) {
 		if a.upd.found != nil && a.upd.found.Version != "" {
 			if ui.Button(c.Key("copy-link"), tl("复制镜像链接")).Clicked() {
 				tag := "v" + strings.TrimPrefix(a.upd.found.Version, "v")
-				if ok, _, edgeDL := media.EdgeReleaseEndpoints(tag, "XoDouyin.exe"); ok && edgeDL != "" {
+				if r2Base := netproxy.DefaultR2ReleaseBase(); r2Base != "" {
+					writeClipboardText(r2Base + "/releases/" + url.PathEscape(tag) + "/XoDouyin.exe")
+				} else if ok, _, edgeDL := media.EdgeReleaseEndpoints(tag, "XoDouyin.exe"); ok && edgeDL != "" {
 					writeClipboardText(edgeDL)
 				} else {
 					writeClipboardText("https://github.com/Kian0-cell/MyDouyin/releases/download/" + tag + "/XoDouyin.exe")
 				}
-				a.toast = "已复制安装包的加速链接，可粘贴到浏览器下载"
+				a.toast = "已复制 R2 极速下载链接，可粘贴到浏览器下载"
 			}
 		}
 	})
@@ -181,6 +182,8 @@ type githubReleasePayload struct {
 	Assets      []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
+		R2URL              string `json:"r2_url"`
+		R2VersionedURL     string `json:"r2_versioned_url"`
 		Size               int64  `json:"size"`
 	} `json:"assets"`
 }
@@ -244,7 +247,7 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 		go func() {
 			rCtx, rCancel := context.WithTimeout(raceCtx, 4500*time.Millisecond)
 			defer rCancel()
-			p, st, e := fetchGitHubReleasePayload(rCtx, directMirrorHTTP1Client, r2Latest, false)
+			p, st, e := fetchGitHubReleasePayload(rCtx, directMirrorHTTP2Client, r2Latest, false)
 			ch <- checkRes{p, st, e}
 		}()
 		if enabledEdge && edgeLatest != "" {
@@ -303,20 +306,30 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 	if runtime.GOOS == "windows" {
 		var exeURL, exeName, setupURL, setupName string
 		var exeSize, setupSize int64
+		var setupIsXo bool
 		archSuffix := "-" + runtime.GOARCH + ".exe"
 		for _, asset := range payload.Assets {
-			if asset.BrowserDownloadURL == "" {
+			dlURL := strings.TrimSpace(asset.BrowserDownloadURL)
+			if dlURL == "" {
+				dlURL = strings.TrimSpace(asset.R2VersionedURL)
+			}
+			if dlURL == "" {
+				dlURL = strings.TrimSpace(asset.R2URL)
+			}
+			if dlURL == "" {
 				continue
 			}
 			nameLower := strings.ToLower(asset.Name)
 			switch {
 			case nameLower == "xodouyin.exe":
-				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+				exeURL, exeName, exeSize = dlURL, asset.Name, asset.Size
 			case nameLower == "mydouyin.exe" && exeURL == "":
-				exeURL, exeName, exeSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+				exeURL, exeName, exeSize = dlURL, asset.Name, asset.Size
 			case (strings.Contains(nameLower, "setup") && strings.HasSuffix(nameLower, ".exe")) || strings.HasSuffix(nameLower, ".msi"):
-				if setupURL == "" || strings.HasSuffix(nameLower, archSuffix) || strings.HasPrefix(nameLower, "xodouyin") {
-					setupURL, setupName, setupSize = asset.BrowserDownloadURL, asset.Name, asset.Size
+				isXo := strings.HasPrefix(nameLower, "xodouyin")
+				archOK := strings.HasSuffix(nameLower, archSuffix) || strings.HasSuffix(nameLower, ".msi")
+				if setupURL == "" || (isXo && !setupIsXo) || (isXo == setupIsXo && archOK) {
+					setupURL, setupName, setupSize, setupIsXo = dlURL, asset.Name, asset.Size, isXo
 				}
 			}
 		}
@@ -393,55 +406,52 @@ func parseGitHubReleaseAsset(rawURL string) (tag, file string) {
 	return tDec, fDec
 }
 
-// directMirrorHTTP1Client is a dedicated HTTP/1.1-only direct client (bypassing
-// slow overseas system proxies) with 16 independent TCP connections per host for
-// mainland GitHub Release accelerators.
-var directMirrorHTTP1Client = &http.Client{
+// directMirrorHTTP2Client is a dedicated HTTP/2-enabled direct client
+// (bypassing slow/stale system proxies) for Cloudflare R2 (xo.976896.xyz) and
+// mainland GitHub Release accelerators. HTTP/2 multiplexing eliminates repeated
+// TLS handshakes and TCP slow-start across concurrent Range chunks.
+var directMirrorHTTP2Client = &http.Client{
 	Transport: &http.Transport{
 		Proxy:                 nil,
-		ForceAttemptHTTP2:     false,
-		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		MaxConnsPerHost:       16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 6 * time.Second,
+		ResponseHeaderTimeout: 7 * time.Second,
 		ReadBufferSize:        256 << 10,
 		WriteBufferSize:       64 << 10,
 	},
 }
 
-// mainlandReleaseAccelerators are verified high-bandwidth HTTP/1.1 Range-capable
-// GitHub Release mirrors that participate alongside Edge Turbo in real-bandwidth
-// racing (only used when directURL points to github.com).
+// mainlandReleaseAccelerators are verified HTTP/2 Range-capable GitHub Release
+// mirrors that race and swarm alongside Cloudflare R2 (xo.976896.xyz).
 var mainlandReleaseAccelerators = []string{
-	"https://ghfile.geekertao.top/",
-	"https://gh.dpik.top/",
 	"https://gh-proxy.org/",
+	"https://wget.la/",
+	"https://ghfile.geekertao.top/",
+	"https://ghproxy.net/",
 }
 
-func cloneHTTP1DownloadClient(base *http.Client) *http.Client {
+func cloneHTTP2DownloadClient(base *http.Client) *http.Client {
 	if base == nil {
 		return nil
 	}
 	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
 		c := tr.Clone()
-		c.ForceAttemptHTTP2 = false
-		c.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		c.ForceAttemptHTTP2 = true
+		c.TLSNextProto = nil
 		c.MaxIdleConns = max(c.MaxIdleConns, 32)
 		c.MaxIdleConnsPerHost = max(c.MaxIdleConnsPerHost, 16)
 		c.MaxConnsPerHost = max(c.MaxConnsPerHost, 16)
 		c.ReadBufferSize = max(c.ReadBufferSize, 256<<10)
 		return &http.Client{Transport: c}
 	}
-	// When base.Transport is wrapped (e.g. netproxy.WithReleaseMirror around
-	// mygonetproxy.Transport()), build a fresh proxy-aware HTTP/1.1 multi-TCP
-	// transport so system-proxy routes also avoid HTTP/2 HOL blocking.
 	if base.Transport != nil {
 		c := mygonetproxy.Transport().Clone()
-		c.ForceAttemptHTTP2 = false
-		c.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		c.ForceAttemptHTTP2 = true
+		c.TLSNextProto = nil
 		c.MaxIdleConns = max(c.MaxIdleConns, 32)
 		c.MaxIdleConnsPerHost = max(c.MaxIdleConnsPerHost, 16)
 		c.MaxConnsPerHost = max(c.MaxConnsPerHost, 16)
@@ -449,6 +459,13 @@ func cloneHTTP1DownloadClient(base *http.Client) *http.Client {
 		return &http.Client{Transport: c}
 	}
 	return &http.Client{Transport: base.Transport}
+}
+
+func sourceHostKey(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return rawURL
 }
 
 func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, directURL string) []releaseDownloadSource {
@@ -461,85 +478,88 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 			assetName = f
 		}
 	}
-	dlDirect := cloneHTTP1DownloadClient(directClient)
+	dlDirect := cloneHTTP2DownloadClient(directClient)
+	r2Base := netproxy.DefaultR2ReleaseBase()
+	r2Host := sourceHostKey(r2Base)
+
+	var isRealRelease bool
+	var canonicalGH string
+	if directURL != "" {
+		if u, err := url.Parse(directURL); err == nil {
+			h := strings.ToLower(u.Hostname())
+			switch {
+			case h == "github.com":
+				isRealRelease = true
+				canonicalGH = directURL
+			case r2Host != "" && h == r2Host:
+				isRealRelease = true
+			}
+		}
+	}
+	if isRealRelease && canonicalGH == "" && tag != "" && assetName != "" {
+		canonicalGH = "https://github.com/Kian0-cell/MyDouyin/releases/download/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+	}
+
 	var sources []releaseDownloadSource
-	isRealGitHub := false
-	if directURL != "" {
-		if u, err := url.Parse(directURL); err == nil && strings.EqualFold(u.Hostname(), "github.com") {
-			isRealGitHub = true
+	seenURL := make(map[string]bool)
+	addSrc := func(raw string, cli *http.Client, isEdge bool) {
+		if raw == "" || cli == nil {
+			return
 		}
+		key := fmt.Sprintf("%p|%s", cli, raw)
+		if seenURL[key] {
+			return
+		}
+		seenURL[key] = true
+		sources = append(sources, releaseDownloadSource{url: raw, client: cli, isEdge: isEdge})
 	}
+
 	if tag != "" && assetName != "" {
-		// #1 Fastest source: Cloudflare R2 custom domain (default https://xo.976896.xyz/mydouyin)
-		// Only added for real GitHub Releases (never pollutes local httptest unit tests).
-		if isRealGitHub {
-			if r2Base := netproxy.DefaultR2ReleaseBase(); r2Base != "" {
-				r2Versioned := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
-				r2Direct := r2Base + "/" + url.PathEscape(assetName)
-				sources = append(sources, releaseDownloadSource{
-					url:    r2Versioned,
-					client: directMirrorHTTP1Client,
-					isEdge: false,
-				}, releaseDownloadSource{
-					url:    r2Direct,
-					client: directMirrorHTTP1Client,
-					isEdge: false,
-				})
-				if dlDirect != nil && dlDirect != directMirrorHTTP1Client {
-					sources = append(sources, releaseDownloadSource{
-						url:    r2Versioned,
-						client: dlDirect,
-						isEdge: false,
-					})
-				}
+		// #1 Primary origin: Cloudflare R2 custom domain (default https://xo.976896.xyz/mydouyin)
+		// over direct HTTP/2 (only one primary R2 entry in the initial race so other
+		// distinct fast origins like gh-proxy.org can also join the multi-host swarm).
+		if isRealRelease && r2Base != "" {
+			r2Versioned := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+			addSrc(r2Versioned, directMirrorHTTP2Client, false)
+		}
+		// #2 Mainland HTTP/2 GitHub Release accelerators (distinct hosts for true multi-origin Swarm).
+		if isRealRelease && canonicalGH != "" {
+			for _, prefix := range mainlandReleaseAccelerators {
+				addSrc(prefix+canonicalGH, directMirrorHTTP2Client, false)
 			}
 		}
+		// #3 Optional user-configured Edge Turbo Worker.
 		if enabled, _, edgeDL := media.EdgeReleaseEndpoints(tag, assetName); enabled && edgeDL != "" {
-			sources = append(sources, releaseDownloadSource{
-				url:    edgeDL,
-				client: media.EdgeDownloadClient(),
-				isEdge: true,
-			})
-			// Also add Edge via dlDirect (system proxy aware, HTTP/1.1 multi-conn) so users
-			// behind a global proxy whose direct CF route is throttled still get Edge speed.
+			addSrc(edgeDL, media.EdgeDownloadClient(), true)
 			if dlDirect != nil && directClient != media.EdgeDownloadClient() {
-				sources = append(sources, releaseDownloadSource{
-					url:    edgeDL,
-					client: dlDirect,
-					isEdge: true,
-				})
+				addSrc(edgeDL, dlDirect, true)
+			}
+		}
+		// #4 Secondary R2 fallback paths (latest unversioned key & proxy-routed R2).
+		if isRealRelease && r2Base != "" {
+			r2Direct := r2Base + "/" + url.PathEscape(assetName)
+			r2Versioned := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
+			addSrc(r2Direct, directMirrorHTTP2Client, false)
+			if dlDirect != nil && dlDirect != directMirrorHTTP2Client {
+				addSrc(r2Versioned, dlDirect, false)
 			}
 		}
 	}
-	// Add direct mainland GitHub Release accelerators ONLY for real github.com URLs
-	// (keeps local httptest unit tests completely isolated).
 	if directURL != "" {
-		if u, err := url.Parse(directURL); err == nil && strings.EqualFold(u.Hostname(), "github.com") {
-			for _, prefix := range mainlandReleaseAccelerators {
-				sources = append(sources, releaseDownloadSource{
-					url:    prefix + directURL,
-					client: directMirrorHTTP1Client,
-					isEdge: false,
-				})
-			}
-		}
-		sources = append(sources, releaseDownloadSource{
-			url:    directURL,
-			client: dlDirect,
-			isEdge: false,
-		})
+		addSrc(directURL, dlDirect, false)
 	}
 	return sources
 }
 
 const (
-	updateParallelMinBytes  = 2 << 20 // 2 MiB threshold for parallel Range download
-	updateParallelChunkSize = 1 << 20 // 1 MiB per Range request for finer load balancing & smoother progress
-	updateParallelWorkers   = 12      // 12 independent HTTP/1.1 TCP streams to saturate cross-ocean links
-	updateReadStallTimeout  = 8 * time.Second
-	updateSlowCheckAfter    = 5 * time.Second
-	updateSlowMinBytesSec   = 48 << 10  // 48 KiB/s floor before aborting a throttled route when backups exist
-	updateProbeBytes        = 512 << 10 // 512 KiB real data-plane bandwidth race window
+	updateParallelMinBytes    = 2 << 20  // 2 MiB threshold for parallel Range download
+	updateParallelChunkSize   = 1 << 20  // 1 MiB chunks for compact payloads (< 16 MiB)
+	updateParallelLargeChunk  = 2 << 20  // 2 MiB chunks for full desktop installers (>= 16 MiB)
+	updateParallelWorkers     = 8        // 8 concurrent HTTP/2 streams across top-2 distinct hosts
+	updateReadStallTimeout    = 7 * time.Second
+	updateSlowCheckAfter      = 4 * time.Second
+	updateSlowMinBytesSec     = 180 << 10 // 180 KiB/s floor before aborting a throttled route when backups exist
+	updateProbeBytes          = 512 << 10 // 512 KiB real data-plane bandwidth race window
 )
 
 var errSlowDownloadRoute = errors.New("download route severely throttled")
@@ -622,6 +642,7 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 	}
 
 	var winners []probeRes
+	distinctHosts := make(map[string]bool)
 	var grace <-chan time.Time
 	received := 0
 	for received < len(sources) {
@@ -630,13 +651,14 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 			received++
 			if res.ok {
 				winners = append(winners, res)
+				distinctHosts[sourceHostKey(sources[res.idx].url)] = true
 				if len(winners) == 1 {
-					// Give fast peer mirrors up to 700ms to join the swarm.
-					t := time.NewTimer(700 * time.Millisecond)
+					// Give fast peer mirrors on distinct hosts up to 900ms to join the H2 swarm.
+					t := time.NewTimer(900 * time.Millisecond)
 					defer t.Stop()
 					grace = t.C
 				}
-				if len(winners) >= 3 {
+				if len(distinctHosts) >= 3 {
 					cancel()
 					received = len(sources)
 				}
@@ -658,10 +680,22 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 		}
 		return 0
 	})
+	// Place the fastest distinct hosts first so Swarm spreads streams across
+	// independent origins (e.g. xo.976896.xyz R2 + gh-proxy.org) instead of
+	// double-hitting a single host.
 	ranked = make([]int, 0, len(winners))
+	pickedHost := make(map[string]bool, len(winners))
+	var sameHostTail []int
 	for _, w := range winners {
-		ranked = append(ranked, w.idx)
+		h := sourceHostKey(sources[w.idx].url)
+		if !pickedHost[h] {
+			pickedHost[h] = true
+			ranked = append(ranked, w.idx)
+		} else {
+			sameHostTail = append(sameHostTail, w.idx)
+		}
 	}
+	ranked = append(ranked, sameHostTail...)
 	return winners[0].total, winners[0].acceptRanges, ranked
 }
 
@@ -702,10 +736,14 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 	if err := f.Truncate(total); err != nil {
 		return err
 	}
+	chunkSize := int64(updateParallelChunkSize)
+	if total >= 16<<20 {
+		chunkSize = updateParallelLargeChunk
+	}
 	type seg struct{ start, end int64 }
 	var segs []seg
-	for off := int64(0); off < total; off += updateParallelChunkSize {
-		end := min(off+updateParallelChunkSize, total) - 1
+	for off := int64(0); off < total; off += chunkSize {
+		end := min(off+chunkSize, total) - 1
 		segs = append(segs, seg{off, end})
 	}
 	work := make(chan seg, len(segs))
@@ -743,10 +781,13 @@ func downloadParallelRanges(ctx context.Context, sources []releaseDownloadSource
 				for attempt := 0; attempt < 4 && curOff <= s.end; attempt++ {
 					pIdx := int(primaryIdx.Load())
 					baseIdx := pIdx
-					// Swarm across top-2 verified fast origins (70% primary, 30% peer)
+					// Swarm across top-2 distinct verified fast H2 origins (50/50 split)
 					// on first attempt so aggregate bandwidth exceeds any single CDN cap.
-					if attempt == 0 && swarmCount >= 2 && workerID%3 == 2 && failCounts[1].Load() < 2 {
-						baseIdx = (pIdx + 1) % len(sources)
+					if attempt == 0 && swarmCount >= 2 && workerID%2 == 1 {
+						peerIdx := (pIdx + 1) % len(sources)
+						if failCounts[peerIdx].Load() < 2 {
+							baseIdx = peerIdx
+						}
 					}
 					srcIdx := (baseIdx + attempt) % len(sources)
 					src := sources[srcIdx]
@@ -1304,7 +1345,7 @@ func (a *app) updatePill(c *ui.Context) {
 	bd := pal.accent.Alpha(onOff(b.Hovered() || u.dialogOpen, float32(0.75), float32(0.45)))
 	b.Background(bg).Border(1, bd).Children(func() {
 		ui.Box(c).Size(7, 7).Radius(4).Background(pal.accent)
-		ui.Text(c, tl(text)).FontSize(12).FontWeight(600).TextColor(pal.strong).SingleLine()
+		ui.Text(c, tl(text)).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.strong).SingleLine()
 	})
 	if b.Clicked() {
 		if u.dialogOpen {
@@ -1339,7 +1380,7 @@ func (a *app) updateDialog(c *ui.Context) {
 			case u.ready:
 				title = "v" + r.Version + " 已下载好"
 			}
-			ui.Text(c, tl(title)).FontSize(16).FontWeight(700).TextColor(pal.strong).Grow(1)
+			ui.Text(c, tl(title)).FontSize(16).FontWeight(boldWeight(700)).TextColor(pal.strong).Grow(1)
 			if cur := mygo.App.Version(); cur != "" {
 				ui.Text(c, tl("当前 v"+cur)).FontSize(11.5).TextColor(pal.faint)
 			}
@@ -1351,7 +1392,7 @@ func (a *app) updateDialog(c *ui.Context) {
 		lines := parseReleaseNotes(r.Notes)
 		if len(lines) > 0 {
 			ui.Column(c).Gap(6).Padding(10, 12).Radius(10).Background(pal.hover).Children(func() {
-				ui.Text(c, tl("更新内容")).FontSize(12).FontWeight(600).TextColor(pal.muted)
+				ui.Text(c, tl("更新内容")).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.muted)
 				ui.Scroll(c.Key("update-notes")).MaxHeight(180).Gap(6).Children(func() {
 					for i, line := range lines {
 						ui.Row(c.Key(i)).Gap(8).AlignItems(ui.Start).Children(func() {
@@ -1373,9 +1414,9 @@ func (a *app) updateDialog(c *ui.Context) {
 					status := "正在下载更新，可以放到后台继续看视频"
 					if u.speedBps >= 1024 {
 						if u.speedBps >= 1<<20 {
-							status = fmt.Sprintf("正在下载更新 · 多路加速 %.1f MB/s", u.speedBps/(1<<20))
+							status = fmt.Sprintf("正在下载更新 · H2 多源加速 %.1f MB/s", u.speedBps/(1<<20))
 						} else {
-							status = fmt.Sprintf("正在下载更新 · 多路加速 %.0f KB/s", u.speedBps/1024)
+							status = fmt.Sprintf("正在下载更新 · H2 多源加速 %.0f KB/s", u.speedBps/1024)
 						}
 					}
 					right := percent(u.progress)
@@ -1385,7 +1426,7 @@ func (a *app) updateDialog(c *ui.Context) {
 					}
 					ui.Text(c, tl(status)).FontSize(12).TextColor(pal.muted).Grow(1)
 					if right != "" {
-						ui.Text(c, tl(right)).FontSize(12).FontWeight(600).TextColor(pal.strong)
+						ui.Text(c, tl(right)).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.strong)
 					}
 				})
 				const trackW = float32(360)
@@ -1443,7 +1484,7 @@ func (a *app) updateDialog(c *ui.Context) {
 			primary := ui.ButtonBase(c.Key("update-install")).Height(32).PaddingX(16).Radius(8).Center().FocusRing(false).
 				Label(tl(btnText)).Disabled(u.busy)
 			primary.Background(onOff(u.busy, pal.hover, onOff(primary.Hovered(), pal.accent.Alpha(0.9), pal.accent))).Children(func() {
-				ui.Text(c, tl(btnText)).FontSize(13).FontWeight(600).TextColor(onOff(u.busy, pal.faint, white))
+				ui.Text(c, tl(btnText)).FontSize(13).FontWeight(boldWeight(600)).TextColor(onOff(u.busy, pal.faint, white))
 			})
 			if primary.Clicked() {
 				switch {

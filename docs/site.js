@@ -8,8 +8,8 @@
   "use strict";
 
   const REPO = "Kian0-cell/MyDouyin";
-  const DEFAULT_VER = "v0.3.52";
-  const MIRROR_PREFIX = "https://gh-proxy.com/";
+  const DEFAULT_VER = "v0.3.54";
+  const MIRROR_PREFIX = "https://gh-proxy.org/";
 
   /* ---------- 1. Theme Toggle (Solid Obsidian Dark / Pure Editorial Light) ---------- */
   const root = document.documentElement;
@@ -1070,7 +1070,7 @@
               os: classifyAsset(a.name, a.platform),
               ext: a.ext || getExt(a.name),
               url: a.browser_download_url || `https://github.com/${REPO}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(a.name)}`,
-              r2Url: a.r2_url || `${r2Base}/${encodeURIComponent(a.name)}`
+              r2Url: a.r2_versioned_url || a.r2_url || `${r2Base}/releases/${encodeURIComponent(releaseTag)}/${encodeURIComponent(a.name)}`
             };
           });
         if (parsed.length > 0) {

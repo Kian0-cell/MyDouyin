@@ -524,3 +524,43 @@ func TestUpdateRecheckSupersedesReadyAndDialogRefresh(t *testing.T) {
 		t.Fatalf("dialog did not switch to 0.3.12: %q", tt.Texts())
 	}
 }
+
+func TestReleaseDownloadSourcesH2AndDistinctHosts(t *testing.T) {
+	t.Parallel()
+	directURL := "https://xo.976896.xyz/mydouyin/releases/v0.3.54/XoDouyin.exe"
+	sources := buildReleaseDownloadSources(&http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}, "v0.3.54", "XoDouyin.exe", directURL)
+	if len(sources) < 3 {
+		t.Fatalf("expected R2 + mainland H2 accelerators, got %d sources", len(sources))
+	}
+	var sawR2, sawGhProxy bool
+	for _, s := range sources {
+		if tr, ok := s.client.Transport.(*http.Transport); ok {
+			h2Disabled := !tr.ForceAttemptHTTP2 || (tr.TLSNextProto != nil && len(tr.TLSNextProto) == 0)
+			if h2Disabled {
+				t.Fatalf("source %s has HTTP/2 disabled: ForceAttemptHTTP2=%v TLSNextProto=%v", s.url, tr.ForceAttemptHTTP2, tr.TLSNextProto)
+			}
+		}
+		switch sourceHostKey(s.url) {
+		case "xo.976896.xyz":
+			sawR2 = true
+		case "gh-proxy.org":
+			sawGhProxy = true
+		}
+	}
+	if !sawR2 || !sawGhProxy {
+		t.Fatalf("expected both xo.976896.xyz and gh-proxy.org in swarm sources: sawR2=%v sawGhProxy=%v", sawR2, sawGhProxy)
+	}
+}
+
+func TestInstallerNameUsesXoDouyin(t *testing.T) {
+	t.Parallel()
+	if got := installerName("windows", "amd64", "0.3.55"); got != "xodouyin-setup-0.3.55-amd64.exe" {
+		t.Fatalf("windows installerName = %q", got)
+	}
+	if got := installerName("darwin", "arm64", "0.3.55"); got != "xodouyin-0.3.55-arm64.dmg" {
+		t.Fatalf("darwin installerName = %q", got)
+	}
+	if got := installerName("linux", "amd64", "0.3.55"); got != "xodouyin_0.3.55_amd64.deb" {
+		t.Fatalf("linux installerName = %q", got)
+	}
+}

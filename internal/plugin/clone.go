@@ -104,6 +104,7 @@ func cloneAuthSpec(in *AuthSpec) *AuthSpec {
 		PreferWebQR:     in.PreferWebQR,
 		LoginURL:        strings.Clone(in.LoginURL),
 		WarmupURL:       strings.Clone(in.WarmupURL),
+		CookieDomains:   cloneStringSlice(in.CookieDomains),
 		ClearCookies:    cloneStringSlice(in.ClearCookies),
 		VolatileCookies: cloneStringSlice(in.VolatileCookies),
 		PopupHosts:      cloneStringSlice(in.PopupHosts),
@@ -152,7 +153,7 @@ func cloneManifest(m Manifest) Manifest {
 		&out.ID, &out.Version, &out.Name, &out.Label, &out.Group,
 		&out.AccentColor, &out.Layout, &out.CardAspect, &out.Entry, &out.Icon, &out.IconPNG,
 		&out.SearchHint, &out.SourceDir,
-		&out.Network.LoginURL, &out.Network.BaseURL, &out.Network.ProxyPolicy, &out.Network.ImageReferer,
+		&out.Network.LoginURL, &out.Network.BaseURL, &out.Network.ProxyPolicy, &out.Network.ImageReferer, &out.Network.UserAgent,
 		&out.Open.IDPattern,
 	} {
 		*s = strings.Clone(*s)
@@ -534,6 +535,7 @@ func cloneWorkDetail(wd WorkDetail) WorkDetail {
 		TotalEpisodeCount:   wd.TotalEpisodeCount,
 		EpisodeProgressText: strings.Clone(wd.EpisodeProgressText),
 		Variants:            vars,
+		Related:             cloneCatalogCards(wd.Related),
 		Tags:                cloneTagLinks(wd.Tags),
 		Social:              cloneNoteSocial(wd.Social),
 	}
@@ -647,6 +649,7 @@ func cloneLineOption(lo LineOption) LineOption {
 		PlaySessionID:    strings.Clone(lo.PlaySessionID),
 		Subtitles:        cloneSubtitleTracks(lo.Subtitles),
 		AudioTracks:      cloneAudioTracks(lo.AudioTracks),
+		MediaTransform:   lo.MediaTransform.Clone(),
 		PreviewSprites:   clonePreviewSprites(lo.PreviewSprites),
 		Storyboard:       clonePreviewSprites(lo.Storyboard),
 		Thumbnails:       clonePreviewSprites(lo.Thumbnails),
@@ -686,6 +689,7 @@ func cloneResolvedStream(rs ResolvedStream) ResolvedStream {
 		Label:               strings.Clone(rs.Label),
 		Headers:             cloneStringMap(rs.Headers),
 		SniffContainerMagic: rs.SniffContainerMagic,
+		MediaTransform:      rs.MediaTransform.Clone(),
 		EpisodeID:           strings.Clone(rs.EpisodeID),
 		EpisodeToken:        strings.Clone(rs.EpisodeToken),
 		DisplayName:         strings.Clone(rs.DisplayName),
@@ -781,13 +785,15 @@ func cloneCommentsPage(in CommentsPage) CommentsPage {
 		}
 	}
 	return CommentsPage{
-		Comments:     comments,
-		Cursor:       strings.Clone(in.Cursor),
-		HasMore:      in.HasMore,
-		RootID:       strings.Clone(in.RootID),
-		Replies:      cloneCommentReplyItems(in.Replies),
-		ReplyCursor:  strings.Clone(in.ReplyCursor),
-		ReplyHasMore: in.ReplyHasMore,
+		Comments:      comments,
+		Cursor:        strings.Clone(in.Cursor),
+		HasMore:       in.HasMore,
+		RootID:        strings.Clone(in.RootID),
+		Replies:       cloneCommentReplyItems(in.Replies),
+		AvatarsCursor: strings.Clone(in.AvatarsCursor),
+		Avatars:       cloneStringMap(in.Avatars),
+		ReplyCursor:   strings.Clone(in.ReplyCursor),
+		ReplyHasMore:  in.ReplyHasMore,
 	}
 }
 

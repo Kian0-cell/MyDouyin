@@ -111,10 +111,10 @@ func (c *Client) KeepReplyPage() {
 }
 
 // onPage tells whether reads go through the page (KeepReplyPage). Out of
-// it, a read held back for verification is ErrVerify without asking the
-// page: its hidden view, 0x0, would bring up the captcha at that size,
-// which Douyin's captcha keeps and fails as [5014][502] (#34). The app's
-// verification asks it from a page laid out instead.
+// it, a read held back for verification, other than comments and replies, is
+// ErrVerify without asking the page: its hidden view, 0x0, would bring up the
+// captcha at that size, which Douyin's captcha keeps and fails as [5014][502]
+// (#34). The app's verification asks it from a page laid out instead.
 func (c *Client) onPage() bool { return c.now().UnixNano() < c.replyPageUntil.Load() }
 
 // RepliesOnPage is onPage for the app, which keeps the page while it lasts.
@@ -145,6 +145,7 @@ func (c *Client) markGeneralVerify() {
 type Video struct {
 	ID, Desc, Author string
 	Public           bool   // explicit public visibility for the personal works filter
+	Private          bool   // 私密: only its author gets it
 	AuthorID         string // sec_uid, which Posts takes
 	AuthorUID        string // the numeric ID, which Watched takes
 	AuthorHandle     string // uniqueId / @handle (TikTok profile fallback)
@@ -169,6 +170,7 @@ type Video struct {
 	WatchedAt        time.Time `json:"-"` // when the user last watched it, in History's list; zero in others
 	Place            string    // the region Douyin shows it was posted from (IP属地), as 广东; "" where the list names none
 	Pinned           bool      // the author pinned it atop their posts
+	AINotice         string    // Douyin's own words that AI made it or may have, as 作者声明：内容由 AI 生成; "" for none
 
 	Liked, Saved bool // whether the user logged in has liked it and saved it (收藏)
 	Recommended  bool // whether the user logged in has recommended it to friends
@@ -311,8 +313,8 @@ type SubtitleTrack struct {
 	Original bool   // true when this track is the video's original spoken-language caption
 }
 
-// Quality is a video stream with audio. Resolutions above 1080P can use
-// HEVC MP4 when the machine has a decoder (#127).
+// Quality is a video stream with audio, the best Douyin gives of its
+// resolution: HEVC MP4 only when the machine has a decoder (#127).
 type Quality struct {
 	Name       string
 	URL        string
@@ -1262,17 +1264,21 @@ var ErrVerify = errors.New("抖音要求先完成验证")
 // VerifyError is ErrVerify with the read Douyin held back, as a page asks
 // it: fetched from a Douyin page the user can see, it brings the
 // verification up there to pass (#761).
-type VerifyError struct{ URL string }
+type VerifyError struct {
+	URL string
+	// Headers sign the read for a page without keys of its own (pageGuard).
+	Headers map[string]string
+}
 
 func (e *VerifyError) Error() string { return ErrVerify.Error() }
 func (e *VerifyError) Unwrap() error { return ErrVerify }
 
 // heldBack names the read in an ErrVerify.
-func heldBack(err error, path, query string) error {
+func (c *Client) heldBack(err error, path, query string) error {
 	if _, ok := errors.AsType[*VerifyError](err); ok || !errors.Is(err, ErrVerify) {
 		return err
 	}
-	return &VerifyError{URL: "https://www.douyin.com" + pagePath(path, query)}
+	return &VerifyError{URL: "https://www.douyin.com" + pagePath(path, query), Headers: c.pageGuard(path)}
 }
 
 type addr struct {
@@ -1283,16 +1289,15 @@ type addr struct {
 }
 
 type qualityClass struct {
-	name      string
-	minShort  int
-	minLong   int
-	allowH265 bool
+	name     string
+	minShort int
+	minLong  int
 }
 
 var qualityClasses = []qualityClass{
-	{name: "8K", minShort: 4320, minLong: 7680, allowH265: true},
-	{name: "4K", minShort: 2000, minLong: 3840, allowH265: true},
-	{name: "2K", minShort: 1400, minLong: 2560, allowH265: true},
+	{name: "8K", minShort: 4320, minLong: 7680},
+	{name: "4K", minShort: 2000, minLong: 3840},
+	{name: "2K", minShort: 1400, minLong: 2560},
 	{name: "1080P", minShort: 1080},
 	{name: "720P", minShort: 720},
 	{name: "540P", minShort: 540},
@@ -1311,11 +1316,13 @@ func matchQualityClass(w, h int) (qualityClass, bool) {
 // playURL is the address of an H.264 stream with audio for 智能, plus the
 // selectable definitions (8K through 540P). The top play_addr can
 // be 1080p and 100 MB+ for a long video, so 智能 picks the smallest H.264 mp4
-// of at least 540p; dash gears have no audio. 2K and up accept muxed H.265 mp4
-// when no H.264 gear exists for that resolution and hevc says this machine
-// decodes it: without a decoder Windows fails it with 0xc00d5212 (#127).
-// The App's gears are H.265 throughout, with play_addr its one H.264 stream:
-// there every definition takes H.265, and play_addr is its own definition.
+// of at least 540p; dash gears have no audio. A definition someone chose is
+// its best gear instead: a low_720_0 has as little as 0.4 of normal_720_0's
+// bitrate, and 50 kbps of sound for its 128 (#1313). That is the largest
+// H.264 one, or a muxed H.265 one that is larger still, or the only one,
+// where hevc says this machine decodes it: without a decoder Windows fails it
+// with 0xc00d5212 (#127). The App's gears are H.265 throughout, with
+// play_addr its one H.264 stream, which is its own definition.
 func playURL(top addr, gears []struct {
 	Name   string `json:"gear_name"`
 	H265   int    `json:"is_h265"`
@@ -1329,12 +1336,6 @@ func playURL(top addr, gears []struct {
 			}
 		}
 		return ""
-	}
-	smaller := func(cand, have addr) bool {
-		if have.Size == 0 {
-			return cand.Size > 0
-		}
-		return cand.Size > 0 && cand.Size < have.Size
 	}
 	onlyHEVC := len(gears) > 0
 	for _, g := range gears {
@@ -1359,11 +1360,11 @@ func playURL(top addr, gears []struct {
 			if bestSize == 0 || (g.Addr.Size > 0 && g.Addr.Size < bestSize) {
 				best, bestSize = g.Addr, g.Addr.Size
 			}
-			if have, exists := h264ByClass[cl.name]; !exists || smaller(g.Addr, have) {
+			if have, exists := h264ByClass[cl.name]; !exists || g.Addr.Size > have.Size {
 				h264ByClass[cl.name] = g.Addr
 			}
-		} else if hevc && (cl.allowH265 || onlyHEVC) && g.Format == "mp4" {
-			if have, exists := h265ByClass[cl.name]; !exists || smaller(g.Addr, have) {
+		} else if hevc && g.Format == "mp4" {
+			if have, exists := h265ByClass[cl.name]; !exists || g.Addr.Size > have.Size {
 				h265ByClass[cl.name] = g.Addr
 			}
 		}
@@ -1375,10 +1376,11 @@ func playURL(top addr, gears []struct {
 		}
 	}
 	for _, cl := range qualityClasses {
-		if a, ok := h264ByClass[cl.name]; ok {
-			pu := find(a)
-			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
-		} else if a, ok := h265ByClass[cl.name]; ok {
+		a, ok := h264ByClass[cl.name]
+		if h265, has := h265ByClass[cl.name]; has && (!ok || h265.Size > a.Size) {
+			a, ok = h265, true
+		}
+		if ok {
 			pu := find(a)
 			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
 		}
@@ -1442,7 +1444,14 @@ type aweme struct {
 	Saved       int    `json:"collect_stat"`
 	Recommended int    `json:"user_recommend_status"` // 2: recommended by the signed-in user
 	Top         int    `json:"is_top"`
-	Author      struct {
+	// Risk is the notice Douyin shows under the caption (read 2026-12-27, 56
+	// of 128 in 精选 and 推荐): type 44 作者声明：内容由 AI 生成, 47 疑似使用了
+	// AI 生成技术，请谨慎甄别, and others that say nothing of AI, as 45
+	// 作者声明：虚构演绎，仅供娱乐 and 336 作者声明：个人观点，仅供参考.
+	Risk struct {
+		Content string `json:"content"`
+	} `json:"risk_infos"`
+	Author struct {
 		Nickname     string
 		UID          string `json:"uid"`
 		SecUID       string `json:"sec_uid"`
@@ -1559,6 +1568,14 @@ func (a aweme) coCreators() (out []CoCreator, authorRole string) {
 		})
 	}
 	return out, authorRole
+}
+
+// aiNotice is a's notice where it is about AI.
+func (a aweme) aiNotice() string {
+	if !strings.Contains(a.Risk.Content, "AI") {
+		return ""
+	}
+	return a.Risk.Content
 }
 
 // chapters is a's chapter_list in order of time, the untitled left out.
@@ -1728,13 +1745,13 @@ func videos(list []aweme) []Video {
 			mix = Mix{ID: string(a.Series.ID), Name: a.Series.Name, Episode: a.Series.Stats.Episode, Updated: a.Series.Stats.Updated, IsSeries: true}
 		}
 		public := a.Visibility.Private == "0" && (a.Visibility.Part == "" || a.Visibility.Part == "0" || a.Visibility.Part == "false")
-		v := Video{Mix: mix, Public: public, ID: a.ID, AwemeType: a.Type, Ad: a.Ads, Desc: a.Desc, Author: a.Author.Nickname, AuthorID: a.Author.SecUID, AuthorUID: a.Author.UID, AuthorFollow: a.Author.FollowStatus, AuthorRoom: string(a.Author.RoomID),
+		v := Video{Mix: mix, Public: public, Private: a.Visibility.Private == "1", ID: a.ID, AwemeType: a.Type, Ad: a.Ads, Desc: a.Desc, Author: a.Author.Nickname, AuthorID: a.Author.SecUID, AuthorUID: a.Author.UID, AuthorFollow: a.Author.FollowStatus, AuthorRoom: string(a.Author.RoomID),
 			Likes: a.Stats.Likes, Comments: a.Stats.Comments, Collects: a.Stats.Collects, Shares: a.Stats.Shares,
 			Cover: a.Video.Cover.first(), Poster: firstNonEmpty(a.Video.Origin.first(), a.Video.Cover.first()), WideCover: a.Video.Wide.first(),
 			Avatar: a.Author.Avatar.first(), Created: time.Unix(a.Created, 0), Place: strings.TrimPrefix(a.Place, "IP属地："),
 			Liked: a.Digged == 1, Saved: a.Saved == 1, Recommended: a.Recommended == 2, Pinned: a.Top == 1, CommentSearch: a.commentSearchPrompt(), SearchWords: a.searchWords(),
 			Mentions: a.mentions(), Chapters: a.chapters(), Subtitles: a.subtitles(), Thumbs: media.BigThumbFrames(a.Video.Thumbs),
-			Commerce: a.commerce(), Music: a.Music.music()}
+			Commerce: a.commerce(), Music: a.Music.music(), AINotice: a.aiNotice()}
 		v.CoCreators, v.AuthorRole = a.coCreators()
 		if album := a.album(); album != nil {
 			first := album.Photos[0]
@@ -1925,15 +1942,18 @@ func (c *Client) getJSONOrPageTracked(path, q string, v interface{ code() int })
 	}
 	err = decodeReply(path, b, err, v)
 	if errors.Is(err, ErrNeedLogin) && l.signedIn && !usedPage && c.web != nil {
+		direct := v.code()
 		pb, perr := c.pageGet(path, q)
 		if perr == nil {
 			reflect.ValueOf(v).Elem().SetZero() // nothing of the refusal shows through the page's answer
 			derr := decodeReply(path, pb, nil, v)
+			log.Printf("dy: %s: signed in, but told status %d; the page got status %d", path, direct, v.code())
 			if derr == nil && c.onPage() {
 				c.KeepReplyPage()
 			}
 			return true, derr
 		}
+		log.Printf("dy: %s: signed in, but told status %d; the page got no answer (verification %t)", path, direct, errors.Is(perr, ErrVerify))
 		if v.code() == statusSearchNeedsLogin && errors.Is(perr, ErrVerify) {
 			return true, perr // the page is held back, not signed out: the verification settles it
 		}
@@ -2594,12 +2614,12 @@ func (c *Client) Posts(secUID string) Pager[Video] { return c.PostsFrom(secUID, 
 // before it coming next, so one page reaches a video hundreds down, where
 // Posts pages to it 18 at a time.
 func (c *Client) PostsFrom(secUID string, cursor int64) Pager[Video] {
-	return c.posts(secUID, "&publish_video_strategy_type=2", cursor)
+	return c.posts(secUID, cursor, allPublicPosts)
 }
 
 // MyPostsFrom is MyPosts begun at cursor, as PostsFrom.
 func (c *Client) MyPostsFrom(secUID string, cursor int64) Pager[Video] {
-	return c.posts(secUID, "", cursor)
+	return c.posts(secUID, cursor, allPublicPosts, withPrivatePosts)
 }
 
 // PostsNewer pages upward from afterMs (a publish time in ms) toward newer
@@ -2609,17 +2629,25 @@ func (c *Client) MyPostsFrom(secUID string, cursor int64) Pager[Video] {
 // boundary and reports whether more newer videos may remain above it.
 // hintSpanMs hints the time span of one page around afterMs (0 uses a default).
 func (c *Client) PostsNewer(secUID string, afterMs, ceilMs, hintSpanMs int64) func() ([]Video, bool, error) {
-	return c.postsNewer(secUID, "&publish_video_strategy_type=2", afterMs, ceilMs, hintSpanMs)
+	return c.postsNewer(secUID, afterMs, ceilMs, hintSpanMs, allPublicPosts)
 }
 
 // MyPostsNewer is MyPosts paged upward from afterMs, as PostsNewer.
 func (c *Client) MyPostsNewer(secUID string, afterMs, ceilMs, hintSpanMs int64) func() ([]Video, bool, error) {
-	return c.postsNewer(secUID, "", afterMs, ceilMs, hintSpanMs)
+	return c.postsNewer(secUID, afterMs, ceilMs, hintSpanMs, allPublicPosts, withPrivatePosts)
 }
 
+// The two ways to ask for a user's posts, neither of them with all of the
+// logged-in user's own (2026-12-27): the web page's strategy leaves out the
+// private ones (0 of an account's 8), and without it Douyin leaves out 图文
+// posts and some public videos (15 of another's 20).
+const (
+	allPublicPosts   = "&publish_video_strategy_type=2"
+	withPrivatePosts = ""
+)
+
 // MyPosts pages through the logged-in user's own videos, whose secUID it
-// takes: with the strategy the web page asks others' with, they come back
-// none (8 against 0 on 2026-11-16).
+// takes: the public and the private ones, which Douyin gives apart (#1657).
 func (c *Client) MyPosts(secUID string) Pager[Video] { return c.MyPostsFrom(secUID, 0) }
 
 // postsReply is a page of a user's posts.
@@ -2662,21 +2690,61 @@ func (r postsReply) code() int {
 
 func (r postsReply) more() bool { return r.HasMore != nil && *r.HasMore != 0 }
 
-func (c *Client) posts(secUID, strategy string, cursor int64) Pager[Video] {
-	return pager(func() ([]Video, bool, error) {
+// postsPage is the page of secUID's posts that query asks for, put together
+// from the page each strategy gives. While one of them has more, it reaches
+// back only as far as every one of them did, to its cursor: the next page
+// brings what is older.
+func (c *Client) postsPage(secUID, query string, strategies ...string) (vs []Video, more bool, cursor int64, err error) {
+	seen := map[string]bool{}
+	for _, strategy := range strategies {
 		var r postsReply
+		q := fmt.Sprintf("sec_user_id=%s&%s&locate_query=false&show_live_replay_strategy=1&time_list_query=0&whale_cut_token=&cut_version=1%s", url.QueryEscape(secUID), query, strategy)
+		if err := c.getJSONOrPage("/aweme/v1/web/aweme/post/", q, &r); err != nil {
+			return nil, false, 0, err
+		}
+		if r.more() {
+			more, cursor = true, max(cursor, r.Cursor)
+		}
+		for _, v := range videos(r.List.awemes) {
+			if !seen[v.ID] {
+				seen[v.ID] = true
+				vs = append(vs, v)
+			}
+		}
+	}
+	if len(strategies) > 1 {
+		if more {
+			vs = slices.DeleteFunc(vs, func(v Video) bool { return !v.Pinned && v.Created.Unix() < cursor/1000 })
+		}
+		slices.SortStableFunc(vs, func(a, b Video) int {
+			switch {
+			case a.Pinned && b.Pinned:
+				return 0
+			case a.Pinned:
+				return -1
+			case b.Pinned:
+				return 1
+			}
+			return b.Created.Compare(a.Created)
+		})
+	}
+	return vs, more, cursor, nil
+}
+
+func (c *Client) posts(secUID string, cursor int64, strategies ...string) Pager[Video] {
+	return pager(func() ([]Video, bool, error) {
 		count := 18
 		if cursor == 0 && !c.SignedIn() {
 			// A visitor gets no second page. The first holds up to about 41
 			// works when asked for 50 (2026-12-24, 4 authors).
 			count = 50
 		}
-		q := fmt.Sprintf("sec_user_id=%s&max_cursor=%d&count=%d&locate_query=false&show_live_replay_strategy=1&need_time_list=1&time_list_query=0&whale_cut_token=&cut_version=1%s", url.QueryEscape(secUID), cursor, count, strategy)
-		if err := c.getJSONOrPage("/aweme/v1/web/aweme/post/", q, &r); err != nil {
+		vs, more, next, err := c.postsPage(secUID, fmt.Sprintf("max_cursor=%d&count=%d&need_time_list=1", cursor, count), strategies...)
+		if err != nil {
 			return nil, false, err
 		}
-		cursor = r.Cursor
-		return videos(r.List.awemes), r.more(), nil
+		cursor = next
+		return vs, more, nil
 	})
 }
 
@@ -2693,7 +2761,7 @@ const (
 // windows: /aweme/v1/web/aweme/post/ returns up to 18 videos strictly between
 // min_cursor/1000 and max_cursor/1000 in descending order, with has_more=0 once
 // every video in the window fits in one page (guaranteeing zero gap to min_cursor).
-func (c *Client) postsNewer(secUID, strategy string, afterMs, ceilMs, hintSpanMs int64) func() ([]Video, bool, error) {
+func (c *Client) postsNewer(secUID string, afterMs, ceilMs, hintSpanMs int64, strategies ...string) func() ([]Video, bool, error) {
 	afterSec := afterMs / 1000
 	loSec := afterSec
 	hasCeil := ceilMs > 0
@@ -2709,20 +2777,12 @@ func (c *Client) postsNewer(secUID, strategy string, afterMs, ceilMs, hintSpanMs
 
 	seen := make(map[string]bool)
 	done := false
-	escapedUID := url.QueryEscape(secUID)
 
 	fetchRange := func(minMs, maxMs int64) ([]Video, bool, int64, error) {
-		var r postsReply
-		var q string
 		if maxMs == 0 {
-			q = fmt.Sprintf("sec_user_id=%s&max_cursor=0&count=18&locate_query=false&show_live_replay_strategy=1&need_time_list=1&time_list_query=0&whale_cut_token=&cut_version=1%s", escapedUID, strategy)
-		} else {
-			q = fmt.Sprintf("sec_user_id=%s&max_cursor=%d&min_cursor=%d&count=18&locate_query=false&show_live_replay_strategy=1&need_time_list=0&time_list_query=0&whale_cut_token=&cut_version=1%s", escapedUID, maxMs, minMs, strategy)
+			return c.postsPage(secUID, "max_cursor=0&count=18&need_time_list=1", strategies...)
 		}
-		if err := c.getJSONOrPage("/aweme/v1/web/aweme/post/", q, &r); err != nil {
-			return nil, false, 0, err
-		}
-		return videos(r.List.awemes), r.more(), r.Cursor, nil
+		return c.postsPage(secUID, fmt.Sprintf("max_cursor=%d&min_cursor=%d&count=18&need_time_list=0", maxMs, minMs), strategies...)
 	}
 
 	prependUnique := func(acc *[]Video, batch []Video) int {
@@ -3149,9 +3209,21 @@ func (c *Client) CommentsAt(videoID, target string) Pager[Comment] {
 			id = target
 		}
 		q := fmt.Sprintf("aweme_id=%s&cursor=%d&count=20&item_type=0&insert_ids=%s&whale_cut_token=&cut_version=1&rcFT=", url.QueryEscape(videoID), cursor, url.QueryEscape(id))
-		defer func() { err = heldBack(err, path, q) }()
-		if err := c.getJSONOrPage(path, q, &r); err != nil {
+		defer func() { err = c.heldBack(err, path, q) }()
+		usedPage, err := c.getJSONOrPageTracked(path, q, &r)
+		if errors.Is(err, ErrVerify) && !usedPage && c.web != nil {
+			// As for Replies, the page may still be answered where the client is
+			// held back: only held back there too is the verification shown (#1507).
+			usedPage = true
+			var b []byte
+			b, err = c.pageGet(path, q)
+			err = decodeReply(path, b, err, &r)
+		}
+		if err != nil {
 			return nil, false, err
+		}
+		if usedPage {
+			c.KeepReplyPage()
 		}
 		out := make([]Comment, len(r.List))
 		for i, x := range r.List {
@@ -3173,16 +3245,18 @@ func (c *Client) Replies(videoID, commentID string) Pager[Comment] {
 	return c.RepliesAt(videoID, commentID, "")
 }
 
+const repliesPath = "/aweme/v1/web/comment/list/reply/"
+
 // RepliesAt asks for target within commentID's thread on the first page.
 func (c *Client) RepliesAt(videoID, commentID, target string) Pager[Comment] {
-	const path = "/aweme/v1/web/comment/list/reply/"
+	const path = repliesPath
 	cursor := 0
 	return pager(func() (_ []Comment, _ bool, err error) {
 		q := fmt.Sprintf("item_id=%s&comment_id=%s&cut_version=1&cursor=%d&count=20&item_type=0", url.QueryEscape(videoID), url.QueryEscape(commentID), cursor)
 		if cursor == 0 && target != "" {
 			q += "&insert_ids=" + url.QueryEscape(target)
 		}
-		defer func() { err = heldBack(err, path, q) }()
+		defer func() { err = c.heldBack(err, path, q) }()
 		var b []byte
 		usedPage := false
 		for try := 0; try < 2 && len(b) == 0; try++ {
@@ -3842,7 +3916,7 @@ func (c *Client) Video(id string) (Video, error) {
 		}
 	}
 	if err != nil {
-		return Video{}, heldBack(err, videoDetailPath, q)
+		return Video{}, c.heldBack(err, videoDetailPath, q)
 	}
 	if r.Aweme == nil {
 		return Video{}, fmt.Errorf("dy: video %s not found", id)

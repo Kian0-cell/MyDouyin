@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -68,11 +69,13 @@ type pluginTimeline struct {
 	transFetched     map[string]*plugin.PostTranslation
 	transBusy        map[string]bool
 	transErr         map[string]string
+	host             timelineHostTrans
 	commentSort      map[string]string
 	collapsedReplies map[string]bool
 	selfProf         *pluginUserPage
 	selfProfUser     string
 	wheel            timelineWheel
+	guestFed         bool // a list has shown posts to one signed out
 
 	// How wide the list is, and the post beside it: 0 where the page is too
 	// narrow for both (pluginTimelineMeasure).
@@ -129,10 +132,26 @@ func (a *app) pluginTimelineMeasure(c *ui.Context, p *pluginApp) {
 	winW, _ := a.roomSize(c)
 	avail, s := winW-a.pageLeft(), p.uiScale()
 	p.tl.listW, p.tl.readerW = min(tlPx(timelineColW, s), avail), 0
-	if avail >= timelineSplitMin {
+	if avail >= timelineSplitMin && !p.timelineGuestOnly() {
 		p.tl.listW = min(tlPx(timelineListW, s), max(float32(400), avail*0.42))
 		p.tl.readerW = avail - p.tl.listW
 	}
+}
+
+// timelineGuestOnly is whether the page has nothing for one signed out but the
+// way to sign in, which then has it to itself. Until a site has shown a guest
+// something, a list still loading counts, so that the page does not jump.
+func (p *pluginApp) timelineGuestOnly() bool {
+	ch, ok := p.waterfallChannel()
+	if !ok || !p.authChecked || p.authInfo.SignedIn || p.root != pluginRootTimeline || len(p.stack) > 0 {
+		return false
+	}
+	l := p.waterfallList(ch)
+	if len(l.items) > 0 {
+		p.tl.guestFed = true
+		return false
+	}
+	return pluginGuestRefused(p, l) || !p.tl.guestFed && !l.loaded
 }
 
 // openPost is the ID of the post open on top, "" for none.
@@ -223,7 +242,7 @@ func (p *pluginApp) translator() (plugin.Translator, bool) {
 
 func (p *pluginApp) supportsTranslate() bool {
 	_, ok := p.translator()
-	return ok
+	return ok || p != nil && p.tl.host.svc != nil
 }
 
 func timelineTransLangName(code string) string {
@@ -337,7 +356,12 @@ func pluginTimelineResolveTrans(p *pluginApp, cacheKey, origText string, inlineT
 	return timelineTransView{text: shown, tr: tr, showTrans: showTrans}
 }
 
-func (a *app) pluginTimelineFetchTranslation(p *pluginApp, cacheKey, targetID string) {
+// pluginTimelineFetchTranslation has text, targetID's on the site, translated.
+func (a *app) pluginTimelineFetchTranslation(p *pluginApp, cacheKey, targetID, text string) {
+	if p.tl.host.svc != nil {
+		a.pluginHostTransQueue(p, hostTransJob{key: cacheKey, text: text, asked: true})
+		return
+	}
 	tr, ok := p.translator()
 	if !ok || strings.TrimSpace(targetID) == "" {
 		return
@@ -438,6 +462,7 @@ func (a *app) pluginTimelineTransBar(
 				p.tl.transOverride[cacheKey] = 1
 			}
 		})
+	case p.tl.host.svc != nil && p.tl.transFetched[cacheKey] != nil: // it reads the same translated
 	case strings.TrimSpace(targetID) != "" && (translatable || timelineLooksForeignText(origText)) && p.supportsTranslate():
 		busy := p.tl.transBusy != nil && p.tl.transBusy[cacheKey]
 		errMsg := ""
@@ -456,7 +481,7 @@ func (a *app) pluginTimelineTransBar(
 					TextColor(hoverLinkInk(accent, btn.Hovered())).SingleLine()
 			})
 			if btn.Clicked() {
-				a.pluginTimelineFetchTranslation(p, cacheKey, targetID)
+				a.pluginTimelineFetchTranslation(p, cacheKey, targetID, origText)
 			}
 			if errMsg != "" {
 				rawText(c, errMsg).FontSize(tlFont(12, s)).TextColor(pal.danger).SingleLine()
@@ -473,7 +498,7 @@ func (a *app) pluginTimelineAutoTranslateToggle(c *ui.Context, p *pluginApp, key
 		Tooltip(tl(onOff(on, "自动翻译：开", "自动翻译：关")))
 	b.Background(onOff(b.Hovered(), pal.pillHoverBg, pal.pillBg)).
 		Border(1, onOff(on, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
-		ui.Text(c, tl("译")).FontSize(13).FontWeight(600).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
+		ui.Text(c, tl("译")).FontSize(13).FontWeight(boldWeight(600)).TextColor(onOff(on, pal.accent, pal.muted)).SingleLine()
 	})
 	if b.Clicked() {
 		p.tl.autoTranslateOff = !p.tl.autoTranslateOff
@@ -484,17 +509,17 @@ func (a *app) pluginTimelineAutoTranslateToggle(c *ui.Context, p *pluginApp, key
 type timelineTrendItem struct {
 	tab   string
 	title string
-	meta  string
+	meta  string // which communities it is, on Reddit
 }
 
 var timelineTrends = []timelineTrendItem{
-	{tab: "trending", title: "热门趋势", meta: "趋势 · 全球"},
-	{tab: "AI", title: "AI · 科技热门", meta: "科技 · 热门"},
-	{tab: "Technology", title: "Technology · 科技", meta: "科技"},
-	{tab: "News", title: "News · 全球资讯", meta: "资讯"},
-	{tab: "Gaming", title: "Gaming · 游戏", meta: "游戏"},
-	{tab: "Sports", title: "Sports · 体育", meta: "体育"},
-	{tab: "Music", title: "Music · 音乐", meta: "音乐"},
+	{tab: "trending", title: "热门趋势"},
+	{tab: "AI", title: "AI"},
+	{tab: "Technology", title: "科技"},
+	{tab: "News", title: "资讯"},
+	{tab: "Gaming", title: "游戏"},
+	{tab: "Sports", title: "体育"},
+	{tab: "Music", title: "音乐"},
 }
 
 func pluginIsTimeline(p *pluginApp) bool {
@@ -641,7 +666,7 @@ func (a *app) pluginTimelineAreaPill(c *ui.Context, p *pluginApp, key, area stri
 	hovered := b.Hovered()
 	b.Background(onOff(hovered, accent.Alpha(onOff(pal.dark, float32(0.24), 0.18)), accent.Alpha(onOff(pal.dark, float32(0.16), 0.10))))
 	b.Children(func() {
-		rawText(c, display).FontSize(tlFont(12, s)).FontWeight(600).TextColor(ink).SingleLine()
+		rawText(c, display).FontSize(tlFont(12, s)).FontWeight(boldWeight(600)).TextColor(ink).SingleLine()
 	})
 	if b.Clicked() {
 		a.pluginTimelineOpenSubreddit(p, area)
@@ -674,7 +699,7 @@ func (a *app) pluginTimelineBadges(c *ui.Context, p *pluginApp, key string, badg
 			}
 			ui.Box(c.Key(fmt.Sprintf("%s:%d", key, i))).Height(badgeH).PaddingX(tlPx(6, s)).Radius(tlPx(5, s)).
 				Center().Shrink(0).Background(bg).Children(func() {
-				rawText(c, txt).FontSize(tlFont(11, s)).FontWeight(600).TextColor(fg).SingleLine()
+				rawText(c, txt).FontSize(tlFont(11, s)).FontWeight(boldWeight(600)).TextColor(fg).SingleLine()
 			})
 		}
 	})
@@ -738,10 +763,10 @@ func pluginTimelineExploreTiles(p *pluginApp) (heading string, tiles []timelineT
 		title := pluginFirstNonEmpty(opt.Label, val)
 		meta := pluginFirstNonEmpty(exploreCh.Title, "探索")
 		if pluginIsRedditTimeline(p) {
-			if strings.HasPrefix(val, "r/") {
-				meta = val
-			} else {
-				meta = "r/" + val
+			first, rest, many := strings.Cut(strings.TrimPrefix(val, "r/"), "+")
+			meta = "r/" + first
+			if many {
+				meta = fmt.Sprintf(tl("%s 等 %d 个社区"), meta, 2+strings.Count(rest, "+"))
 			}
 		}
 		tiles = append(tiles, timelineTrendItem{
@@ -897,7 +922,7 @@ func (a *app) pluginTimelineAvatar(c *ui.Context, p *pluginApp, avatarURL, autho
 		if len(r) > 0 {
 			initial = string(r[0])
 		}
-		rawText(c, initial).FontSize(size * 0.44).FontWeight(700).TextColor(pal.muted)
+		rawText(c, initial).FontSize(size * 0.44).FontWeight(boldWeight(700)).TextColor(pal.muted)
 	})
 }
 
@@ -1154,7 +1179,7 @@ func (a *app) pluginTimelineText(c *ui.Context, p *pluginApp, key, text string, 
 	spans := func(run []noteSeg) []ui.Span {
 		out := make([]ui.Span, 0, len(run))
 		for _, s := range run {
-			sp := ui.Span{Text: s.text, Size: o.size, Weight: o.weight}
+			sp := ui.Span{Text: s.text, Size: o.size, Weight: boldWeight(o.weight)}
 			if s.kind != noteSegText {
 				sp.Color = accent
 			}
@@ -1186,7 +1211,7 @@ func (a *app) pluginTimelineText(c *ui.Context, p *pluginApp, key, text string, 
 				link := ui.Link(c.Key(fmt.Sprintf("%s-lk:%d", key, i)), rawStr(s.text), "").
 					FontSize(o.size).DecorationColor(ui.Color{})
 				if o.weight > 0 {
-					link.FontWeight(o.weight)
+					link.FontWeight(boldWeight(o.weight))
 				}
 				link.TextColor(hoverLinkInk(accent, link.Hovered()))
 				if s.kind == noteSegURL {
@@ -1279,6 +1304,13 @@ func (a *app) pluginTimelinePane(
 					Children(func() { body(barW) })
 			})
 		})
+		if top := (backToTopTarget{scroll: scroll}); beside && top.scrolled() {
+			if backToTopButton(c, key+"-to-top", func(b ui.Element) {
+				feedBarWheel(b, scroll).Right(feedBarRight).Bottom(dockBottomClear)
+			}) {
+				top.scrollToTop()
+			}
+		}
 	})
 }
 
@@ -1295,80 +1327,48 @@ func timelineCard(card ui.Element, open, hovered bool) ui.Element {
 	return card.Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.05), ui.RGBA(255, 255, 255, 0.55)))
 }
 
-// pluginTimelineTopics stands beside the list while no post is open: the
-// sign-in, and topics to look into.
+// pluginTimelineTopics stands beside the list while no post is open: topics to
+// look into.
 func (a *app) pluginTimelineTopics(c *ui.Context, p *pluginApp, key string) {
 	s := p.uiScale()
-	accent := pluginTimelineAccent(p)
-	w := min(tlPx(520, s), p.tl.readerW-48)
-	isTwitter := pluginIsTwitterTimeline(p)
+	w := min(tlPx(400, s), p.tl.readerW-48)
 	heading, tiles := pluginTimelineExploreTiles(p)
 	pane := ui.Scroll(c.Key(key)).Width(p.tl.readerW).Shrink(0).MinHeight(0).AlignItems(ui.Center).
 		Padding(tlPx(8, s), 0, tlPx(20, s), 0).TrackScroll(&p.tl.wheel.topics)
 	if p.tl.wheel.topics.MaxY > 0 {
 		p.tl.wheel.reader = pane.Bounds()
 	}
+	if len(tiles) == 0 {
+		return
+	}
 	pane.Children(func() {
-		ui.Column(c).Width(w).Gap(tlPx(14, s)).Children(func() {
-			if !p.authInfo.SignedIn && p.hasCap(plugin.CapCookieAuth) {
-				timelineCard(ui.Column(c.Key(key+"-signin")), false, false).Padding(tlPx(16, s), tlPx(18, s)).Gap(tlPx(10, s)).Children(func() {
-					if isTwitter {
-						ui.Text(c, tl("登录 X")).FontSize(tlFont(17, s)).FontWeight(700).TextColor(pal.strong)
-						ui.Text(c, tl("登录账号以发帖、回复、点赞并查看正在关注与书签。")).
-							FontSize(tlFont(13.5, s)).LineHeight(1.48).TextColor(pal.muted)
+		ui.Column(c).Width(w).AlignItems(ui.Stretch).Children(func() {
+			ui.Text(c, tl(heading)).FontSize(tlFont(13, s)).TextColor(pal.muted).
+				Padding(tlPx(12, s), tlPx(14, s), tlPx(8, s), tlPx(14, s))
+			for _, it := range tiles {
+				row := ui.ButtonBase(c.Key(key+"-tr:"+it.tab)).Row().Height(tlPx(46, s)).Padding(0, tlPx(14, s)).Gap(tlPx(16, s)).
+					Radius(12).AlignItems(ui.Center).FocusRing(false)
+				_, known := enText[it.title]
+				if known {
+					row.Label(tl(it.title))
+				} else {
+					row.Label(rawStr(it.title))
+				}
+				row.Background(onOff(row.Hovered(), pal.hover, ui.Transparent)).Children(func() {
+					var title ui.Element
+					if known {
+						title = ui.Text(c, tl(it.title))
 					} else {
-						rawText(c, fmt.Sprintf(tl("登录 %s"), p.displayLabel())).FontSize(tlFont(17, s)).FontWeight(700).TextColor(pal.strong)
-						ui.Text(c, tl("登录账号以查看首页订阅、投票、收藏与发表评论。")).
-							FontSize(tlFont(13.5, s)).LineHeight(1.48).TextColor(pal.muted)
+						title = rawText(c, it.title)
 					}
-					btnH := tlPx(34, s)
-					btn := ui.ButtonBase(c.Key(key + "-signin-btn")).FillWidth().Height(btnH).Radius(btnH / 2).Center().
-						FocusRing(false).Label(tl("登录"))
-					btn.Background(onOff(btn.Hovered(), accent.Alpha(0.88), accent)).Children(func() {
-						ui.Text(c, tl("登录")).FontSize(tlFont(14, s)).FontWeight(700).TextColor(white).SingleLine()
-					})
-					if btn.Clicked() {
-						a.pluginOpenAuth(p)
+					title.FontSize(tlFont(15, s)).FontWeight(500).TextColor(pal.strong).SingleLine().Grow(1)
+					if it.meta != "" {
+						rawText(c, it.meta).FontSize(tlFont(12.5, s)).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
 					}
 				})
-			}
-			if len(tiles) == 0 {
-				return
-			}
-			ui.Text(c, tl(heading)).FontSize(tlFont(17, s)).FontWeight(700).TextColor(pal.strong).Padding(tlPx(6, s), 4, 0, 4)
-			for i := 0; i < len(tiles); i += 2 {
-				ui.Row(c.Key(fmt.Sprintf("%s-row:%d", key, i))).Gap(8).Margin(-tlPx(6, s), 0, 0, 0).Children(func() {
-					for _, item := range tiles[i:min(i+2, len(tiles))] {
-						it := item
-						_, titleKnown := enText[it.title]
-						_, metaKnown := enText[it.meta]
-						tile := ui.ButtonBase(c.Key(key+"-tr:"+it.tab)).Column().Grow(1).Basis(0).MinWidth(0).
-							Padding(tlPx(12, s), tlPx(16, s)).Gap(tlPx(3, s)).AlignItems(ui.Start).FocusRing(false)
-						if titleKnown {
-							tile.Label(tl(it.title))
-						} else {
-							tile.Label(rawStr(it.title))
-						}
-						timelineCard(tile, false, tile.Hovered()).Children(func() {
-							if metaKnown {
-								ui.Text(c, tl(it.meta)).FontSize(tlFont(12, s)).TextColor(pal.muted).SingleLine()
-							} else {
-								rawText(c, it.meta).FontSize(tlFont(12, s)).TextColor(pal.muted).SingleLine()
-							}
-							if titleKnown {
-								ui.Text(c, tl(it.title)).FontSize(tlFont(14.5, s)).FontWeight(600).TextColor(pal.strong).SingleLine()
-							} else {
-								rawText(c, it.title).FontSize(tlFont(14.5, s)).FontWeight(600).TextColor(pal.strong).SingleLine()
-							}
-						})
-						if tile.Clicked() {
-							a.pluginTimelineSelectExploreTab(p, it.tab)
-						}
-					}
-					if i+1 == len(tiles) {
-						ui.Box(c).Grow(1).Basis(0).PaddingX(tlPx(16, s))
-					}
-				})
+				if row.Clicked() {
+					a.pluginTimelineSelectExploreTab(p, it.tab)
+				}
 			}
 		})
 	})
@@ -1392,9 +1392,9 @@ func (a *app) pluginTimelineBackHeader(c *ui.Context, p *pluginApp, key, title, 
 		ui.Column(c).Gap(tlPx(1, s)).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 			ui.Row(c).Gap(tlPx(5, s)).AlignItems(ui.Center).Children(func() {
 				if rawTitle {
-					rawText(c, title).FontSize(tlFont(15.5, s)).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+					rawText(c, title).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 				} else {
-					ui.Text(c, tl(title)).FontSize(tlFont(15.5, s)).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+					ui.Text(c, tl(title)).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 				}
 				pluginTimelineVerifiedBadge(c, key+"-v", verified, tlPx(18, s))
 			})
@@ -1427,10 +1427,10 @@ func (a *app) pluginTimelineTabRow(c *ui.Context, p *pluginApp, key string, tabs
 			}
 			b.Background(onOff(on, pal.press, onOff(b.Hovered(), pal.hover, ui.Transparent))).Children(func() {
 				if known {
-					ui.Text(c, tl(rawLabel)).FontSize(tabFont).FontWeight(onOff(on, 600, 500)).
+					ui.Text(c, tl(rawLabel)).FontSize(tabFont).FontWeight(boldWeight(onOff(on, 600, 500))).
 						TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
 				} else {
-					rawText(c, rawLabel).FontSize(tabFont).FontWeight(onOff(on, 600, 500)).
+					rawText(c, rawLabel).FontSize(tabFont).FontWeight(boldWeight(onOff(on, 600, 500))).
 						TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
 				}
 			})
@@ -1460,7 +1460,7 @@ func (a *app) pluginTimelineFollowPill(c *ui.Context, p *pluginApp, key string, 
 		if !following {
 			tc = onOff(pal.dark, ui.Hex("#0F1419"), white)
 		}
-		ui.Text(c, tl(label)).FontSize(tlFont(14, s)).FontWeight(700).TextColor(tc).SingleLine()
+		ui.Text(c, tl(label)).FontSize(tlFont(14, s)).FontWeight(boldWeight(700)).TextColor(tc).SingleLine()
 	})
 	if b.Clicked() {
 		a.pluginInteract(p, st, target, plugin.InteractFollow)
@@ -1526,7 +1526,7 @@ func (a *app) pluginTimelineView(c *ui.Context, p *pluginApp) {
 				ui.Row(c.Key(prefix+"-ch-head:me")).Height(hdrH).Padding(0, tlPx(18, s)).Gap(tlPx(8, s)).AlignItems(ui.Center).Children(func() {
 					ui.Column(c).Gap(tlPx(1, s)).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 						ui.Row(c).Gap(tlPx(5, s)).AlignItems(ui.Center).Children(func() {
-							rawText(c, hdrName).FontSize(tlFont(15.5, s)).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+							rawText(c, hdrName).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 							pluginTimelineVerifiedBadge(c, prefix+"-me-v", hdrVerified, tlPx(18, s))
 						})
 						if hdrSub != "" {
@@ -1543,9 +1543,9 @@ func (a *app) pluginTimelineView(c *ui.Context, p *pluginApp) {
 			ui.Row(c.Key(prefix+"-ch-head:"+ch.ID)).Height(hdrH).Padding(0, tlPx(18, s)).Gap(tlPx(8, s)).AlignItems(ui.Center).Children(func() {
 				chTitle := pluginFirstNonEmpty(ch.Title, ch.ID)
 				if _, ok := enText[chTitle]; ok {
-					ui.Text(c, tl(chTitle)).FontSize(tlFont(15.5, s)).FontWeight(700).TextColor(pal.strong).SingleLine().Grow(1)
+					ui.Text(c, tl(chTitle)).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Grow(1)
 				} else {
-					rawText(c, chTitle).FontSize(tlFont(15.5, s)).FontWeight(700).TextColor(pal.strong).SingleLine().Grow(1)
+					rawText(c, chTitle).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Grow(1)
 				}
 			})
 		},
@@ -1624,7 +1624,7 @@ func (a *app) pluginTimelinePostComposer(c *ui.Context, p *pluginApp, ch plugin.
 			btn := ui.ButtonBase(c.Key(key + "-post")).Height(btnH).PaddingX(tlPx(16, s)).Radius(btnH / 2).Center().Shrink(0).
 				FocusRing(false).Label(tl("发帖")).Disabled(p.tl.composerBusy)
 			btn.Background(onOff(p.tl.composerBusy, accent.Alpha(0.45), onOff(btn.Hovered(), accent.Alpha(0.88), accent))).Children(func() {
-				ui.Text(c, tl(onOff(p.tl.composerBusy, "发布中…", "发帖"))).FontSize(tlFont(13.5, s)).FontWeight(700).TextColor(white).SingleLine()
+				ui.Text(c, tl(onOff(p.tl.composerBusy, "发布中…", "发帖"))).FontSize(tlFont(13.5, s)).FontWeight(boldWeight(700)).TextColor(white).SingleLine()
 			})
 			if btn.Clicked() {
 				a.pluginTimelinePostTweet(p, ch)
@@ -1707,13 +1707,24 @@ func (a *app) pluginTimelinePostTweet(p *pluginApp, ch plugin.ChannelSpec) {
 func (a *app) pluginTimelineFoot(c *ui.Context, p *pluginApp, key string, l *pluginCardList, onMore func()) {
 	s := p.uiScale()
 	if pluginGuestRefused(p, l) {
-		ui.Row(c.Key(key+":login")).Justify(ui.Center).Gap(tlPx(12, s)).AlignItems(ui.Center).Padding(tlPx(20, s), tlPx(18, s)).Children(func() {
-			ui.Text(c, tl("登录后继续浏览更多帖子")).FontSize(tlFont(13.5, s)).TextColor(pal.muted)
-			accent := pluginTimelineAccent(p)
+		empty := len(l.items) == 0
+		box := ui.Column(c.Key(key+":login")).AlignItems(ui.Center).Gap(tlPx(18, s)).Padding(tlPx(20, s), tlPx(18, s))
+		if empty { // a little over the middle of the page
+			_, h := a.roomSize(c)
+			box.Padding(max(tlPx(40, s), h*0.42-tlPx(100, s)), tlPx(18, s), tlPx(20, s), tlPx(18, s))
+		}
+		box.Children(func() {
+			if empty {
+				ui.Text(c, tl("登录后浏览帖子")).FontSize(tlFont(20, s)).FontWeight(boldWeight(600)).TextColor(pal.strong)
+			} else {
+				ui.Text(c, tl("登录后继续浏览更多帖子")).FontSize(tlFont(13.5, s)).TextColor(pal.muted)
+			}
 			btnH := tlPx(34, s)
-			btn := ui.ButtonBase(c.Key(key + ":login-btn")).Height(btnH).PaddingX(tlPx(18, s)).Radius(btnH / 2).Center().FocusRing(false).Label(tl("登录"))
-			btn.Background(onOff(btn.Hovered(), accent.Alpha(0.88), accent)).Children(func() {
-				ui.Text(c, tl("登录")).FontSize(tlFont(13.5, s)).FontWeight(700).TextColor(white).SingleLine()
+			btn := ui.ButtonBase(c.Key(key + ":login-btn")).Height(btnH).PaddingX(tlPx(24, s)).Radius(btnH / 2).Center().FocusRing(false).Label(tl("登录"))
+			bg := onOff(pal.dark, ui.Hex("#EFF3F4"), ui.Hex("#0F1419"))
+			btn.Background(onOff(btn.Hovered(), bg.Alpha(0.86), bg)).Children(func() {
+				ui.Text(c, tl("登录")).FontSize(tlFont(13.5, s)).FontWeight(boldWeight(600)).
+					TextColor(onOff(pal.dark, ui.Hex("#0F1419"), white)).SingleLine()
 			})
 			if btn.Clicked() {
 				a.pluginOpenAuth(p)
@@ -1800,7 +1811,7 @@ func (a *app) pluginTimelineTweetRow(c *ui.Context, p *pluginApp, key string, ca
 					} else {
 						a.pluginPersonButton(c, p, key+":who", who, func(over bool) {
 							ui.Row(c).Gap(tlPx(4, s)).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
-								rawText(c, name).FontSize(nameFont).FontWeight(700).
+								rawText(c, name).FontSize(nameFont).FontWeight(boldWeight(700)).
 									TextColor(onOff(over, pluginTimelineAccent(p), pal.strong)).SingleLine().Shrink(1).MinWidth(0)
 								pluginTimelineVerifiedBadge(c, key+":v", verified, tlPx(16.5, s))
 								if handle != "" && handle != name {
@@ -1819,17 +1830,24 @@ func (a *app) pluginTimelineTweetRow(c *ui.Context, p *pluginApp, key string, ca
 
 				// 2. Title + Flair Badges + Body (community posts) OR single-body microblog text (X).
 				if distinctTitle {
-					rawText(c, title).FontSize(tlFont(15, s)).FontWeight(700).LineHeight(1.38).MaxLines(2).TextColor(pal.strong)
+					title, body := title, onOff(body == title, "", body)
+					if p.tl.host.svc != nil {
+						title, body = a.pluginHostTransPost(c, p, key+":tr", card.ID, title, body, hostTransListRunes)
+					}
+					rawText(c, title).FontSize(tlFont(15, s)).FontWeight(boldWeight(700)).LineHeight(1.38).MaxLines(2).TextColor(pal.strong)
 					a.pluginTimelineBadges(c, p, key+":badges", card.Badges)
-					if body != "" && body != title {
+					if body != "" {
 						var at []plugin.NoteUser
 						if social != nil {
 							at = social.AtUsers
 						}
-						cacheKey := "tw:" + card.ID
-						tv := pluginTimelineResolveTrans(p, cacheKey, body, card.Translation)
-						a.pluginTimelineTransBar(c, p, key+":tr", cacheKey, body, tv, card.Translatable, card.ID, false, false)
-						text := tv.text
+						text := body
+						if p.tl.host.svc == nil {
+							cacheKey := "tw:" + card.ID
+							tv := pluginTimelineResolveTrans(p, cacheKey, body, card.Translation)
+							a.pluginTimelineTransBar(c, p, key+":tr", cacheKey, body, tv, card.Translatable, card.ID, false, false)
+							text = tv.text
+						}
 						if p.tl.readerW > 0 {
 							text = timelineBlankLines.ReplaceAllString(text, "\n")
 						}
@@ -1875,7 +1893,7 @@ func (a *app) pluginTimelineTweetRow(c *ui.Context, p *pluginApp, key string, ca
 
 				// 4. Nested Quote-Tweet / Crosspost card.
 				if card.Quoted != nil {
-					a.pluginTimelineQuotedCard(c, p, key+":quote", card.Quoted, mediaW, true)
+					a.pluginTimelineQuotedCard(c, p, key+":quote", card.Quoted, "", mediaW, true)
 				}
 
 				// 5. Bottom engagement bar.
@@ -1900,9 +1918,9 @@ func (a *app) pluginTimelineTweetRow(c *ui.Context, p *pluginApp, key string, ca
 						ui.Icon(c, onOff(repostedBy != "", iconRepost, iconPin)).Size(tlPx(14, s), tlPx(14, s)).TextColor(pal.muted)
 					})
 					if repostedBy != "" {
-						rawText(c, repostedBy+" "+tl("已转帖")).FontSize(tlFont(13, s)).FontWeight(700).TextColor(pal.muted).SingleLine()
+						rawText(c, repostedBy+" "+tl("已转帖")).FontSize(tlFont(13, s)).FontWeight(boldWeight(700)).TextColor(pal.muted).SingleLine()
 					} else {
-						ui.Text(c, tl("置顶")).FontSize(tlFont(13, s)).FontWeight(700).TextColor(pal.muted).SingleLine()
+						ui.Text(c, tl("置顶")).FontSize(tlFont(13, s)).FontWeight(boldWeight(700)).TextColor(pal.muted).SingleLine()
 					}
 				})
 				drawMainRow(tlPx(6, s))
@@ -1970,7 +1988,7 @@ func (a *app) pluginTimelineMediaBlock(c *ui.Context, p *pluginApp, key string, 
 				inset := tlPx(10, s)
 				ui.Box(c).Absolute().Bottom(inset).Left(inset).Radius(4).Padding(tlPx(2, s), tlPx(6, s)).
 					Background(ui.RGBA(0, 0, 0, 0.75)).PassThrough().Children(func() {
-					rawText(c, badge).FontSize(tlFont(12, s)).FontWeight(700).TextColor(white).SingleLine().PassThrough()
+					rawText(c, badge).FontSize(tlFont(12, s)).FontWeight(boldWeight(700)).TextColor(white).SingleLine().PassThrough()
 				})
 			}
 		})
@@ -2027,7 +2045,7 @@ func (a *app) pluginTimelineMediaBlock(c *ui.Context, p *pluginApp, key string, 
 					Background(ui.RGBA(0, 0, 0, 0.72)).Border(1, ui.RGBA(255, 255, 255, 0.22)).
 					PassThrough().Children(func() {
 					rawText(c, fmt.Sprintf("+%d", extraCount)).
-						FontSize(tlFont(onOff(strip, float32(12), 13.5), s)).FontWeight(700).
+						FontSize(tlFont(onOff(strip, float32(12), 13.5), s)).FontWeight(boldWeight(700)).
 						TextColor(white).SingleLine().PassThrough()
 				})
 			}
@@ -2149,7 +2167,7 @@ func (a *app) pluginTimelineLinkCard(c *ui.Context, p *pluginApp, key string, lc
 					inset := tlPx(10, s)
 					ui.Box(c).Absolute().Bottom(inset).Left(inset).Radius(4).Padding(tlPx(2, s), tlPx(7, s)).
 						Background(ui.RGBA(0, 0, 0, 0.75)).PassThrough().Children(func() {
-						ui.Text(c, tl("文章")).FontSize(tlFont(11.5, s)).FontWeight(700).TextColor(white).SingleLine().PassThrough()
+						ui.Text(c, tl("文章")).FontSize(tlFont(11.5, s)).FontWeight(boldWeight(700)).TextColor(white).SingleLine().PassThrough()
 					})
 				}
 			})
@@ -2166,7 +2184,7 @@ func (a *app) pluginTimelineLinkCard(c *ui.Context, p *pluginApp, key string, lc
 					rawText(c, dom).FontSize(tlFont(12.5, s)).TextColor(pal.muted).SingleLine()
 				}
 				if tit != "" {
-					rawText(c, tit).FontSize(tlFont(14.5, s)).FontWeight(700).TextColor(pal.strong).MaxLines(2)
+					rawText(c, tit).FontSize(tlFont(14.5, s)).FontWeight(boldWeight(700)).TextColor(pal.strong).MaxLines(2)
 				}
 				if desc != "" && !(compact && tit != "") {
 					rawText(c, desc).FontSize(tlFont(13.5, s)).LineHeight(1.42).TextColor(pal.muted).MaxLines(2)
@@ -2181,7 +2199,8 @@ func (a *app) pluginTimelineLinkCard(c *ui.Context, p *pluginApp, key string, lc
 
 // ---------- Nested Quote-Tweet Card ----------
 
-func (a *app) pluginTimelineQuotedCard(c *ui.Context, p *pluginApp, key string, q *plugin.QuotedPost, mediaW float32, compact bool) {
+// link is where the post is when another site has it, else "".
+func (a *app) pluginTimelineQuotedCard(c *ui.Context, p *pluginApp, key string, q *plugin.QuotedPost, link string, mediaW float32, compact bool) {
 	if q == nil {
 		return
 	}
@@ -2205,6 +2224,7 @@ func (a *app) pluginTimelineQuotedCard(c *ui.Context, p *pluginApp, key string, 
 	if strings.TrimSpace(q.ID) == "" {
 		qCacheKey = key
 	}
+	a.pluginHostTransAuto(p, qCacheKey, qOrig)
 	qtv := pluginTimelineResolveTrans(p, qCacheKey, qOrig, q.Translation)
 
 	padY := tlPx(11, s)
@@ -2216,7 +2236,7 @@ func (a *app) pluginTimelineQuotedCard(c *ui.Context, p *pluginApp, key string, 
 	b.Background(onOff(b.Hovered(), pal.hover, ui.Transparent)).Children(func() {
 		ui.Row(c).Gap(tlPx(5, s)).AlignItems(ui.Center).Children(func() {
 			a.pluginTimelineAvatar(c, p, q.AuthorAvatar, qName, tlPx(20, s), qSquare)
-			rawText(c, qName).FontSize(hdrFont).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+			rawText(c, qName).FontSize(hdrFont).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 			pluginTimelineVerifiedBadge(c, key+":qv", q.AuthorVerified, tlPx(15, s))
 			if qHandle != "" && qHandle != qName {
 				rawText(c, qHandle).FontSize(hdrFont).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
@@ -2266,6 +2286,10 @@ func (a *app) pluginTimelineQuotedCard(c *ui.Context, p *pluginApp, key string, 
 			})
 		}
 	})
+	if link != "" {
+		a.webLink(b, pluginMode(p.manifest.ID), link)
+		return
+	}
 	if b.Clicked() && strings.TrimSpace(q.ID) != "" {
 		qTr := q.Translation
 		if qtv.tr != nil {
@@ -2372,7 +2396,7 @@ func (a *app) pluginTimelineActionBar(
 			upBtn.Background(upBg).Border(1, onOff(social.Liked, accent, accent.Alpha(onOff(pal.dark, float32(0.26), 0.18)))).Children(func() {
 				ui.Icon(c, iconVoteUp).Size(voteIconSz, voteIconSz).TextColor(upFg).
 					AnimatePose(ui.Pose{Scale: onOff(upBtn.Pressed(), float32(0.86), 1)}, ui.Snappy)
-				rawText(c, upScore).FontSize(txtFont).FontWeight(600).TextColor(upFg).SingleLine()
+				rawText(c, upScore).FontSize(txtFont).FontWeight(boldWeight(600)).TextColor(upFg).SingleLine()
 			})
 			if upBtn.Clicked() && canInteract {
 				a.pluginInteract(p, st, card.ID, plugin.InteractLike)
@@ -2421,7 +2445,7 @@ func (a *app) pluginTimelineActionBar(
 				ui.Icon(c, onOff(social.Collected, iconBookmarkFill, iconBookmark)).Size(actIconSz, actIconSz).TextColor(saveCol).
 					AnimatePose(ui.Pose{Scale: onOff(saveBtn.Pressed(), float32(0.86), 1)}, ui.Snappy)
 				if detailMode {
-					ui.Text(c, tl(saveLbl)).FontSize(txtFont).FontWeight(onOff(social.Collected, 600, 500)).TextColor(saveCol).SingleLine()
+					ui.Text(c, tl(saveLbl)).FontSize(txtFont).FontWeight(boldWeight(onOff(social.Collected, 600, 500))).TextColor(saveCol).SingleLine()
 				}
 			})
 			if saveBtn.Clicked() && canInteract {
@@ -2604,6 +2628,21 @@ func (a *app) pluginTimelineDetailView(
 		images = detail.Images
 	}
 
+	// What the links in a Reddit post lead to. A post that is a link to another
+	// post shows that one in place of its preview.
+	var embeds []string
+	hideBody := false
+	if pluginIsRedditTimeline(p) {
+		embeds = a.timelineEmbedLinks(body, card.ID, 3)
+		hideBody = a.timelineTextIsEmbed(body, embeds)
+		if lc != nil {
+			if _, item := a.linkEmbedPlugin(lc.URL); item != "" && a.linkEmbed(lc.URL).post != nil {
+				embeds = append([]string{lc.URL}, slices.DeleteFunc(embeds, func(l string) bool { return l == lc.URL })...)
+				lc = nil
+			}
+		}
+	}
+
 	// Follow / subreddit join target shared across timeline cards and subreddit/profile pages.
 	followTarget := card.ID
 	isSubJoin := false
@@ -2648,7 +2687,7 @@ func (a *app) pluginTimelineDetailView(
 				b.Children(func() {
 					col := onOff(hovered, pluginTimelineAccentInk(p), pal.text)
 					ui.Icon(c, iconLink).Size(tlPx(14, s), tlPx(14, s)).TextColor(col)
-					ui.Text(c, tl("复制链接")).FontSize(tlFont(12.5, s)).FontWeight(600).TextColor(col).SingleLine()
+					ui.Text(c, tl("复制链接")).FontSize(tlFont(12.5, s)).FontWeight(boldWeight(600)).TextColor(col).SingleLine()
 				})
 				if b.Clicked() {
 					a.pluginTimelineCopyTweetURL(p, effCard, social)
@@ -2700,7 +2739,7 @@ func (a *app) pluginTimelineDetailView(
 								a.pluginTimelineAvatar(c, p, avatar, name, avSz, square)
 								ui.Column(c).Gap(tlPx(1, s)).Shrink(1).MinWidth(0).Children(func() {
 									ui.Row(c).Gap(tlPx(4, s)).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
-										rawText(c, name).FontSize(tlFont(15.5, s)).FontWeight(700).
+										rawText(c, name).FontSize(tlFont(15.5, s)).FontWeight(boldWeight(700)).
 											TextColor(onOff(over, pluginTimelineAccent(p), pal.strong)).SingleLine().Shrink(1).MinWidth(0)
 										pluginTimelineVerifiedBadge(c, key+"-v", verified, tlPx(17.5, s))
 									})
@@ -2732,9 +2771,13 @@ func (a *app) pluginTimelineDetailView(
 				// Distinct 20px sheet headline + flair badges + optional 15.5px selectable body (Reddit / community)
 				// OR exact existing 17px single-body rendering (X).
 				if distinctTitle {
-					rawText(c, title).FontSize(tlFont(20, s)).FontWeight(700).LineHeight(1.38).TextColor(pal.strong).Selectable()
+					title, body := title, onOff(body == title || hideBody, "", body)
+					if p.tl.host.svc != nil {
+						title, body = a.pluginHostTransPost(c, p, key+"-tr", card.ID, title, body, 0)
+					}
+					rawText(c, title).FontSize(tlFont(20, s)).FontWeight(boldWeight(700)).LineHeight(1.38).TextColor(pal.strong).Selectable()
 					a.pluginTimelineBadges(c, p, key+"-badges", badges)
-					if body != "" && body != title {
+					if body != "" {
 						var at []plugin.NoteUser
 						if social != nil {
 							at = social.AtUsers
@@ -2748,11 +2791,15 @@ func (a *app) pluginTimelineDetailView(
 						default:
 							inlineTr = card.Translation
 						}
-						translatable := card.Translatable || (detail != nil && detail.Card.Translatable)
-						cacheKey := "tw:" + card.ID
-						tv := pluginTimelineResolveTrans(p, cacheKey, body, inlineTr)
-						a.pluginTimelineTransBar(c, p, key+"-tr", cacheKey, body, tv, translatable, card.ID, false, false)
-						a.pluginTimelineText(c, p, key+"-body", tv.text, timelineTextOpts{
+						text := body
+						if p.tl.host.svc == nil {
+							translatable := card.Translatable || (detail != nil && detail.Card.Translatable)
+							cacheKey := "tw:" + card.ID
+							tv := pluginTimelineResolveTrans(p, cacheKey, body, inlineTr)
+							a.pluginTimelineTransBar(c, p, key+"-tr", cacheKey, body, tv, translatable, card.ID, false, false)
+							text = tv.text
+						}
+						a.pluginTimelineText(c, p, key+"-body", text, timelineTextOpts{
 							size:       tlFont(15.5, s),
 							lineHeight: 1.65,
 							color:      pal.text,
@@ -2821,8 +2868,10 @@ func (a *app) pluginTimelineDetailView(
 
 				// Nested Quote-Tweet / Crosspost card.
 				if quoted != nil {
-					a.pluginTimelineQuotedCard(c, p, key+"-quote", quoted, mediaW, false)
+					a.pluginTimelineQuotedCard(c, p, key+"-quote", quoted, "", mediaW, false)
 				}
+				hasMedia := videoStage != nil || len(images) > 0 || len(effCard.Media) > 0
+				a.pluginTimelineEmbeds(c, p, key+"-embed", embeds, hasMedia, mediaW, false)
 
 				// Metadata strip: timestamp · N 查看 (skip duplicate time-only line on Reddit when time is already in header).
 				var views int64
@@ -2840,7 +2889,7 @@ func (a *app) pluginTimelineDetailView(
 							rawText(c, "·").FontSize(metaFont).TextColor(pal.muted)
 						}
 						if views > 0 {
-							rawText(c, fqFormatCompactCount(views)).FontSize(metaFont).FontWeight(700).TextColor(pal.strong)
+							rawText(c, fqFormatCompactCount(views)).FontSize(metaFont).FontWeight(boldWeight(700)).TextColor(pal.strong)
 							ui.Text(c, tl("查看")).FontSize(metaFont).TextColor(pal.muted)
 						}
 					})
@@ -2873,7 +2922,7 @@ func (a *app) pluginTimelineQualityPills(c *ui.Context, p *pluginApp, pl *plugin
 	s := p.uiScale()
 	pillH := tlPx(26, s)
 	ui.Row(c.Key(key)).Gap(tlPx(6, s)).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Text(c, tl("清晰度")).FontSize(tlFont(12, s)).FontWeight(600).TextColor(pal.muted)
+		ui.Text(c, tl("清晰度")).FontSize(tlFont(12, s)).FontWeight(boldWeight(600)).TextColor(pal.muted)
 		for i, l := range pl.lines {
 			line := l
 			selected := pluginIsLineSelected(pl, line)
@@ -2886,7 +2935,7 @@ func (a *app) pluginTimelineQualityPills(c *ui.Context, p *pluginApp, pl *plugin
 				btn.Background(onOff(btn.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
 			}
 			btn.Children(func() {
-				rawText(c, lbl).FontSize(tlFont(11.5, s)).FontWeight(onOff(selected, 600, 500)).
+				rawText(c, lbl).FontSize(tlFont(11.5, s)).FontWeight(boldWeight(onOff(selected, 600, 500))).
 					TextColor(onOff(selected, pluginTimelineAccent(p), pal.text)).SingleLine()
 			})
 			if btn.Clicked() {
@@ -2911,7 +2960,7 @@ func (a *app) pluginTimelineJoinPill(c *ui.Context, p *pluginApp, key string, st
 		b.Background(onOff(b.Hovered(), accent.Alpha(0.88), accent))
 	}
 	b.Children(func() {
-		ui.Text(c, tl(label)).FontSize(tlFont(13, s)).FontWeight(700).TextColor(onOff(joined, pal.strong, white)).SingleLine()
+		ui.Text(c, tl(label)).FontSize(tlFont(13, s)).FontWeight(boldWeight(700)).TextColor(onOff(joined, pal.strong, white)).SingleLine()
 	})
 	if b.Clicked() {
 		a.pluginInteract(p, st, target, plugin.InteractFollow)
@@ -2931,7 +2980,7 @@ func (a *app) pluginTimelineReplyComposer(c *ui.Context, p *pluginApp, key strin
 				}
 				ui.Row(c).Gap(tlPx(6, s)).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, tl("回复")).FontSize(tlFont(13, s)).TextColor(pal.muted)
-					rawText(c, replyTarget).FontSize(tlFont(13, s)).FontWeight(600).TextColor(pluginTimelineAccentInk(p))
+					rawText(c, replyTarget).FontSize(tlFont(13, s)).FontWeight(boldWeight(600)).TextColor(pluginTimelineAccentInk(p))
 					ui.Box(c).Grow(1)
 					if iconButton(c.Key(key+"-cancel-reply"), iconClose, tlPx(12, s), pal.muted, "取消回复").Clicked() {
 						cm.replyTo = ""
@@ -2961,7 +3010,7 @@ func (a *app) pluginTimelineReplyComposer(c *ui.Context, p *pluginApp, key strin
 				send := ui.ButtonBase(c.Key(key + "-send")).Height(sendH).PaddingX(tlPx(16, s)).Radius(sendH / 2).Center().
 					FocusRing(false).Label(tl("发送回复")).Disabled(cm.sending || empty)
 				send.Background(onOff(cm.sending || empty, accent.Alpha(0.45), onOff(send.Hovered(), accent.Alpha(0.88), accent))).Children(func() {
-					ui.Text(c, tl(onOff(cm.sending, "…", "回复"))).FontSize(tlFont(14, s)).FontWeight(700).TextColor(white).SingleLine()
+					ui.Text(c, tl(onOff(cm.sending, "…", "回复"))).FontSize(tlFont(14, s)).FontWeight(boldWeight(700)).TextColor(white).SingleLine()
 				})
 				if send.Clicked() {
 					a.pluginPostComment(p, cm)
@@ -2998,7 +3047,7 @@ func (a *app) pluginTimelineRepliesStream(c *ui.Context, p *pluginApp, key strin
 				headTitle = fmt.Sprintf(tl("%d 条评论"), displayCount)
 			}
 			ui.Row(c.Key(key+"-sortbar")).Padding(tlPx(10, s), tlPx(24, s)).Gap(tlPx(10, s)).AlignItems(ui.Center).Children(func() {
-				rawText(c, headTitle).FontSize(tlFont(13.5, s)).FontWeight(600).TextColor(pal.strong).Grow(1).SingleLine()
+				rawText(c, headTitle).FontSize(tlFont(13.5, s)).FontWeight(boldWeight(600)).TextColor(pal.strong).Grow(1).SingleLine()
 				segH := tlPx(28, s)
 				optH := segH - 6
 				ui.Row(c.Key(key + "-sort")).Height(segH).Padding(3).Gap(2).Radius(segH / 2).AlignItems(ui.Center).Background(pal.hover).Children(func() {
@@ -3017,7 +3066,7 @@ func (a *app) pluginTimelineRepliesStream(c *ui.Context, p *pluginApp, key strin
 							b.Background(onOff(pal.dark, pal.raised, white))
 						}
 						b.Children(func() {
-							ui.Text(c, tl(o.label)).FontSize(tlFont(12, s)).FontWeight(onOff(active, 600, 400)).
+							ui.Text(c, tl(o.label)).FontSize(tlFont(12, s)).FontWeight(boldWeight(onOff(active, 600, 400))).
 								TextColor(onOff(active, pal.strong, onOff(b.Hovered(), pal.strong, feedMutedColor()))).SingleLine()
 						})
 						if b.Clicked() && curSort != o.cursor {
@@ -3078,7 +3127,7 @@ func (a *app) pluginTimelineRepliesStream(c *ui.Context, p *pluginApp, key strin
 				b := ui.ButtonBase(c.Key(key + "-more")).Height(btnH).PaddingX(tlPx(16, s)).Radius(btnH / 2).Center().
 					FocusRing(false).Label(tl("展开更多回复")).Disabled(cm.loading)
 				b.Background(onOff(b.Hovered(), pal.hover, ui.Transparent)).Children(func() {
-					ui.Text(c, tl(onOff(cm.loading, "载入中…", "展开更多回复"))).FontSize(tlFont(14, s)).FontWeight(600).
+					ui.Text(c, tl(onOff(cm.loading, "载入中…", "展开更多回复"))).FontSize(tlFont(14, s)).FontWeight(boldWeight(600)).
 						TextColor(pluginTimelineAccentInk(p))
 				})
 				if b.Clicked() {
@@ -3125,7 +3174,7 @@ func (a *app) pluginTimelineCommentThread(c *ui.Context, p *pluginApp, key strin
 				ui.Box(c).Width(avSz)
 				b := ui.ButtonBase(c.Key(key + "-unfold:" + root.ID)).FocusRing(false).Label(rawStr(lbl))
 				b.Children(func() {
-					rawText(c, lbl).FontSize(tlFont(13, s)).FontWeight(600).
+					rawText(c, lbl).FontSize(tlFont(13, s)).FontWeight(boldWeight(600)).
 						TextColor(hoverLinkInk(pluginTimelineAccentInk(p), b.Hovered())).SingleLine()
 				})
 				if b.Clicked() {
@@ -3175,7 +3224,7 @@ func (a *app) pluginTimelineCommentThread(c *ui.Context, p *pluginApp, key strin
 						default:
 							b := ui.ButtonBase(c.Key(key + "-exp:" + root.ID)).FocusRing(false).Label(tl("展开更多回复"))
 							b.Children(func() {
-								ui.Text(c, tl("展开更多回复")).FontSize(tlFont(13.5, s)).FontWeight(600).TextColor(pluginTimelineAccentInk(p))
+								ui.Text(c, tl("展开更多回复")).FontSize(tlFont(13.5, s)).FontWeight(boldWeight(600)).TextColor(pluginTimelineAccentInk(p))
 							})
 							if b.Clicked() {
 								a.pluginLoadReplies(p, cm, root)
@@ -3331,7 +3380,7 @@ func (a *app) pluginTimelineRedditCommentActions(c *ui.Context, p *pluginApp, ke
 		upBtn.Children(func() {
 			ui.Icon(c, iconVoteUp).Size(iconSz, iconSz).TextColor(upCol)
 			if likes > 0 {
-				rawText(c, fqFormatCompactCount(likes)).FontSize(fontSz).FontWeight(onOff(liked, 600, 500)).TextColor(upCol).SingleLine()
+				rawText(c, fqFormatCompactCount(likes)).FontSize(fontSz).FontWeight(boldWeight(onOff(liked, 600, 500))).TextColor(upCol).SingleLine()
 			}
 		})
 		if upBtn.Clicked() && canInteract {
@@ -3385,6 +3434,14 @@ func (a *app) pluginTimelineReplyItemRow(
 	}
 	card := timelineReplyCard(it)
 	body := strings.TrimSpace(card.Description)
+	var embeds []string
+	if isReddit {
+		embeds = a.timelineEmbedLinks(body, cm.workID, 2)
+		if a.timelineTextIsEmbed(body, embeds) {
+			body = ""
+		}
+	}
+	a.pluginHostTransAuto(p, cacheKey, body)
 	tv, under := a.pluginReplyBilingual(p, cacheKey, body, pluginTimelineResolveTrans(p, cacheKey, body, it.Translation))
 	open := func() {
 		if tv.tr != nil {
@@ -3424,7 +3481,7 @@ func (a *app) pluginTimelineReplyItemRow(
 							authorText = itHandle
 							showHandle = false
 						}
-						rawText(c, authorText).FontSize(tlFont(14.5, s)).FontWeight(700).
+						rawText(c, authorText).FontSize(tlFont(14.5, s)).FontWeight(boldWeight(700)).
 							TextColor(onOff(over, pluginTimelineAccentInk(p), pal.strong)).SingleLine().Shrink(1).MinWidth(0)
 						pluginTimelineVerifiedBadge(c, key+"-v", it.AuthorVerified, tlPx(15.5, s))
 						if showHandle {
@@ -3435,13 +3492,13 @@ func (a *app) pluginTimelineReplyItemRow(
 				if it.IsAuthor {
 					badgeH := tlPx(18, s)
 					ui.Box(c).Radius(6).PaddingX(tlPx(6, s)).Height(badgeH).Center().Background(pluginTimelineAccent(p).Alpha(0.14)).Children(func() {
-						ui.Text(c, tl("作者")).FontSize(tlFont(11, s)).FontWeight(700).TextColor(pluginTimelineAccentInk(p))
+						ui.Text(c, tl("作者")).FontSize(tlFont(11, s)).FontWeight(boldWeight(700)).TextColor(pluginTimelineAccentInk(p))
 					})
 				}
 				if it.Pinned {
 					badgeH := tlPx(18, s)
 					ui.Box(c).Radius(6).PaddingX(tlPx(6, s)).Height(badgeH).Center().Background(ui.Hex("#10B981").Alpha(0.14)).Children(func() {
-						ui.Text(c, tl("置顶")).FontSize(tlFont(11, s)).FontWeight(700).TextColor(ui.Hex("#10B981"))
+						ui.Text(c, tl("置顶")).FontSize(tlFont(11, s)).FontWeight(boldWeight(700)).TextColor(ui.Hex("#10B981"))
 					})
 				}
 				if strings.TrimSpace(it.TimeText) != "" {
@@ -3469,8 +3526,9 @@ func (a *app) pluginTimelineReplyItemRow(
 				a.pluginTimelineLinkCard(c, p, key+"-link", card.LinkCard, mediaW, true)
 			}
 			if card.Quoted != nil {
-				a.pluginTimelineQuotedCard(c, p, key+"-quote", card.Quoted, mediaW, true)
+				a.pluginTimelineQuotedCard(c, p, key+"-quote", card.Quoted, "", mediaW, true)
 			}
+			a.pluginTimelineEmbeds(c, p, key+"-embed", embeds, len(card.Media) > 0, mediaW, true)
 			if isReddit && !clickable {
 				a.pluginTimelineRedditCommentActions(c, p, key+"-ract", cm, it, card)
 			} else if clickable {
@@ -3572,7 +3630,7 @@ func (a *app) pluginTimelineProfileHero(c *ui.Context, p *pluginApp, prefix stri
 		// Identity, Bio, Location & Counts.
 		ui.Column(c.Key(prefix+"-id")).Padding(tlPx(4, s), padX, tlPx(12, s), padX).Gap(tlPx(6, s)).Children(func() {
 			ui.Row(c).Gap(tlPx(5, s)).AlignItems(ui.Center).Children(func() {
-				rawText(c, name).FontSize(tlFont(20, s)).FontWeight(800).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+				rawText(c, name).FontSize(tlFont(20, s)).FontWeight(boldWeight(800)).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 				pluginTimelineVerifiedBadge(c, prefix+"-id-v", profVerified, tlPx(20, s))
 			})
 			if handle != "" {
@@ -3591,6 +3649,7 @@ func (a *app) pluginTimelineProfileHero(c *ui.Context, p *pluginApp, prefix stri
 					if profID != "" {
 						bioTarget = "profile:" + profID
 					}
+					a.pluginHostTransAuto(p, bioCacheKey, prof.Desc)
 					bioTV := pluginTimelineResolveTrans(p, bioCacheKey, prof.Desc, prof.BioTranslation)
 					a.pluginTimelineTransBar(c, p, prefix+"-bio-tr", bioCacheKey, prof.Desc, bioTV, prof.BioTranslatable, bioTarget, true, true)
 					a.pluginTimelineText(c, p, prefix+"-bio", bioTV.text, timelineTextOpts{
@@ -3612,7 +3671,7 @@ func (a *app) pluginTimelineProfileHero(c *ui.Context, p *pluginApp, prefix stri
 				ui.Row(c).Gap(tlPx(20, s)).Margin(tlPx(4, s), 0, 0, 0).AlignItems(ui.Center).Wrap().Children(func() {
 					stat := func(n int64, label string) {
 						ui.Row(c).Gap(tlPx(4, s)).AlignItems(ui.Center).Children(func() {
-							rawText(c, fqFormatCompactCount(n)).FontSize(statFont).FontWeight(700).TextColor(pal.strong)
+							rawText(c, fqFormatCompactCount(n)).FontSize(statFont).FontWeight(boldWeight(700)).TextColor(pal.strong)
 							ui.Text(c, tl(label)).FontSize(statFont).TextColor(pal.muted)
 						})
 					}

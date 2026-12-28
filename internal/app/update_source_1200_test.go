@@ -62,9 +62,9 @@ func TestFailedUpdateOffersTheDownloadPageAndAMirror(t *testing.T) {
 func TestInstallerNamesAreThoseOfARelease(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ goos, arch, want string }{
-		{"windows", "amd64", "mydouyin-setup-0.3.32-amd64.exe"},
-		{"darwin", "arm64", "mydouyin-0.3.32-arm64.dmg"},
-		{"linux", "amd64", "mydouyin_0.3.32_amd64.deb"},
+		{"windows", "amd64", "xodouyin-setup-0.3.32-amd64.exe"},
+		{"darwin", "arm64", "xodouyin-0.3.32-arm64.dmg"},
+		{"linux", "amd64", "xodouyin_0.3.32_amd64.deb"},
 		{"linux", "arm64", ""},
 	} {
 		if got := installerName(tc.goos, tc.arch, "0.3.32"); got != tc.want {

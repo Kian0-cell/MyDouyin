@@ -553,7 +553,7 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 							ui.Box(c).Size(5.5, 5.5).Radius(3).Background(pal.accent)
 						}
 					}
-					ui.Text(c, tl(s.label)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(tc).SingleLine()
+					ui.Text(c, tl(s.label)).FontSize(12.5).FontWeight(boldWeight(onOff(on, 600, 500))).TextColor(tc).SingleLine()
 				})
 				if b.Clicked() {
 					a.hgSetOrbitSource(s.id)
@@ -677,7 +677,7 @@ func (a *app) hgOrbitPopover(c *ui.Context, h *hgApp, hw float32, q string, focu
 			if board != nil && board.Name != "" {
 				title = board.Name
 			}
-			ui.Text(c, tl(title)).FontSize(11).FontWeight(600).TextColor(pal.faint).Grow(1)
+			ui.Text(c, tl(title)).FontSize(11).FontWeight(boldWeight(600)).TextColor(pal.faint).Grow(1)
 			closeBtn := ui.ButtonBase(c.Key("hg-hot-close")).FocusRing(false).Label(tl("收起热搜"))
 			closeBtn.Children(func() {
 				ui.Text(c, tl("收起")).FontSize(11).TextColor(onOff(closeBtn.Hovered(), pal.text, pal.muted))
@@ -732,7 +732,7 @@ func (a *app) hgOrbitPopover(c *ui.Context, h *hgApp, hw float32, q string, focu
 					} else if i < 3 {
 						col = ui.Hex("#ff9f43")
 					}
-					ui.Text(c, tl(fmt.Sprint(i+1))).FontSize(12).FontWeight(700).TextColor(col).Width(16)
+					ui.Text(c, tl(fmt.Sprint(i+1))).FontSize(12).FontWeight(boldWeight(700)).TextColor(col).Width(16)
 					ui.Text(c, tl(it.Word)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					if it.Score != "" {
 						ui.Text(c, tl(it.Score)).FontSize(11).TextColor(pal.faint).SingleLine()
@@ -761,7 +761,7 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 			b.Background(onOff(b.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, bd)
 			b.Children(func() {
 				ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(tint)
-				ui.Text(c, tl(text)).FontSize(12).FontWeight(600).TextColor(onOff(b.Hovered(), pal.strong, pal.text)).SingleLine()
+				ui.Text(c, tl(text)).FontSize(12).FontWeight(boldWeight(600)).TextColor(onOff(b.Hovered(), pal.strong, pal.text)).SingleLine()
 			})
 			if b.Clicked() {
 				a.hgSetOrbitSource(target)
@@ -821,7 +821,7 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 				ui.Row(c).Absolute().Top(10).Left(10).Height(22).PaddingX(8).Radius(11).
 					AlignItems(ui.Center).Background(pal.accent.Alpha(0.88)).
 					Border(1, ui.RGBA(255, 255, 255, 0.22)).Children(func() {
-					ui.Text(c, tl(card.progress)).FontSize(10.5).FontWeight(600).TextColor(white).SingleLine()
+					ui.Text(c, tl(card.progress)).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
 				})
 			}
 			playBg := onOff(card.wingTag != "", card.wingTint, pal.accent)
@@ -835,7 +835,7 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 				Padding(onOff(small, float32(44), 56), onOff(small, float32(11), 13), onOff(small, float32(10), 12), onOff(small, float32(11), 13)).Gap(3).
 				Gradient(ui.RGBA(6, 8, 14, 0), ui.RGBA(6, 8, 14, 0.94), 180).
 				Children(func() {
-					ui.Text(c, tl(hgFirstNonEmpty(s.Title, "未命名剧集"))).FontSize(onOff(small, float32(12.5), 14)).FontWeight(700).
+					ui.Text(c, tl(hgFirstNonEmpty(s.Title, "未命名剧集"))).FontSize(onOff(small, float32(12.5), 14)).FontWeight(boldWeight(700)).
 						TextColor(ui.RGBA(255, 255, 255, 0.96)).SingleLine()
 					meta := hgOrbitMeta(s)
 					if meta != "" || card.wingTag != "" {
