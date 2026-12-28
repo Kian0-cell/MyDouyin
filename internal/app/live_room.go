@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +10,15 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/dy"
+)
+
+type liveChatFilter uint8
+
+const (
+	liveFilterAll liveChatFilter = iota
+	liveFilterChatOnly
+	liveFilterGiftsOnly
+	liveFilterVIPOnly
 )
 
 type liveRoomView struct {
@@ -26,6 +34,13 @@ type liveRoomView struct {
 	seen      map[uint64]bool
 	seenOrder []uint64
 	lottery   dy.LiveLottery
+
+	filter        liveChatFilter
+	scrollPaused  bool
+	unreadWhileUp int
+	lastMsgCount  int
+	mutedUsers    map[string]bool
+	quickOpen     bool
 
 	draft     string
 	input     ui.Handle
@@ -315,99 +330,294 @@ func (a *app) liveLotteryBadge(c *ui.Context, lottery dy.LiveLottery) {
 }
 
 func (a *app) liveMessagePanel(c *ui.Context, chat *liveRoomView) {
-	a.panelWidth(ui.Column(c.Key("live-messages:"+chat.room.WebRID)), 316).Radius(12).Clip().Background(pal.raised).Children(func() {
-		ui.Row(c).Padding(12, 14).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("直播互动")).FontSize(14).FontWeight(boldWeight(700)).Grow(1)
+	// Sync filter state with global a.liveHideGifts setting.
+	if a.liveHideGifts && chat.filter == liveFilterAll {
+		chat.filter = liveFilterChatOnly
+	} else if !a.liveHideGifts && chat.filter == liveFilterChatOnly {
+		chat.filter = liveFilterAll
+	}
+
+	a.panelWidth(ui.Column(c.Key("live-messages:"+chat.room.WebRID)), 328).Radius(12).Clip().
+		Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
+		// Row 1: Solid header with live connection dot, title, and compact actions.
+		ui.Row(c.Key("live-head")).Height(44).PaddingX(14).Gap(6).AlignItems(ui.Center).Children(func() {
+			connected := chat.status == ""
+			dotColor := onOff(connected, ui.Hex("#22c55e"), pal.faint)
+			ui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
+			ui.Text(c, tl("直播互动")).FontSize(14).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine()
 			if !chat.signedIn {
-				ui.Text(c, tl("登录后可发言和看礼物")).FontSize(11).TextColor(pal.muted)
+				ui.Text(c, tl("未登录")).FontSize(11).TextColor(pal.faint).SingleLine()
 			}
-			a.liveGiftsToggle(c)
-			if ui.Link(c.Key("gift"), tl("送礼"), "").FontSize(12).TextColor(commentLinkColor).Clicked() {
+			ui.Spacer(c)
+			// Gift button (solid subtle pill)
+			giftBtn := ui.ButtonBase(c.Key("gift")).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).
+				Background(pal.accent.Alpha(0.12)).Label(tl("送礼"))
+			if giftBtn.Hovered() {
+				giftBtn.Background(pal.accent.Alpha(0.20))
+			}
+			giftBtn.Children(func() {
+				ui.Text(c, tl("送礼")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine()
+			})
+			if giftBtn.Clicked() {
 				if chat.signedIn {
 					a.openLiveGifts(chat)
 				} else {
 					a.openLogin()
 				}
 			}
+			// Pause/resume auto-scroll toggle
+			pauseTip := onOff(chat.scrollPaused, "恢复自动滚动", "暂停滚动查看弹幕")
+			if iconButton(c.Key("pause-scroll"), onOff(chat.scrollPaused, iconPlay, iconPause), 13,
+				onOff(chat.scrollPaused, pal.accent, pal.muted), pauseTip).Tooltip(tl(pauseTip)).Clicked() {
+				chat.scrollPaused = !chat.scrollPaused
+				if !chat.scrollPaused {
+					chat.unreadWhileUp = 0
+				}
+			}
+			// Clear local chat screen
+			if iconButton(c.Key("clear-chat"), iconTrash, 13, pal.muted, "清屏").Tooltip(tl("清空当前互动记录")).Clicked() {
+				chat.messages = nil
+				chat.unreadWhileUp = 0
+				chat.lastMsgCount = 0
+			}
 			if iconButton(c.Key("close"), iconClose, 15, pal.muted, "关闭直播互动").Clicked() {
 				a.setLiveChatHidden(true)
 			}
 		})
-		shown := chat.messages
-		if a.liveHideGifts {
-			shown = slices.DeleteFunc(slices.Clone(shown), func(m dy.LiveMessage) bool { return m.GiftCount > 0 })
-		}
-		if chat.status != "" || len(shown) == 0 {
-			ui.Text(c, tl(onOff(chat.status != "", chat.status, "等待直播消息…"))).Padding(4, 14, 8, 14).FontSize(12).TextColor(pal.muted)
-		}
-		ui.Column(c).Grow(1).MinHeight(0).Children(func() { // the list, above the field to write in
-			listFoot(c)
-			chatScroll(c.Key("messages"), &chat.scroll, 0, 0, true, func() {
-				for _, m := range shown {
-					a.liveMessageLine(c, m)
+
+		// Row 2: Solid filter capsule strip (no liquid glass).
+		ui.Row(c.Key("live-filters")).Padding(0, 14, 10, 14).Gap(6).AlignItems(ui.Center).Children(func() {
+			pill := func(key, label string, active bool, onClick func()) {
+				b := ui.ButtonBase(c.Key("flt-"+key)).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).
+					Role(ui.RoleSwitch).Checked(active).Label(tl(label))
+				bg := onOff(active, pal.accent, pal.hover)
+				if !active && b.Hovered() {
+					bg = pal.cardBorder
+				}
+				b.Background(bg).Children(func() {
+					ui.Text(c, tl(label)).FontSize(11.5).FontWeight(boldWeight(onOff(active, 600, 500))).
+						TextColor(onOff(active, white, pal.muted)).SingleLine()
+				})
+				if b.Clicked() {
+					onClick()
+				}
+			}
+			pill("all", "全部", chat.filter == liveFilterAll && !a.liveHideGifts, func() {
+				chat.filter = liveFilterAll
+				a.liveHideGifts = false
+			})
+			// Keep exact label "屏蔽礼物" synced with a.liveHideGifts (#1137).
+			pill("hide-gifts", "屏蔽礼物", a.liveHideGifts, func() {
+				a.liveHideGifts = !a.liveHideGifts
+				if a.liveHideGifts {
+					chat.filter = liveFilterChatOnly
+				} else if chat.filter == liveFilterChatOnly {
+					chat.filter = liveFilterAll
 				}
 			})
+			pill("gifts", "仅礼物", chat.filter == liveFilterGiftsOnly && !a.liveHideGifts, func() {
+				a.liveHideGifts = false
+				if chat.filter == liveFilterGiftsOnly {
+					chat.filter = liveFilterAll
+				} else {
+					chat.filter = liveFilterGiftsOnly
+				}
+			})
+			pill("vip", "高牌", chat.filter == liveFilterVIPOnly, func() {
+				if chat.filter == liveFilterVIPOnly {
+					chat.filter = liveFilterAll
+				} else {
+					chat.filter = liveFilterVIPOnly
+				}
+			})
+			if len(chat.mutedUsers) > 0 {
+				ui.Spacer(c)
+				mb := ui.ButtonBase(c.Key("unmute-all")).Height(22).PaddingX(7).Radius(11).Center().FocusRing(false).
+					Background(pal.hover).Tooltip(tl("点击解除本场屏蔽的用户"))
+				mb.Children(func() {
+					ui.Text(c, tl(fmt.Sprintf("已屏蔽%d ×", len(chat.mutedUsers)))).FontSize(10.5).TextColor(pal.faint).SingleLine()
+				})
+				if mb.Clicked() {
+					chat.mutedUsers = nil
+				}
+			}
+		})
+		ui.Box(c).Height(1).Background(pal.hairline)
+
+		shown := a.filterDouyinLiveMessages(chat)
+		// Track unread count while user is scrolled up or paused.
+		scrolledUp := chat.scrollPaused || (chat.scroll.MaxY > 24 && chat.scroll.MaxY-chat.scroll.Y > 36)
+		if len(shown) > chat.lastMsgCount && scrolledUp {
+			chat.unreadWhileUp += len(shown) - chat.lastMsgCount
+		} else if !scrolledUp {
+			chat.unreadWhileUp = 0
+		}
+		chat.lastMsgCount = len(shown)
+
+		ui.Column(c).Grow(1).MinHeight(0).Children(func() { // message stream + floating back-to-bottom pill
+			if chat.status != "" || len(shown) == 0 {
+				ui.Column(c).Grow(1).Center().Padding(20).Children(func() {
+					empty := onOff(chat.status != "", chat.status, "等待直播间实时弹幕…")
+					ui.Text(c, tl(empty)).FontSize(12.5).TextColor(pal.faint)
+				})
+			} else {
+				listFoot(c)
+				chatScroll(c.Key("messages"), &chat.scroll, 6, 3, !chat.scrollPaused, func() {
+					for i, m := range shown {
+						a.liveMessageLine(c, chat, i, m)
+					}
+				})
+			}
+			// Solid floating "back to latest" capsule when scrolled up or paused.
+			if scrolledUp && len(shown) > 0 {
+				ui.Row(c.Key("back-bottom-wrap")).Absolute().Left(0).Right(0).Bottom(10).Justify(ui.Center).PassThrough().Children(func() {
+					label := "↓ 回到最新弹幕"
+					if chat.unreadWhileUp > 0 {
+						label = fmt.Sprintf("↓ %d 条新弹幕", chat.unreadWhileUp)
+					}
+					btn := ui.ButtonBase(c.Key("back-bottom")).Height(28).PaddingX(12).Radius(14).Center().FocusRing(false).
+						Background(pal.accent).Shadow(0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.22)).Label(tl("回到最新弹幕"))
+					btn.Children(func() {
+						ui.Text(c, tl(label)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
+					})
+					if btn.Clicked() {
+						chat.scrollPaused = false
+						chat.unreadWhileUp = 0
+						chat.scroll.Y = chat.scroll.MaxY
+					}
+				})
+			}
 		})
 		a.liveCommentInput(c, chat)
 	})
 }
 
-// liveGiftsToggle is 屏蔽礼物 in a live chat's head, the setting 屏蔽直播礼物消息:
-// on, the chat leaves out the gifts that flood it, chat and comments shown
-// as before (#1137).
-func (a *app) liveGiftsToggle(c *ui.Context) {
-	on := a.liveHideGifts
-	color := onOff(on, commentLinkColor, pal.muted)
-	b := ui.ButtonBase(c.Key("hide-gifts")).Row().Gap(2).AlignItems(ui.Center).FocusRing(false).
-		Role(ui.RoleSwitch).Checked(on).Label(tl("屏蔽礼物")).Tooltip(tl("不显示「送出礼物」消息"))
-	b.Children(func() {
-		if on {
-			ui.Icon(c, iconCheck).Size(12, 12).TextColor(color)
-		}
-		ui.Text(c, tl("屏蔽礼物")).FontSize(12).TextColor(color).SingleLine()
-	})
-	if b.Clicked() {
-		a.liveHideGifts = !on
+func (a *app) filterDouyinLiveMessages(chat *liveRoomView) []dy.LiveMessage {
+	if len(chat.messages) == 0 {
+		return nil
 	}
+	out := make([]dy.LiveMessage, 0, len(chat.messages))
+	for _, m := range chat.messages {
+		if len(chat.mutedUsers) > 0 && m.User != "" && chat.mutedUsers[m.User] {
+			continue
+		}
+		if a.liveHideGifts && m.GiftCount > 0 {
+			continue
+		}
+		switch chat.filter {
+		case liveFilterChatOnly:
+			if m.GiftCount > 0 {
+				continue
+			}
+		case liveFilterGiftsOnly:
+			if m.GiftCount <= 0 {
+				continue
+			}
+		case liveFilterVIPOnly:
+			if len(m.Badges) == 0 {
+				continue
+			}
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
-func (a *app) liveMessageLine(c *ui.Context, msg dy.LiveMessage) {
+func (a *app) liveMessageLine(c *ui.Context, chat *liveRoomView, idx int, msg dy.LiveMessage) {
 	name := onOff(msg.User != "", msg.User, "观众")
-	text := name + "：" + msg.Text
-	color := pal.text
 	if msg.GiftCount > 0 {
-		text = fmt.Sprintf("%s 送出 %s ×%d", name, msg.Text, msg.GiftCount)
-		color = commentLinkColor
-	}
-	spans, pics := a.emojiSpans(text, 13, 0)
-	if len(msg.Badges) == 0 {
-		ui.RichText(c, spans...).FontSize(13).TextColor(color).Label(tl(text)).Padding(4, 0).DrawObjects(pics.draw)
+		// Solid tinted gift card with left accent bar (no liquid glass).
+		giftText := fmt.Sprintf("%s 送出 %s ×%d", name, msg.Text, msg.GiftCount)
+		ui.Row(c.Key(fmt.Sprintf("gift-%d-%d", msg.ID, idx))).Padding(6, 10).Gap(8).Radius(8).
+			Background(pal.accent.Alpha(0.09)).Border(1, pal.accent.Alpha(0.22)).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(3).Height(16).Radius(2).Background(pal.accent)
+			ui.Text(c, tl(giftText)).FontSize(12.5).FontWeight(boldWeight(600)).TextColor(pal.accent).Grow(1).Shrink(1).MinWidth(0)
+		})
 		return
 	}
-	prefix := make([]ui.Span, 0, 2*len(msg.Badges)+len(spans))
-	var label strings.Builder
-	offset := 0
-	for _, badge := range msg.Badges {
-		badgeText, background := ui.RGBA(255, 255, 255, 0.92), ui.Hex("#3b3d51")
-		switch badge.Kind {
-		case 1:
-			badgeText, background = ui.Hex("#bcd5ff"), ui.Hex("#293d60")
-		case 7:
-			badgeText, background = ui.Hex("#ffcfdf"), ui.Hex("#582f47")
-		}
-		prefix = append(prefix, ui.Span{Text: badge.Label, Size: 11, Weight: boldWeight(600), Color: badgeText,
-			Background: background, Radius: 4, PaddingX: 4, PaddingY: 1}, ui.Span{Text: " "})
-		label.WriteString(badge.Label)
-		label.WriteByte(' ')
-		offset += utf8.RuneCountInString(badge.Label) + 1
+
+	row := ui.Row(c.Key(fmt.Sprintf("msg-%d-%d", msg.ID, idx))).Padding(5, 8).Gap(4).Radius(8).AlignItems(ui.Start)
+	hovered := row.Hovered()
+	if hovered {
+		row.Background(pal.hover)
 	}
-	label.WriteString(text)
-	ui.RichText(c, append(prefix, spans...)...).FontSize(13).TextColor(color).Label(tl(label.String())).Padding(4, 0).
-		DrawObjects(func(p *ui.Painter, at int, r ui.Rect) { pics.draw(p, at-offset, r) })
+	row.Children(func() {
+		text := name + "：" + msg.Text
+		spans, pics := a.emojiSpans(text, 13, 0)
+		prefix := make([]ui.Span, 0, 2*len(msg.Badges)+len(spans))
+		var label strings.Builder
+		offset := 0
+		for _, badge := range msg.Badges {
+			// Soft, readable low-saturation solid badge pills for light & dark themes.
+			badgeText, background := pal.muted, pal.hover
+			switch badge.Kind {
+			case 1: // 荣誉等级
+				badgeText, background = ui.Hex("#3b82f6"), ui.Hex("#3b82f6").Alpha(0.14)
+			case 7: // 粉丝团灯牌
+				badgeText, background = ui.Hex("#ec4899"), ui.Hex("#ec4899").Alpha(0.14)
+			default:
+				badgeText, background = ui.Hex("#8b5cf6"), ui.Hex("#8b5cf6").Alpha(0.14)
+			}
+			prefix = append(prefix, ui.Span{
+				Text: badge.Label, Size: 10.5, Weight: boldWeight(600), Color: badgeText,
+				Background: background, Radius: 5, PaddingX: 5, PaddingY: 1,
+			}, ui.Span{Text: " "})
+			label.WriteString(badge.Label)
+			label.WriteByte(' ')
+			offset += utf8.RuneCountInString(badge.Label) + 1
+		}
+		label.WriteString(text)
+		// Highlight username subtly distinct from message body when first span starts with name+"：".
+		ui.RichText(c, append(prefix, spans...)...).FontSize(13).TextColor(pal.text).Label(tl(label.String())).
+			Grow(1).Shrink(1).MinWidth(0).
+			DrawObjects(func(p *ui.Painter, at int, r ui.Rect) { pics.draw(p, at-offset, r) })
+
+		// Hover micro-actions: @TA, 复制, 屏蔽
+		if hovered {
+			ui.Row(c.Key("acts")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+				microBtn := func(k, txt, tip string, danger bool, fn func()) {
+					mb := ui.ButtonBase(c.Key(k)).Height(20).PaddingX(6).Radius(10).Center().FocusRing(false).
+						Background(pal.raised).Border(1, pal.cardBorder).Tooltip(tl(tip))
+					col := onOff(danger, commentLinkColor, pal.muted)
+					if mb.Hovered() {
+						col = onOff(danger, commentLinkColor, pal.accent)
+					}
+					mb.Children(func() {
+						ui.Text(c, tl(txt)).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(col).SingleLine()
+					})
+					if mb.Clicked() {
+						fn()
+					}
+				}
+				if chat.signedIn && msg.User != "" {
+					microBtn("at", "@", "回复 @"+msg.User, false, func() {
+						mention := "@" + msg.User + " "
+						if !strings.HasPrefix(chat.draft, mention) {
+							chat.draft = mention + chat.draft
+						}
+						chat.input.RequestFocus(c)
+					})
+				}
+				microBtn("cp", "复制", "复制这条弹幕", false, func() {
+					copyText(msg.Text)
+					a.toast = "已复制弹幕"
+				})
+				if msg.User != "" {
+					microBtn("mute", "屏蔽", "本场屏蔽 "+msg.User, true, func() {
+						if chat.mutedUsers == nil {
+							chat.mutedUsers = make(map[string]bool)
+						}
+						chat.mutedUsers[msg.User] = true
+						a.toast = "本场已屏蔽 " + msg.User
+					})
+				}
+			})
+		}
+	})
 }
 
 func (a *app) liveCommentInput(c *ui.Context, chat *liveRoomView) {
-	a.liveCommentInputKey(c, chat, "compose")
+	a.liveCommentInputKey(c, chat, "compose", false)
 }
 
 func (a *app) liveFullscreenCommentInput(c *ui.Context, width, barHeight float32) {
@@ -415,50 +625,55 @@ func (a *app) liveFullscreenCommentInput(c *ui.Context, width, barHeight float32
 	if chat == nil || !a.liveFullscreenCompose {
 		return
 	}
-	cardWidth := min(float32(520), max(float32(280), width-32))
-	ui.Column(c.Key("live-fullscreen-compose")).Absolute().Left(0).Right(0).Bottom(barHeight + 8).
+	cardWidth := min(float32(520), max(float32(300), width-32))
+	// Solid dark floating card (no liquid glass) + capsule composer.
+	ui.Column(c.Key("live-fullscreen-compose")).Absolute().Left(0).Right(0).Bottom(barHeight + 10).
 		AlignItems(ui.Center).ZIndex(20).Children(func() {
-		ui.Column(c.Key("live-fullscreen-compose-card")).Width(cardWidth).Radius(12).
-			Padding(8, 10, 4, 10).Gap(2).Background(ui.RGBA(0, 0, 0, 0.78)).
-			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.35)).Children(func() {
-			ui.Row(c.Key("live-fullscreen-compose-head")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("全屏发送弹幕")).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).Grow(1)
+		ui.Column(c.Key("live-fullscreen-compose-card")).Width(cardWidth).Radius(18).
+			Padding(10, 12, 6, 12).Gap(4).Background(ui.Hex("#181a20")).Border(1, ui.RGBA(255, 255, 255, 0.14)).
+			Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, 0.45)).Children(func() {
+			ui.Row(c.Key("live-fullscreen-compose-head")).PaddingX(4).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(ui.Hex("#22c55e"))
+				ui.Text(c, tl("全屏发送弹幕")).Padding(0, 0, 0, 6).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).Grow(1)
 				if iconButton(c.Key("live-fullscreen-compose-close"), iconClose, 14, white.Alpha(0.75), "关闭全屏弹幕输入").Clicked() {
 					a.toggleLiveFullscreenCompose(c)
 				}
 			})
-			a.liveCommentInputKey(c, chat, "fullscreen-compose")
+			a.liveCommentInputKey(c, chat, "fullscreen-compose", true)
 		})
 	})
 }
 
-func (a *app) liveCommentInputKey(c *ui.Context, chat *liveRoomView, key string) {
-	ui.Column(c.Key(key)).Padding(8, 14, 12, 14).Gap(6).Children(func() {
-		if !chat.signedIn {
-			if ui.Button(c.Key("login"), tl("登录后发评论")).Clicked() {
-				a.openLogin()
-			}
-			return
-		}
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			in := ui.TextInputBase(c.Key(key+"-input"), &chat.draft).Bind(&chat.input).Grow(1).Shrink(1).MinWidth(0).
-				Height(32).PaddingX(9).Radius(7).Background(pal.hover).FontSize(13).Placeholder(tl("说点什么…")).Label(tl("直播评论内容"))
-			n := utf8.RuneCountInString(strings.TrimSpace(chat.draft))
-			button := ui.Button(c.Key(key+"-send"), tl(onOff(chat.sending, "发送中…", "发送"))).Label(tl("发送直播评论")).
-				Disabled(chat.send == nil || chat.sending || n == 0 || n > dy.LiveCommentLimit)
-			if in.Changed() {
-				chat.sendError = ""
-				a.keepLiveRoom()
-			}
-			if (in.Submitted() && !in.Composing()) || button.Clicked() {
-				a.sendLiveComment(chat)
-			}
-		})
-		if n := utf8.RuneCountInString(strings.TrimSpace(chat.draft)); n > dy.LiveCommentLimit {
-			ui.Text(c, tl(fmt.Sprintf("最多 %d 个字，已输入 %d 个", dy.LiveCommentLimit, n))).FontSize(11).TextColor(commentLinkColor)
-		} else if chat.sendError != "" {
-			ui.Text(c, tl(chat.sendError)).FontSize(11).TextColor(commentLinkColor)
-		}
+func (a *app) liveCommentInputKey(c *ui.Context, chat *liveRoomView, key string, darkSurface bool) {
+	a.liveCapsuleComposer(c, liveCapsuleComposerSpec{
+		Key:         key,
+		SignedIn:    chat.signedIn,
+		Draft:       &chat.draft,
+		Input:       &chat.input,
+		Sending:     chat.sending,
+		SendDisabled: chat.send == nil,
+		MaxRunes:    dy.LiveCommentLimit,
+		Placeholder: "说点什么…",
+		InputLabel:  "直播评论内容",
+		SendLabel:   "发送直播评论",
+		ErrorText:   chat.sendError,
+		QuickOpen:   &chat.quickOpen,
+		DarkSurface: darkSurface,
+		OnChanged: func() {
+			chat.sendError = ""
+			a.keepLiveRoom()
+		},
+		OnSend: func() {
+			a.sendLiveComment(chat)
+		},
+		OnQuickSend: func(phrase string) {
+			chat.draft = phrase
+			chat.quickOpen = false
+			a.sendLiveComment(chat)
+		},
+		OnLogin: func() {
+			a.openLogin()
+		},
 	})
 }
 

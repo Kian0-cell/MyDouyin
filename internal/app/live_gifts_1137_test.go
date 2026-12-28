@@ -77,3 +77,66 @@ func TestLiveChatDrawerHidesGifts1137(t *testing.T) {
 		t.Fatalf("hidden: texts %q", tt.Texts())
 	}
 }
+
+func TestLiveCapsuleComposerQuickPhraseAndFilters(t *testing.T) {
+	a := &app{signedIn: true}
+	var sent string
+	chat := &liveRoomView{
+		room:     &dy.Live{WebRID: "99"},
+		signedIn: true,
+		started:  time.Now(),
+		send: func(text string) (dy.LiveMessage, error) {
+			sent = text
+			return dy.LiveMessage{ID: 100, User: "我", Text: text}, nil
+		},
+	}
+	a.addLiveMessages(chat, &slot{}, []dy.LiveMessage{
+		{ID: 1, User: "甲", Text: "普通弹幕"},
+		{ID: 2, User: "乙", Text: "小心心", GiftCount: 5},
+		{ID: 3, User: "丙", Text: "高牌发言", Badges: []dy.LiveBadge{{Kind: 7, Label: "粉丝团12"}}},
+	}, time.Now())
+
+	tt := ui.NewTester(func(c *ui.Context) { a.liveMessagePanel(c, chat) }, 360, 640)
+	tt.Frame()
+
+	// Filter: 仅礼物
+	if err := tt.Click(tl("仅礼物")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("乙 送出 小心心 ×5") || tt.HasText("甲：普通弹幕") {
+		t.Fatalf("仅礼物 filter failed: %q", tt.Texts())
+	}
+
+	// Filter: 高牌
+	if err := tt.Click(tl("高牌")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("粉丝团12 丙：高牌发言") || tt.HasText("甲：普通弹幕") {
+		t.Fatalf("高牌 filter failed: %q", tt.Texts())
+	}
+
+	// Quick-phrase popover inside capsule composer
+	if err := tt.Click(tl("快捷弹幕与表情")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("666") || !tt.HasText("主播牛逼") {
+		t.Fatalf("quick phrases not shown: %q", tt.Texts())
+	}
+	if err := tt.Click(tl("666")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sent != "666" {
+		// sendLiveComment runs async in goroutine; wait briefly if needed.
+		deadline := time.Now().Add(time.Second)
+		for sent == "" && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if sent != "666" {
+		t.Fatalf("expected quick phrase 666 to send, got %q", sent)
+	}
+}
