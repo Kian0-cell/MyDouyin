@@ -105,7 +105,11 @@ func (o *worksSort) controls(c *ui.Context, pad float32, n int, done bool, chang
 		})
 		if o.hot() {
 			text := onOff(done, "全部 %d 个作品 · 按赞排序", "已加载 %d 个作品 · 按赞排序")
-			ui.Text(c, tl(fmt.Sprintf(text, n))).FontSize(12).TextColor(pal.muted).Shrink(1).MinWidth(0)
+			ui.Text(c, tl(fmt.Sprintf(text, n))).FontSize(11.5).TextColor(pal.muted).Shrink(1).MinWidth(0)
+		} else if n > 0 {
+			ui.Spacer(c)
+			label := onOff(done, fmt.Sprintf("共 %d 个作品", n), fmt.Sprintf("已加载 %d+", n))
+			ui.Text(c, tl(label)).FontSize(11).TextColor(pal.faint).SingleLine()
 		}
 	})
 }

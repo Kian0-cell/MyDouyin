@@ -480,8 +480,9 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 
 	wrap.Children(func() {
 		if d.reply != nil {
-			ui.Row(c.Key("reply-bar")).Gap(6).Padding(4, 8).Radius(7).Background(pal.hover).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("回复 @"+d.reply.author)).FontSize(11.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			ui.Row(c.Key("reply-bar")).Gap(6).Padding(4, 10).Radius(14).Background(pal.hover).Border(1, pal.cardBorder).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(pal.accent)
+				ui.Text(c, tl("回复 @"+d.reply.author)).FontSize(11.5).FontWeight(boldWeight(500)).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				if iconButton(c.Key("cancel-reply"), iconClose, 13, pal.muted, "取消回复").Clicked() {
 					d.reply = nil
 				}
@@ -523,11 +524,21 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 		charCount := utf8.RuneCountInString(text)
 		canSend := !d.sending && (text != "" || d.image != nil) && charCount <= commentMaxChars
 
+		focused := d.input.Focused(c)
+		overLimit := charCount > commentMaxChars
+		borderCol := pal.cardBorder
+		if overLimit {
+			borderCol = commentLinkColor
+		} else if focused {
+			borderCol = pal.accent
+		}
+
 		var composeRow, emojiBtn ui.Element
-		composeRow = ui.Row(c.Key("compose-row")).Gap(4).Padding(5, 6, 5, 10).Radius(10).Background(pal.hover).AlignItems(ui.Center)
+		composeRow = ui.Row(c.Key("compose-row")).Height(40).Gap(4).Padding(4, 5, 4, 14).Radius(20).
+			Background(pal.hover).Border(onOff(focused || overLimit, float32(1.5), 1), borderCol).AlignItems(ui.Center)
 		composeRow.Children(func() {
 			in := ui.TextInputBufferBase(c.Key("comment-input"), &d.buf).Bind(&d.input).
-				Grow(1).Shrink(1).MinWidth(0).Height(28).
+				Grow(1).Shrink(1).MinWidth(0).Height(30).
 				FontSize(13).TextColor(pal.text).Placeholder(tl(placeholder)).PlaceholderColor(pal.faint).
 				Label(tl("评论内容")).
 				OnPaste(func(pasted string) bool {
@@ -577,26 +588,30 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 			}
 
 			if allowMention {
-				mentionBtn := ui.ButtonBase(c.Key("mention-btn")).Size(28, 28).Radius(7).Center().FocusRing(false).Label(tl("@好友")).Disabled(d.sending)
+				mentionBtn := ui.ButtonBase(c.Key("mention-btn")).Size(28, 28).Radius(14).Center().FocusRing(false).Label(tl("@好友")).Disabled(d.sending)
 				mentionColor := onOff(d.mention.open, pal.accent, onOff(mentionBtn.Hovered(), pal.text, pal.muted))
-				if d.mention.open || mentionBtn.Hovered() {
-					mentionBtn.Background(pal.bg.Alpha(0.5))
+				if d.mention.open {
+					mentionBtn.Background(pal.accent.Alpha(0.14))
+				} else if mentionBtn.Hovered() {
+					mentionBtn.Background(pal.raised)
 				}
 				mentionBtn.Children(func() {
-					ui.Icon(c, iconAt).Size(17, 17).TextColor(mentionColor)
+					ui.Icon(c, iconAt).Size(16, 16).TextColor(mentionColor)
 				})
 				if mentionBtn.Clicked() {
 					a.toggleMentionPicker(sh)
 				}
 			}
 
-			emojiBtn = ui.ButtonBase(c.Key("emoji-btn")).Size(28, 28).Radius(7).Center().FocusRing(false).Label(tl("选择表情"))
+			emojiBtn = ui.ButtonBase(c.Key("emoji-btn")).Size(28, 28).Radius(14).Center().FocusRing(false).Label(tl("选择表情"))
 			emojiColor := onOff(d.emojiOpen, pal.accent, onOff(emojiBtn.Hovered(), pal.text, pal.muted))
-			if d.emojiOpen || emojiBtn.Hovered() {
-				emojiBtn.Background(pal.bg.Alpha(0.5))
+			if d.emojiOpen {
+				emojiBtn.Background(pal.accent.Alpha(0.14))
+			} else if emojiBtn.Hovered() {
+				emojiBtn.Background(pal.raised)
 			}
 			emojiBtn.Children(func() {
-				ui.Icon(c, iconSmile).Size(17, 17).TextColor(emojiColor)
+				ui.Icon(c, iconSmile).Size(16, 16).TextColor(emojiColor)
 			})
 			if emojiBtn.Clicked() {
 				d.emojiOpen = !d.emojiOpen
@@ -609,13 +624,15 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 			}
 
 			if allowImage {
-				imgBtn := ui.ButtonBase(c.Key("image-btn")).Size(28, 28).Radius(7).Center().FocusRing(false).Label(tl("添加图片")).Disabled(d.sending || d.picking)
+				imgBtn := ui.ButtonBase(c.Key("image-btn")).Size(28, 28).Radius(14).Center().FocusRing(false).Label(tl("添加图片")).Disabled(d.sending || d.picking)
 				imgColor := onOff(d.image != nil, pal.accent, onOff(imgBtn.Hovered(), pal.text, pal.muted))
-				if d.image != nil || imgBtn.Hovered() {
-					imgBtn.Background(pal.bg.Alpha(0.5))
+				if d.image != nil {
+					imgBtn.Background(pal.accent.Alpha(0.14))
+				} else if imgBtn.Hovered() {
+					imgBtn.Background(pal.raised)
 				}
 				imgBtn.Children(func() {
-					ui.Icon(c, iconImage).Size(17, 17).TextColor(imgColor)
+					ui.Icon(c, iconImage).Size(16, 16).TextColor(imgColor)
 				})
 				if imgBtn.Clicked() {
 					d.emojiOpen = false
@@ -624,15 +641,19 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 				}
 			}
 
-			sendBtn := ui.ButtonBase(c.Key("send-btn")).Height(28).PaddingX(11).Radius(7).Center().FocusRing(false).
+			sendBtn := ui.ButtonBase(c.Key("send-btn")).Height(30).PaddingX(13).Radius(15).Center().FocusRing(false).
 				Label(tl("发送评论")).Disabled(!canSend)
-			sendBtn.Background(onOff(canSend, pal.accent, pal.bg.Alpha(0.5)))
+			if canSend {
+				sendBtn.Background(onOff(sendBtn.Hovered(), pal.accent.Alpha(0.88), pal.accent))
+			} else {
+				sendBtn.Background(pal.cardBorder)
+			}
 			sendBtn.Children(func() {
 				label := "发送"
 				if d.sending {
 					label = "发送中…"
 				}
-				ui.Text(c, tl(label)).FontSize(12.5).FontWeight(boldWeight(600)).TextColor(onOff(canSend, white, pal.faint))
+				ui.Text(c, tl(label)).FontSize(12).FontWeight(boldWeight(600)).TextColor(onOff(canSend, white, pal.faint)).SingleLine()
 			})
 			if sendBtn.Clicked() {
 				a.sendComment(sh)

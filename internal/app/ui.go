@@ -1809,7 +1809,7 @@ func (a *app) followPill(c *ui.Context, secUID, uid, name string, fallback int) 
 	} else if followed {
 		label = "已关注"
 	}
-	fb := ui.ButtonBase(c.Key("follow-pill:" + secUID)).Height(32).PaddingX(16).Gap(5).Radius(8).
+	fb := ui.ButtonBase(c.Key("follow-pill:" + secUID)).Height(32).PaddingX(16).Gap(5).Radius(16).
 		AlignItems(ui.Center).FocusRing(false).Label(tl(onOff(followed, "取消关注", "关注")))
 	if followed {
 		text := label
@@ -6371,8 +6371,13 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 	if sh.findBar == nil && sh.searchPrompt.Word != "" {
 		a.searchPromptBar(c, sh.searchPrompt)
 	}
+	if sh.findBar == nil && len(sh.items) > 0 {
+		a.commentFilterBar(c, sh)
+	}
+	order := a.filteredCommentIndices(sh)
 	sh.rows = sh.rows[:0]
-	for i, cm := range sh.items {
+	for _, i := range order {
+		cm := sh.items[i]
 		sh.rows = append(sh.rows, commentRow{kind: rowComment, ci: i})
 		if cm.Replies > 0 {
 			if th := sh.threads[cm.ID]; th != nil && th.open {
@@ -6434,11 +6439,19 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 			switch r.kind {
 			case rowComment:
 				cm := sh.items[r.ci]
-				padBottom := float32(14)
+				padBottom := float32(12)
 				if cm.Replies > 0 {
 					padBottom = 4
 				}
-				ui.Row(c).Background(sh.commentRowColor(i, cm.ID)).Padding(14, cmPadX, padBottom, cmPadX).Gap(cmGap).AlignItems(ui.Start).Children(func() {
+				rowEl := ui.Row(c).Padding(12, cmPadX, padBottom, cmPadX).Gap(cmGap).AlignItems(ui.Start)
+				bg := sh.commentRowColor(i, cm.ID)
+				if bg == (ui.Color{}) && rowEl.Hovered() {
+					bg = pal.hover.Alpha(0.55)
+				}
+				if bg != (ui.Color{}) {
+					rowEl.Background(bg)
+				}
+				rowEl.Children(func() {
 					a.commentAvatar(c, cm, cmAvatar)
 					ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 						a.commentText(c, sh, cm, captionText, false, cm.ID)
@@ -6448,7 +6461,9 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 				cm := sh.items[r.ci]
 				th := sh.threads[cm.ID]
 				rep := th.items[r.ri]
-				ui.Row(c).Background(sh.commentRowColor(i, rep.ID)).Padding(8, cmPadX, 0, cmReplyIndent).Gap(10).AlignItems(ui.Start).Children(func() {
+				ui.Row(c).Background(sh.commentRowColor(i, rep.ID)).Padding(6, cmPadX, 4, cmReplyIndent-10).Gap(8).AlignItems(ui.Start).Children(func() {
+					// Subtle 2px vertical thread guide line connecting sub-replies to parent.
+					ui.Box(c).Width(2).Height(28).Radius(1).Background(pal.cardBorder)
 					a.commentAvatar(c, rep, cmReplyAvatar)
 					ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 						a.commentText(c, sh, rep, captionText, true, cm.ID)
@@ -6564,6 +6579,8 @@ func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32,
 			nameBtn("author:"+cm.ID, cm.Author, cm.AuthorID, cm.AuthorHandle, authorMarks)
 			if byAuthor(cm.AuthorID, cm.AuthorHandle) {
 				biliTag(c, "作者", white, pal.accent)
+			} else if !reply && cm.Likes >= 50 {
+				biliTag(c, "热评", ui.Hex("#d97706"), ui.Hex("#f59e0b").Alpha(0.16))
 			}
 			if cm.ReplyTo != "" {
 				ui.Text(c, "▸").FontSize(nameSize).TextColor(pal.faint)
@@ -6823,27 +6840,101 @@ func (a *app) replyThreadActions(c *ui.Context, sh *sheet, cm dy.Comment) {
 }
 
 // searchPromptBar is the word Douyin suggests searching atop the comments,
-// 大家都在搜's; a press searches it.
+// 大家都在搜's; rendered as a clean solid capsule bar.
 func (a *app) searchPromptBar(c *ui.Context, p dy.SearchPrompt) {
 	hint := strings.TrimRight(p.Hint, "：: ")
 	if hint == "" {
 		hint = "大家都在搜"
 	}
-	ui.Row(c).Padding(0, 8, 4, 8).Children(func() {
-		b := ui.ButtonBase(c.Key("search-prompt")).Row().Grow(1).MinWidth(0).Padding(6, 8).Gap(6).Radius(8).
+	ui.Row(c).Padding(2, 12, 6, 12).Children(func() {
+		b := ui.ButtonBase(c.Key("search-prompt")).Row().Grow(1).MinWidth(0).Height(32).Padding(0, 12).Gap(6).Radius(16).
+			Background(pal.hover).Border(1, pal.cardBorder).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(hint + "：" + p.Word))
 		if b.Hovered() {
-			b.Background(pal.hover)
+			b.Border(1, pal.accent.Alpha(0.5))
 		}
 		b.Children(func() {
 			ui.Icon(c, iconSearch).Size(13, 13).Shrink(0).TextColor(pal.faint)
-			ui.Text(c, tl(hint+"：")).FontSize(13).TextColor(pal.faint).SingleLine().Shrink(0)
-			ui.Text(c, tl(p.Word)).FontSize(13).TextColor(commentLinkInk()).MaxLines(1).Shrink(1).MinWidth(0)
+			ui.Text(c, tl(hint+"：")).FontSize(12.5).TextColor(pal.faint).SingleLine().Shrink(0)
+			ui.Text(c, tl(p.Word)).FontSize(12.5).FontWeight(boldWeight(500)).TextColor(commentLinkInk()).MaxLines(1).Grow(1).Shrink(1).MinWidth(0)
+			ui.Text(c, "›").FontSize(14).TextColor(pal.faint).SingleLine().Shrink(0)
 		})
 		if b.Clicked() {
 			a.search(p.Word)
 		}
 	})
+}
+
+// commentFilterBar renders a solid zero-glass capsule filter/sort bar atop comments.
+func (a *app) commentFilterBar(c *ui.Context, sh *sheet) {
+	ui.Row(c.Key("comment-filters")).Padding(0, 12, 8, 12).Gap(6).AlignItems(ui.Center).Children(func() {
+		pill := func(key, label string, f commentFilter) {
+			on := sh.cmFilter == f
+			b := ui.ButtonBase(c.Key("cmflt-"+key)).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).
+				Role(ui.RoleSwitch).Checked(on).Label(tl(label))
+			bg := onOff(on, pal.accent, pal.hover)
+			if !on && b.Hovered() {
+				bg = pal.cardBorder
+			}
+			b.Background(bg).Children(func() {
+				ui.Text(c, tl(label)).FontSize(11.5).FontWeight(boldWeight(onOff(on, 600, 500))).
+					TextColor(onOff(on, white, pal.muted)).SingleLine()
+			})
+			if b.Clicked() {
+				if on && f != cmFilterDefault {
+					sh.cmFilter = cmFilterDefault
+				} else {
+					sh.cmFilter = f
+				}
+			}
+		}
+		pill("default", "默认", cmFilterDefault)
+		pill("latest", "最新", cmFilterLatest)
+		pill("hot", "高赞", cmFilterHot)
+		pill("author", "仅看作者", cmFilterAuthor)
+		pill("pics", "带图", cmFilterPics)
+	})
+}
+
+func (a *app) filteredCommentIndices(sh *sheet) []int {
+	n := len(sh.items)
+	if n == 0 {
+		return nil
+	}
+	idx := make([]int, 0, n)
+	for i, cm := range sh.items {
+		switch sh.cmFilter {
+		case cmFilterAuthor:
+			isAuthor := (cm.AuthorID != "" && cm.AuthorID == sh.v.AuthorID) ||
+				(cm.AuthorHandle != "" && cm.AuthorHandle == sh.v.AuthorHandle)
+			if !isAuthor {
+				continue
+			}
+		case cmFilterPics:
+			if len(cm.Pics) == 0 {
+				continue
+			}
+		}
+		idx = append(idx, i)
+	}
+	switch sh.cmFilter {
+	case cmFilterLatest:
+		slices.SortStableFunc(idx, func(i, j int) int {
+			ti, tj := sh.items[i].Time, sh.items[j].Time
+			if ti.After(tj) {
+				return -1
+			}
+			if ti.Before(tj) {
+				return 1
+			}
+			return 0
+		})
+	case cmFilterHot:
+		slices.SortStableFunc(idx, func(i, j int) int {
+			return cmp.Compare(sh.items[j].Likes, sh.items[i].Likes)
+		})
+	}
+	return idx
 }
 
 // mixHead tops 合集: the series' name, collect toggle, how far it has come,
@@ -7347,44 +7438,46 @@ func (a *app) locatePlaying(sh *sheet, f *sheetFeed, vs []dy.Video, busy, done b
 // and the press that follows them, where that is someone else on Douyin.
 func (a *app) worksHead(c *ui.Context, sh *sheet, u *dy.User) {
 	v := sh.worksOf()
-	ui.Row(c).Padding(10, 12, 12, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-		who := ui.ButtonBase(c.Key("works-who")).Row().Gap(10).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).
-			Justify(ui.Start).FocusRing(false).Cursor(ui.CursorPointer).Label(tl("查看 " + v.Author + " 的主页"))
-		who.Children(func() {
-			a.avatar(c, pal, v.Avatar, v.Author, 40)
-			ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-				ui.Text(c, rawStr(tl("@"+v.Author)+a.remark(v.AuthorID))).FontSize(14.5).FontWeight(boldWeight(600)).TextColor(onOff(who.Hovered(), pal.accent, pal.strong)).SingleLine()
-				if u != nil && u.Followers > 0 {
-					stats := count(u.Followers) + " 粉丝"
-					if u.Liked > 0 {
-						stats += " · " + count(u.Liked) + " 获赞"
+	ui.Box(c).Padding(8, 12, 10, 12).Children(func() {
+		ui.Row(c).Padding(10, 12).Gap(10).Radius(12).Background(pal.hover).Border(1, pal.cardBorder).AlignItems(ui.Center).Children(func() {
+			who := ui.ButtonBase(c.Key("works-who")).Row().Gap(10).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).
+				Justify(ui.Start).FocusRing(false).Cursor(ui.CursorPointer).Label(tl("查看 " + v.Author + " 的主页"))
+			who.Children(func() {
+				a.avatar(c, pal, v.Avatar, v.Author, 40)
+				ui.Column(c).Gap(3).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+					ui.Text(c, rawStr(tl("@"+v.Author)+a.remark(v.AuthorID))).FontSize(14).FontWeight(boldWeight(700)).TextColor(onOff(who.Hovered(), pal.accent, pal.strong)).SingleLine()
+					if u != nil && u.Followers > 0 {
+						stats := count(u.Followers) + " 粉丝"
+						if u.Liked > 0 {
+							stats += " · " + count(u.Liked) + " 获赞"
+						}
+						ui.Text(c, tl(stats)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 					}
-					ui.Text(c, tl(stats)).FontSize(12).TextColor(pal.faint).SingleLine()
-				}
+				})
 			})
-		})
-		if who.Clicked() {
-			a.openAuthorAt(a.cur(), v.Author, v.AuthorID, v.AuthorHandle, sh.v)
-		}
-		if a.isTikTok() || v.AuthorID == "" || v.AuthorID == a.me.ID {
-			return
-		}
-		uid, status := v.AuthorUID, v.AuthorFollow
-		if u != nil && u.ID == v.AuthorID {
-			if uid == "" {
-				uid = u.UID
+			if who.Clicked() {
+				a.openAuthorAt(a.cur(), v.Author, v.AuthorID, v.AuthorHandle, sh.v)
 			}
-			status = max(status, u.FollowStatus)
-		}
-		a.followPill(c, v.AuthorID, uid, v.Author, status)
+			if a.isTikTok() || v.AuthorID == "" || v.AuthorID == a.me.ID {
+				return
+			}
+			uid, status := v.AuthorUID, v.AuthorFollow
+			if u != nil && u.ID == v.AuthorID {
+				if uid == "" {
+					uid = u.UID
+				}
+				status = max(status, u.FollowStatus)
+			}
+			a.followPill(c, v.AuthorID, uid, v.Author, status)
+		})
 	})
 }
 
 // workCell is video i of TA的作品, w wide: its cover with its likes, 置顶
-// where the author pinned it, and a mark on the one playing.
+// where the author pinned it, duration badge, bottom contrast scrim, and a mark on the one playing.
 func (a *app) workCell(c *ui.Context, sh *sheet, v dy.Video, i int, w float32) {
 	playing := v.ID != "" && v.ID == sh.v.ID
-	b := ui.ButtonBase(c.Key(fmt.Sprint("work:", i, v.ID))).Size(w, w*4/3).Radius(6).Clip().Background(pal.press).
+	b := ui.ButtonBase(c.Key(fmt.Sprint("work:", i, v.ID))).Size(w, w*4/3).Radius(8).Clip().Background(pal.press).
 		FocusRing(false).Cursor(ui.CursorPointer).Label(tl(v.Desc))
 	b.Children(func() {
 		if bmp := a.img.getSized(v.Cover, thumbEdge); bmp != nil {
@@ -7394,27 +7487,37 @@ func (a *app) workCell(c *ui.Context, sh *sheet, v dy.Video, i int, w float32) {
 			}
 		}
 		if v.Pinned {
-			ui.Row(c).Absolute().Top(5).Left(5).Height(18).PaddingX(6).Radius(4).AlignItems(ui.Center).Background(ui.Hex("#f9cc66")).Children(func() {
-				ui.Text(c, tl("置顶")).FontSize(10.5).FontWeight(boldWeight(700)).TextColor(vid.bg)
+			ui.Row(c).Absolute().Top(5).Left(5).Height(18).PaddingX(7).Radius(9).AlignItems(ui.Center).Background(ui.Hex("#f59e0b")).Children(func() {
+				ui.Text(c, tl("置顶")).FontSize(10).FontWeight(boldWeight(700)).TextColor(white)
 			})
 		}
-		ui.Row(c).Absolute().Left(0).Right(0).Bottom(0).Padding(14, 6, 5, 6).Gap(3).AlignItems(ui.Center).
-			Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180).Children(func() {
-			ui.Icon(c, iconHeart).Size(11, 11).TextColor(white)
-			ui.Text(c, tl(count(v.Likes))).FontSize(11.5).FontWeight(500).TextColor(white).SingleLine().Grow(1)
-			if v.IsAlbum() {
-				ui.Text(c, tl(lengthLabel(v))).FontSize(11).FontWeight(500).TextColor(white).SingleLine()
+		// Richer bottom scrim gradient so likes & duration stay crisp on bright covers.
+		ui.Row(c).Absolute().Left(0).Right(0).Bottom(0).Padding(22, 6, 5, 6).Gap(3).AlignItems(ui.Center).
+			Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.72), 180).Children(func() {
+			ui.Icon(c, iconHeart).Size(10.5, 10.5).TextColor(white)
+			ui.Text(c, tl(count(v.Likes))).FontSize(11).FontWeight(600).TextColor(white).SingleLine().Grow(1)
+			if dur := lengthLabel(v); dur != "" {
+				ui.Text(c, tl(dur)).FontSize(10.5).FontWeight(500).TextColor(white.Alpha(0.92)).SingleLine()
 			}
 		})
 		switch {
 		case playing:
-			ui.Column(c.Key("work-playing")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(6).
+			ui.Column(c.Key("work-playing")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(8).
 				Background(workPlayingShade).Border(2, pal.accent).Center().Gap(6).Children(func() {
 				a.playingBars(c)
-				ui.Text(c, tl("播放中")).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
+				ui.Row(c).Padding(2, 8).Radius(10).Background(pal.accent).Children(func() {
+					ui.Text(c, tl("播放中")).FontSize(11).FontWeight(boldWeight(700)).TextColor(white).SingleLine()
+				})
 			})
 		case b.Hovered():
-			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.08))
+			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(8).
+				Background(ui.RGBA(0, 0, 0, 0.16)).Border(1.5, pal.accent.Alpha(0.75))
+			if strings.TrimSpace(v.Desc) != "" {
+				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Padding(6, 6, 12, 6).
+					Gradient(ui.RGBA(0, 0, 0, 0.72), ui.RGBA(0, 0, 0, 0), 180).Children(func() {
+					ui.Text(c, tl(v.Desc)).FontSize(10.5).TextColor(white).MaxLines(2)
+				})
+			}
 		}
 	})
 	if b.Hovered() {

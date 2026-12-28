@@ -3242,7 +3242,18 @@ type sheet struct {
 
 	searchPrompt dy.SearchPrompt // the 大家都在搜 word atop the comments
 	searchAsked  bool            // Douyin asked for one, v carrying none
+	cmFilter     commentFilter   // local comment filter/sort pill selection
 }
+
+type commentFilter uint8
+
+const (
+	cmFilterDefault commentFilter = iota
+	cmFilterLatest
+	cmFilterHot
+	cmFilterAuthor
+	cmFilterPics
+)
 
 // sheetTab is what the panel beside the video shows, in Douyin's order.
 type sheetTab uint8
