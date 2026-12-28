@@ -368,15 +368,15 @@ func (a *app) appendOrMergeOCRCue(at time.Duration, txt string) {
 		return
 	}
 	st := &a.ocrSub
-	// Check nearby cues within ±3.5s for dedup/merge.
+	// Check nearby cues within ±3.5s for smart dedup/merge (bigram Dice OR character overlap).
 	for i := range st.cues {
 		c := &st.cues[i]
 		if at >= c.Start-2*time.Second && at <= c.End+3500*time.Millisecond {
-			if ocr.TextSimilarity(c.Text, txt) >= 0.68 {
+			if ocr.TextSimilarity(c.Text, txt) >= 0.58 || ocr.TextOverlap(c.Text, txt) >= 0.72 {
 				if at+2*time.Second > c.End {
 					c.End = at + 2*time.Second
 				}
-				if ocr.ScoreSubtitleText(txt) > ocr.ScoreSubtitleText(c.Text)+0.05 ||
+				if ocr.ScoreSubtitleText(txt) > ocr.ScoreSubtitleText(c.Text)+0.04 ||
 					(len([]rune(txt)) > len([]rune(c.Text)) && ocr.ScoreSubtitleText(txt) >= ocr.ScoreSubtitleText(c.Text)-0.03) {
 					c.Text = txt
 					c.Trans = ""

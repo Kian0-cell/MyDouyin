@@ -182,6 +182,10 @@ func TestScoreSubtitleTextRejectsGarbleAndWatermarks(t *testing.T) {
 		"@张三官方号",
 		"抖音号 8812345",
 		"丨厂凵一二",
+		"亠0",
+		"月^乙步巴",
+		"严金植物++",
+		"一这心、叼、蝇手",
 		"l 1 | i o",
 		"|||///___^^^",
 		"㐀㐁㐂㐃", // CJK Extension A hallucinations
@@ -192,11 +196,39 @@ func TestScoreSubtitleTextRejectsGarbleAndWatermarks(t *testing.T) {
 		}
 	}
 
+	// Spurious edge "0" / "。" artifacts must be stripped cleanly while preserving real numbers.
+	cleanCases := map[string]string{
+		"0都帮你查的清清楚楚":      "都帮你查的清清楚楚",
+		"0啊哈我告妈呀":         "啊哈我告妈呀",
+		"。怎么不买最新款":        "怎么不买最新款",
+		"比新款便宜了接近4千多的0":   "比新款便宜了接近4千多的",
+		"我这台苹果17Pro Max才6千多": "我这台苹果17Pro Max才6千多",
+		"2026年最新实测对比":     "2026年最新实测对比",
+	}
+	for raw, want := range cleanCases {
+		if got := CleanSubtitleText(raw); got != want {
+			t.Errorf("CleanSubtitleText(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// Short <=3-char detections must stay below instant-commit threshold (0.72) so they require 2-frame voting.
+	for _, short := range []string{"默之地", "称职务"} {
+		if sc := ScoreSubtitleText(short); sc >= 0.72 {
+			t.Errorf("short fragment ScoreSubtitleText(%q) = %.2f, want < 0.72", short, sc)
+		}
+	}
+
+	// Near-duplicate OCR readings with 1-char typo must overlap >= 0.72 for merging.
+	if ov := TextOverlap("啊哈我告妈呀", "啊呤我告妈呀"); ov < 0.72 {
+		t.Errorf("TextOverlap single-typo = %.2f, want >= 0.72", ov)
+	}
+
 	good := []string{
 		"今天带大家看看这款新产品",
 		"Welcome to the next chapter",
 		"这个方法真的太好用了",
 		"2026年最新实测对比",
+		"都帮你查的清清楚楚",
 	}
 	for _, s := range good {
 		if sc := ScoreSubtitleText(s); sc < 0.70 {

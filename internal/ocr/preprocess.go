@@ -325,7 +325,8 @@ func IsolateStrokedSubtitles(src *image.RGBA) *image.RGBA {
 		return nil
 	}
 
-	// Remove isolated 1px salt-and-pepper noise: keep pixel only if it has >=2 ink neighbors in 3x3.
+	// Remove isolated noise specks: require >=3 ink neighbors in 3x3 so bright floor
+	// reflections next to subtitles never form fake "0" blobs.
 	const pad = 16
 	out := image.NewRGBA(image.Rect(0, 0, w+pad*2, h+pad*2))
 	draw.Draw(out, out.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
@@ -338,7 +339,7 @@ func IsolateStrokedSubtitles(src *image.RGBA) *image.RGBA {
 			nbr := int(mask[idx-w-1]) + int(mask[idx-w]) + int(mask[idx-w+1]) +
 				int(mask[idx-1]) + int(mask[idx+1]) +
 				int(mask[idx+w-1]) + int(mask[idx+w]) + int(mask[idx+w+1])
-			if nbr < 2 {
+			if nbr < 3 {
 				continue
 			}
 			// Render crisp near-black ink on white canvas.
@@ -495,12 +496,15 @@ func FilterAndJoinLines(lines []Line, imgH int) (text string, score float64, cen
 }
 
 // CleanSubtitleText normalizes raw OCR output, removes CJK inter-character spaces
-// inserted by Windows OCR, trims edge junk symbols, and drops obvious noise.
+// inserted by Windows OCR, trims edge junk symbols & spurious edge "0"/"O" floor
+// reflection blobs, and drops obvious noise.
 func CleanSubtitleText(raw string) string {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	var kept []string
 	for _, line := range lines {
 		s := compactCJKSpaces(strings.TrimSpace(line))
+		s = trimEdgeGarbage(s)
+		s = stripSpuriousEdgeDigits(s)
 		s = trimEdgeGarbage(s)
 		if isLikelyNoise(s) {
 			continue
@@ -508,6 +512,30 @@ func CleanSubtitleText(raw string) string {
 		kept = append(kept, s)
 	}
 	return strings.TrimSpace(strings.Join(kept, " "))
+}
+
+// stripSpuriousEdgeDigits removes single stray "0"/"O"/"o" characters glued to
+// the very start or end of a Chinese sentence by WinRT OCR when a bright tile or
+// outline corner sits right next to the subtitle (e.g. "0都帮你查的清清楚楚" -> "都帮你查的清清楚楚",
+// "比新款便宜了接近4千多的0" -> "比新款便宜了接近4千多的"), while preserving real
+// numbers like "100万", "2026年", "17Pro Max才6千多".
+func stripSpuriousEdgeDigits(s string) string {
+	runes := []rune(s)
+	// Trim leading stray 0 / O / o immediately followed by a Han rune (never valid Chinese sentence start).
+	for len(runes) >= 2 && (runes[0] == '0' || runes[0] == 'O' || runes[0] == 'o') && unicode.Is(unicode.Han, runes[1]) {
+		runes = runes[1:]
+	}
+	// Trim trailing stray 0 / O / o immediately preceded by a Han rune (e.g. "接近4千多的0").
+	for len(runes) >= 2 {
+		last := runes[len(runes)-1]
+		prev := runes[len(runes)-2]
+		if (last == '0' || last == 'O' || last == 'o') && unicode.Is(unicode.Han, prev) {
+			runes = runes[:len(runes)-1]
+			continue
+		}
+		break
+	}
+	return string(runes)
 }
 
 // ScoreSubtitleText evaluates whether OCR output looks like a genuine human
@@ -530,7 +558,7 @@ func ScoreSubtitleText(s string) float64 {
 		}
 	}
 
-	var total, hanCommon, hanRare, latin, digit, punct, junk, primitive int
+	var total, hanCommon, hanRare, latin, digit, punct, junk, primitive, weirdInline, pauseMarks int
 	for _, r := range s {
 		if unicode.IsSpace(r) {
 			continue
@@ -553,8 +581,14 @@ func ScoreSubtitleText(s string) float64 {
 			hanCommon++
 		case isNormalSubtitlePunct(r):
 			punct++
+			if r == '、' {
+				pauseMarks++
+			}
 		default:
 			junk++
+			if isWeirdOCRArtifact(r) {
+				weirdInline++
+			}
 		}
 	}
 	if total < 2 {
@@ -564,6 +598,14 @@ func ScoreSubtitleText(s string) float64 {
 	if valid < 2 {
 		return 0
 	}
+	// Reject any short string containing inline OCR garbage symbols like "月^乙步巴" or "严金植物++".
+	if weirdInline > 0 && total <= 12 {
+		return 0.15
+	}
+	// Reject choppy background hallucinations with multiple pause marks in a short line ("一这心、叼、蝇手").
+	if pauseMarks >= 2 && total <= 10 {
+		return 0.20
+	}
 	// Reject rare-radical / garbage-heavy OCR hallucinations immediately.
 	junkRatio := float64(junk+hanRare) / float64(total)
 	if junkRatio > 0.25 {
@@ -572,9 +614,9 @@ func ScoreSubtitleText(s string) float64 {
 	if hanCommon > 0 && hanRare >= hanCommon {
 		return 0.15
 	}
-	// Reject strings made almost entirely of primitive 1-2 stroke radicals (丨厂凵一二十口)
+	// Reject strings made almost entirely of primitive 1-2 stroke radicals (丨厂凵一二十口亠)
 	// which WinRT emits when scanning plaid shirts, window blinds, or hair.
-	if hanCommon > 0 && float64(primitive)/float64(hanCommon) >= 0.80 {
+	if hanCommon > 0 && float64(primitive)/float64(hanCommon) >= 0.70 {
 		return 0.22
 	}
 	// Reject fragmented Latin single-character gibberish ("l 1 i o | c") when no real CJK.
@@ -613,8 +655,14 @@ func ScoreSubtitleText(s string) float64 {
 		score += 0.14
 	}
 	score -= 0.45 * junkRatio
-	if hanCommon > 0 && float64(primitive)/float64(hanCommon) > 0.65 {
-		score -= 0.18
+	if hanCommon > 0 && float64(primitive)/float64(hanCommon) > 0.50 {
+		score -= 0.22
+	}
+	// Cap short <=3-char detections below instant-commit threshold (0.72) so they MUST
+	// survive 2-frame temporal stability voting — stops transient title/object flashes
+	// ("默之地", "称职务") while keeping genuine short subtitles ("换手机了")!
+	if valid <= 3 && score > 0.64 {
+		score = 0.64
 	}
 	if score < 0 {
 		score = 0
@@ -625,9 +673,20 @@ func ScoreSubtitleText(s string) float64 {
 	return score
 }
 
+func isWeirdOCRArtifact(r rune) bool {
+	switch r {
+	case '^', '|', '\\', '_', '*', '=', '+', '<', '>', '{', '}', '¦', '│', '─', '┌', '┐', '└', '┘', '■', '□', '▪', '▫', '●', '○', '◆', '◇', '★', '☆', '°':
+		return true
+	}
+	return false
+}
+
 func isPrimitiveHanNoise(r rune) bool {
 	switch r {
-	case '一', '丨', '丶', '丿', '乙', '亅', '二', '十', '厂', '广', '凵', '口', '丁', '七', '八', '入', '儿', '几', '刀', '力', '又', '卜', '匚', '匸', '匕', '彡', '川', '工', '土', '干', '丫', '丬':
+	case '一', '丨', '丶', '丿', '乙', '亅', '二', '亠', '十', '厂', '广', '凵', '口', '囗',
+		'丁', '七', '八', '入', '儿', '几', '刀', '刂', '力', '又', '卜', '匚', '匸', '匕',
+		'卩', '厶', '夂', '夊', '宀', '尢', '屮', '巛', '巜', '廴', '廾', '弋', '彐', '彡',
+		'彳', '辶', '阝', '钅', '讠', '氵', '亻', '扌', '艹', '罒', '衤', '川', '工', '土', '干', '丫', '丬':
 		return true
 	}
 	return false
@@ -648,7 +707,8 @@ func trimEdgeGarbage(s string) string {
 			return true
 		}
 		switch r {
-		case '|', '/', '\\', '_', '^', '*', '`', '=', '+', '<', '>', '[', ']', '{', '}', '¦', '│', '─', '┌', '┐', '└', '┘', '■', '□', '▪', '▫', '●', '○', '◆', '◇', '★', '☆':
+		case '|', '/', '\\', '_', '^', '*', '`', '=', '+', '<', '>', '[', ']', '{', '}', '¦', '│', '─', '┌', '┐', '└', '┘', '■', '□', '▪', '▫', '●', '○', '◆', '◇', '★', '☆', '°',
+			'.', ',', '。', '、', '，', '·', ';', ':', '；', '：', '-', '~', '～':
 			return true
 		}
 		return false
@@ -701,7 +761,30 @@ func isLikelyNoise(s string) bool {
 	return valid < 2
 }
 
-// TextSimilarity computes a fast bigram Dice similarity in [0, 1] used to merge
+// TextOverlap computes the shared-character Dice ratio between a and b so
+// near-identical OCR frames with a single misread character (e.g. "啊哈我告妈呀"
+// vs "啊呤我告妈呀") merge cleanly instead of creating duplicate subtitle rows.
+func TextOverlap(a, b string) float64 {
+	if a == b {
+		return 1
+	}
+	ra, rb := []rune(strings.ToLower(a)), []rune(strings.ToLower(b))
+	if len(ra) == 0 || len(rb) == 0 {
+		return 0
+	}
+	counts := make(map[rune]int, len(ra))
+	for _, r := range ra {
+		counts[r]++
+	}
+	shared := 0
+	for _, r := range rb {
+		if counts[r] > 0 {
+			counts[r]--
+			shared++
+		}
+	}
+	return float64(2*shared) / float64(len(ra)+len(rb))
+}
 // repeated OCR readings across consecutive video frames into a single cue.
 func TextSimilarity(a, b string) float64 {
 	if a == b {

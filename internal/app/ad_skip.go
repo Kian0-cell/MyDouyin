@@ -228,11 +228,13 @@ type adDetectInput struct {
 
 var (
 	defaultChapterAdKeywords = []string{
-		"广告", "恰饭", "商单", "商务", "推广", "赞助", "金主", "带货",
+		"广告", "恰饭", "商单", "商务", "推广", "赞助", "金主", "甲方", "带货",
+		"中场休息", "中场广告", "中场时间", "课间休息", "休息一下", "中插", "插播",
 		"好物推荐", "产品推荐", "产品介绍", "种草", "福利", "抽奖", "优惠券",
-		"团购", "植入", "硬广", "软广", "特约", "冠名", "特别鸣谢",
+		"团购", "植入", "硬广", "软广", "特约", "冠名", "特别鸣谢", "百亿补贴",
+		"转转", "找靓机", "得物", "官方验",
 		"sponsor", "sponsored", "advertisement", "paid promotion", "promo",
-		"promotion", "ad read", "brand deal", "commercial",
+		"promotion", "ad read", "brand deal", "commercial", "intermission",
 	}
 	defaultChapterIntroKeywords = []string{
 		"片头", "开场", "前情回顾", "片头曲", "intro", "opening",
@@ -241,23 +243,29 @@ var (
 		"片尾", "结尾", "片尾曲", "下期预告", "求三连", "鸣谢", "outro", "ending",
 	}
 	danmakuAdTriggers = []string{
-		"恰饭", "金主", "广告", "广子", "接广", "硬广", "软广", "商单",
+		"恰饭", "金主", "甲方", "广告", "广子", "接广", "打广告", "硬广", "软广", "商单",
 		"赞助", "带货", "推广", "空降", "跳过", "省流", "防不胜防",
-		"猝不及防", "丝滑转场", "转场太丝滑", "sponsor",
+		"猝不及防", "丝滑转场", "转场太丝滑", "打钱", "感谢转转", "转转", "找靓机",
+		"得物", "百亿补贴", "官方验", "报销", "sponsor",
 	}
 	danmakuReturnTriggers = []string{
 		"正片", "回来了", "广告结束", "空降成功", "感谢指挥部", "指挥部", "落地", "安全着陆",
 	}
 	subtitleStrongSponsor = []string{
-		"本期视频由", "本视频由", "本期由", "感谢金主", "感谢品牌", "赞助播出",
+		"本期视频由", "本视频由", "本期由", "感谢金主", "感谢甲方", "感谢品牌", "赞助播出",
 		"今天给大家推荐", "给大家安利一款", "安利一个好物", "商务合作",
+		"转转上买", "转转官方验", "转转有几千名", "质检工程师", "找靓机", "得物app",
+		"上转转", "来转转", "转转二手", "官方质检", "官方验机",
 		"sponsored by", "this video is sponsored", "brought to you by",
 		"thanks to our sponsor", "partnered with",
 	}
 	subtitleCommerceCTA = []string{
-		"点击下方链接", "左下角链接", "评论区置顶", "置顶链接", "置顶评论",
+		"点击下方链接", "左下角链接", "点开左下角", "评论区置顶", "置顶链接", "置顶评论",
 		"小黄车", "官方旗舰店", "领券", "优惠券", "专属优惠", "专属折扣",
 		"下单立减", "立减", "扫码领取", "粉丝专属", "限量福利", "福利价",
+		"买二手", "更划算", "比新款便宜", "便宜了接近", "查的清清楚楚", "查得清清楚楚",
+		"七天无理由", "一年质保", "正品保障", "百亿补贴", "免费上门", "顺丰包邮",
+		"转转", "二手手机", "质检报告",
 		"promo code", "discount code", "use code", "link in the description",
 		"link below", "check out the link", "get a discount",
 	}
@@ -323,9 +331,9 @@ func detectAllAdSegments(cfg adSkipConfig, in adDetectInput) []adSegment {
 		all = append(all, detectDanmakuAndCommentAds(in.Danmaku, in.Comments, in.Chapters, in.Duration, custom)...)
 	}
 
-	// Layer 3: Subtitle / AI-subtitle oral sponsor scan (unmarked ads).
+	// Layer 3: Subtitle / AI-subtitle / OCR oral sponsor scan (unmarked ads).
 	if cfg.useSubtitles() && len(in.Subtitles) > 0 {
-		all = append(all, detectSubtitleAds(in.Subtitles, in.Duration, custom)...)
+		all = append(all, detectSubtitleAds(in.Subtitles, in.Chapters, in.Duration, custom)...)
 	}
 
 	// Layer 4 (local): User manually marked segments + per-author intro/outro memory.
@@ -635,17 +643,17 @@ func detectDanmakuAndCommentAds(danmaku []adDanmakuItem, comments []string, chap
 	}
 
 	// 3) Danmaku density spike detector (even when nobody typed mm:ss).
-	if len(triggerTimes) >= 3 {
+	if len(triggerTimes) >= 2 {
 		sort.Slice(triggerTimes, func(i, j int) bool { return triggerTimes[i] < triggerTimes[j] })
 		sort.Slice(returnTimes, func(i, j int) bool { return returnTimes[i] < returnTimes[j] })
-		const window = 12 * time.Second
+		const window = 15 * time.Second
 		for i := 0; i < len(triggerTimes); {
 			j := i
 			for j < len(triggerTimes) && triggerTimes[j]-triggerTimes[i] <= window {
 				j++
 			}
 			burst := j - i
-			if burst >= 3 {
+			if burst >= 2 {
 				start := triggerTimes[i]
 				// Expand end of burst cluster.
 				lastTrigger := triggerTimes[j-1]
@@ -653,17 +661,35 @@ func detectDanmakuAndCommentAds(danmaku []adDanmakuItem, comments []string, chap
 					lastTrigger = triggerTimes[j]
 					j++
 				}
+				totalHits := j - i
+				// Require >=3 hits unless it falls inside a distinct video chapter (cross-layer corroboration!).
+				encStart, encEnd, hasEnc := enclosingChapterBounds(chapters, start, dur)
+				if totalHits < 3 && !hasEnc {
+					i = j
+					continue
+				}
 				end := time.Duration(0)
 				conf := adConfMedium
-				reason := fmt.Sprintf("弹幕恰饭热度 (%d条)", j-i)
+				reason := fmt.Sprintf("弹幕恰饭热度 (%d条)", totalHits)
+
+				// If danmaku ad burst sits cleanly inside a marked chapter (even with a euphemism
+				// title like "休息一下"/"小插曲"), snap to exact chapter bounds & elevate confidence!
+				if hasEnc && totalHits >= 2 {
+					start = encStart
+					end = encEnd
+					conf = adConfHigh
+					reason = fmt.Sprintf("章节+弹幕双重确认 (%d条)", totalHits)
+				}
 
 				// Prefer comment landing target right after start.
-				for _, ct := range commentJumpTargets {
-					if ct >= start+15*time.Second && ct <= start+3*time.Minute+30*time.Second {
-						end = ct
-						conf = adConfHigh
-						reason = "弹幕触发 + 评论空降坐标"
-						break
+				if end == 0 {
+					for _, ct := range commentJumpTargets {
+						if ct >= start+15*time.Second && ct <= start+3*time.Minute+30*time.Second {
+							end = ct
+							conf = adConfHigh
+							reason = "弹幕触发 + 评论空降坐标"
+							break
+						}
 					}
 				}
 				// Next prefer explicit "正片/回来了" danmaku cluster.
@@ -711,8 +737,33 @@ func detectDanmakuAndCommentAds(danmaku []adDanmakuItem, comments []string, chap
 	return out
 }
 
-// detectSubtitleAds scans CC / AI subtitle cues for consecutive oral sponsor pitches.
-func detectSubtitleAds(cues []adSubCue, dur time.Duration, custom []string) []adSegment {
+// enclosingChapterBounds returns the [start, end] bounds of a non-opening chapter
+// containing at when its span looks like a plausible ad/intermission break.
+func enclosingChapterBounds(chapters []chapterItem, at, dur time.Duration) (start, end time.Duration, ok bool) {
+	if len(chapters) < 2 || dur <= 0 {
+		return 0, 0, false
+	}
+	for i, ch := range chapters {
+		st := max(0, ch.at)
+		en := dur
+		if i+1 < len(chapters) && chapters[i+1].at > st {
+			en = min(dur, chapters[i+1].at)
+		}
+		if at >= st && at < en {
+			span := en - st
+			// Only snap to chapters that are plausibly an ad segment (10s..4m, <= 55% of video,
+			// and either not the opening chapter or has an explicit later chapter).
+			if st >= 10*time.Second && span >= 10*time.Second && span <= 4*time.Minute && float64(span) <= float64(dur)*0.55 {
+				return st, en, true
+			}
+			return 0, 0, false
+		}
+	}
+	return 0, 0, false
+}
+
+// detectSubtitleAds scans CC / AI / OCR subtitle cues for consecutive oral sponsor pitches.
+func detectSubtitleAds(cues []adSubCue, chapters []chapterItem, dur time.Duration, custom []string) []adSegment {
 	type hitCue struct {
 		start, end time.Duration
 		strong     bool
@@ -753,16 +804,24 @@ func detectSubtitleAds(cues []adSubCue, dur time.Duration, custom []string) []ad
 		}
 		count := j - i
 		span := en - st
-		if count >= 2 && (strongCount >= 1 || count >= 3) && span >= 10*time.Second && span <= 4*time.Minute+30*time.Second && float64(span) < float64(dur)*0.65 {
+		if count >= 2 && (strongCount >= 1 || count >= 3) && span >= 5*time.Second && span <= 4*time.Minute+30*time.Second && float64(span) < float64(dur)*0.65 {
+			conf := adConfMedium
+			reason := fmt.Sprintf("命中 %d 句带货/赞助口播", count)
+			// Snap to enclosing chapter bounds when OCR/subtitle pitch aligns with a marked chapter!
+			if encSt, encEn, ok := enclosingChapterBounds(chapters, st, dur); ok {
+				st, en = encSt, encEn
+				conf = adConfHigh
+				reason = fmt.Sprintf("章节+字幕双重确认 (%d句)", count)
+			}
 			out = append(out, adSegment{
 				ID:         fmt.Sprintf("sub-ad:%d-%d", st/time.Second, en/time.Second),
 				Start:      st,
 				End:        en,
 				Kind:       adKindAd,
 				Source:     adSrcSubtitle,
-				Confidence: adConfMedium,
-				Label:      "疑似口播广告 · 字幕识别",
-				Reason:     fmt.Sprintf("命中 %d 句带货/赞助口播", count),
+				Confidence: conf,
+				Label:      "口播广告 · 字幕识别",
+				Reason:     reason,
 			})
 		}
 		i = j
@@ -793,7 +852,13 @@ func mergeAdSegments(segs []adSegment, dur time.Duration) []adSegment {
 				if sg.End > last.End {
 					last.End = sg.End
 				}
-				if sg.Confidence > last.Confidence {
+				// Cross-layer corroboration: two independent layers (e.g. danmaku + subtitle)
+				// flagging the same interval elevate confidence to High for automatic skip!
+				if sg.Source != last.Source && last.Confidence < adConfHigh {
+					last.Confidence = adConfHigh
+					last.Label = "多维确认广告"
+					last.Reason = adSourceBadge(last.Source) + "+" + adSourceBadge(sg.Source) + "交叉确认"
+				} else if sg.Confidence > last.Confidence {
 					last.Confidence = sg.Confidence
 					last.Source = sg.Source
 					last.Label = sg.Label

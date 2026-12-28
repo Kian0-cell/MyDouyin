@@ -114,6 +114,59 @@ func TestAdSkipLayer3SubtitleOralSponsor(t *testing.T) {
 	}
 }
 
+func TestAdSkipIntermissionChapterAndZhuanZhuanMultiLayerFusion(t *testing.T) {
+	t.Parallel()
+	cfg := adSkipConfig{}
+	// Case A: Exact real-world Douyin video with "第1章: 中场休息" + danmaku + OCR subtitles!
+	chapters := []chapterItem{
+		{at: 0, title: "正片开始"},
+		{at: 1*time.Minute + 40*time.Second, title: "中场休息"},
+		{at: 2*time.Minute + 35*time.Second, title: "继续游戏"},
+	}
+	segs := detectAllAdSegments(cfg, adDetectInput{
+		VideoID:  "dy:guage1",
+		Duration: 2*time.Minute + 49*time.Second,
+		Chapters: chapters,
+	})
+	if len(segs) != 1 || segs[0].Start != 100*time.Second || segs[0].End != 155*time.Second || segs[0].Confidence != adConfHigh {
+		t.Fatalf("expected high-conf auto-skip on 中场休息 chapter, got %+v", segs)
+	}
+	if cfg.policyFor(segs[0]) != adActionAuto {
+		t.Fatalf("policyFor(中场休息) = %q, want auto", cfg.policyFor(segs[0]))
+	}
+
+	// Case B: Even with a totally disguised unknown chapter name ("小插曲"), danmaku + OCR
+	// subtitles snap to the chapter bounds and elevate confidence to High (auto-skip)!
+	disguised := []chapterItem{
+		{at: 0, title: "开局"},
+		{at: 100 * time.Second, title: "小插曲"},
+		{at: 155 * time.Second, title: "结局"},
+	}
+	dm := []adDanmakuItem{
+		{At: 102 * time.Second, Text: "感谢甲方催更"},
+		{At: 104 * time.Second, Text: "打广告 金牌你还是打轻了"},
+		{At: 106 * time.Second, Text: "当然是转转啊"},
+	}
+	ocrSubs := []adSubCue{
+		{Start: 105 * time.Second, End: 108 * time.Second, Text: "转转上买二手才更划算"},
+		{Start: 110 * time.Second, End: 114 * time.Second, Text: "而且转转有几千名质检工程师"},
+		{Start: 114 * time.Second, End: 118 * time.Second, Text: "都帮你查的清清楚楚"},
+	}
+	fused := detectAllAdSegments(cfg, adDetectInput{
+		VideoID:   "dy:guage2",
+		Duration:  2*time.Minute + 49*time.Second,
+		Chapters:  disguised,
+		Danmaku:   dm,
+		Subtitles: ocrSubs,
+	})
+	if len(fused) != 1 || fused[0].Start != 100*time.Second || fused[0].End != 155*time.Second || fused[0].Confidence != adConfHigh {
+		t.Fatalf("expected fused chapter-snapped high-conf ad [100s..155s], got %+v", fused)
+	}
+	if cfg.policyFor(fused[0]) != adActionAuto {
+		t.Fatalf("policyFor(fused) = %q, want auto", cfg.policyFor(fused[0]))
+	}
+}
+
 func TestSMTCNowPlayingAlwaysProvidesLogoArtworkForSmooth(t *testing.T) {
 	t.Parallel()
 	p := stub("推荐", 1)

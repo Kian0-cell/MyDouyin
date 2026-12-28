@@ -335,41 +335,105 @@ func readOcrLines(ocrRes uintptr, imgW, imgH int) []Line {
 			freeHString(textHStr)
 		}
 
-		// Compute union bounding box across all words in this line for geometry filtering.
-		minX, minY := float32(1e9), float32(1e9)
-		maxX, maxY := float32(0), float32(0)
-		wordCount := 0
+		// Collect per-word geometry + text to prune floating edge reflection specks
+		// (e.g. a bright floor dot read as "0" or "." far off the left/right edge of a subtitle).
+		type ocrWord struct {
+			text string
+			rc   winRect
+		}
+		var words []ocrWord
 		var wordsVec uintptr
 		if !failedHR(comCall(lineObj, vtOcrLineGetWords, uintptr(unsafe.Pointer(&wordsVec)))) && wordsVec != 0 {
 			var wc uint32
 			if !failedHR(comCall(wordsVec, vtVecViewGetSize, uintptr(unsafe.Pointer(&wc)))) && wc > 0 {
-				wordCount = int(wc)
+				words = make([]ocrWord, 0, wc)
 				for j := uint32(0); j < wc; j++ {
 					var wordObj uintptr
 					if failedHR(comCall(wordsVec, vtVecViewGetAt, uintptr(j), uintptr(unsafe.Pointer(&wordObj)))) || wordObj == 0 {
 						continue
 					}
 					var rc winRect
-					if !failedHR(comCall(wordObj, vtOcrWordGetBounding, uintptr(unsafe.Pointer(&rc)))) {
-						if rc.X < minX {
-							minX = rc.X
-						}
-						if rc.Y < minY {
-							minY = rc.Y
-						}
-						if rc.X+rc.Width > maxX {
-							maxX = rc.X + rc.Width
-						}
-						if rc.Y+rc.Height > maxY {
-							maxY = rc.Y + rc.Height
-						}
+					var wt string
+					_ = comCall(wordObj, vtOcrWordGetBounding, uintptr(unsafe.Pointer(&rc)))
+					var wHStr uintptr
+					if !failedHR(comCall(wordObj, vtOcrWordGetText, uintptr(unsafe.Pointer(&wHStr)))) && wHStr != 0 {
+						wt = strings.TrimSpace(readHString(wHStr))
+						freeHString(wHStr)
 					}
 					releaseCOM(wordObj)
+					if wt != "" {
+						words = append(words, ocrWord{text: wt, rc: rc})
+					}
 				}
 			}
 			releaseCOM(wordsVec)
 		}
 		releaseCOM(lineObj)
+
+		if len(words) >= 3 {
+			// Compute median word height to spot tiny/detached edge specks.
+			heights := make([]float32, len(words))
+			for k, wd := range words {
+				heights[k] = wd.rc.Height
+			}
+			// Simple insertion sort for small slice (typical subtitle has 4..20 words).
+			for a := 1; a < len(heights); a++ {
+				v := heights[a]
+				b := a - 1
+				for b >= 0 && heights[b] > v {
+					heights[b+1] = heights[b]
+					b--
+				}
+				heights[b+1] = v
+			}
+			medH := heights[len(heights)/2]
+			isDetachedEdge := func(edge, neighbor ocrWord, isLeft bool) bool {
+				if medH <= 0 {
+					return false
+				}
+				var gap float32
+				if isLeft {
+					gap = neighbor.rc.X - (edge.rc.X + edge.rc.Width)
+				} else {
+					gap = edge.rc.X - (neighbor.rc.X + neighbor.rc.Width)
+				}
+				rLen := len([]rune(edge.text))
+				tiny := edge.rc.Height < medH*0.65 && rLen <= 2
+				farSpeck := gap > medH*1.25 && rLen <= 2
+				return tiny || farSpeck
+			}
+			for len(words) >= 3 && isDetachedEdge(words[0], words[1], true) {
+				words = words[1:]
+			}
+			for len(words) >= 3 && isDetachedEdge(words[len(words)-1], words[len(words)-2], false) {
+				words = words[:len(words)-1]
+			}
+		}
+
+		minX, minY := float32(1e9), float32(1e9)
+		maxX, maxY := float32(0), float32(0)
+		wordCount := len(words)
+		if len(words) > 0 {
+			parts := make([]string, 0, len(words))
+			for _, wd := range words {
+				parts = append(parts, wd.text)
+				if wd.rc.Width > 0 && wd.rc.Height > 0 {
+					if wd.rc.X < minX {
+						minX = wd.rc.X
+					}
+					if wd.rc.Y < minY {
+						minY = wd.rc.Y
+					}
+					if wd.rc.X+wd.rc.Width > maxX {
+						maxX = wd.rc.X + wd.rc.Width
+					}
+					if wd.rc.Y+wd.rc.Height > maxY {
+						maxY = wd.rc.Y + wd.rc.Height
+					}
+				}
+			}
+			lineText = strings.Join(parts, " ")
+		}
 
 		if lineText == "" {
 			continue
