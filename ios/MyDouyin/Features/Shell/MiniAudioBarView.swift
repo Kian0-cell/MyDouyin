@@ -10,7 +10,7 @@ final class MiniAudioBarView: UIView {
     var onTogglePlayPause: (() -> Void)?
     var onDismiss: (() -> Void)?
 
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let blurView = LiquidGlassEffect.makeView(style: .regular, interactive: true, fallback: .systemChromeMaterial, cornerRadius: 18)
     private let artworkView = MediaArtworkView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -214,7 +214,7 @@ final class UnifiedBottomDockView: UIView {
     var onTogglePlayPause: (() -> Void)?
     var onDismissAudio: (() -> Void)?
 
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let blurView = LiquidGlassEffect.makeView(style: .regular, interactive: true, fallback: .systemChromeMaterial, cornerRadius: 18)
     private let tintOverlay = UIView()
     private let tabsStack = UIStackView()
     private var tabButtons: [AppTab: UnifiedDockTabButton] = [:]

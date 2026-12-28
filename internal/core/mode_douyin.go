@@ -1591,7 +1591,7 @@ func (m *dyMode) AuthorVideos(ctx context.Context, authorID, name, cursor string
 	if err != nil {
 		return AuthorPage{}, dyErr(err)
 	}
-	items := shortCards(m.e, ModeDouyin, m.videos, vs, false)
+	items := shortCards(m.e, ModeDouyin, m.videos, vs, false, showsPhotos(ctx))
 	if prof.Name == "" && len(items) > 0 {
 		prof.Name = items[0].Author
 	}

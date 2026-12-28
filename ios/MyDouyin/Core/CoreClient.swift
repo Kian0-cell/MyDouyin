@@ -20,6 +20,14 @@ enum CoreClientError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+extension Error {
+    /// The verification this failure asks for, which this device can show itself (#761, #1748).
+    var verifyChallenge: CoreVerifyChallenge? {
+        guard case .server(_, let detail)? = self as? CoreClientError else { return nil }
+        return detail.verify
+    }
+}
+
 /// The files the desktop and the phones carry MyLive's follows and 红果's 追剧 in (#1110): the core
 /// writes and reads the desktop's own format, so a file from one opens on the other.
 enum BackupFile: CaseIterable, Sendable {
@@ -689,6 +697,11 @@ final class CoreClient: Sendable {
 
     func logout(mode: ModeID) async throws {
         try await send("POST", ["auth", mode.rawValue, "logout"], body: [String: String]())
+    }
+
+    /// Keeps how much of each episode of a title is skipped (#1745).
+    func setSkip(mode: ModeID, rule: CoreSkipRule) async throws -> CoreSkipRule {
+        try await send("POST", ["modes", mode.rawValue, "skip"], body: rule)
     }
 
     /// Tells the core the user passed a local verification challenge (`POST /api/v1/auth/{mode}/verified`).

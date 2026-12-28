@@ -251,7 +251,7 @@ final class FilterChipCell: UICollectionViewCell {
 final class ToastPresenter {
     static func show(_ message: String, in viewController: UIViewController?) {
         guard let window = viewController?.view.window else { return }
-        let pill = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        let pill = LiquidGlassEffect.makeView(style: .regular, interactive: false, fallback: .systemChromeMaterial, capsule: true)
         pill.applyContinuousCorners(18)
         pill.clipsToBounds = true
         pill.layer.borderWidth = 1.0 / UIScreen.main.scale

@@ -213,7 +213,7 @@ final class MediaDetailViewController: UIViewController {
 
     // Scroll-activated frosted nav bar & title (completely transparent at rest)
     private let navTopScrimView = UIView()
-    private let navBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let navBlurView = LiquidGlassEffect.makeView(style: .clear, interactive: false, tint: UIColor(white: 0.06, alpha: 0.30), fallback: .systemChromeMaterialDark)
     private let navTintOverlayView = UIView()
     private let navHairlineView = UIView()
     private let navTitleContainer = UIView()
@@ -2755,7 +2755,7 @@ private final class GradientOverlayView: UIView {
 /// Sleek `46×46` circular frosted glass icon button for secondary hero actions (`★` / `book`).
 @MainActor
 private final class FrostedCircleActionButton: UIControl {
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+    private let blurView = LiquidGlassEffect.makeView(style: .clear, interactive: true, tint: UIColor(white: 0.06, alpha: 0.26), fallback: .systemThinMaterialDark)
     private let tintOverlay = UIView()
     private let iconView = UIImageView()
 

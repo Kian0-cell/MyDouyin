@@ -311,6 +311,7 @@ final class PlaybackEngineTests: XCTestCase {
         XCTAssertEqual(PlaybackMath.startPosition(resumeSec: 30, skipIntroSec: 90, skipIntro: false, isLive: false), 30, "the setting is off")
         XCTAssertEqual(PlaybackMath.startPosition(resumeSec: -4, skipIntroSec: 0, skipIntro: true, isLive: false), 0)
         XCTAssertEqual(PlaybackMath.startPosition(resumeSec: 300, skipIntroSec: 90, skipIntro: true, isLive: true), 0, "live starts at the edge")
+        XCTAssertEqual(PlaybackMath.startPosition(resumeSec: 0, skipIntroSec: 90, skipIntro: true, isLive: false, durationSec: 100), 0, "an episode too short for the intro is left alone")
     }
 
     func testOutroCountsAsTheEnd() {
@@ -927,6 +928,49 @@ final class LongPlayerControls1304Tests: XCTestCase {
         XCTAssertEqual((vodVC.presentedViewController as? UIAlertController)?.title, "播放倍速")
         vodVC.dismiss(animated: false)
         settle(vodVC)
+
+        // The speed is this title's; 默认播放倍速 stays (#1735).
+        vodVC.applyPlaybackSpeed(1.25)
+        XCTAssertEqual(try XCTUnwrap(button(withIdentifier: "longPlayer.speed", in: vodRow)).configuration?.attributedTitle.map { String($0.characters) }, "1.25x")
+        XCTAssertEqual(store.settings.defaultSpeed, 1)
+    }
+
+    /// #1742: at the end of a B 站 or YouTube video the next of its list plays, at 默认播放倍速 (#1735); a film stays.
+    func testTheEndOfAVideoGoesOnToItsList() async throws {
+        let harness = try DouyinHarness()
+        MockURLProtocol.route("/api/v1/play", 200, Data("{}".utf8))
+        func player(_ source: ModeID, at index: Int) -> LongPlayerViewController {
+            let cards = (0..<4).map { harness.repository.card(CoreMediaCard(source: source, id: "v\($0)", title: "v\($0)", aspect: "16:9", durationSec: 60)) }
+            let vc = LongPlayerViewController(card: cards[index], episodeIndex: 0, multiLive: false, playlist: cards, store: harness.store, router: harness.router)
+            vc.loadViewIfNeeded()
+            return vc
+        }
+        for source in [ModeID.bili, .youtube] {
+            let vc = player(source, at: 2)
+            vc.applyPlaybackSpeed(2)
+            vc.playbackEnded()
+            XCTAssertEqual(vc.playingCard.id, "v3")
+            XCTAssertEqual(vc.playbackSpeed, 1)
+            vc.playbackEnded()
+            XCTAssertEqual(vc.playingCard.id, "v3", "the list is through")
+        }
+
+        harness.store.settings.autoNextShuffle = true
+        let shuffled = player(.bili, at: 2)
+        var played = [shuffled.playingCard.id]
+        for _ in 0..<3 {
+            shuffled.playbackEnded()
+            played.append(shuffled.playingCard.id)
+        }
+        XCTAssertEqual(Set(played), ["v0", "v1", "v2", "v3"], "each once, those above the opened one too")
+
+        let film = player(.tvbox, at: 0)
+        film.playbackEnded()
+        XCTAssertEqual(film.playingCard.id, "v0")
+        harness.store.settings.autoplayNext = false
+        let off = player(.bili, at: 0)
+        off.playbackEnded()
+        XCTAssertEqual(off.playingCard.id, "v0")
     }
 
     private func makePlayer(card: MediaCard, size: CGSize, idiom: UIUserInterfaceIdiom, repository: MediaRepository = MockMediaRepository.shared) -> (LongPlayerViewController, AppStore, UIWindow) {

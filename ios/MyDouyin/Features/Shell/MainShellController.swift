@@ -92,7 +92,7 @@ final class MainShellController: UIViewController {
     // Regular layout views
     private let regularContainerView = UIView()
     private let sidebarView = UIView()
-    private let sidebarBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let sidebarBlurView = LiquidGlassEffect.makeView(style: .regular, interactive: false, fallback: .systemChromeMaterial)
     private let sidebarTintOverlay = UIView()
     private let sidebarHairline = UIView()
     private let sidebarScrollView = UIScrollView()

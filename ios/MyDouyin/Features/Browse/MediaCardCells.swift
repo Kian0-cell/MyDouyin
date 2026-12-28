@@ -104,7 +104,7 @@ final class HeroSpotlightCell: UICollectionViewCell {
     private let metaBadge = MediaOverlayPill()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
-    private let ctaContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+    private let ctaContainer = LiquidGlassEffect.makeView(style: .clear, interactive: true, tint: UIColor(white: 0.06, alpha: 0.26), fallback: .systemThinMaterialDark, capsule: true)
     private let ctaIcon = UIImageView()
     private let ctaLabel = UILabel()
 
@@ -2460,7 +2460,7 @@ final class ZhihuFeedCardCell: UICollectionViewCell {
 
     private let mediaContainer = UIView()
     private let mediaImageView = UIImageView()
-    private let playBadgeView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+    private let playBadgeView = LiquidGlassEffect.makeView(style: .clear, interactive: false, tint: UIColor(white: 0.06, alpha: 0.28), fallback: .systemThinMaterialDark, capsule: true)
     private let mediaLoader = RemoteImageLoader()
     private var mediaWidthConstraint: NSLayoutConstraint?
     private var mediaTrailingConstraint: NSLayoutConstraint?

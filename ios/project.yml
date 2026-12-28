@@ -1,20 +1,25 @@
 name: MyDouyin
 options:
-  bundleIdPrefix: dev.kian0
+  bundleIdPrefix: dev.margbug
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "15.0"
   xcodeVersion: "16.0"
+  generateEmptyDirectories: false
 
 settings:
   base:
-    MARKETING_VERSION: "0.3.6"
-    CURRENT_PROJECT_VERSION: "306"
-    SWIFT_VERSION: "5.10"
-    ENABLE_BITCODE: NO
-    CODE_SIGNING_ALLOWED: NO
-    CODE_SIGNING_REQUIRED: NO
-    CODE_SIGN_IDENTITY: ""
-    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_NAME: MyDouyin
+    INFOPLIST_KEY_CFBundleDisplayName: MyDouyin
+    INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: YES
+    DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     # 设置 → 应用图标 (#1650): one icon set per built-in mode, from scripts/build-launcher-icons.go.
     ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIcon-bili AppIcon-fanqie AppIcon-hongguo AppIcon-live AppIcon-renren AppIcon-tiktok AppIcon-tvbox AppIcon-ximalaya AppIcon-youtube"
@@ -23,61 +28,43 @@ targets:
   MyDouyin:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
     sources:
-      - path: Sources
-    info:
-      path: Info.plist
-      properties:
-        CFBundleDevelopmentRegion: zh_CN
-        CFBundleDisplayName: XoDouyin
-        LSRequiresIPhoneOS: true
-        UIUserInterfaceStyle: Dark
-        UILaunchScreen: {}
-        UIBackgroundModes:
-          - audio
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
-        NSPhotoLibraryAddUsageDescription: "用于将评论图片、动态表情与实况视频保存到系统相册"
-        UIRequiredDeviceCapabilities:
-          - arm64
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        UISupportedInterfaceOrientations~ipad:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationPortraitUpsideDown
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
+      - path: MyDouyin
+        excludes:
+          - "**/.DS_Store"
+    dependencies:
+      - framework: Frameworks/MyDouyinCore.xcframework
+        embed: false
+        implicit: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.kian0.mydouyin.ios
-        PRODUCT_NAME: MyDouyin
-        TARGETED_DEVICE_FAMILY: "1,2"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
-        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/MyDouyin-Bridging-Header.h
-        HEADER_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/Core"
-        LIBRARY_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/Core"
-        OTHER_LDFLAGS:
-          - "$(inherited)"
-          - "-lmydouyincore"
-          - "-lresolv"
-        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: dev.margbug.mydouyin.ios
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
+        INFOPLIST_FILE: MyDouyin/Resources/Info.plist
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        DEVELOPMENT_TEAM: ""
+    scheme:
+      testTargets:
+        - MyDouyinTests
+
+  MyDouyinTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: MyDouyinTests
+      # The Go core's wire fixtures, decoded by CoreContractTests: a renamed Go field fails here.
+      - path: ../internal/core/testdata/contract_fixtures.json
+        buildPhase: resources
     dependencies:
-      - sdk: AVFoundation.framework
-      - sdk: AVKit.framework
-      - sdk: CoreImage.framework
-      - sdk: CoreMedia.framework
-      - sdk: WebKit.framework
-      - sdk: Security.framework
-      - sdk: SystemConfiguration.framework
-      - sdk: UIKit.framework
-      - sdk: MediaPlayer.framework
-      - sdk: PhotosUI.framework
+      - target: MyDouyin
+    settings:
+      base:
+        PRODUCT_NAME: MyDouyinTests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.margbug.mydouyin.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

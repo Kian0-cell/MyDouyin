@@ -1,9 +1,81 @@
 import SwiftUI
+import UIKit
 
-/// Apple Liquid Glass design system for MyDouyin iOS.
-/// Uses genuine iOS 26 `.glassEffect` and `GlassEffectContainer` when built
-/// with Xcode 26+ (Swift 6.2+) and running on iOS 26+, while gracefully falling
-/// back to luminous `.ultraThinMaterial` + specular hairline on iOS 17–18.
+/// Unified iOS 26 Native Liquid Glass design system for XoDouyin iOS.
+///
+/// Provides genuine iOS 26 `UIGlassEffect` (UIKit) and `.glassEffect` /
+/// `GlassEffectContainer` (SwiftUI) when built with Xcode 26+ (Swift 6.2+)
+/// and running on iOS 26+, with graceful material fallbacks on iOS 15–18.
+@MainActor
+enum LiquidGlassEffect {
+    enum Style {
+        case regular
+        case clear
+    }
+
+    /// Returns a genuine `UIGlassEffect` on iOS 26+ or a `UIBlurEffect` fallback on iOS 15–18.
+    static func makeEffect(
+        style: Style = .regular,
+        interactive: Bool = false,
+        tint: UIColor? = nil,
+        fallback: UIBlurEffect.Style = .systemChromeMaterial
+    ) -> UIVisualEffect {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let glass: UIGlassEffect
+            switch style {
+            case .regular:
+                glass = UIGlassEffect(style: .regular)
+            case .clear:
+                glass = UIGlassEffect(style: .clear)
+            }
+            glass.isInteractive = interactive
+            if let tint {
+                glass.tintColor = tint
+            }
+            return glass
+        }
+        #endif
+        return UIBlurEffect(style: fallback)
+    }
+
+    /// Creates a `UIVisualEffectView` configured with native iOS 26 Liquid Glass
+    /// (and optional capsule or continuous corner configuration).
+    static func makeView(
+        style: Style = .regular,
+        interactive: Bool = false,
+        tint: UIColor? = nil,
+        fallback: UIBlurEffect.Style = .systemChromeMaterial,
+        capsule: Bool = false,
+        cornerRadius: CGFloat? = nil
+    ) -> UIVisualEffectView {
+        let view = UIVisualEffectView(
+            effect: makeEffect(style: style, interactive: interactive, tint: tint, fallback: fallback)
+        )
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if capsule {
+                view.cornerConfiguration = .capsule()
+            } else if let cornerRadius {
+                view.cornerConfiguration = .corners(radius: .fixed(cornerRadius))
+            }
+            return view
+        }
+        #endif
+        if let cornerRadius {
+            view.applyContinuousCorners(cornerRadius)
+            view.clipsToBounds = true
+        }
+        return view
+    }
+}
+
+// MARK: - SwiftUI iOS 26 Native Liquid Glass
+
+/// Apple Liquid Glass modifier for SwiftUI views in XoDouyin iOS.
+/// Uses genuine iOS 26 `.glassEffect` when running on iOS 26+ and falls back
+/// to `.ultraThinMaterial` + specular hairline on earlier iOS versions.
+@available(iOS 17.0, *)
 struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let interactive: Bool
@@ -62,8 +134,9 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
-/// Groups neighboring Liquid Glass surfaces so iOS 26 blends and morphs their
-/// refractive edges seamlessly.
+/// Groups neighboring SwiftUI Liquid Glass surfaces so iOS 26 blends and morphs
+/// their refractive edges seamlessly.
+@available(iOS 17.0, *)
 struct LiquidGlassGroup<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
@@ -88,6 +161,7 @@ struct LiquidGlassGroup<Content: View>: View {
     }
 }
 
+@available(iOS 17.0, *)
 extension View {
     func liquidGlass<S: InsettableShape>(
         in shape: S,
@@ -107,25 +181,5 @@ extension View {
 
     func liquidGlassCard(cornerRadius: CGFloat = 20, interactive: Bool = false, tint: Color? = nil) -> some View {
         liquidGlass(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: interactive, tint: tint)
-    }
-}
-
-extension Color {
-    static let douyinAccent = Color(red: 0.996, green: 0.173, blue: 0.333)
-
-    init(hex: String) {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&int)
-        let r, g, b: Double
-        switch cleaned.count {
-        case 6:
-            r = Double((int >> 16) & 0xFF) / 255.0
-            g = Double((int >> 8) & 0xFF) / 255.0
-            b = Double(int & 0xFF) / 255.0
-        default:
-            r = 0.996; g = 0.173; b = 0.333
-        }
-        self.init(red: r, green: g, blue: b)
     }
 }

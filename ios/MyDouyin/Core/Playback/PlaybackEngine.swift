@@ -4,17 +4,18 @@ import UIKit
 
 /// Timing rules shared by the video and audio players, kept pure so tests can pin them.
 enum PlaybackMath {
-    /// Where a VOD stream starts: the resume point, or past the intro when skipping it.
-    static func startPosition(resumeSec: Int, skipIntroSec: Int, skipIntro: Bool, isLive: Bool) -> Int {
+    /// Where a VOD stream starts: the resume point, or past the intro when skipping it. As on the desktop, an
+    /// episode too short for the rule is left alone; `durationSec` is 0 when unknown.
+    static func startPosition(resumeSec: Int, skipIntroSec: Int, skipIntro: Bool, isLive: Bool, durationSec: Int = 0) -> Int {
         guard !isLive else { return 0 }
         let resume = max(0, resumeSec)
-        if skipIntro, skipIntroSec > 0, resume < skipIntroSec { return skipIntroSec }
+        if skipIntro, resume < skipIntroSec, durationSec == 0 || durationSec > skipIntroSec + 15 { return skipIntroSec }
         return resume
     }
 
     /// Whether playback reached the outro the core marked, which counts as the end.
     static func reachedOutro(positionSec: Double, durationSec: Double, skipOutroSec: Int, skipOutro: Bool, isLive: Bool) -> Bool {
-        guard !isLive, skipOutro, skipOutroSec > 0, durationSec > Double(skipOutroSec) else { return false }
+        guard !isLive, skipOutro, skipOutroSec > 0, durationSec > Double(skipOutroSec + 30) else { return false }
         return positionSec >= durationSec - Double(skipOutroSec)
     }
 
@@ -27,6 +28,11 @@ enum PlaybackMath {
 
     static func clampedRate(_ rate: Float) -> Float {
         min(max(rate, 0.5), 2.0)
+    }
+
+    /// 1.0x, 1.25x: two decimals only where the rate has them.
+    static func rateLabel(_ rate: Float) -> String {
+        String(format: abs(rate * 10 - round(rate * 10)) < 0.01 ? "%.1fx" : "%.2fx", rate)
     }
 
     static func clampedBoostRate(_ rate: Float) -> Float {
@@ -254,6 +260,8 @@ final class PlaybackEngine: NSObject {
     private var recoveryTask: Task<Void, Never>?
     private var stallWatchTask: Task<Void, Never>?
     private var pendingStartSec: Int?
+    /// False until the stream has gone to where it starts: before that its position means nothing and a seek is lost.
+    private(set) var isAtStart = false
     private var endedFired = false
     private var lastReport = Date.distantPast
     private var observations: [NSKeyValueObservation] = []
@@ -533,6 +541,12 @@ final class PlaybackEngine: NSObject {
         attach(session, startAt: startAt)
     }
 
+    /// The title playing skips `introSec` and `outroSec` from now on (#1745).
+    func setSkip(introSec: Int, outroSec: Int) {
+        state.session?.skipIntroSec = introSec
+        state.session?.skipOutroSec = outroSec
+    }
+
     /// Opens the last request again, for a Retry button.
     func retry() {
         let position = isCurrentStreamLive ? nil : (state.currentSec > 1 ? Int(state.currentSec) : nil)
@@ -601,8 +615,9 @@ final class PlaybackEngine: NSObject {
         lastReport = Date()
         pendingStartSec = isLive ? nil : (startAt ?? PlaybackMath.startPosition(
             resumeSec: session.resumePositionSec, skipIntroSec: session.skipIntroSec,
-            skipIntro: store.settings.skipIntroOutro, isLive: false
+            skipIntro: store.settings.skipIntroOutro, isLive: false, durationSec: session.durationSec
         ))
+        isAtStart = false
         player.replaceCurrentItem(with: item)
         applyVolume()
 
@@ -689,7 +704,13 @@ final class PlaybackEngine: NSObject {
             }
             state = next
             if let start = pendingStartSec, start > 0, !isCurrentStreamLive {
-                player.seek(to: CMTime(seconds: Double(start), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                player.seek(to: CMTime(seconds: Double(start), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                    Task { @MainActor in
+                        if let self, self.player.currentItem === item { self.isAtStart = true }
+                    }
+                }
+            } else {
+                isAtStart = true
             }
             pendingStartSec = nil
             if state.isPlaying && player.timeControlStatus == .paused {
