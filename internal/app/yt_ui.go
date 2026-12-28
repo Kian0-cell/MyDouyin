@@ -98,7 +98,7 @@ func (a *app) ytTopBar(c *ui.Context, y *ytApp) {
 		left, fieldW := a.searchField(c)
 		focused := c.Focused(y.searchBox)
 		field := ui.Row(c.Key("yt-search-field")).Absolute().Top(10).Left(left).Width(fieldW).Height(36).
-			Radius(10).Padding(0, 4, 0, 14).Gap(6).AlignItems(ui.Center).
+			Radius(18).Clip().Padding(0, 4, 0, 16).Gap(6).AlignItems(ui.Center).
 			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
 			Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 			Shadow(0, 6, 18, -8, pal.searchShadow)
@@ -119,7 +119,7 @@ func (a *app) ytTopBar(c *ui.Context, y *ytApp) {
 				}
 			}
 			ui.Box(c).Width(1).Height(16).Background(pal.hairline)
-			goBtn := ui.ButtonBase(c.Key("yt-go")).Height(30).PaddingX(12).Gap(5).Radius(7).
+			goBtn := ui.ButtonBase(c.Key("yt-go")).Height(28).PaddingX(12).Gap(5).Radius(14).
 				AlignItems(ui.Center).FocusRing(false).Label(tl("搜索按钮"))
 			if goBtn.Hovered() {
 				goBtn.Background(pal.hover)

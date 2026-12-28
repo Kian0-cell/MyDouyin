@@ -717,17 +717,9 @@ func (b *dmBadge) paint(p *ui.Painter, x, textH float32, tint ui.Color, now time
 		b.cv.Draw(p, func(cp *ui.Painter) {
 			paintScaled(cp, scale, func() {
 				r := ui.Rect{X: dmBadgePad, Y: dmBadgePad, W: b.w, H: b.h}
-				cp.Shadow(r, b.h/2, 0, 1.5, 5, 0, ui.RGBA(0, 0, 0, 0.55))
+				cp.Shadow(r, b.h/2, 0, 1.5, 4, 0, ui.RGBA(0, 0, 0, 0.40))
 				cp.FillGradient(r, ui.LinearGradient{Angle: 120, From: b.from, To: b.to, Oklab: true}, b.h/2)
-				// Liquid Glass upper specular refraction crescent + luminous rim.
-				glintH := max(b.h*0.38, 2)
-				glint := ui.Rect{X: r.X + 2, Y: r.Y + 1.2, W: max(r.W-4, 2), H: glintH}
-				cp.FillGradient(glint, ui.LinearGradient{
-					Angle: 180,
-					From:  ui.RGBA(255, 255, 255, 0.42),
-					To:    ui.RGBA(255, 255, 255, 0.02),
-				}, glintH/2)
-				cp.Stroke(r, ui.RGBA(255, 255, 255, 0.46), b.h/2, 1)
+				cp.Stroke(r, ui.RGBA(255, 255, 255, 0.24), b.h/2, 0.75)
 				cp.TextLayout(b.l, r.X+(b.w-b.lw)/2, r.Y+(b.h-b.lh)/2, b.ink)
 			})
 		})

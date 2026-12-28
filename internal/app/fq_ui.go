@@ -273,7 +273,7 @@ func (a *app) fqSideNav(c *ui.Context, f *fqApp) {
 func (a *app) fqSearchField(c *ui.Context, f *fqApp, field ui.Element, label bool) {
 	q := a.fqQuery()
 	focused := c.Focused(f.searchBox)
-	field.Height(36).Radius(10).Padding(0, 4, 0, 14).Gap(6).AlignItems(ui.Center).
+	field.Height(36).Radius(18).Clip().Padding(0, 4, 0, 16).Gap(6).AlignItems(ui.Center).
 		Background(onOff(focused, pal.searchFocus, pal.searchTint)).
 		Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 		Shadow(0, 6, 18, -8, pal.searchShadow)

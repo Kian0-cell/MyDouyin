@@ -113,7 +113,7 @@ func (a *app) rrTopBar(c *ui.Context, r *rrApp) {
 		left, fieldW := a.searchField(c)
 		focused := c.Focused(r.searchBox)
 		field := ui.Row(c.Key("rr-search-field")).Absolute().Top(10).Left(left).Width(fieldW).Height(36).
-			Radius(10).Padding(0, 4, 0, 14).Gap(6).AlignItems(ui.Center).
+			Radius(18).Clip().Padding(0, 4, 0, 16).Gap(6).AlignItems(ui.Center).
 			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
 			Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 			Shadow(0, 6, 18, -8, pal.searchShadow)

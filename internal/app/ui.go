@@ -1392,7 +1392,7 @@ func (a *app) topLeft(c *ui.Context, key string, children func()) {
 
 // searchButton is the field's 搜索 in ink, an icon alone in a narrow field.
 func searchButton(c *ui.Context, key string, fieldW float32, ink, hover ui.Color) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Height(34).PaddingX(14).Gap(6).AlignItems(ui.Center).FocusRing(false).Label(tl("搜索按钮")).Radius(0, 10, 10, 0)
+	b := ui.ButtonBase(c.Key(key)).Height(34).PaddingX(16).Gap(6).AlignItems(ui.Center).FocusRing(false).Label(tl("搜索按钮")).Radius(0, 18, 18, 0)
 	if b.Hovered() {
 		b.Background(hover)
 	}
@@ -1410,7 +1410,7 @@ type searchLook struct{ fill, border, focus, text, muted, line, hover ui.Color }
 // searchBar is 抖音's search field over p, height tall, for the caller to
 // place, and the input in it.
 func (a *app) searchBar(c *ui.Context, p *page, width, height float32, look searchLook) (field, in ui.Element) {
-	field = ui.Row(c.Key("search-field")).Absolute().Width(width).Height(height).Radius(12).PaddingStart(14).
+	field = ui.Row(c.Key("search-field")).Absolute().Width(width).Height(height).Radius(height/2).Clip().PaddingStart(16).
 		AlignItems(ui.Center).Background(look.fill).Border(1, onOff(c.Focused(a.searchBox), look.focus, look.border))
 	a.searchFieldEl = field
 	field.Children(func() {
