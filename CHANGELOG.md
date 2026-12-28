@@ -1,5 +1,10 @@
 # XoDouyin 更新日志
 
+## v0.3.64 (2026-12-28)
+
+- **iOS 端同步上游最新 19 项更新并全面接入 iOS 26 原生液态玻璃 + 自动打包 IPA**：同步 `ios/MyDouyin/` 与 `cmd/ioscore`；新增 `DesignSystem/LiquidGlass.swift`（UIKit `UIGlassEffect` + SwiftUI `.glassEffect`）并覆盖迷你音频条、侧边栏、播放器 HUD、阅读器 HUD、卡片胶囊与 Toast；更新 `release-ios.yml` 自动构建 `MyDouyinCore.xcframework` 并输出未签名 IPA 同步至 GitHub Releases 与 Cloudflare R2。
+- **桌面端彻底清扫残留液态玻璃**：移除引力场、红果引力场、底部菜单、历史搜索与设置页剩余镜面玻璃高光，仅保留开关与滑块液态玻璃。
+
 ## v0.3.63 (2026-12-28)
 
 - **全面移除液态玻璃回归清爽正常/轻透明（仅保留开关与滑块液态玻璃）**：移除所有弹窗、卡片、侧边栏 Dock、浮层菜单、弹幕徽章与视频浮层的液态玻璃渐变与折射边框，回归干净实底/轻透明；完整保留开关（Switch）与滑块（Slider）的液态玻璃交互手感。

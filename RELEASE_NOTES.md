@@ -1,8 +1,8 @@
-## v0.3.63
+## v0.3.64
 
-- **全面移除全局液态玻璃，回归清爽正常与轻透明视觉（仅保留「开关按钮」和「滑块」液态玻璃手感）**：
-  - **模态弹窗与内容卡片回归正常实底**（`liquid_controls.go`）：设置、观看历史、更新日志、版本更新、下载列表、EQ 调音弹窗及所有内容卡片全面移除 145° 玻璃渐变、135° 折射边框与顶部内高光，回归干净利落的实底 + 1px 细腻描边与克制阴影；
-  - **侧边栏 Dock、浮层菜单、提示胶囊、弹幕面板与视频浮层回归正常轻透明**（`liquid_controls.go`、`danmaku.go`）：去掉繁杂玻璃折射高光与青色描边，回归通透自然、不抢戏的原生轻透明质感；
-  - **精准保留开关与滑块液态玻璃**：所有 `ui.Switch` 开关按钮、弹幕/进度/音量/EQ `Slider` 滑块继续保留标志性的液态玻璃变形透镜手感。
-- **全平台顶部搜索框全面升级为「全圆角胶囊」样式**：
-  - 抖音、B站、YouTube、红果、番茄、影视、喜马拉雅与人人视频顶栏搜索框统一升级为 `Height(36) · Radius(18)` 全圆角胶囊（`搜索你感兴趣的内容 | 🔍 搜索`），内嵌圆弧贴合的右侧搜索按钮，观感轻盈统一。
+- **iOS 端全面同步上游最新版本并接入「iOS 26 原生液态玻璃」+ 自动打包未签名 IPA**：
+  - 同步上游最新 iOS 端 19 项更新（空降助手分类型跳过、播放器锁屏、单视频独立倍速、清屏/红果播放自动隐藏进度条、抖音推荐直进直播间、关注页直播列表、B站/YouTube 列表连播、漫画页码记忆跳转、TikTok 作者页验证等）与新版 `cmd/ioscore`；
+  - 新建统一 [LiquidGlass.swift](ios/MyDouyin/DesignSystem/LiquidGlass.swift)（同时覆盖 UIKit 原生 `UIGlassEffect` 与 SwiftUI `.glassEffect` / `GlassEffectContainer`，在 iOS 15–18 优雅回退原生材质），全面接入迷你音频条、iPad 侧边栏、浏览页顶栏、长/短视频悬浮 HUD、漫画阅读器 HUD、详情页顶栏、媒体卡片行动胶囊与全局 Toast；
+  - 更新 `.github/workflows/release-ios.yml` 对接 `scripts/build-ios-core.sh` 自动构建 `MyDouyinCore.xcframework` 与 `XoDouyin-v0.3.64-ios-arm64-unsigned.ipa`，并自动附带发布到 GitHub Releases 与 Cloudflare R2。
+- **桌面端彻底清扫残留液态玻璃（含引力场、红果引力场、底部菜单与设置页）**：
+  - 移除引力场中央搜索框/海报卡片、红果引力场、播放器底部菜单浮层、历史/全站搜索与设置卡片剩余的全部镜面 `InsetShadow` 与玻璃渐变边框，桌面端仅保留开关（Switch）与滑块（Slider）的液态玻璃手感。
