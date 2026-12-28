@@ -1729,8 +1729,7 @@ func (a *app) mineHeader(c *ui.Context) {
 // historyFindField finds in 观看历史 what is typed, on Enter (#61).
 func (a *app) historyFindField(c *ui.Context) {
 	ui.Row(c.Key("history-find")).Width(260).Height(32).Radius(16).Padding(0, 6, 0, 12).Gap(6).
-		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).Children(func() {
 		ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.muted)
 		in := ui.TextInputBase(c.Key("history-find-in"), &a.historyFind).Grow(1).MinWidth(0).
 			Placeholder(tl("搜看过的视频或直播：标题、主播")).FontSize(12.5).Label(tl("搜索观看历史"))

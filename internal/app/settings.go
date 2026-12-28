@@ -2341,8 +2341,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 					searchFocused := c.Focused(a.settingsSearchBox)
 					ui.Row(c.Key("settings-search-wrap")).Height(35).PaddingX(11).Gap(6).Radius(17.5).Margin(0, 2, 10, 2).AlignItems(ui.Center).
 						Background(onOff(searchFocused, pal.searchFocus, pal.searchTint)).
-						Border(1, onOff(searchFocused, pal.accent.Alpha(0.60), pal.searchBorder)).
-						InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+						Border(1, onOff(searchFocused, pal.accent.Alpha(0.60), pal.searchBorder)).Children(func() {
 						ui.Icon(c, iconSearch).Size(13, 13).TextColor(onOff(searchFocused, pal.accent, pal.muted))
 						ui.TextInputBase(c.Key("settings-search"), &a.settingsQuery).Bind(&a.settingsSearchBox).Grow(1).MinWidth(0).
 							Placeholder(tl("搜索设置项…")).FontSize(12).Label(tl("搜索设置项"))
@@ -2365,9 +2364,8 @@ func (a *app) settingsDialog(c *ui.Context) {
 								Row().Height(38).Padding(0, 10, 0, 4).Gap(9).Radius(11).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false), 1.015, 0.975, 0.5)
 							switch {
 							case on:
-								b.Gradient(pal.accent.Alpha(onOff(pal.dark, float32(0.20), 0.14)), pal.accent.Alpha(onOff(pal.dark, float32(0.06), 0.04)), 90).
-									Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.36), 0.28))).
-									InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.08), 0.75)))
+								b.Background(pal.accent.Alpha(onOff(pal.dark, float32(0.16), 0.10))).
+									Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.32), 0.24)))
 							case b.Hovered() || b.FocusVisible():
 								b.Background(pal.hover)
 							}
@@ -2617,8 +2615,7 @@ func settingsTextMatches(q string, parts ...string) bool {
 func settingsCardStyle(box ui.Element) ui.Element {
 	bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.04), ui.RGBA(255, 255, 255, 0.94))
 	bd := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.09), ui.RGBA(15, 23, 42, 0.08))
-	inset := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.96))
-	return box.Radius(15).Background(bg).Border(1, bd).InsetShadow(0, 1, 0, 0, inset).Clip()
+	return box.Radius(14).Background(bg).Border(1, bd).Clip()
 }
 
 func (s *settingsUI) renderSectionHeading(title string) {
@@ -2812,7 +2809,6 @@ func segmentedNamed(c *ui.Context, key, label, cur string, opts []string, names 
 	railBd := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.12), ui.RGBA(15, 23, 42, 0.10))
 	ui.Row(c.Key(key)).Padding(3).Gap(3).Radius(12).AlignItems(ui.Center).
 		Background(railBg).Border(1, railBd).
-		InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(0, 0, 0, 0.24), ui.RGBA(15, 23, 42, 0.06))).
 		Label(tl(label)).Children(func() {
 		for _, opt := range opts {
 			on := opt == cur
@@ -2821,15 +2817,13 @@ func segmentedNamed(c *ui.Context, key, label, cur string, opts []string, names 
 			switch {
 			case on:
 				if pal.dark {
-					b.Gradient(ui.RGBA(255, 255, 255, 0.22).Mix(pal.accent, 0.22), ui.RGBA(255, 255, 255, 0.10).Mix(pal.accent, 0.14), 180).
-						Border(1, ui.RGBA(255, 255, 255, 0.28).Mix(pal.accent, 0.25)).
-						InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.34)).
-						Shadow(0, 3, 10, -2, ui.RGBA(0, 0, 0, 0.42))
+					b.Background(pal.raised).
+						Border(1, ui.RGBA(255, 255, 255, 0.16)).
+						Shadow(0, 2, 6, -2, ui.RGBA(0, 0, 0, 0.35))
 				} else {
-					b.Gradient(ui.RGBA(255, 255, 255, 0.98), ui.RGBA(241, 245, 251, 0.96), 180).
-						Border(1, ui.RGBA(15, 23, 42, 0.11)).
-						InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 1)).
-						Shadow(0, 2, 8, -2, ui.RGBA(15, 23, 42, 0.14))
+					b.Background(white).
+						Border(1, ui.RGBA(15, 23, 42, 0.10)).
+						Shadow(0, 2, 6, -2, ui.RGBA(15, 23, 42, 0.10))
 				}
 			case b.Hovered() || b.FocusVisible():
 				b.Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(255, 255, 255, 0.55)))
@@ -4123,7 +4117,7 @@ func (a *app) settingsWatchEngineStrip(c *ui.Context) {
 		if b.Hovered() {
 			bd = onOff(on, tint.Alpha(0.65), pal.focusBorder)
 		}
-		b.Background(bg).Border(1, bd).InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		b.Background(bg).Border(1, bd).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(7, 7).Radius(3.5).Background(onOff(on, tint, pal.faint))
 				ui.Text(c, tl(title)).FontSize(12).FontWeight(700).TextColor(pal.strong).SingleLine()
@@ -4177,7 +4171,7 @@ func (a *app) settingsThemeGallery(c *ui.Context) {
 				bg = bg.Mix(pal.accent, onOff(pal.dark, float32(0.10), 0.05))
 			}
 			bd := onOff(on, pal.accent, onOff(b.Hovered(), pal.focusBorder, pal.hairline))
-			b.Background(bg).Border(onOff(on, float32(1.5), 1), bd).InsetShadow(0, 1, 0, 0, pal.dockInset)
+			b.Background(bg).Border(onOff(on, float32(1.5), 1), bd)
 			b.Children(func() {
 				// Miniature desktop window preview swatch
 				ui.Row(c).Height(56).Radius(9).Clip().Border(1, pal.hairline).Children(func() {
@@ -4580,7 +4574,7 @@ func (a *app) settingsNetworkBody(s *settingsUI) {
 			routeCard := func(title, sites, status string, tint ui.Color) {
 				bg := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.038), ui.RGBA(255, 255, 255, 0.92)).Mix(tint, onOff(pal.dark, float32(0.09), 0.05))
 				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(13, 15).Gap(6).Radius(15).
-					Background(bg).Border(1, tint.Alpha(0.32)).InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+					Background(bg).Border(1, tint.Alpha(0.32)).Children(func() {
 					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(7, 7).Radius(3.5).Background(tint)
 						ui.Text(c, tl(title)).FontSize(13).FontWeight(700).TextColor(pal.strong).Grow(1).SingleLine()
@@ -4674,8 +4668,7 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 	keySearchFocused := c.Focused(a.settingsKeyBox)
 	ui.Row(c.Key("keys-search-wrap")).Height(36).PaddingX(12).Gap(8).Radius(18).Margin(0, 0, 10, 0).AlignItems(ui.Center).
 		Background(onOff(keySearchFocused, pal.searchFocus, pal.searchTint)).
-		Border(1, onOff(keySearchFocused, pal.accent.Alpha(0.55), pal.searchBorder)).
-		InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+		Border(1, onOff(keySearchFocused, pal.accent.Alpha(0.55), pal.searchBorder)).Children(func() {
 		ui.Icon(c, iconSearch).Size(13, 13).TextColor(onOff(keySearchFocused, pal.accent, pal.muted))
 		ui.TextInputBase(c.Key("keys-search"), &a.settingsKeyQuery).Bind(&a.settingsKeyBox).Grow(1).
 			Placeholder(tl("搜索快捷键，如「老板键」「清屏」「点赞」")).FontSize(12.5).Label(tl("搜索快捷键"))
@@ -4715,7 +4708,6 @@ func (a *app) settingsKeysBody(s *settingsUI) {
 		keyBg := onOff(pal.dark, ui.Hex("#1e2230"), ui.Hex("#ffffff"))
 		keyLip := onOff(pal.dark, ui.RGBA(0, 0, 0, 0.72), ui.RGBA(15, 23, 42, 0.14))
 		e.Height(28).PaddingX(11).Radius(8).AlignItems(ui.Center).Background(keyBg).Border(1, color).
-			InsetShadow(0, 1, 0, 0, onOff(pal.dark, ui.RGBA(255, 255, 255, 0.12), ui.RGBA(255, 255, 255, 1))).
 			Shadow(0, 2, 0, 0, keyLip).Children(func() {
 			ui.Text(c, tl(name)).FontSize(12).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine()
 		})
@@ -4933,8 +4925,7 @@ func (a *app) settingsAboutBody(s *settingsUI) {
 		}
 		heroBg := onOff(pal.dark, ui.Hex("#171b28"), ui.Hex("#ffffff")).Mix(pal.accent, onOff(pal.dark, float32(0.10), 0.05))
 		ui.Row(c.Key("settings-about-hero")).Padding(16, 18).Margin(2, 0, 14, 0).Gap(14).Radius(16).AlignItems(ui.Center).
-			Background(heroBg).Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.32), 0.24))).
-			InsetShadow(0, 1, 0, 0, pal.searchInset).Children(func() {
+			Background(heroBg).Border(1, pal.accent.Alpha(onOff(pal.dark, float32(0.32), 0.24))).Children(func() {
 			ui.Box(c).Size(46, 46).Radius(14).Center().Shrink(0).
 				Gradient(pal.accent.Alpha(0.32), pal.accent.Alpha(0.12), 135).
 				Border(1, pal.accent.Alpha(0.42)).Children(func() {

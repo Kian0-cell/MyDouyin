@@ -471,8 +471,7 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 		focused := c.Focused(h.searchBox)
 		field := ui.Row(c.Key("hg-orbit-search-bar")).Width(hw).Height(54).Radius(27).Padding(0, 10, 0, 18).Gap(8).
 			AlignItems(ui.Center).
-			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
-			InsetShadow(0, 1, 0, 0, pal.searchInset)
+			Background(onOff(focused, pal.searchFocus, pal.searchTint))
 		bd := pal.searchBorder
 		switch {
 		case focused:
@@ -528,7 +527,7 @@ func (a *app) hgOrbitCenterHub(c *ui.Context, h *hgApp, w, hWin float32) {
 		dockBg := onOff(pal.dark, ui.RGBA(16, 18, 26, 0.78), ui.RGBA(255, 255, 255, 0.80))
 		ui.Row(c.Key("hg-orbit-sources")).Gap(3).Margin(14, 0, 0, 0).Height(36).Padding(4, 4).Radius(18).
 			AlignItems(ui.Center).Justify(ui.Center).
-			Background(dockBg).Border(1, pal.pillBorder).InsetShadow(0, 1, 0, 0, pal.dockInset).
+			Background(dockBg).Border(1, pal.pillBorder).
 			Shadow(0, 10, 28, -10, pal.cardShadow).Children(func() {
 			for _, s := range hgOrbitSources {
 				on := h.orbit.source == s.id
@@ -806,8 +805,7 @@ func (a *app) hgOrbitCards(c *ui.Context, h *hgApp, w, hWin float32) {
 			bd, z = pal.accent.Alpha(0.55), 18
 		}
 		b.Border(1, bd).ZIndex(z).
-			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
-			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
+			Shadow(0, onOff(hovered, float32(22), 14), onOff(hovered, float32(44), 32), -10, shadow).
 			AnimatePose(pose, ui.Smooth)
 
 		small := r.w < 178

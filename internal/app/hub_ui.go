@@ -1128,8 +1128,7 @@ func (a *app) hubOverlay(c *ui.Context) {
 						ui.Row(c.Key("hub-history-search-wrap")).Width(min(float32(220), max(float32(150), panelW*0.22))).
 							Height(32).PaddingX(10).Gap(6).Radius(16).AlignItems(ui.Center).
 							Background(onOff(qFocused, pal.searchFocus, pal.searchTint)).
-							Border(1, onOff(qFocused, pal.accent.Alpha(0.55), pal.searchBorder)).
-							InsetShadow(0, 1, 0, 0, pal.dockInset).Children(func() {
+							Border(1, onOff(qFocused, pal.accent.Alpha(0.55), pal.searchBorder)).Children(func() {
 							ui.Icon(c, iconSearch).Size(12.5, 12.5).TextColor(onOff(qFocused, pal.accent, pal.muted))
 							ui.TextInputBase(c.Key("hub-history-search"), &a.hubUI.historyQuery).Bind(&a.hubUI.historySearchBox).
 								Grow(1).MinWidth(0).Placeholder(tl("筛选标题或作者…")).FontSize(12).Label(tl("筛选观看历史"))
@@ -1929,8 +1928,7 @@ func (a *app) hubSearchBody(c *ui.Context, panelW float32, cols int) {
 		qFocused := c.Focused(u.searchInputBox)
 		ui.Row(c.Key("hub-search-omni")).Grow(1).MinWidth(0).Height(36).PaddingX(12).Gap(8).Radius(18).AlignItems(ui.Center).
 			Background(onOff(qFocused, pal.searchFocus, pal.searchTint)).
-			Border(1, onOff(qFocused, pal.accent.Alpha(0.58), pal.searchBorder)).
-			InsetShadow(0, 1, 0, 0, pal.searchInset).Children(func() {
+			Border(1, onOff(qFocused, pal.accent.Alpha(0.58), pal.searchBorder)).Children(func() {
 			ui.Icon(c, iconSearch).Size(13.5, 13.5).TextColor(onOff(qFocused, pal.accent, pal.muted))
 			in := ui.TextInputBase(c.Key("hub-omni-input"), &u.searchDraft).Bind(&u.searchInputBox).
 				Grow(1).MinWidth(0).FontSize(13).Placeholder(tl("全站搜索（支持 @作者  -排除词  >3m  site:bili）")).Label(tl("全站搜索输入框"))

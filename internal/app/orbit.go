@@ -1747,8 +1747,7 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 		focused := c.Focused(a.searchBox)
 		field := ui.Row(c.Key("orbit-search-bar")).Width(hw).Height(54).Radius(27).Padding(0, 10, 0, 18).Gap(8).
 			AlignItems(ui.Center).
-			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
-			InsetShadow(0, 1, 0, 0, pal.searchInset)
+			Background(onOff(focused, pal.searchFocus, pal.searchTint))
 		bd := pal.searchBorder
 		switch {
 		case focused:
@@ -1856,7 +1855,6 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 		if srcPage == nil && spec.needSignIn && a.c != nil {
 			b := ui.ButtonBase(c.Key("orbit-signin-cta")).Margin(12, 0, 0, 0).Height(32).PaddingX(16).Radius(16).
 				Center().Background(pal.pillBg).Border(1, pal.accent.Alpha(0.35)).
-				InsetShadow(0, 1, 0, 0, pal.dockInset).
 				FocusRing(false).Label(tl("扫码登录查看"))
 			b.Children(func() {
 				ui.Text(c, tl("登录查看"+spec.label)).FontSize(12).FontWeight(600).TextColor(pal.text)
@@ -2124,8 +2122,7 @@ func (a *app) orbitCards(c *ui.Context, w, h, px, py float32) {
 			bd, z = pal.accent.Alpha(0.58), 18
 		}
 		b.Border(1, bd).ZIndex(z).
-			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, onOff(pal.dark, float32(0.18), 0.45))).
-			Shadow(0, onOff(hovered, float32(26), 18), onOff(hovered, float32(54), 40), -10, shadow).
+			Shadow(0, onOff(hovered, float32(22), 14), onOff(hovered, float32(44), 32), -10, shadow).
 			AnimatePose(pose, springCard)
 		attachRotatingConicBorder(b, 20, hovered, pal.accent)
 
