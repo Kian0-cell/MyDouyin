@@ -564,3 +564,30 @@ func TestInstallerNameUsesXoDouyin(t *testing.T) {
 		t.Fatalf("linux installerName = %q", got)
 	}
 }
+
+func TestProbeReleaseDownloadRejectsStaleSizeMismatch(t *testing.T) {
+	t.Parallel()
+	const staleSize = 62852096
+	const freshSize = 64457728
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-511/%d", staleSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 512))
+	}))
+	defer staleSrv.Close()
+	freshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-511/%d", freshSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 512))
+	}))
+	defer freshSrv.Close()
+
+	sources := []releaseDownloadSource{
+		{url: staleSrv.URL + "/XoDouyin.exe", client: staleSrv.Client()},
+		{url: freshSrv.URL + "/XoDouyin.exe", client: freshSrv.Client()},
+	}
+	tot, ar, ranked := probeReleaseDownload(context.Background(), sources, freshSize)
+	if tot != freshSize || !ar || len(ranked) != 1 || ranked[0] != 1 {
+		t.Fatalf("probeReleaseDownload = (tot=%d ar=%v ranked=%v), want fresh source idx 1 only", tot, ar, ranked)
+	}
+}

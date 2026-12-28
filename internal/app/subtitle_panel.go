@@ -103,7 +103,7 @@ func (a *app) subSourceWithKind() (title string, cues []subCue, at time.Duration
 	}
 	vidKey, _, _, _, _ := a.ocrActiveVideoInfo()
 	a.ocrEnsureVideo(vidKey)
-	if len(cues) == 0 && vidKey != "" && a.ocrSub.videoKey == vidKey && len(a.ocrSub.cues) > 0 {
+	if (len(cues) == 0 || a.ocrSub.manualOn) && vidKey != "" && a.ocrSub.videoKey == vidKey && len(a.ocrSub.cues) > 0 {
 		cues = a.ocrSub.cues
 		kind = "画面 OCR"
 	}
@@ -190,19 +190,18 @@ func (a *app) subtitlePanel(c *ui.Context, key string) {
 				a.startOCRPrescan()
 			}
 
-			regLbl := onOff(a.ocrSub.region == ocr.RegionLowerThird, "区域:中下", "区域:底部")
+			regLbl := ocr.RegionLabel(a.ocrSub.region)
 			regBtn := ui.ButtonBase(c.Key(key+"-ocr-reg")).Height(24).PaddingX(7).Radius(6).Center().FocusRing(false).
-				Background(pal.pillBg).Label(tl("切换硬字幕检测区域")).Tooltip(tl("切换底部 22% / 偏中下 30% 字幕带"))
+				Background(pal.pillBg).Label(tl("切换硬字幕检测区域")).Tooltip(tl("循环切换：智能全区（自动追踪博主字幕位置）/ 中下 / 底部 / 中上 / 全屏"))
 			regBtn.Children(func() {
 				ui.Text(c, tl(regLbl)).FontSize(10.5).FontWeight(500).TextColor(pal.muted).SingleLine()
 			})
 			if regBtn.Clicked() {
-				if a.ocrSub.region == ocr.RegionBottom {
-					a.ocrSub.region = ocr.RegionLowerThird
-				} else {
-					a.ocrSub.region = ocr.RegionBottom
-				}
+				a.ocrSub.region = ocr.NextRegion(a.ocrSub.region)
 				a.ocrSub.hasHash = false
+				a.ocrSub.lockedY = 0
+				a.ocrSub.emptyStreak = 0
+				a.ocrSub.lastSampleAt = time.Time{}
 			}
 
 			trBtn := ui.ButtonBase(c.Key(key+"-ocr-tr")).Height(24).PaddingX(7).Radius(6).Center().FocusRing(false).

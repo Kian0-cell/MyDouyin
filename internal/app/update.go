@@ -535,11 +535,10 @@ func buildReleaseDownloadSources(directClient *http.Client, tag, assetName, dire
 				addSrc(edgeDL, dlDirect, true)
 			}
 		}
-		// #4 Secondary R2 fallback paths (latest unversioned key & proxy-routed R2).
+		// #4 Secondary R2 fallback (proxy-routed versioned R2; never mix unversioned
+		// latest key when tag != "" so a stale CDN object can never cause size mismatch).
 		if isRealRelease && r2Base != "" {
-			r2Direct := r2Base + "/" + url.PathEscape(assetName)
 			r2Versioned := r2Base + "/releases/" + url.PathEscape(tag) + "/" + url.PathEscape(assetName)
-			addSrc(r2Direct, directMirrorHTTP2Client, false)
 			if dlDirect != nil && dlDirect != directMirrorHTTP2Client {
 				addSrc(r2Versioned, dlDirect, false)
 			}
@@ -578,10 +577,10 @@ func parseContentRangeTotal(hdr string) int64 {
 }
 
 // probeReleaseDownload races all candidate download sources with a real 512 KiB
-// Range GET so routes are ranked by true sustained throughput. Once the fastest
-// route finishes, it waits up to 700ms to collect a second fast healthy route so
-// downloadParallelRanges can swarm across multiple high-speed origins at once.
-func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) (total int64, acceptRanges bool, ranked []int) {
+// Range GET so routes are ranked by true sustained throughput. Any source whose
+// reported total size disagrees with expectedSize (e.g. stale CDN cache from an
+// older version) is rejected immediately so it can never cause size mismatch.
+func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource, expectedSize int64) (total int64, acceptRanges bool, ranked []int) {
 	if len(sources) == 0 {
 		return 0, false, nil
 	}
@@ -627,6 +626,11 @@ func probeReleaseDownload(ctx context.Context, sources []releaseDownloadSource) 
 			if size <= 0 && resp.ContentLength > 0 && resp.StatusCode == http.StatusOK {
 				size = resp.ContentLength
 				ar = strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes")
+			}
+			if expectedSize > 0 && size > 0 && size != expectedSize {
+				// Reject stale CDN cache / mismatched version immediately.
+				ch <- probeRes{idx: i}
+				return
 			}
 			n, rerr := io.CopyN(io.Discard, resp.Body, updateProbeBytes)
 			elapsed := time.Since(started).Seconds()
@@ -891,7 +895,7 @@ func downloadAssetToPath(ctx context.Context, directClient *http.Client, tag, as
 		}
 	}()
 
-	probedTotal, acceptRanges, ranked := probeReleaseDownload(ctx, sources)
+	probedTotal, acceptRanges, ranked := probeReleaseDownload(ctx, sources, expectedSize)
 	swarmCount := 1
 	if len(ranked) > 0 {
 		ordered := make([]releaseDownloadSource, 0, len(sources))

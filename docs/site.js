@@ -934,11 +934,9 @@
     const isHostedHTTP = window.location.protocol === "http:" || window.location.protocol === "https:";
 
     let activeOS = "windows";
-    let activeChannel = "r2";
     let releaseTag = DEFAULT_VER;
     let releaseAssets = [
-      { name: "XoDouyin.exe", size: 0, os: "windows", ext: ".exe", url: `https://github.com/${REPO}/releases/latest/download/XoDouyin.exe`, r2Url: `${R2_PUBLIC_BASE}/XoDouyin.exe` },
-      { name: "GitHub Releases 全部安装包列表", size: 0, os: "all", ext: "", url: `https://github.com/${REPO}/releases/latest`, r2Url: `https://github.com/${REPO}/releases/latest` }
+      { name: "XoDouyin.exe", size: 0, os: "windows", ext: ".exe", r2Url: `${R2_PUBLIC_BASE}/XoDouyin.exe` }
     ];
 
     function getExt(name) {
@@ -981,18 +979,14 @@
     }
 
     function resolveDownload(a) {
-      if (activeChannel === "r2" && a.os !== "all") {
-        return { href: a.r2Url || `${R2_PUBLIC_BASE}/${encodeURIComponent(a.name)}`, badge: "R2 极速直连" };
-      }
-      if (activeChannel === "mirror" && a.url.includes("/releases/download/")) {
-        return { href: MIRROR_PREFIX + a.url, badge: "国内镜像加速" };
-      }
-      return { href: a.url, badge: "GitHub 直链" };
+      return {
+        href: a.r2Url || `${R2_PUBLIC_BASE}/${encodeURIComponent(a.name)}`,
+        badge: "R2 极速直连"
+      };
     }
 
     function renderAssets() {
       if (!assetsEl) return;
-      channelBtns.forEach((b) => b.classList.toggle("active", b.dataset.dlChannel === activeChannel));
       const filtered = releaseAssets.filter((a) => a.os === activeOS || a.os === "all");
       const list = filtered.length ? filtered : releaseAssets.slice(0, 4);
       assetsEl.innerHTML = list.map((a) => {
@@ -1014,13 +1008,6 @@
       });
     });
 
-    channelBtns.forEach((b) => {
-      b.addEventListener("click", () => {
-        activeChannel = b.dataset.dlChannel;
-        renderAssets();
-      });
-    });
-
     renderAssets();
 
     function applyReleasePayload(j) {
@@ -1030,7 +1017,7 @@
       if (typeof j.stars === "number" && starEl) {
         starEl.textContent = `★ ${j.stars}`;
       }
-      // Dynamically prepend newer release into changelog list when a brand-new tag ships
+      // Dynamically prepend newer release into changelog list with clean bullet summary
       const clList = document.querySelector(".changelog-list");
       if (clList) {
         const firstVer = clList.querySelector(".cl-ver");
@@ -1039,13 +1026,29 @@
           item.className = "cl-item";
           item.setAttribute("data-live-cl", releaseTag);
           const dateStr = j.published_at ? String(j.published_at).slice(0, 10) : new Date().toISOString().slice(0, 10);
-          const summary = (j.body || "已同步最新版本安装包至 Cloudflare R2 全球边缘节点，支持全平台极速直连与客户端内增量热更新。")
-            .replace(/^#+\s.*$/gm, "")
-            .replace(/[*_`>#-]/g, " ")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 140);
-          item.innerHTML = `<div class="cl-head"><span class="cl-ver">${releaseTag}</span><span class="cl-date">${dateStr}</span></div><p>${summary}</p>`;
+          const bullets = String(j.body || "")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.startsWith("- ") || line.startsWith("* "))
+            .map((line) => line.replace(/^[-*]\s+/, "").replace(/\*\*/g, "").replace(/`/g, ""))
+            .slice(0, 4);
+          const summaryText = bullets.length > 0
+            ? bullets.join("；")
+            : "已同步最新版本安装包至 Cloudflare R2 全球边缘节点，支持全平台极速直连与客户端内 HTTP/2 多源热更新。";
+          const head = document.createElement("div");
+          head.className = "cl-head";
+          const verSpan = document.createElement("span");
+          verSpan.className = "cl-ver";
+          verSpan.textContent = releaseTag;
+          const dateSpan = document.createElement("span");
+          dateSpan.className = "cl-date";
+          dateSpan.textContent = dateStr;
+          head.appendChild(verSpan);
+          head.appendChild(dateSpan);
+          const p = document.createElement("p");
+          p.textContent = summaryText.slice(0, 220);
+          item.appendChild(head);
+          item.appendChild(p);
           clList.prepend(item);
         }
       }
@@ -1069,7 +1072,6 @@
               size: a.size || 0,
               os: classifyAsset(a.name, a.platform),
               ext: a.ext || getExt(a.name),
-              url: a.browser_download_url || `https://github.com/${REPO}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(a.name)}`,
               r2Url: a.r2_versioned_url || a.r2_url || `${r2Base}/releases/${encodeURIComponent(releaseTag)}/${encodeURIComponent(a.name)}`
             };
           });

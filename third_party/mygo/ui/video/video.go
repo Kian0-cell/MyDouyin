@@ -27,6 +27,7 @@ package video
 
 import (
 	"errors"
+	"image"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -78,10 +79,29 @@ type unseenTracker interface {
 	setOnUnseen(fn func())
 }
 
+type frameSnapshotter interface {
+	snapshotRGBA() *image.RGBA
+}
+
 var (
 	unseenPlayers    sync.Map // *ui.VideoPlayer -> unseenTracker
 	directProxyCalls atomic.Uint64
 )
+
+// Snapshot returns a clean, zero-HUD, full-resolution RGBA copy of the video's
+// currently decoded frame directly from the native decoder (no UI controls,
+// no danmaku, no window scaling). Returns nil if no frame is ready or unsupported.
+func Snapshot(p *ui.VideoPlayer) *image.RGBA {
+	if p == nil {
+		return nil
+	}
+	if v, ok := unseenPlayers.Load(p); ok {
+		if s, ok := v.(frameSnapshotter); ok {
+			return s.snapshotRGBA()
+		}
+	}
+	return nil
+}
 
 // Unseen reports whether p's video engine has entered unseen power-saving
 // mode because no window has requested pictures recently.

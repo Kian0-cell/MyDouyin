@@ -11,6 +11,7 @@ import (
 type nativeSurface struct {
 	window            *mygo.Window
 	player            *streamPlayer
+	activeVP          videoPlayer // most recently drawn player (works across Windows D3D11 + macOS AVPlayer)
 	prevWindow        *mygo.Window
 	prevPlayer        *streamPlayer
 	element, viewport ui.Element
@@ -201,6 +202,7 @@ func (s *nativeSurface) orientationOf(p videoPlayer) (o orientation) {
 }
 
 func (s *nativeSurface) videoFit(c *ui.Context, p videoPlayer, fit ui.Fit, viewport ui.Element, radius float32) ui.Element {
+	s.activeVP = p
 	o := s.orientationOf(p)
 	cover := fit == ui.Cover
 	stream, ok := p.(*streamPlayer)

@@ -77,15 +77,7 @@ jobs:
       - name: List release assets
         run: ls -lh all-dist/
 
-      - name: Create / Update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-          name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-          body_path: RELEASE_NOTES.md
-          files: all-dist/*
-
-      - name: Sync Release Assets to Cloudflare R2 (keep latest 5 versions)
+      - name: Sync Release Assets to Cloudflare R2 first (keep latest 5 versions, zero size-mismatch race)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -99,3 +91,11 @@ jobs:
           else
             echo "[R2 SKIP] CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not configured."
           fi
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          body_path: RELEASE_NOTES.md
+          files: all-dist/*

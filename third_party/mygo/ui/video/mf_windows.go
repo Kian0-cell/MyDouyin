@@ -5,6 +5,7 @@ package video
 import (
 	"errors"
 	"fmt"
+	"image"
 	"log"
 	"math"
 	"net/netip"
@@ -1029,13 +1030,14 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 				}
 			}
 			if transferred {
-				e.shown, changed = i, true
+				changed = true
 				e.w, e.h = int(w), int(h)
 				e.lastSRGen = curSRGen
 				if fresh {
 					e.lastPresentedPTS = pts
 				}
 				e.mu.Lock()
+				e.shown = i
 				if e.state == media.Loading {
 					e.state = media.Ready
 				}
@@ -1176,6 +1178,10 @@ func (e *mfEngine) freeFrame(f *sharedFrame) {
 // readBack copies texture i of the ring into premultiplied RGBA, for the
 // CPU renderer, through a staging texture.
 func (e *mfEngine) readBack(i int, dst []byte) []byte {
+	return e.readBackTimeout(i, dst, 1000)
+}
+
+func (e *mfEngine) readBackTimeout(i int, dst []byte, timeoutMs uintptr) []byte {
 	f := &e.ring[i]
 	if e.closed || f.tex == 0 || e.vdev == nil {
 		return nil
@@ -1183,6 +1189,9 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 	e.vdev.ctxMu.Lock()
 	defer e.vdev.ctxMu.Unlock()
 	w, h := f.w, f.h
+	if w <= 0 || h <= 0 {
+		return nil
+	}
 	if e.staging == 0 || e.stagingW != w || e.stagingH != h {
 		free(&e.staging)
 		const usageStaging, cpuAccessRead = 3, 0x20000
@@ -1194,7 +1203,7 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 		}
 		e.stagingW, e.stagingH = w, h
 	}
-	if hr := call(f.mutex, keyedAcquireSync, 0, 1000); failed(hr) || hr == 0x102 {
+	if hr := call(f.mutex, keyedAcquireSync, 0, timeoutMs); failed(hr) || hr == 0x102 {
 		return nil
 	}
 	call(e.vdev.ctx, ctxCopyResource, e.staging, f.tex)
@@ -1221,6 +1230,30 @@ func (e *mfEngine) readBack(i int, dst []byte) []byte {
 		}
 	}
 	return dst
+}
+
+// snapshotRGBA returns a clean, zero-HUD copy of the most recently decoded
+// video frame directly from the D3D11 ring buffer without stalling rendering.
+func (e *mfEngine) snapshotRGBA() *image.RGBA {
+	e.life.Lock()
+	defer e.life.Unlock()
+	e.mu.Lock()
+	closed := e.closed
+	idx := e.shown
+	e.mu.Unlock()
+	if closed || idx < 0 || idx >= len(e.ring) || e.vdev == nil {
+		return nil
+	}
+	f := &e.ring[idx]
+	w, h := f.w, f.h
+	if f.tex == 0 || w <= 0 || h <= 0 {
+		return nil
+	}
+	pix := e.readBackTimeout(idx, nil, 60)
+	if len(pix) < 4*w*h {
+		return nil
+	}
+	return &image.RGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
 }
 
 func (e *mfEngine) observePTS(pts int64) {

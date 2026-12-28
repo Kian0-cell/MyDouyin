@@ -17,6 +17,8 @@ import (
 	"unicode"
 
 	"github.com/egoist/mygo/ui"
+	uivideo "github.com/egoist/mygo/ui/video"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"douyin/internal/media"
@@ -24,11 +26,12 @@ import (
 	"douyin/internal/tiktok"
 )
 
-// 免 AI 三层字幕自动检测引擎：
+// 免 AI 三层字幕自动检测引擎 2.0：
 // - 默认策略：平台官方字幕直取（抖音 cla_info / B站 CC / YouTube CC / TikTok / 本地外挂）
 // - 可在设置自由切换为：官方优先 + 自动画面硬字幕 OCR（Windows 原生 WinRT OcrEngine，零模型/零 API）
-// - 右侧「字幕」面板支持一键开关「免 AI 硬字幕识别」、一键「快速预扫全片硬字幕」、区域切换与「外语一键译中」
-// - 识别出的硬字幕自动缓存，并同步反哺第 3 层智能跳过广告引擎
+// - 画面采集升级：Windows 优先直读 Media Foundation D3D11 解码帧（零 HUD/零控件/零弹幕/零水印干扰）
+// - 识别内核升级：强制优先中文语言包 + OcrLine 几何边界过滤 + 双通道（原图锐化 + 描边字提纯黑字白底）+ 全画幅自适应跟踪 + 多帧稳定投票
+// - 右侧「字幕」面板支持一键开关、快扫全片、智能/中下/底部/中上/全屏区域切换与外语一键译中
 
 const (
 	subDetectOfficial = "official" // 默认：平台官方字幕直取（硬字幕在侧栏一键按需开启）
@@ -71,6 +74,14 @@ type ocrSubState struct {
 	busy         bool
 	errMsg       string
 
+	// Dynamic subtitle band tracking (RegionAuto locks onto the blogger's vertical subtitle strip).
+	lockedY     float64
+	emptyStreak int
+
+	// Multi-frame stability confirmation buffer for borderline/short OCR detections.
+	pendingText string
+	pendingAt   time.Duration
+
 	// Background full-video sprite prescan state.
 	prescanning bool
 	prescanDone int
@@ -81,6 +92,21 @@ type ocrSubState struct {
 	// Async translation tracking.
 	translating bool
 	transGen    int
+}
+
+func unwrapUIPlayer(vp videoPlayer) *ui.VideoPlayer {
+	if vp == nil {
+		return nil
+	}
+	if uvp, ok := vp.(*ui.VideoPlayer); ok {
+		return uvp
+	}
+	if sp, ok := vp.(*streamPlayer); ok {
+		if uvp, ok := sp.engine.(*ui.VideoPlayer); ok {
+			return uvp
+		}
+	}
+	return nil
 }
 
 func (a *app) ocrActiveVideoInfo() (vidKey string, at, dur time.Duration, paused bool, thumbs *media.Frames) {
@@ -108,6 +134,19 @@ func (a *app) ocrActiveVideoInfo() (vidKey string, at, dur time.Duration, paused
 	return "", 0, 0, true, nil
 }
 
+func (a *app) ocrActiveUIPlayer() *ui.VideoPlayer {
+	if uvp := unwrapUIPlayer(a.mainVideo.activeVP); uvp != nil {
+		return uvp
+	}
+	switch a.mode {
+	case modeDouyin, modeTikTok:
+		if s := a.shownVideo(); s != nil {
+			return unwrapUIPlayer(s.vp)
+		}
+	}
+	return nil
+}
+
 func (a *app) ocrShouldRun(hasOfficial bool) bool {
 	if !ocr.Available() || a.ocrSub.prescanning {
 		return false
@@ -131,6 +170,10 @@ func (a *app) ocrEnsureVideo(vidKey string) {
 	st.cues = nil
 	st.lastHash = 0
 	st.hasHash = false
+	st.lockedY = 0
+	st.emptyStreak = 0
+	st.pendingText = ""
+	st.pendingAt = 0
 	st.errMsg = ""
 	st.prescanning = false
 	st.prescanDone = 0
@@ -148,16 +191,21 @@ func (a *app) ocrEnsureVideo(vidKey string) {
 }
 
 // tickOCRSubtitle runs lightweight real-time burned-in hard-subtitle sampling
-// (~2 Hz frame-hash check; invokes native WinRT OCR ONLY when bottom subtitle text changes).
+// (~2 Hz frame-hash check; prefers zero-HUD direct D3D11 decoder snapshots so
+// bottom controls, danmaku, and author captions NEVER pollute OCR output).
 func (a *app) tickOCRSubtitle(hasOfficial bool) {
 	vidKey, at, dur, paused, _ := a.ocrActiveVideoInfo()
 	a.ocrEnsureVideo(vidKey)
 	st := &a.ocrSub
-	if vidKey == "" || paused || dur <= 0 || !a.ocrShouldRun(hasOfficial) || st.busy || a.win == nil {
+	if vidKey == "" || paused || dur <= 0 || !a.ocrShouldRun(hasOfficial) || st.busy {
+		return
+	}
+	uvp := a.ocrActiveUIPlayer()
+	if uvp == nil && a.win == nil {
 		return
 	}
 	now := a.clockNow()
-	if !st.lastSampleAt.IsZero() && now.Sub(st.lastSampleAt) < 480*time.Millisecond {
+	if !st.lastSampleAt.IsZero() && now.Sub(st.lastSampleAt) < 420*time.Millisecond {
 		return
 	}
 	st.lastSampleAt = now
@@ -169,50 +217,147 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 	region := st.region
 	prevHash := st.lastHash
 	hadHash := st.hasHash
+	lockedY := st.lockedY
+	probeSecondary := st.emptyStreak >= 4
 	gen := st.prescanGen
 
 	go func() {
 		defer func() {
 			a.post(func() { a.ocrSub.busy = false })
 		}()
-		rawPNG, err := win.CapturePage()
-		if err != nil || len(rawPNG) == 0 {
+
+		// 1. Prefer 100% pure decoded video frame directly from Media Foundation D3D11 ring buffer!
+		var videoImg image.Image
+		if uvp != nil {
+			if snap := uivideo.Snapshot(uvp); snap != nil {
+				videoImg = snap
+			}
+		}
+		// 2. Fallback to window capture only if native decoder snapshot isn't available.
+		if videoImg == nil && win != nil && frameRect.W >= 64 && frameRect.H >= 64 {
+			if rawPNG, err := win.CapturePage(); err == nil && len(rawPNG) > 0 {
+				if fullImg, err := decodeAnyImage(rawPNG); err == nil {
+					videoImg = cropVideoFrameRect(fullImg, frameRect, rootRect)
+				}
+			}
+		}
+		if videoImg == nil {
 			return
 		}
-		fullImg, err := decodeAnyImage(rawPNG)
-		if err != nil {
+
+		b := videoImg.Bounds()
+		bands := ocr.BandsForFrame(b.Dx(), b.Dy(), region, lockedY, probeSecondary)
+		if len(bands) == 0 {
 			return
 		}
-		videoImg := cropVideoFrameRect(fullImg, frameRect, rootRect)
-		band, hash := ocr.CropSubtitleBand(videoImg, region)
-		if band == nil {
+
+		// Quick visual fingerprint check on the primary band before waking WinRT OCR.
+		primaryBand, primaryHash := ocr.CropBand(videoImg, bands[0])
+		if primaryBand == nil {
 			return
 		}
-		if hadHash && ocr.HammingDistance(hash, prevHash) < 4 {
-			// Subtitle band visually unchanged -> skip OCR (0% wasted CPU!)
+		if hadHash && !probeSecondary && ocr.HammingDistance(primaryHash, prevHash) < 3 {
+			// Primary subtitle zone visually unchanged -> skip OCR (~0% CPU!).
 			return
 		}
+
 		eng, err := ocr.Default()
 		if err != nil {
 			a.post(func() { a.ocrSub.errMsg = err.Error() })
 			return
 		}
-		txt, err := eng.RecognizeRGBA(ocr.EnhanceHardSubContrast(band))
-		if err != nil {
-			return
+
+		var bestTxt string
+		var bestScore float64
+		var bestAbsY float64
+
+		for i, spec := range bands {
+			var band *image.RGBA
+			if i == 0 {
+				band = primaryBand
+			} else {
+				band, _ = ocr.CropBand(videoImg, spec)
+			}
+			if band == nil {
+				continue
+			}
+			txt, sc, relY, rerr := eng.RecognizeBandSmart(band)
+			if rerr != nil || txt == "" || sc < 0.48 {
+				continue
+			}
+			absY := spec.Y0 + relY*(spec.Y1-spec.Y0)
+			if sc > bestScore {
+				bestTxt, bestScore, bestAbsY = txt, sc, absY
+			}
+			// Found a clean, high-confidence blogger subtitle -> no need to scan secondary bands!
+			if bestScore >= 0.74 && region != ocr.RegionFullFrame {
+				break
+			}
 		}
+
 		a.post(func() {
 			if a.ocrSub.videoKey != vidKey || a.ocrSub.prescanGen != gen {
 				return
 			}
-			a.ocrSub.lastHash = hash
+			a.ocrSub.lastHash = primaryHash
 			a.ocrSub.hasHash = true
 			a.ocrSub.errMsg = ""
-			if txt != "" {
-				a.appendOrMergeOCRCue(at, txt)
+
+			if bestTxt == "" {
+				a.ocrSub.emptyStreak++
+				if a.ocrSub.emptyStreak >= 8 {
+					// Unlock band after sustained silence so we catch subtitles that move.
+					a.ocrSub.lockedY = 0
+				}
+				return
 			}
+			a.ocrSub.emptyStreak = 0
+			if a.ocrSub.region == ocr.RegionAuto && bestAbsY > 0.05 && bestAbsY < 0.95 {
+				if a.ocrSub.lockedY == 0 {
+					a.ocrSub.lockedY = bestAbsY
+				} else {
+					// Smooth EMA tracking of blogger's subtitle baseline.
+					a.ocrSub.lockedY = a.ocrSub.lockedY*0.7 + bestAbsY*0.3
+				}
+			}
+			a.acceptOrVoteOCRCue(at, bestTxt, bestScore)
 		})
 	}()
+}
+
+// acceptOrVoteOCRCue commits high-confidence reads immediately and requires
+// 2-frame consistency for borderline/short detections to eliminate garble.
+func (a *app) acceptOrVoteOCRCue(at time.Duration, txt string, score float64) {
+	st := &a.ocrSub
+	// High-confidence coherent subtitle -> accept immediately!
+	if score >= 0.72 {
+		st.pendingText = ""
+		a.appendOrMergeOCRCue(at, txt)
+		return
+	}
+	// If it already matches an active recent cue, merge directly.
+	for i := range st.cues {
+		c := &st.cues[i]
+		if at >= c.Start-2*time.Second && at <= c.End+3500*time.Millisecond && ocr.TextSimilarity(c.Text, txt) >= 0.68 {
+			st.pendingText = ""
+			a.appendOrMergeOCRCue(at, txt)
+			return
+		}
+	}
+	// Borderline detection: require 2 consecutive matching samples within 3.5s.
+	if st.pendingText != "" && at-st.pendingAt <= 3500*time.Millisecond && at >= st.pendingAt-time.Second {
+		if ocr.TextSimilarity(st.pendingText, txt) >= 0.65 {
+			chosen := txt
+			if len([]rune(st.pendingText)) > len([]rune(txt)) {
+				chosen = st.pendingText
+			}
+			st.pendingText = ""
+			a.appendOrMergeOCRCue(at, chosen)
+			return
+		}
+	}
+	st.pendingText = txt
+	st.pendingAt = at
 }
 
 // appendOrMergeOCRCue merges consecutive frame detections of the same subtitle
@@ -227,11 +372,12 @@ func (a *app) appendOrMergeOCRCue(at time.Duration, txt string) {
 	for i := range st.cues {
 		c := &st.cues[i]
 		if at >= c.Start-2*time.Second && at <= c.End+3500*time.Millisecond {
-			if ocr.TextSimilarity(c.Text, txt) >= 0.72 {
+			if ocr.TextSimilarity(c.Text, txt) >= 0.68 {
 				if at+2*time.Second > c.End {
 					c.End = at + 2*time.Second
 				}
-				if len([]rune(txt)) > len([]rune(c.Text)) {
+				if ocr.ScoreSubtitleText(txt) > ocr.ScoreSubtitleText(c.Text)+0.05 ||
+					(len([]rune(txt)) > len([]rune(c.Text)) && ocr.ScoreSubtitleText(txt) >= ocr.ScoreSubtitleText(c.Text)-0.03) {
 					c.Text = txt
 					c.Trans = ""
 				}
@@ -340,6 +486,7 @@ func (a *app) startOCRPrescan() {
 		doneCount := 0
 		var prevHash uint64
 		hasPrev := false
+		var lockedY float64
 
 		for idx := 0; idx < totalCells; idx += step {
 			if ctx.Err() != nil {
@@ -378,9 +525,9 @@ func (a *app) startOCRPrescan() {
 			if cellRect.Dx() < 40 || cellRect.Dy() < 40 {
 				continue
 			}
-			// Upscale sprite cell 2.5x so tiny sprite hard-sub glyphs are crisp for WinRT OCR.
-			cellRGBA := scaleSubImage(sheetImg, cellRect, 2.5)
-			band, hash := ocr.CropSubtitleBand(cellRGBA, region)
+			// Smooth CatmullRom 3.0x upscale so tiny sprite hard-sub glyphs are crisp for WinRT OCR.
+			cellRGBA := scaleSubImage(sheetImg, cellRect, 3.0)
+			bands := ocr.BandsForFrame(cellRGBA.Bounds().Dx(), cellRGBA.Bounds().Dy(), region, lockedY, false)
 			doneCount++
 			at := time.Duration(idx) * fr.Interval
 			if len(fr.Times) > idx {
@@ -390,14 +537,36 @@ func (a *app) startOCRPrescan() {
 				at = dur - time.Second
 			}
 
-			var txt string
-			if band != nil && (!hasPrev || ocr.HammingDistance(hash, prevHash) >= 3) {
-				prevHash, hasPrev = hash, true
-				txt, _ = eng.RecognizeRGBA(ocr.EnhanceHardSubContrast(band))
+			var bestTxt string
+			var bestScore float64
+			if len(bands) > 0 {
+				primaryBand, hash := ocr.CropBand(cellRGBA, bands[0])
+				if primaryBand != nil && (!hasPrev || ocr.HammingDistance(hash, prevHash) >= 3) {
+					prevHash, hasPrev = hash, true
+					for bi, spec := range bands {
+						band := primaryBand
+						if bi > 0 {
+							band, _ = ocr.CropBand(cellRGBA, spec)
+						}
+						if band == nil {
+							continue
+						}
+						txt, sc, relY, _ := eng.RecognizeBandSmart(band)
+						if txt != "" && sc >= 0.58 && sc > bestScore {
+							bestTxt, bestScore = txt, sc
+							if region == ocr.RegionAuto {
+								lockedY = spec.Y0 + relY*(spec.Y1-spec.Y0)
+							}
+						}
+						if bestScore >= 0.76 && region != ocr.RegionFullFrame {
+							break
+						}
+					}
+				}
 			}
 
 			curDone := doneCount
-			curTxt := txt
+			curTxt := bestTxt
 			curAt := at
 			a.post(func() {
 				if a.ocrSub.prescanGen != gen || a.ocrSub.videoKey != vidKey {
@@ -528,33 +697,16 @@ func scaleSubImage(src image.Image, rect image.Rectangle, factor float64) *image
 	outW := max(16, int(math.Round(float64(rect.Dx())*factor)))
 	outH := max(16, int(math.Round(float64(rect.Dy())*factor)))
 	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	for dy := 0; dy < outH; dy++ {
-		sy := rect.Min.Y + int(float64(dy)/factor)
-		if sy >= rect.Max.Y {
-			sy = rect.Max.Y - 1
-		}
-		for dx := 0; dx < outW; dx++ {
-			sx := rect.Min.X + int(float64(dx)/factor)
-			if sx >= rect.Max.X {
-				sx = rect.Max.X - 1
-			}
-			r16, g16, b16, _ := src.At(sx, sy).RGBA()
-			off := dy*dst.Stride + dx*4
-			dst.Pix[off+0] = uint8(r16 >> 8)
-			dst.Pix[off+1] = uint8(g16 >> 8)
-			dst.Pix[off+2] = uint8(b16 >> 8)
-			dst.Pix[off+3] = 255
-		}
-	}
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, rect, draw.Src, nil)
 	return dst
 }
 
 // subtitleDetectSettingsSection exposes the Zero-AI subtitle detection controls
 // inside Settings -> 播放与弹幕 so users can freely choose default mode.
 func (a *app) subtitleDetectSettingsSection(c *ui.Context, group func(string, func()), row func(string, string, func()), seg func(string, string, string, []string, func(string))) {
-	group("免 AI 智能字幕检测（官方直取 + 系统原生硬字幕 OCR）", func() {
+	group("免 AI 智能字幕检测 2.0（官方直取 + 原生硬字幕 OCR）", func() {
 		modes := []string{"平台官方字幕直取（默认）", "官方优先 + 自动硬字幕 OCR", "关闭自动检测"}
-		row("字幕自动检测策略", "默认直取抖音/B站/YouTube/TikTok 平台官方字幕（0 CPU、0 延迟）；也可切为无官方字幕时自动启用 Windows 原生 WinRT OCR 识别画面硬字幕（零 AI 模型、完全离线免费）", func() {
+		row("字幕自动检测策略", "默认直取抖音/B站/YouTube/TikTok 平台官方字幕（0 CPU、0 延迟）；切为自动硬字幕 OCR 后将直读解码器纯净视频帧（避开控件/弹幕干扰），自适应追踪博主任意位置的自加字幕（零 AI 模型、完全离线免费）", func() {
 			seg("sub-detect-mode", "字幕自动检测策略", subDetectModeLabel(a.subDetectMode), modes, func(v string) {
 				switch v {
 				case "官方优先 + 自动硬字幕 OCR":

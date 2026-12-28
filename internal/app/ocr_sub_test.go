@@ -38,3 +38,30 @@ func TestDouyinJSONSubtitleParserAndOCRMergingIntoAdSkip(t *testing.T) {
 		t.Fatalf("expected OCR hard subtitles to feed Layer 3 ad detection, got %+v", segs)
 	}
 }
+
+func TestOCRTemporalStabilityVotingRejectsSingleFrameFlash(t *testing.T) {
+	t.Parallel()
+	a := &app{}
+	a.ocrSub.videoKey = "dy:vote-test"
+
+	// Borderline single-frame flash (score 0.58) should NOT enter cues yet.
+	a.acceptOrVoteOCRCue(10*time.Second, "随机闪现", 0.58)
+	if len(a.ocrSub.cues) != 0 {
+		t.Fatalf("single-frame borderline text should not commit immediately: %+v", a.ocrSub.cues)
+	}
+	// A different noisy flash 1s later replaces pending without committing either.
+	a.acceptOrVoteOCRCue(11*time.Second, "完全不同", 0.58)
+	if len(a.ocrSub.cues) != 0 {
+		t.Fatalf("mismatched borderline flashes should not commit: %+v", a.ocrSub.cues)
+	}
+	// Consistent second sample commits cleanly!
+	a.acceptOrVoteOCRCue(12*time.Second, "完全不同", 0.58)
+	if len(a.ocrSub.cues) != 1 || a.ocrSub.cues[0].Text != "完全不同" {
+		t.Fatalf("consistent 2-frame detection failed to commit: %+v", a.ocrSub.cues)
+	}
+	// High-confidence coherent subtitle commits immediately.
+	a.acceptOrVoteOCRCue(20*time.Second, "今天带大家看看这款新产品", 0.95)
+	if len(a.ocrSub.cues) != 2 || a.ocrSub.cues[1].Text != "今天带大家看看这款新产品" {
+		t.Fatalf("high-confidence subtitle should commit immediately: %+v", a.ocrSub.cues)
+	}
+}
