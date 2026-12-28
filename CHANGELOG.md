@@ -1,5 +1,9 @@
 # XoDouyin 更新日志
 
+## v0.3.60 (2026-12-28)
+
+- **播放流畅度与音频全面优化（根治视频卡顿、听歌断续与整机卡顿）**：启用 `audio.LatencyPlayback`（250ms WASAPI 播放缓冲，替代 40ms 默认交互缓冲）并提升 WASAPI 线程至 `THREAD_PRIORITY_HIGHEST (+2)`；将运行时调优为 `GOGC=80` / `MemoryLimit=240 MiB` 彻底消除 `110 MiB` 引发的 GC 死循环；停止播放期间强制清空工作集引发的缺页风暴；`mf_windows.go` COM 调用改栈缓冲零堆分配并将纹理环收敛为标准 3 帧三缓冲（4K 单播放器直省 33 MB）。
+
 ## v0.3.59 (2026-12-28)
 
 - **紧急热修 `v0.3.58` 闪退**：修复视频起播/切视频瞬间 `uivideo.SnapshotBand` 返回 `nil` 赋给 `image.Image` 接口触发的 Go 带类型空指针崩溃（`ocr_sub.go:291`），并增加 OCR 后台协程 `recover()` 兜底保护；完整保留 100 MB 级内存瘦身与硬字幕 OCR 2.2 改进。

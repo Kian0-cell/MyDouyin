@@ -34,7 +34,7 @@ import (
 // window's device by an NT handle and ordered by a keyed mutex (key 0),
 // which the renderer opens once and reads where it is.
 
-const ringSize = 4
+const ringSize = 3
 
 // mp4Start is where the engine has Media Foundation begin an MP4, in
 // place of 0. Played from 0 (as it opens, sought to 0, or looping by
@@ -271,9 +271,17 @@ func callRaw(obj uintptr, i int, args ...uintptr) (uintptr, uintptr) {
 	if fn == 0 {
 		return 0x80004003, 0
 	}
-	a := make([]uintptr, 0, len(args)+1)
-	a = append(a, obj)
-	a = append(a, args...)
+	var stackBuf [16]uintptr
+	var a []uintptr
+	if len(args)+1 <= len(stackBuf) {
+		stackBuf[0] = obj
+		n := copy(stackBuf[1:], args)
+		a = stackBuf[:n+1]
+	} else {
+		a = make([]uintptr, 0, len(args)+1)
+		a = append(a, obj)
+		a = append(a, args...)
+	}
 	r1, r2, _ := syscall.SyscallN(fn, a...)
 	return r1, r2
 }

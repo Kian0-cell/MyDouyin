@@ -176,7 +176,6 @@ func (a *app) setOCRManualActive(on bool) {
 		st.prescanStop = nil
 	}
 	st.prescanning = false
-	trimWorkingSet(true)
 }
 
 func (a *app) ocrEnsureVideo(vidKey string) {
@@ -203,8 +202,6 @@ func (a *app) ocrEnsureVideo(vidKey string) {
 	st.prescanGen++
 	st.transGen++
 	st.translating = false
-	// Gently trim Go heap + Windows Working Set when switching videos.
-	trimWorkingSet(false)
 
 	// Load disk-cached hard subtitles for this video instantly if already scanned before!
 	if vidKey != "" {

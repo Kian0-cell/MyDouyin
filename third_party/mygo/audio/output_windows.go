@@ -35,6 +35,8 @@ var (
 	procCoTaskMemFree         = ole32.NewProc("CoTaskMemFree")
 	procCreateEventW          = kernel32.NewProc("CreateEventW")
 	procCloseHandle           = kernel32.NewProc("CloseHandle")
+	procGetCurrentThread      = kernel32.NewProc("GetCurrentThread")
+	procSetThreadPriority     = kernel32.NewProc("SetThreadPriority")
 	comInitialized            bool
 	errDefaultDeviceChanged   = errors.New("audio: the default output changed")
 	errAudioClientUnresponded = errors.New("audio: the audio client stopped asking for frames")
@@ -140,6 +142,12 @@ func openDevice(ahead time.Duration, rate int) (device, int, int, error) {
 	if !comInitialized {
 		// COM is initialized per thread: run's goroutine keeps this one.
 		runtime.LockOSThread()
+		// Raise WASAPI feeder thread to THREAD_PRIORITY_HIGHEST (+2) so audio
+		// mixing is never starved by 4K video decode, VSR shaders, or GC.
+		if th, _, _ := procGetCurrentThread.Call(); th != 0 {
+			const threadPriorityHighest = 2
+			_, _, _ = procSetThreadPriority.Call(th, threadPriorityHighest)
+		}
 		// S_FALSE, already initialized, succeeds as well.
 		if hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded); failed(hr) {
 			runtime.UnlockOSThread()

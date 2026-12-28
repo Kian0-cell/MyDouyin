@@ -6,18 +6,23 @@ import (
 	"os"
 	"runtime/debug"
 
+	"github.com/egoist/mygo/audio"
+
 	"douyin/internal/app"
 	"douyin/internal/media"
 )
 
 func main() {
-	// SetMemoryLimit bounds peak footprint around ~100 MiB and nudges the
-	// scavenger aggressively after video/cover/OCR bursts so Windows Task
-	// Manager Working Set stays lean (~100 MiB) without playback stutter.
-	debug.SetGCPercent(40)
+	// Keep GC overhead tiny during 2K/4K playback + audio mixing (avoid the
+	// GC thrashing spiral that happens if GOMEMLIMIT is set below live heap)
+	// while still bounding peak Go memory cleanly.
+	debug.SetGCPercent(80)
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(110 << 20)
+		debug.SetMemoryLimit(240 << 20)
 	}
+	// Use 250ms playback audio buffer instead of 40ms interactive game latency
+	// so music & video audio never chop during GPU/VSR/decode bursts.
+	audio.SetLatency(audio.LatencyPlayback)
 	app.InitRuntimePaths()
 	if code, handled := app.RunCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
 		os.Exit(code)
