@@ -8,7 +8,7 @@
   "use strict";
 
   const REPO = "Kian0-cell/MyDouyin";
-  const DEFAULT_VER = "v0.3.54";
+  const DEFAULT_VER = "最新版";
   const MIRROR_PREFIX = "https://gh-proxy.org/";
 
   /* ---------- 1. Theme Toggle (Solid Obsidian Dark / Pure Editorial Light) ---------- */
