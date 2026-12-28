@@ -65,3 +65,22 @@ func TestOCRTemporalStabilityVotingRejectsSingleFrameFlash(t *testing.T) {
 		t.Fatalf("high-confidence subtitle should commit immediately: %+v", a.ocrSub.cues)
 	}
 }
+
+func TestOCRToggleOffOverridesAutoOCR(t *testing.T) {
+	t.Parallel()
+	a := &app{subDetectMode: subDetectAutoOCR}
+	// When Settings uses subDetectAutoOCR and there is no official subtitle,
+	// OCR runs automatically by default (on platforms where ocr.Available() is true).
+	a.setOCRManualActive(false)
+	if a.ocrShouldRun(false) {
+		t.Fatalf("ocrShouldRun(false) must be false after user toggles OCR OFF even in subDetectAutoOCR mode")
+	}
+	if !a.ocrSub.manualOff || a.ocrSub.manualOn {
+		t.Fatalf("unexpected manual flags after toggle off: on=%v off=%v", a.ocrSub.manualOn, a.ocrSub.manualOff)
+	}
+	// Turning OCR back ON clears manualOff and sets manualOn.
+	a.setOCRManualActive(true)
+	if a.ocrSub.manualOff || !a.ocrSub.manualOn {
+		t.Fatalf("unexpected manual flags after toggle on: on=%v off=%v", a.ocrSub.manualOn, a.ocrSub.manualOff)
+	}
+}

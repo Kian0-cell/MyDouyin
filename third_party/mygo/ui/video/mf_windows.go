@@ -1232,9 +1232,11 @@ func (e *mfEngine) readBackTimeout(i int, dst []byte, timeoutMs uintptr) []byte 
 	return dst
 }
 
-// snapshotRGBA returns a clean, zero-HUD copy of the most recently decoded
-// video frame directly from the D3D11 ring buffer without stalling rendering.
-func (e *mfEngine) snapshotRGBA() *image.RGBA {
+// snapshotBandRGBA reads ONLY the requested vertical band [y0Frac..y1Frac] from
+// the active D3D11 video frame directly into a compact RGBA buffer (width <= maxW)
+// and frees the temporary D3D11 staging texture right after unmapping so 4K/2K
+// staging memory (8–33 MiB) is never retained in RAM.
+func (e *mfEngine) snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGBA {
 	e.life.Lock()
 	defer e.life.Unlock()
 	e.mu.Lock()
@@ -1249,11 +1251,97 @@ func (e *mfEngine) snapshotRGBA() *image.RGBA {
 	if f.tex == 0 || w <= 0 || h <= 0 {
 		return nil
 	}
-	pix := e.readBackTimeout(idx, nil, 60)
-	if len(pix) < 4*w*h {
+	if y0Frac < 0 {
+		y0Frac = 0
+	}
+	if y1Frac > 1 || y1Frac <= y0Frac {
+		y1Frac = 1
+	}
+	y0 := max(0, min(h-1, int(math.Floor(float64(h)*y0Frac))))
+	y1 := max(y0+1, min(h, int(math.Ceil(float64(h)*y1Frac))))
+	bandH := y1 - y0
+
+	e.vdev.ctxMu.Lock()
+	defer e.vdev.ctxMu.Unlock()
+	if e.closed || f.tex == 0 || e.vdev == nil {
 		return nil
 	}
-	return &image.RGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
+
+	// Allocate a transient staging texture and release it before returning so
+	// 4K/2K snapshots never bloat process RAM when OCR is idle or turned off.
+	const usageStaging, cpuAccessRead = 3, 0x20000
+	desc := texture2DDesc{
+		Width: uint32(w), Height: uint32(h), MipLevels: 1, ArraySize: 1,
+		Format: 87, SampleCount: 1, Usage: usageStaging, CPUAccessFlags: cpuAccessRead,
+	}
+	var staging uintptr
+	if failed(call(e.vdev.dev, devCreateTexture2D, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&staging)))) || staging == 0 {
+		return nil
+	}
+	defer free(&staging)
+
+	if hr := call(f.mutex, keyedAcquireSync, 0, 60); failed(hr) || hr == 0x102 {
+		return nil
+	}
+	call(e.vdev.ctx, ctxCopyResource, staging, f.tex)
+	call(f.mutex, keyedReleaseSync, 0)
+
+	var mapped struct {
+		data               uintptr
+		rowPitch, depthPit uint32
+	}
+	const mapRead = 1
+	if failed(call(e.vdev.ctx, ctxMap, staging, 0, mapRead, 0, uintptr(unsafe.Pointer(&mapped)))) {
+		return nil
+	}
+	defer call(e.vdev.ctx, ctxUnmap, staging, 0)
+
+	outW, outH := w, bandH
+	if maxW > 0 && w > maxW {
+		scale := float64(maxW) / float64(w)
+		outW = max(32, int(math.Round(float64(w)*scale)))
+		outH = max(16, int(math.Round(float64(bandH)*scale)))
+	}
+	img := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	pitch := int(mapped.rowPitch)
+	src := unsafe.Slice((*byte)(cptr(mapped.data)), pitch*h)
+
+	if outW == w && outH == bandH {
+		for dy := 0; dy < bandH; dy++ {
+			row := src[(y0+dy)*pitch : (y0+dy)*pitch+4*w]
+			out := img.Pix[dy*img.Stride : dy*img.Stride+4*w]
+			for x := 0; x < 4*w; x += 4 {
+				out[x], out[x+1], out[x+2], out[x+3] = row[x+2], row[x+1], row[x], 255
+			}
+		}
+		return img
+	}
+
+	// Smooth 2x2 box-averaged downsample directly from mapped GPU memory into compact RGBA
+	// (avoids allocating a 33 MiB full-frame Go buffer AND keeps anti-aliased text crisp!).
+	stepX := float64(w) / float64(outW)
+	stepY := float64(bandH) / float64(outH)
+	for dy := 0; dy < outH; dy++ {
+		sy0 := y0 + int(float64(dy)*stepY)
+		sy1 := min(y1-1, sy0+1)
+		row0 := src[sy0*pitch:]
+		row1 := src[sy1*pitch:]
+		out := img.Pix[dy*img.Stride:]
+		for dx := 0; dx < outW; dx++ {
+			sx0 := int(float64(dx) * stepX)
+			sx1 := min(w-1, sx0+1)
+			o00, o01 := sx0*4, sx1*4
+			bVal := (int(row0[o00+0]) + int(row0[o01+0]) + int(row1[o00+0]) + int(row1[o01+0]) + 2) >> 2
+			gVal := (int(row0[o00+1]) + int(row0[o01+1]) + int(row1[o00+1]) + int(row1[o01+1]) + 2) >> 2
+			rVal := (int(row0[o00+2]) + int(row0[o01+2]) + int(row1[o00+2]) + int(row1[o01+2]) + 2) >> 2
+			do := dx * 4
+			out[do+0] = uint8(rVal)
+			out[do+1] = uint8(gVal)
+			out[do+2] = uint8(bVal)
+			out[do+3] = 255
+		}
+	}
+	return img
 }
 
 func (e *mfEngine) observePTS(pts int64) {

@@ -168,9 +168,9 @@ func (a *app) subtitlePanel(c *ui.Context, key string) {
 					TextColor(onOff(ocrActive, pal.accent, pal.text)).SingleLine()
 			})
 			if ocrBtn.Clicked() {
-				a.ocrSub.manualOn = !ocrActive
-				if a.ocrSub.manualOn {
-					a.ocrSub.lastSampleAt = time.Time{}
+				a.setOCRManualActive(!ocrActive)
+				if ocrActive {
+					a.toast = "已关闭硬字幕 OCR 识别（再次点击可随时开启）"
 				}
 			}
 

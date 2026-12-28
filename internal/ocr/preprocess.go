@@ -95,24 +95,25 @@ func BandsForFrame(w, h int, region Region, lockedY float64, probeSecondary bool
 		}
 	default: // RegionAuto
 		if lockedY > 0.05 && lockedY < 0.95 && !probeSecondary {
-			y0 := max(0.03, lockedY-0.17)
-			y1 := min(0.98, lockedY+0.17)
+			// Tight ±10% strip around the blogger's locked subtitle baseline so room
+			// furniture, clothes, and hands stay completely out of WinRT OCR!
+			y0 := max(0.03, lockedY-0.10)
+			y1 := min(0.98, lockedY+0.10)
 			return []BandSpec{{Y0: y0, Y1: y1, X0: x0, X1: x1}}
 		}
 		if portrait {
 			// Vertical Douyin / TikTok / Hongguo bloggers most commonly place
-			// burned-in captions between 50%–88% (above the bottom caption area),
-			// or in the upper-middle commentary zone 12%–52%.
-			bands := []BandSpec{
-				{Y0: 0.50, Y1: 0.88, X0: x0, X1: x1},
-				{Y0: 0.12, Y1: 0.52, X0: x0, X1: x1},
+			// burned-in captions between 56%–86% (above the bottom caption area),
+			// or in the upper-middle commentary zone 14%–50%.
+			return []BandSpec{
+				{Y0: 0.56, Y1: 0.86, X0: 0.06, X1: 0.94},
+				{Y0: 0.14, Y1: 0.52, X0: 0.06, X1: 0.94},
 			}
-			return bands
 		}
 		// Landscape videos: standard bottom + raised dual-line captions, plus upper/center fallback.
 		return []BandSpec{
-			{Y0: 0.64, Y1: 0.98, X0: x0, X1: x1},
-			{Y0: 0.06, Y1: 0.38, X0: x0, X1: x1},
+			{Y0: 0.68, Y1: 0.98, X0: x0, X1: x1},
+			{Y0: 0.06, Y1: 0.36, X0: x0, X1: x1},
 			{Y0: 0.34, Y1: 0.68, X0: x0, X1: x1},
 		}
 	}
@@ -179,48 +180,19 @@ func CropSubtitleBand(src image.Image, region Region) (*image.RGBA, uint64) {
 	return CropBand(src, bands[0])
 }
 
-// EnhanceHardSubContrast applies gentle unsharp + luma clarity preservation while
-// keeping natural anti-aliased glyph edges intact for WinRT OCR (Pass 1).
+// EnhanceHardSubContrast adds a clean 14px neutral border around the natural
+// anti-aliased video crop WITHOUT synthetic unsharp ringing (critical when RTX
+// VSR / RCAS sharpening is already active on the decoded D3D11 frame!).
 func EnhanceHardSubContrast(src *image.RGBA) *image.RGBA {
 	if src == nil {
 		return nil
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	// Add a clean 12px neutral padding around edges so characters near the crop
-	// boundary never get clipped by WinRT's line detector.
-	const pad = 12
+	const pad = 14
 	out := image.NewRGBA(image.Rect(0, 0, w+pad*2, h+pad*2))
 	draw.Draw(out, out.Bounds(), &image.Uniform{C: color.RGBA{R: 20, G: 20, B: 24, A: 255}}, image.Point{}, draw.Src)
-
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			off := y*src.Stride + x*4
-			r := float64(src.Pix[off+0])
-			g := float64(src.Pix[off+1])
-			bl := float64(src.Pix[off+2])
-
-			// Mild 3x3 unsharp boost on interior pixels to crisp soft H.264/sprite glyphs.
-			if x > 0 && x < w-1 && y > 0 && y < h-1 {
-				up := (y-1)*src.Stride + x*4
-				dn := (y+1)*src.Stride + x*4
-				lf := y*src.Stride + (x-1)*4
-				rt := y*src.Stride + (x+1)*4
-				avgR := float64(int(src.Pix[up+0])+int(src.Pix[dn+0])+int(src.Pix[lf+0])+int(src.Pix[rt+0])) * 0.25
-				avgG := float64(int(src.Pix[up+1])+int(src.Pix[dn+1])+int(src.Pix[lf+1])+int(src.Pix[rt+1])) * 0.25
-				avgB := float64(int(src.Pix[up+2])+int(src.Pix[dn+2])+int(src.Pix[lf+2])+int(src.Pix[rt+2])) * 0.25
-				r = clamp255(r + 0.35*(r-avgR))
-				g = clamp255(g + 0.35*(g-avgG))
-				bl = clamp255(bl + 0.35*(bl-avgB))
-			}
-
-			doff := (y+pad)*out.Stride + (x+pad)*4
-			out.Pix[doff+0] = uint8(r)
-			out.Pix[doff+1] = uint8(g)
-			out.Pix[doff+2] = uint8(bl)
-			out.Pix[doff+3] = 255
-		}
-	}
+	draw.Copy(out, image.Pt(pad, pad), src, b, draw.Src, nil)
 	return out
 }
 

@@ -11,12 +11,12 @@ import (
 )
 
 func main() {
-	// SetMemoryLimit bounds peak footprint and nudges the scavenger after bursty
-	// cover or JSON decodes, while GOGC=60 balances low idle memory with smooth
-	// playback (avoiding parallel GC mark storms on multi-tab/moejs live heaps).
-	debug.SetGCPercent(60)
+	// SetMemoryLimit bounds peak footprint around ~100 MiB and nudges the
+	// scavenger aggressively after video/cover/OCR bursts so Windows Task
+	// Manager Working Set stays lean (~100 MiB) without playback stutter.
+	debug.SetGCPercent(40)
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(256 << 20)
+		debug.SetMemoryLimit(110 << 20)
 	}
 	app.InitRuntimePaths()
 	if code, handled := app.RunCLI(os.Args[1:], os.Stdout, os.Stderr); handled {

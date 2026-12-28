@@ -80,7 +80,7 @@ type unseenTracker interface {
 }
 
 type frameSnapshotter interface {
-	snapshotRGBA() *image.RGBA
+	snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGBA
 }
 
 var (
@@ -88,16 +88,23 @@ var (
 	directProxyCalls atomic.Uint64
 )
 
-// Snapshot returns a clean, zero-HUD, full-resolution RGBA copy of the video's
-// currently decoded frame directly from the native decoder (no UI controls,
-// no danmaku, no window scaling). Returns nil if no frame is ready or unsupported.
+// Snapshot returns a clean, zero-HUD RGBA copy of the video's currently decoded
+// frame directly from the native decoder (downscaled to <=1280px wide to keep
+// memory tiny). Returns nil if no frame is ready or unsupported.
 func Snapshot(p *ui.VideoPlayer) *image.RGBA {
+	return SnapshotBand(p, 0, 1, 1280)
+}
+
+// SnapshotBand copies only the vertical band [y0Frac..y1Frac] of the active
+// decoded frame into a compact RGBA image (width <= maxW) and releases the
+// temporary D3D11 staging texture immediately so 4K/2K staging RAM is never held.
+func SnapshotBand(p *ui.VideoPlayer, y0Frac, y1Frac float64, maxW int) *image.RGBA {
 	if p == nil {
 		return nil
 	}
 	if v, ok := unseenPlayers.Load(p); ok {
 		if s, ok := v.(frameSnapshotter); ok {
-			return s.snapshotRGBA()
+			return s.snapshotBandRGBA(y0Frac, y1Frac, maxW)
 		}
 	}
 	return nil

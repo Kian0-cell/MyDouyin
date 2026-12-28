@@ -62,7 +62,8 @@ func subDetectModeLabel(m string) string {
 }
 
 type ocrSubState struct {
-	manualOn    bool // user toggled "免 AI 硬字幕" on in the right-hand 字幕 panel
+	manualOn    bool // user explicitly toggled "免 AI 硬字幕" ON in the right-hand 字幕 panel
+	manualOff   bool // user explicitly toggled "免 AI 硬字幕" OFF (overrides auto_ocr until re-enabled!)
 	region      ocr.Region
 	translateOn bool // one-click Chinese translation for non-Chinese hard subtitles
 
@@ -148,13 +149,33 @@ func (a *app) ocrActiveUIPlayer() *ui.VideoPlayer {
 }
 
 func (a *app) ocrShouldRun(hasOfficial bool) bool {
-	if !ocr.Available() || a.ocrSub.prescanning {
+	if !ocr.Available() || a.ocrSub.prescanning || a.ocrSub.manualOff {
 		return false
 	}
 	if a.ocrSub.manualOn {
 		return true
 	}
 	return normalizeSubDetectMode(a.subDetectMode) == subDetectAutoOCR && !hasOfficial
+}
+
+func (a *app) setOCRManualActive(on bool) {
+	st := &a.ocrSub
+	if on {
+		st.manualOff = false
+		st.manualOn = true
+		st.lastSampleAt = time.Time{}
+		return
+	}
+	st.manualOn = false
+	st.manualOff = true
+	st.pendingText = ""
+	st.pendingAt = 0
+	if st.prescanStop != nil {
+		st.prescanStop()
+		st.prescanStop = nil
+	}
+	st.prescanning = false
+	trimWorkingSet(true)
 }
 
 func (a *app) ocrEnsureVideo(vidKey string) {
@@ -181,6 +202,8 @@ func (a *app) ocrEnsureVideo(vidKey string) {
 	st.prescanGen++
 	st.transGen++
 	st.translating = false
+	// Gently trim Go heap + Windows Working Set when switching videos.
+	trimWorkingSet(false)
 
 	// Load disk-cached hard subtitles for this video instantly if already scanned before!
 	if vidKey != "" {
@@ -205,7 +228,7 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 		return
 	}
 	now := a.clockNow()
-	if !st.lastSampleAt.IsZero() && now.Sub(st.lastSampleAt) < 420*time.Millisecond {
+	if !st.lastSampleAt.IsZero() && now.Sub(st.lastSampleAt) < 700*time.Millisecond {
 		return
 	}
 	st.lastSampleAt = now
@@ -226,33 +249,52 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 			a.post(func() { a.ocrSub.busy = false })
 		}()
 
-		// 1. Prefer 100% pure decoded video frame directly from Media Foundation D3D11 ring buffer!
+		// 1. Prefer compact zero-HUD D3D11 band snapshot (only reads back the needed
+		// vertical slice at <=960px wide and releases staging texture immediately — ~1 MiB
+		// instead of 33 MiB per sample!).
 		var videoImg image.Image
+		var directBand *image.RGBA
+		var directBandSpec ocr.BandSpec
 		if uvp != nil {
-			if snap := uivideo.Snapshot(uvp); snap != nil {
-				videoImg = snap
+			vw, vh := uvp.Size()
+			if vw > 32 && vh > 32 {
+				bands := ocr.BandsForFrame(vw, vh, region, lockedY, probeSecondary)
+				if len(bands) == 1 {
+					directBandSpec = bands[0]
+					directBand = uivideo.SnapshotBand(uvp, directBandSpec.Y0, directBandSpec.Y1, 960)
+				} else {
+					videoImg = uivideo.SnapshotBand(uvp, 0, 1, 960)
+				}
+			} else {
+				videoImg = uivideo.SnapshotBand(uvp, 0, 1, 960)
 			}
 		}
 		// 2. Fallback to window capture only if native decoder snapshot isn't available.
-		if videoImg == nil && win != nil && frameRect.W >= 64 && frameRect.H >= 64 {
+		if directBand == nil && videoImg == nil && win != nil && frameRect.W >= 64 && frameRect.H >= 64 {
 			if rawPNG, err := win.CapturePage(); err == nil && len(rawPNG) > 0 {
 				if fullImg, err := decodeAnyImage(rawPNG); err == nil {
 					videoImg = cropVideoFrameRect(fullImg, frameRect, rootRect)
 				}
 			}
 		}
-		if videoImg == nil {
+		if directBand == nil && videoImg == nil {
 			return
 		}
 
-		b := videoImg.Bounds()
-		bands := ocr.BandsForFrame(b.Dx(), b.Dy(), region, lockedY, probeSecondary)
-		if len(bands) == 0 {
-			return
+		var bands []ocr.BandSpec
+		var primaryBand *image.RGBA
+		var primaryHash uint64
+		if directBand != nil {
+			bands = []ocr.BandSpec{directBandSpec}
+			primaryBand, primaryHash = ocr.CropBand(directBand, ocr.BandSpec{X0: directBandSpec.X0, X1: directBandSpec.X1, Y0: 0, Y1: 1})
+		} else {
+			b := videoImg.Bounds()
+			bands = ocr.BandsForFrame(b.Dx(), b.Dy(), region, lockedY, probeSecondary)
+			if len(bands) == 0 {
+				return
+			}
+			primaryBand, primaryHash = ocr.CropBand(videoImg, bands[0])
 		}
-
-		// Quick visual fingerprint check on the primary band before waking WinRT OCR.
-		primaryBand, primaryHash := ocr.CropBand(videoImg, bands[0])
 		if primaryBand == nil {
 			return
 		}
@@ -325,30 +367,33 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 	}()
 }
 
-// acceptOrVoteOCRCue commits high-confidence reads immediately and requires
-// 2-frame consistency for borderline/short detections to eliminate garble.
+// acceptOrVoteOCRCue requires 2-frame temporal consensus for short or borderline
+// readings (eliminating mid-fade/half-rendered misreads) while committing very
+// clean full sentences immediately and upgrading them in place if a cleaner read arrives.
 func (a *app) acceptOrVoteOCRCue(at time.Duration, txt string, score float64) {
 	st := &a.ocrSub
-	// High-confidence coherent subtitle -> accept immediately!
-	if score >= 0.72 {
+	// Very high-confidence complete sentence (>=6 runes, score >= 0.90) commits directly.
+	if score >= 0.90 && len([]rune(txt)) >= 6 {
 		st.pendingText = ""
 		a.appendOrMergeOCRCue(at, txt)
 		return
 	}
-	// If it already matches an active recent cue, merge directly.
+	// If it already matches an active recent cue, merge directly (and upgrade if cleaner).
 	for i := range st.cues {
 		c := &st.cues[i]
-		if at >= c.Start-2*time.Second && at <= c.End+3500*time.Millisecond && ocr.TextSimilarity(c.Text, txt) >= 0.68 {
+		if at >= c.Start-2*time.Second && at <= c.End+3500*time.Millisecond &&
+			(ocr.TextSimilarity(c.Text, txt) >= 0.58 || ocr.TextOverlap(c.Text, txt) >= 0.72) {
 			st.pendingText = ""
 			a.appendOrMergeOCRCue(at, txt)
 			return
 		}
 	}
-	// Borderline detection: require 2 consecutive matching samples within 3.5s.
+	// Require 2 consecutive matching samples within 3.5s before committing.
 	if st.pendingText != "" && at-st.pendingAt <= 3500*time.Millisecond && at >= st.pendingAt-time.Second {
-		if ocr.TextSimilarity(st.pendingText, txt) >= 0.65 {
+		if ocr.TextSimilarity(st.pendingText, txt) >= 0.58 || ocr.TextOverlap(st.pendingText, txt) >= 0.70 {
 			chosen := txt
-			if len([]rune(st.pendingText)) > len([]rune(txt)) {
+			if ocr.ScoreSubtitleText(st.pendingText) > ocr.ScoreSubtitleText(txt)+0.03 ||
+				(len([]rune(st.pendingText)) > len([]rune(txt)) && ocr.ScoreSubtitleText(st.pendingText) >= ocr.ScoreSubtitleText(txt)-0.02) {
 				chosen = st.pendingText
 			}
 			st.pendingText = ""
@@ -716,6 +761,8 @@ func (a *app) subtitleDetectSettingsSection(c *ui.Context, group func(string, fu
 				default:
 					a.subDetectMode = subDetectOfficial
 				}
+				a.ocrSub.manualOff = false
+				a.ocrSub.manualOn = false
 				a.saveSettings()
 			})
 		})
