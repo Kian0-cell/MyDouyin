@@ -8,6 +8,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -246,6 +247,9 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 
 	go func() {
 		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ocr: recovered panic: %v", r)
+			}
 			a.post(func() { a.ocrSub.busy = false })
 		}()
 
@@ -263,10 +267,10 @@ func (a *app) tickOCRSubtitle(hasOfficial bool) {
 					directBandSpec = bands[0]
 					directBand = uivideo.SnapshotBand(uvp, directBandSpec.Y0, directBandSpec.Y1, 960)
 				} else {
-					videoImg = uivideo.SnapshotBand(uvp, 0, 1, 960)
+					videoImg = rgbaToImage(uivideo.SnapshotBand(uvp, 0, 1, 960))
 				}
 			} else {
-				videoImg = uivideo.SnapshotBand(uvp, 0, 1, 960)
+				videoImg = rgbaToImage(uivideo.SnapshotBand(uvp, 0, 1, 960))
 			}
 		}
 		// 2. Fallback to window capture only if native decoder snapshot isn't available.
@@ -706,6 +710,15 @@ func (a *app) ocrCuesForAdSkip(vidKey string) []adSubCue {
 		out[i] = adSubCue{Start: c.Start, End: c.End, Text: c.Text}
 	}
 	return out
+}
+
+// rgbaToImage converts a concrete *image.RGBA to image.Image without producing
+// a Go typed-nil interface value when img is nil.
+func rgbaToImage(img *image.RGBA) image.Image {
+	if img == nil {
+		return nil
+	}
+	return img
 }
 
 func decodeAnyImage(raw []byte) (image.Image, error) {

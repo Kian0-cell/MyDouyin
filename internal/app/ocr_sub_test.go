@@ -84,3 +84,10 @@ func TestOCRToggleOffOverridesAutoOCR(t *testing.T) {
 		t.Fatalf("unexpected manual flags after toggle on: on=%v off=%v", a.ocrSub.manualOn, a.ocrSub.manualOff)
 	}
 }
+
+func TestRGBAToImageAvoidsTypedNilInterface(t *testing.T) {
+	t.Parallel()
+	if got := rgbaToImage(nil); got != nil {
+		t.Fatalf("rgbaToImage(nil) returned typed-nil interface %#v, want untyped nil", got)
+	}
+}
