@@ -205,3 +205,48 @@ func TestVideoClockHoldsItsWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestBottomBarCenteredDanmakuAndCleanRight(t *testing.T) {
+	t.Parallel()
+	p := stub("推荐", 1)
+	s := p.list[0]
+	s.v.Duration = 120 * time.Second
+	s.v.Qualities = []dy.Quality{{Name: "1080P"}}
+	a := withRoots(&app{pages: []*page{p}, volume: 1, theater: true, quality: "1080P"})
+	a.ext.scanned = true
+	tt := newTesterSized(a, 1600, 900)
+	for range 3 {
+		tt.Frame()
+	}
+
+	dmGear, okGear := tt.Find("弹幕设置")
+	dmInput, okIn := tt.Find("弹幕内容")
+	dmSend, okSend := tt.Find("发送弹幕")
+	nextToggle, okNext := tt.Find("连播")
+	if !okGear || !okIn || !okSend || !okNext {
+		t.Fatalf("missing primary controls: gear=%v in=%v send=%v next=%v", okGear, okIn, okSend, okNext)
+	}
+	leftGap := dmInput.X - (dmGear.X + dmGear.W)
+	rightGap := nextToggle.X - (dmSend.X + dmSend.W)
+	if leftGap < 80 || rightGap < 80 {
+		t.Fatalf("danmaku composer is not centered between left and right groups: leftGap=%.1f rightGap=%.1f", leftGap, rightGap)
+	}
+	if diff := leftGap - rightGap; diff < -40 || diff > 40 {
+		t.Fatalf("danmaku composer spacers unbalanced: leftGap=%.1f rightGap=%.1f", leftGap, rightGap)
+	}
+
+	// Secondary tools should stay folded out of the main right bar so it remains minimalist.
+	for _, hidden := range []string{"画面：适应", "稍后再看", "高清截图 (Shift+S)", "小窗", "隐身模式", "旋转画面", "外部播放"} {
+		if _, shown := tt.Find(hidden); shown {
+			t.Errorf("secondary tool %q should be folded into 更多播放选项 rather than cluttering the main bar", hidden)
+		}
+	}
+
+	// Opening 更多播放选项 reveals both structured sections and every folded tool.
+	openBarMore(t, tt)
+	for _, label := range []string{"画面与增强", "快捷工具", "画面：适应", "稍后再看", "高清截图 (Shift+S)", "小窗", "隐身模式", "旋转画面", "外部播放"} {
+		if _, ok := tt.Find(label); !ok {
+			t.Errorf("folded item %q missing from 更多播放选项 toolbox", label)
+		}
+	}
+}

@@ -2772,6 +2772,9 @@ func TestBarExtras(t *testing.T) {
 		return <-answer
 	}
 	tt := newTesterSized(a, 1700, 820)
+	if _, ok := tt.Find("稍后再看"); !ok {
+		openBarMore(t, tt)
+	}
 	if err := tt.Click("稍后再看"); err != nil {
 		t.Fatal(err)
 	}
@@ -2802,6 +2805,9 @@ func TestBarExtras(t *testing.T) {
 	if len(sent) != 2 || sent[0] != "later 42 true" || sent[1] != "dm 42 好 看" {
 		t.Fatalf("sent %q", sent)
 	}
+	if _, ok := tt.Find("小窗"); !ok {
+		openBarMore(t, tt)
+	}
 	if err := tt.Click("小窗"); err != nil {
 		t.Fatal(err)
 	}
@@ -2822,6 +2828,9 @@ func TestBarExtras(t *testing.T) {
 	tt.Frame()
 	if a.pipOn || tt.HasText("小窗播放中") || a.paused {
 		t.Fatalf("回到主窗口: 小窗 %v, paused %v, main window %q", a.pipOn, a.paused, tt.Texts())
+	}
+	if _, ok := tt.Find("小窗"); !ok {
+		openBarMore(t, tt)
 	}
 	if err := tt.Click("小窗"); err != nil {
 		t.Fatal(err)

@@ -572,9 +572,14 @@ func (a *app) douyinAdSkipBarButton(c *ui.Context, s *slot, at, dur time.Duratio
 	authorKey := authorMemoryKey(modeDouyin, s.v.AuthorID, s.v.Author)
 
 	if a.adSkip.menuOpen {
-		ui.PopoverBase(c.Key("dy-adskip-menu"), btn, &a.adSkip.menuOpen, func(panel ui.Element) {
-			applyVideoLiquidGlassChrome(panel.AttachTo(btn, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 10, 0).
-				Width(286).Padding(12, 14).Gap(8).Radius(16)).Transition(popoverTransition)
+		a.barPopover(c, "dy-adskip-menu", &a.adSkip.menuOpen, func() ui.Element {
+			return ui.PopoverBase(c.Key("dy-adskip-menu"), btn, &a.adSkip.menuOpen, func(panel ui.Element) {
+				panel.AttachTo(btn, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 10, 0).
+					Width(286).Padding(12, 14).Gap(8).Radius(14).
+					Background(ui.RGBA(20, 22, 28, 0.94)).
+					Border(1, ui.RGBA(255, 255, 255, 0.14)).
+					Shadow(0, 12, 32, -6, ui.RGBA(0, 0, 0, 0.55)).
+					Transition(popoverTransition)
 			panel.Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
 					drawAgentOrb(c, "adskip-pop-orb", 14, ui.Hex("#f59e0b"), on, on && len(segs) > 0)
@@ -705,6 +710,7 @@ func (a *app) douyinAdSkipBarButton(c *ui.Context, s *slot, at, dur time.Duratio
 					a.adSkip.reveal = true
 					a.openSettings(settingsWatch)
 				}
+			})
 			})
 		})
 	}

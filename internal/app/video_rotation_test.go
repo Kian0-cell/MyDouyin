@@ -26,14 +26,17 @@ func TestVideoRotationControls(t *testing.T) {
 		}
 	}
 	wantAngle(0)
+	if _, ok := tt.Find("旋转画面"); !ok {
+		openBarMore(t, tt)
+	}
 	rotation, hasRotation := tt.Find("旋转画面")
-	fullscreen, hasFullscreen := tt.Find("全屏")
-	if !hasRotation || !hasFullscreen || rotation.Y != fullscreen.Y || rotation.X+rotation.W > fullscreen.X {
-		t.Fatalf("rotation button at %+v, want it in the toolbar immediately before fullscreen at %+v", rotation, fullscreen)
+	if !hasRotation || rotation.W <= 0 || rotation.H <= 0 {
+		t.Fatalf("rotation button missing in playback toolbox: %+v", rotation)
 	}
 	if err := tt.Click("旋转画面"); err != nil {
 		t.Fatal(err)
 	}
+	a.barMoreOpen = false
 	wantAngle(90)
 	tt.Key(0, ui.KeyR)
 	wantAngle(180)
@@ -62,6 +65,9 @@ func TestVideoRotationControls(t *testing.T) {
 	}
 	holdRotation := func(wantLocked bool) {
 		t.Helper()
+		if _, ok := tt.Find("旋转画面"); !ok {
+			openBarMore(t, tt)
+		}
 		button, ok := tt.Find("旋转画面")
 		if !ok {
 			t.Fatal("rotation button not found")
@@ -81,6 +87,8 @@ func TestVideoRotationControls(t *testing.T) {
 		if a.videoRotation.keep != wantLocked {
 			t.Fatalf("rotation locked = %v, want %v", a.videoRotation.keep, wantLocked)
 		}
+		a.barMoreOpen = false
+		tt.Frame()
 	}
 	holdRotation(true)
 	a.lastNav = time.Time{}
@@ -95,6 +103,9 @@ func TestVideoRotationControls(t *testing.T) {
 	wantAngle(90)
 	holdRotation(false)
 	// Dragging off the button cancels a pending hold without locking or rotating.
+	if _, ok := tt.Find("旋转画面"); !ok {
+		openBarMore(t, tt)
+	}
 	button, ok := tt.Find("旋转画面")
 	if !ok {
 		t.Fatal("rotation button not found")

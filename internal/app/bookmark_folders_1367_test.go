@@ -289,6 +289,9 @@ func TestShortVideoBarLocalFolder1367(t *testing.T) {
 					if _, rail := tt.Find("收藏"); rail == clear {
 						t.Fatalf("the rail shows = %v", rail)
 					}
+					if _, ok := tt.Find("选择本地收藏夹"); !ok && tc.name == "douyin" {
+						openBarMore(t, tt)
+					}
 					b, ok := tt.Find("选择本地收藏夹")
 					if !ok || b.X < 0 || b.X+b.W > float32(w) {
 						t.Fatalf("local folder button = %+v, %v", b, ok)

@@ -318,6 +318,8 @@ var enTextCore = map[string]string{
 	"听抖音":          "Listen on Douyin",
 	"更多":           "More",
 	"更多播放选项":       "More playback options",
+	"画面与增强":        "Picture & enhance",
+	"快捷工具":         "Quick tools",
 	"搜索朋友":         "Search friends",
 	"分享给朋友":        "Share with friends",
 	"群聊":           "Group chat",

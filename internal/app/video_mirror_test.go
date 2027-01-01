@@ -129,6 +129,9 @@ func TestVideoMirrorControls(t *testing.T) {
 	}
 	choose := func(item string) {
 		t.Helper()
+		if _, ok := tt.Find("旋转画面"); !ok {
+			openBarMore(t, tt)
+		}
 		if err := tt.RightClick("旋转画面"); err != nil {
 			t.Fatal(err)
 		}
@@ -136,6 +139,9 @@ func TestVideoMirrorControls(t *testing.T) {
 		if err := tt.ChooseMenuItem(item); err != nil {
 			t.Fatalf("%v, menu %q", err, tt.Menu())
 		}
+	}
+	if _, ok := tt.Find("旋转画面"); !ok {
+		openBarMore(t, tt)
 	}
 	if err := tt.RightClick("旋转画面"); err != nil {
 		t.Fatal(err)

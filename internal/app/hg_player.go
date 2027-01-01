@@ -3155,11 +3155,11 @@ func (a *app) hgControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration, w, 
 					hp.qualityOpen, hp.speedOpen, hp.volumeOpen, hp.subtitleOpen = false, false, false, false
 				})
 			}
+			ui.Box(c).Grow(1)
 			if show[hgBarInput] {
 				danmakuField(c, "hg-dm", &hp.dmDraft, &hp.dmBox, func() { a.hgSendDanmaku(hp) })
+				ui.Box(c).Grow(1)
 			}
-
-			ui.Box(c).Grow(1)
 
 			if show[hgBarClear] && toggleChip(c.Key("hg-clear"), "清屏", a.clear).Clicked() {
 				a.setClear(!a.clear)

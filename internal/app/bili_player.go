@@ -2963,14 +2963,15 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 					bp.qualityOpen, bp.speedOpen, bp.volumeOpen, bp.subtitleOpen, bp.chaptersOpen, bp.coinOpen = false, false, false, false, false, false
 				})
 			}
-			if show[biliBarDanmakuInput] {
-				a.biliInlineDanmakuInput(c, bp, dmInputW)
-			}
 			if hasChapters && show[biliBarChapters] {
 				a.biliChaptersMenu(c, bp, shown, w)
 			}
 
 			ui.Box(c).Grow(1)
+			if show[biliBarDanmakuInput] {
+				a.biliInlineDanmakuInput(c, bp, dmInputW)
+				ui.Box(c).Grow(1)
+			}
 
 			if hasMulti && show[biliBarAutoNext] && toggleChip(c.Key("bili-next"), "连播", a.biliAutoNext).Clicked() {
 				a.biliAutoNext = !a.biliAutoNext
@@ -3057,24 +3058,24 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 	})
 }
 
-// biliInlineDanmakuInput renders a compact dark-translucent danmaku composer
-// directly inside the floating bottom control bar when no standalone footer
+// biliInlineDanmakuInput renders a compact dark-translucent capsule danmaku composer
+// centered inside the floating bottom control bar when no standalone footer
 // sits below the stage (#547).
 func (a *app) biliInlineDanmakuInput(c *ui.Context, bp *biliPlayer, width float32) {
 	focused := c.Focused(bp.dmInputBox)
-	bg := onOff(focused, ui.RGBA(20, 22, 30, 0.72), ui.RGBA(255, 255, 255, 0.14))
-	bd := onOff(focused, pal.accent.Alpha(0.75), ui.RGBA(255, 255, 255, 0.16))
-	ui.Row(c.Key("bili-bar-dm-input-wrap")).Width(width).Height(30).Radius(8).Clip().
+	bg := onOff(focused, ui.RGBA(18, 20, 26, 0.80), ui.RGBA(255, 255, 255, 0.11))
+	bd := onOff(focused, pal.accent.Alpha(0.75), ui.RGBA(255, 255, 255, 0.15))
+	ui.Row(c.Key("bili-bar-dm-input-wrap")).Width(width).Height(30).Radius(15).Padding(0, 3, 0, 12).Gap(6).Clip().
 		Background(bg).Border(1, bd).AlignItems(ui.Center).Children(func() {
 		in := ui.TextInputBase(c.Key("bili-dm-input"), &bp.dmDraft).Bind(&bp.dmInputBox).Grow(1).Shrink(1).MinWidth(0).
-			Padding(0, 8, 0, 10).Placeholder(tl("发一条友好的弹幕吧")).
-			PlaceholderColor(ui.RGBA(255, 255, 255, 0.52)).TextColor(white).CaretColor(pal.accent).
+			Placeholder(tl("发一条友好的弹幕吧")).
+			PlaceholderColor(ui.RGBA(255, 255, 255, 0.50)).TextColor(white).CaretColor(pal.accent).
 			FontSize(12).Label(tl("弹幕输入框"))
 		if in.Submitted() {
 			a.biliSendDanmaku(bp)
 		}
 		disabled := bp.dmSending || strings.TrimSpace(bp.dmDraft) == ""
-		sendBtn := ui.ButtonBase(c.Key("bili-dm-send")).Height(30).PaddingX(10).Shrink(0).Center().
+		sendBtn := ui.ButtonBase(c.Key("bili-dm-send")).Height(24).PaddingX(11).Radius(12).Shrink(0).Center().
 			FocusRing(false).Disabled(disabled).Label(tl("发送弹幕"))
 		if disabled {
 			sendBtn.Background(ui.RGBA(255, 255, 255, 0.10))
@@ -3083,7 +3084,7 @@ func (a *app) biliInlineDanmakuInput(c *ui.Context, bp *biliPlayer, width float3
 		}
 		sendBtn.Children(func() {
 			ui.Text(c, tl(onOff(bp.dmSending, "…", "发送"))).FontSize(12).FontWeight(boldWeight(600)).
-				TextColor(onOff(disabled, ui.RGBA(255, 255, 255, 0.5), white)).SingleLine()
+				TextColor(onOff(disabled, ui.RGBA(255, 255, 255, 0.52), white)).SingleLine()
 		})
 		if sendBtn.Clicked() {
 			a.biliSendDanmaku(bp)

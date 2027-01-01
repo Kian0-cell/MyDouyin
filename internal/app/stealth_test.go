@@ -189,9 +189,13 @@ func TestStealthButton(t *testing.T) {
 	tt := newTesterSized(a, 1600, 900)
 	tt.Frame()
 	tt.Frame()
+	if _, ok := tt.Find("隐身模式"); !ok {
+		openBarMore(t, tt)
+	}
 	if err := tt.Click("隐身模式"); err != nil {
 		t.Fatalf("%v; shown %q", err, tt.Texts())
 	}
+	a.barMoreOpen = false
 	tt.Frame()
 	if told := strings.Join(tt.Texts(), "|"); !a.stealth.on || !strings.Contains(told, "鼠标移出窗口就隐藏") {
 		t.Fatalf("隐身 clicked: on %v, shown %q", a.stealth.on, told)
@@ -217,6 +221,9 @@ func TestStealthButton(t *testing.T) {
 	see("upper half", b.X+b.W/2, b.Y+b.H*0.3, false)
 	see("by the rail", b.X+b.W-100, b.Y+b.H*0.3, true)
 	see("lower half again", b.X+b.W/2, b.Y+b.H*0.7, true)
+	if _, ok := tt.Find("关闭隐身模式"); !ok {
+		openBarMore(t, tt)
+	}
 	if err := tt.Click("关闭隐身模式"); err != nil {
 		t.Fatal(err)
 	}

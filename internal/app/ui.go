@@ -3667,8 +3667,12 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 		compact := !single && widths[0] > 0 && need > inner
 		// Reserve the core controls first. Allocate the remaining DIP in priority
 		// order, independent of the order in which the buttons are drawn.
-		space := w - 280
-		chapters := w >= 440
+		// On Douyin VOD (`single`), secondary tools (画面/跳广告/收藏夹/稍后再看/
+		// 截图/小窗/隐身/外部播放/旋转/去黑边/音乐标签) live cleanly in the `···`
+		// toolbox popover so the right side stays crisp and uncluttered, leaving
+		// generous space to center the capsule danmaku composer in the middle.
+		space := w - 290
+		chapters := w >= 520
 		if chapters && len(s.v.Chapters) > 0 {
 			space -= chapterBarNeed(w)
 		}
@@ -3676,22 +3680,16 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 			space -= width
 			return space >= 0
 		}
-		if _, ok := a.shortVideoBookmarkItem(s); single && ok {
-			space -= barFolderNeed
-		}
-		showClock := reserve(110)
-		rotate := reserve(50)
-		picture := reserve(155)
-		danmaku := reserve(85)
-		fieldWidth := min(260, max(144, w*0.2))
-		input := reserve(fieldWidth + gap)
-		toggles := reserve(onOff(ordered, float32(240), 170))
-		fitDirect := reserve(fit.width())
-		extras := reserve(160)
-		var extra []func()
+		showClock := reserve(108)
+		danmaku := reserve(84)
+		fieldWidth := min(300, max(168, w*0.24))
+		input := reserve(fieldWidth + gap*2)
+		subtitle := reserve(54)
+		toggles := reserve(onOff(ordered, float32(210), 146))
+		var overflowPrimary, enhanceTools, utilityTools []func()
 		place := func(direct bool, draw func()) {
 			if single && !direct {
-				extra = append(extra, draw)
+				overflowPrimary = append(overflowPrimary, draw)
 			} else {
 				draw()
 			}
@@ -3700,21 +3698,34 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 		group := func(key string) ui.Element {
 			return ui.Row(c.Key(key)).Gap(gap).AlignItems(ui.Center)
 		}
+		barDivider := func(key string) {
+			ui.Box(c.Key(key)).Width(1).Height(13).Margin(0, 2).Radius(1).Background(ui.RGBA(255, 255, 255, 0.16))
+		}
 		row.Children(func() {
 			windowButtons := func() {
-				groups[4] = ui.Row(c.Key("window-buttons")).Gap(6).AlignItems(ui.Center).Children(func() {
+				groups[4] = ui.Row(c.Key("window-buttons")).Gap(4).AlignItems(ui.Center).Children(func() {
 					a.volumeButton(c)
-					if fit != nil {
-						place(fitDirect, func() { a.fitButton(c, "fit", fit) })
+					if !single {
+						if fit != nil {
+							a.fitButton(c, "fit", fit)
+						}
+					} else {
+						if fit != nil {
+							enhanceTools = append(enhanceTools, func() { a.fitButton(c, "fit", fit) })
+						}
+						enhanceTools = append(enhanceTools, func() { a.rotateVideoButton(c) })
+						hasActiveTool := a.pipOn || a.stealth.on || a.later[s.v.ID] ||
+							a.videoRotation.turns != 0 || a.videoRotation.flipH || a.videoRotation.flipV ||
+							(a.adSkip.cfg.isEnabled() && len(a.ensureDouyinAdSegments(s, of)) > 0)
+						a.barMoreSections(c, overflowPrimary, enhanceTools, utilityTools, hasActiveTool)
 					}
 					theater := iconButton(c.Key("theater"), onOff(a.theater && !a.fullScreen(), iconUnfill, iconFillWindow), 16, white, onOff(a.theater && !a.fullScreen(), "退出网页全屏", "网页全屏"))
 					a.keyBadge(c, theater, actTheater)
 					if theater.Clicked() {
 						a.toggleTheater()
 					}
-					place(rotate, func() { a.rotateVideoButton(c) })
-					if single {
-						a.barMore(c, extra)
+					if !single {
+						a.rotateVideoButton(c)
 					}
 					full := a.videoFull()
 					fb := iconButton(c.Key("full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏"))
@@ -3778,12 +3789,6 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 								a.qualityOpen, a.speedOpen, a.volumeOpen, a.chaptersOpen, a.scaleOpen = false, false, false, false, false
 							})
 						})
-						if !local {
-							place(input, func() {
-								danmakuField(c, "dm", &a.dmText, &a.dmBox, func() { a.sendBullet(s) }).
-									Width(fieldWidth)
-							})
-						}
 					}
 					if len(s.v.Chapters) > 0 {
 						if single && !chapters && a.chaptersOpen {
@@ -3801,9 +3806,16 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 				}
 			})
-			// It keeps the danmaku group left on its line. A growing group would be
-			// measured too narrow to wrap; one DIP keeps it off the filled bottom line.
-			ui.Box(c).MinWidth(1).Grow(1)
+			// Balanced spacers center the capsule danmaku composer between left
+			// playback controls and right minimalist controls.
+			ui.Box(c.Key("bar-spacer-left")).MinWidth(1).Grow(1)
+			if !live && !local && !a.isTikTok() {
+				place(input, func() {
+					danmakuField(c, "dm", &a.dmText, &a.dmBox, func() { a.sendBullet(s) }).
+						Width(fieldWidth)
+				})
+			}
+			ui.Box(c.Key("bar-spacer-right")).MinWidth(1).Grow(1)
 			groups[2] = group("toggle-group").Children(func() {
 				place(toggles, func() {
 					if !live {
@@ -3827,20 +3839,27 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 				})
 			})
+			if single && toggles {
+				barDivider("bar-div-toggles")
+			}
 			groups[3] = group("menu-group").Children(func() {
 				if !local && (!live || len(s.v.Qualities) > 0) {
 					a.qualityMenu(c, s)
 				}
-				place(picture, func() {
-					a.scaleMenu(c, w-fit.width(), live)
-					a.subtitleMenu(c, s)
-				})
 				if !live {
-					a.douyinAdSkipBarButton(c, s, shown, of)
 					a.speedMenu(c)
 				}
-				a.barFolderButton(c, s)
-				place(extras, func() {
+				place(subtitle, func() {
+					a.subtitleMenu(c, s)
+				})
+				drawScale := func() { a.scaleMenu(c, w-fit.width(), live) }
+				drawAdSkip := func() {
+					if !live {
+						a.douyinAdSkipBarButton(c, s, shown, of)
+					}
+				}
+				drawFolder := func() { a.barFolderButton(c, s) }
+				drawUtilities := func() {
 					if !live && !a.isTikTok() && !local { // 稍后再看 is Douyin's own
 						on := a.later[s.v.ID]
 						label := onOff(on, "移出稍后再看", "稍后再看")
@@ -3864,14 +3883,26 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 						a.toggleStealth()
 					}
 					a.extPlayerButton(c, "dy-ext", a.dyHandoff)
-				})
+				}
+				if single {
+					enhanceTools = append(enhanceTools, drawScale, drawAdSkip)
+					utilityTools = append(utilityTools, drawFolder, drawUtilities)
+				} else {
+					drawScale()
+					drawAdSkip()
+					drawFolder()
+					drawUtilities()
+				}
 			})
-			if single && s.v.Music.ID != "" { // always in 更多, which windowButtons draws
-				extra = append(extra, func() {
+			if single && s.v.Music.ID != "" {
+				utilityTools = append(utilityTools, func() {
 					if toggleChip(c.Key("music-tag"), "音乐标签", !a.hideMusic).Clicked() {
 						a.hideMusic = !a.hideMusic
 					}
 				})
+			}
+			if single {
+				barDivider("bar-div-window")
 			}
 			if !compact {
 				windowButtons()
@@ -3883,19 +3914,63 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 	})
 }
 
-func (a *app) barMore(c *ui.Context, extra []func()) {
-	if len(extra) == 0 {
+func (a *app) barMoreSections(c *ui.Context, overflow, enhance, utility []func(), hasActive bool) {
+	if len(overflow) == 0 && len(enhance) == 0 && len(utility) == 0 {
 		a.barMoreOpen = false
 		return
 	}
-	b := iconButton(c.Key("bar-more"), iconMore, 16, onOff(a.barMoreOpen, vid.accent, white), "更多播放选项").Tooltip(tl("更多"))
+	var b ui.Element
+	ui.Box(c.Key("bar-more-wrap")).Children(func() {
+		b = iconButton(c.Key("bar-more"), iconMore, 16, onOff(a.barMoreOpen, vid.accent, white), "更多播放选项").Tooltip(tl("更多播放选项"))
+		if hasActive && !a.barMoreOpen {
+			ui.Box(c.Key("bar-more-dot")).Absolute().Top(4).Right(4).Size(5, 5).Radius(3).
+				Background(vid.accent).PassThrough()
+		}
+	})
 	if b.Clicked() {
 		a.barMoreOpen = !a.barMoreOpen
 	}
-	a.barMenu(c, "bar-more-menu", b, &a.barMoreOpen, 356, func() {
-		ui.Row(c).Wrap().Gap(6).Padding(4).AlignItems(ui.Center).Children(func() {
-			for _, draw := range extra {
-				draw()
+	compactMenu := len(overflow) > 0
+	a.barMenu(c, "bar-more-menu", b, &a.barMoreOpen, 344, func() {
+		ui.Column(c).Gap(onOff[float32](compactMenu, 5, 8)).Padding(onOff[float32](compactMenu, 4, 6)).Children(func() {
+			if len(overflow) > 0 {
+				ui.Row(c.Key("bar-more-overflow")).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+					for _, draw := range overflow {
+						draw()
+					}
+				})
+				if len(enhance) > 0 || len(utility) > 0 {
+					ui.Box(c).Height(1).Background(ui.RGBA(255, 255, 255, 0.08))
+				}
+			}
+			if len(enhance) > 0 {
+				ui.Column(c.Key("bar-more-enhance")).Gap(4).Children(func() {
+					if !compactMenu {
+						ui.Text(c, tl("画面与增强")).FontSize(10.5).FontWeight(boldWeight(600)).
+							TextColor(ui.RGBA(255, 255, 255, 0.45)).Margin(0, 0, 0, 4).SingleLine()
+					}
+					ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+						for _, draw := range enhance {
+							draw()
+						}
+					})
+				})
+				if len(utility) > 0 {
+					ui.Box(c).Height(1).Background(ui.RGBA(255, 255, 255, 0.08))
+				}
+			}
+			if len(utility) > 0 {
+				ui.Column(c.Key("bar-more-utility")).Gap(4).Children(func() {
+					if !compactMenu {
+						ui.Text(c, tl("快捷工具")).FontSize(10.5).FontWeight(boldWeight(600)).
+							TextColor(ui.RGBA(255, 255, 255, 0.45)).Margin(0, 0, 0, 4).SingleLine()
+					}
+					ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+						for _, draw := range utility {
+							draw()
+						}
+					})
+				})
 			}
 		})
 	})
@@ -3915,18 +3990,28 @@ func (a *app) commentsPanel(c *ui.Context) theaterPanel {
 
 // danmakuField is where a bullet comment is written, Douyin's and 红果's:
 // Enter or 发送 calls send, which posts *text where the video plays, for
-// everyone watching to see.
+// everyone watching to see. Styled as a clean minimalist capsule pill.
 func danmakuField(c *ui.Context, key string, text *string, box *ui.Handle, send func()) ui.Element {
-	field := ui.Row(c.Key(key+"-bar")).Width(260).Height(30).Radius(8).PaddingStart(10).Gap(4).AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.12)).Margin(0, 0, 0, 4)
+	focused := c.Focused(*box)
+	bg := onOff(focused, ui.RGBA(18, 20, 26, 0.80), ui.RGBA(255, 255, 255, 0.11))
+	bd := onOff(focused, vid.accent.Alpha(0.75), ui.RGBA(255, 255, 255, 0.15))
+	field := ui.Row(c.Key(key+"-bar")).Width(280).Height(30).Radius(15).Padding(0, 3, 0, 12).Gap(6).
+		AlignItems(ui.Center).Background(bg).Border(1, bd)
 	return field.Children(func() {
-		in := ui.TextInputBase(c.Key(key+"-input"), text).Bind(box).Grow(1).Placeholder(tl("发一条友好的弹幕吧")).PlaceholderColor(vid.faint).TextColor(vid.text).FontSize(12.5).Label(tl("弹幕内容"))
+		in := ui.TextInputBase(c.Key(key+"-input"), text).Bind(box).Grow(1).Shrink(1).MinWidth(0).
+			Placeholder(tl("发一条友好的弹幕吧")).PlaceholderColor(ui.RGBA(255, 255, 255, 0.50)).
+			TextColor(white).CaretColor(vid.accent).FontSize(12.5).Label(tl("弹幕内容"))
 		if in.Submitted() {
 			send()
 		}
-		b := ui.ButtonBase(c.Key(key+"-send")).Height(30).PaddingX(12).Radius(0, 8, 8, 0).Center().FocusRing(false).Label(tl("发送弹幕"))
+		b := ui.ButtonBase(c.Key(key+"-send")).Height(24).PaddingX(12).Radius(12).Shrink(0).Center().FocusRing(false).Label(tl("发送弹幕"))
 		ready := strings.TrimSpace(*text) != ""
-		b.Background(onOff(ready, vid.accent, ui.RGBA(255, 255, 255, 0.08))).Children(func() {
-			ui.Text(c, tl("发送")).FontSize(12.5).FontWeight(boldWeight(600)).TextColor(onOff(ready, white, ui.RGBA(255, 255, 255, 0.5)))
+		sendBg := ui.RGBA(255, 255, 255, 0.10)
+		if ready {
+			sendBg = onOff(b.Hovered(), vid.accent.Alpha(0.88), vid.accent)
+		}
+		b.Background(sendBg).Children(func() {
+			ui.Text(c, tl("发送")).FontSize(12).FontWeight(boldWeight(600)).TextColor(onOff(ready, white, ui.RGBA(255, 255, 255, 0.52))).SingleLine()
 		})
 		if b.Clicked() {
 			send()
@@ -5474,7 +5559,7 @@ func toggleChip(c *ui.Context, label string, on bool) ui.Element {
 // toggleChipIn is toggleChip in the colors of what it is on: over a picture
 // those are vid's and white, on a page the theme's.
 func toggleChipIn(c *ui.Context, label string, on bool, accent, ink ui.Color) ui.Element {
-	b := ui.ButtonBase(c).Height(28).PaddingX(6).Gap(6).Radius(8).AlignItems(ui.Center).FocusRing(false).Label(tl(label)).Role(ui.RoleSwitch).Checked(on)
+	b := ui.ButtonBase(c).Height(28).PaddingX(6).Gap(6).Radius(14).AlignItems(ui.Center).FocusRing(false).Label(tl(label)).Role(ui.RoleSwitch).Checked(on)
 	if b.Hovered() {
 		b.Background(ink.Alpha(0.1))
 	}
@@ -5507,7 +5592,11 @@ func barMenu(c *ui.Context, key string, anchor ui.Element, open *bool, width flo
 // one target.
 func barMenuRect(c *ui.Context, key string, anchor ui.Element, open *bool, width float32, items func(), rect *ui.Rect) ui.Element {
 	return ui.PopoverBase(c.Key(key), anchor, open, func(panel ui.Element) {
-		applyLiquidGlassChrome(panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).Radius(16)).
+		panel.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 8, 0).Padding(6).Gap(2).Width(width).
+			Radius(12).
+			Background(ui.RGBA(20, 22, 28, 0.94)).
+			Border(1, ui.RGBA(255, 255, 255, 0.14)).
+			Shadow(0, 10, 28, -6, ui.RGBA(0, 0, 0, 0.50)).
 			Role(ui.RoleMenu).FocusGroup(ui.Vertical).
 			Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
 		if rect != nil && panel.Bounds().W > 0 {
@@ -7761,13 +7850,13 @@ func liveBadge(c *ui.Context) {
 	})
 }
 
-// chip is a small text button of the control bar, bright while on.
+// chip is a small pill text button of the control bar, bright while on.
 func chip(c *ui.Context, label string, on bool) ui.Element {
-	b := ui.ButtonBase(c).Height(28).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl(label))
+	b := ui.ButtonBase(c).Height(28).PaddingX(9).Radius(14).Center().FocusRing(false).Label(tl(label))
 	if b.Hovered() {
 		b.Background(ui.RGBA(255, 255, 255, 0.12))
 	}
-	color := ui.RGBA(255, 255, 255, 0.55)
+	color := ui.RGBA(255, 255, 255, 0.62)
 	if on {
 		color = white
 	}
