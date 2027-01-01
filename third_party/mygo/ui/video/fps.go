@@ -96,11 +96,15 @@ func pacingInterval(detectedFPS float64, target int) time.Duration {
 			fps = float64(target)
 		}
 	}
-	// Poll at 2x the effective frame rate (matching macOS AVFoundation's Nyquist
-	// cadence) clamped to [3.5ms (~285Hz), 20ms (50Hz)] for crisp 25/30/60/120fps.
-	d := time.Duration(float64(time.Second) / (fps * 2))
+	// Poll at 3x for >=45fps (50/60/90/120fps) and 2x for 24/25/30fps so
+	// 2K/4K 60fps frames present within <=5ms of PTS with zero beat judder.
+	mult := 2.0
+	if fps >= 45 {
+		mult = 3.0
+	}
+	d := time.Duration(float64(time.Second) / (fps * mult))
 	const (
-		minInterval = 3500 * time.Microsecond
+		minInterval = 2500 * time.Microsecond
 		maxInterval = 20 * time.Millisecond
 	)
 	if d < minInterval {

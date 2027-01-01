@@ -37,10 +37,16 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build Go core xcframework (ios/arm64)
+      - name: Setup Rust toolchain (aarch64-apple-ios)
         run: |
-          chmod +x scripts/build-ios-core.sh
-          bash scripts/build-ios-core.sh --slice device --copy-to ios/Frameworks
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Build Xo Rust Core xcframework (ios/arm64)
+        run: |
+          chmod +x scripts/build-xo-core.sh
+          bash scripts/build-xo-core.sh --copy-to ios/Frameworks
           ls -lh ios/Frameworks/MyDouyinCore.xcframework/
 
       - name: Generate Xcode project & build unsigned MyDouyin.app

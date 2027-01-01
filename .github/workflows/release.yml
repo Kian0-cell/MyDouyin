@@ -42,11 +42,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Build Xo Rust Core DLL (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          cd xo
+          cargo build --release -p xo-ffi
+          ls -lh target/release/xo_core.dll
+
       - name: Build XoDouyin (${{ matrix.platform }})
         shell: bash
         run: |
           go tool mygo build -platform "${{ matrix.platform }}" -o build/release
           mkdir -p dist
+          if [ -f xo/target/release/xo_core.dll ]; then
+            cp -v xo/target/release/xo_core.dll dist/
+          fi
           find build/release -maxdepth 3 -type f \( \
             -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.pkg' \
             -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \

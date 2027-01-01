@@ -27,18 +27,18 @@ func TestSnapStandardFPS(t *testing.T) {
 }
 
 func TestPacingIntervalSupportsMultiFPS(t *testing.T) {
-	// 25fps -> 20ms (50Hz exact harmonic), 30fps -> ~16.67ms, 60fps -> ~8.33ms, 120fps -> ~4.17ms.
+	// 25fps -> 20ms (50Hz exact harmonic), 30fps -> ~16.67ms, 60fps -> ~5.56ms (3x), 120fps -> ~2.78ms (3x).
 	if d := pacingInterval(25, 0); d != 20*time.Millisecond {
 		t.Fatalf("25fps interval = %v, want 20ms", d)
 	}
 	if d := pacingInterval(30, 0); d < 16*time.Millisecond || d > 17*time.Millisecond {
 		t.Fatalf("30fps interval = %v, want ~16.67ms", d)
 	}
-	if d := pacingInterval(60, 0); d < 8*time.Millisecond || d > 9*time.Millisecond {
-		t.Fatalf("60fps interval = %v, want ~8.33ms", d)
+	if d := pacingInterval(60, 0); d < 5*time.Millisecond || d > 6*time.Millisecond {
+		t.Fatalf("60fps interval = %v, want ~5.56ms", d)
 	}
-	if d := pacingInterval(120, 0); d < 4*time.Millisecond || d > 4500*time.Microsecond {
-		t.Fatalf("120fps interval = %v, want ~4.17ms", d)
+	if d := pacingInterval(120, 0); d < 2500*time.Microsecond || d > 3*time.Millisecond {
+		t.Fatalf("120fps interval = %v, want ~2.78ms", d)
 	}
 	// Explicit 25fps cap on a 60fps stream slows pacing to 20ms to save GPU/VSR power.
 	if d := pacingInterval(60, 25); d != 20*time.Millisecond {

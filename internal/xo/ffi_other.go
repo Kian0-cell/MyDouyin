@@ -1,0 +1,13 @@
+//go:build !windows
+
+package xo
+
+import "errors"
+
+func nativeStart(_, _, _ string) (string, string, string, error) {
+	return "", "", "", errors.New("xo dynamic bridge not configured on this OS")
+}
+
+func nativeStop() {}
+
+func nativeTrim(_ int) {}

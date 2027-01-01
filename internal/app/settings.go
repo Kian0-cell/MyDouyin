@@ -28,6 +28,7 @@ import (
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
 	"douyin/internal/plugin"
+	"douyin/internal/xo"
 	"douyin/internal/yt"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -4943,8 +4944,12 @@ func (a *app) settingsAboutBody(s *settingsUI) {
 						ui.Text(c, tl(ver)).FontSize(11).FontWeight(700).TextColor(pal.accent).SingleLine()
 					})
 				})
-				ui.Text(c, tl("跨平台原生桌面影音 · 内置 D3D11 边缘收细超分 · 零裁剪智能无黑边")).
+				ui.Text(c, tl("跨平台原生桌面影音 · 自研 Xo Rust 内核 · D3D11 边缘收细超分 · 零裁剪智能无黑边")).
 					FontSize(12).TextColor(pal.muted).SingleLine()
+				if xo.Default().Active() {
+					xoLabel := "Xo Rust 内核运行中 · " + xo.Default().Version()
+					ui.Text(c, tl(xoLabel)).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
+				}
 			})
 		})
 	}

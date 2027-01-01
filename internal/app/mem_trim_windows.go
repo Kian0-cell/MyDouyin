@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"runtime/debug"
 	"syscall"
+
+	"douyin/internal/xo"
 )
 
 var (
@@ -19,6 +21,7 @@ var (
 // hiding to tray, or closing a WebView (never mid-playback, so active audio
 // ring buffers and video frames never suffer page-fault stutters).
 func trimOSMemory() {
+	xo.Default().Trim(1)
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
 		dt.CloseIdleConnections()
 	}

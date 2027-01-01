@@ -1,0 +1,209 @@
+// Package xo embeds and communicates with the self-developed Xo Rust Core
+// (`xo_core.dll` / `libxo_core.a`) from Desktop Go without requiring CGO.
+package xo
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Config matches xo_protocol::CoreConfig.
+type Config struct {
+	DeviceID    string `json:"deviceId,omitempty"`
+	DeviceName  string `json:"deviceName,omitempty"`
+	AppVersion  string `json:"appVersion,omitempty"`
+	SystemProxy string `json:"systemProxy,omitempty"`
+	APIPort     int    `json:"apiPort,omitempty"`
+}
+
+// Info matches xo_protocol::CoreInfo returned by XoCoreStart.
+type Info struct {
+	APIBaseURL   string `json:"apiBaseUrl"`
+	MediaBaseURL string `json:"mediaBaseUrl"`
+	RemoteWebURL string `json:"remoteWebUrl"`
+	Token        string `json:"token"`
+	Error        string `json:"error"`
+	Engine       string `json:"engine"`
+	Version      string `json:"version"`
+}
+
+// Health matches xo_protocol::HealthResponse.
+type Health struct {
+	OK             bool   `json:"ok"`
+	Engine         string `json:"engine"`
+	Version        string `json:"version"`
+	Protocol       string `json:"protocol"`
+	UptimeSec      uint64 `json:"uptimeSec"`
+	ModesCount     int    `json:"modesCount"`
+	ActiveSessions int    `json:"activeSessions"`
+}
+
+// ProgressPayload matches xo_protocol::ProgressRequest.
+type ProgressPayload struct {
+	Source      string `json:"source"`
+	ID          string `json:"id"`
+	Title       string `json:"title,omitempty"`
+	Author      string `json:"author,omitempty"`
+	Cover       string `json:"cover,omitempty"`
+	PositionSec int    `json:"positionSec"`
+	DurationSec int    `json:"durationSec"`
+	Episode     int    `json:"episode,omitempty"`
+}
+
+// Runtime manages the process-wide embedded Xo Rust Core instance.
+type Runtime struct {
+	mu      sync.RWMutex
+	active  bool
+	info    Info
+	ver     string
+	dllPath string
+	client  *http.Client
+}
+
+var defaultRuntime = &Runtime{
+	client: &http.Client{Timeout: 5 * time.Second},
+}
+
+// Default returns the process-wide Xo Rust Core runtime.
+func Default() *Runtime { return defaultRuntime }
+
+// Active reports whether the embedded Xo Rust Core is running.
+func (r *Runtime) Active() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.active
+}
+
+// Info returns the startup info of the running Xo Rust Core.
+func (r *Runtime) Info() Info {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.info
+}
+
+// Version returns the loaded Xo Rust Core version banner (e.g. "xo-rust/0.1.0 (xo-1)").
+func (r *Runtime) Version() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.ver
+}
+
+// DLLPath returns the resolved shared library path that was loaded.
+func (r *Runtime) DLLPath() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dllPath
+}
+
+// Start boots the native Xo Rust Core via dynamic FFI.
+func (r *Runtime) Start(dataDir, cacheDir string, cfg Config) (Info, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active {
+		return r.info, nil
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return Info{}, err
+	}
+	rawInfo, ver, libPath, err := nativeStart(dataDir, cacheDir, string(cfgBytes))
+	if err != nil {
+		return Info{}, err
+	}
+	var info Info
+	if err := json.Unmarshal([]byte(rawInfo), &info); err != nil {
+		nativeStop()
+		return Info{}, fmt.Errorf("xo: decode CoreInfo: %w", err)
+	}
+	if info.Error != "" {
+		nativeStop()
+		return Info{}, errors.New("xo: " + info.Error)
+	}
+	r.active = true
+	r.info = info
+	r.ver = ver
+	r.dllPath = libPath
+	return info, nil
+}
+
+// Stop gracefully shuts down the embedded Xo Rust Core.
+func (r *Runtime) Stop() {
+	r.mu.Lock()
+	wasActive := r.active
+	r.active = false
+	r.info = Info{}
+	r.mu.Unlock()
+	if wasActive {
+		nativeStop()
+	}
+}
+
+// Trim instructs Xo Rust Core to drop cached images/idle buffers (level 1 or 2).
+func (r *Runtime) Trim(level int) {
+	if !r.Active() {
+		return
+	}
+	nativeTrim(level)
+}
+
+// Health queries GET /api/v1/health on the running Xo Rust Core.
+func (r *Runtime) Health(ctx context.Context) (Health, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return Health{}, errors.New("xo: core not active")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/health", nil)
+	if err != nil {
+		return Health{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return Health{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Health{}, fmt.Errorf("xo: health HTTP %d", resp.StatusCode)
+	}
+	var h Health
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		return Health{}, err
+	}
+	return h, nil
+}
+
+// ReportProgress asynchronously mirrors watch history & resume progress into Xo's atomic store.
+func (r *Runtime) ReportProgress(p ProgressPayload) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || p.ID == "" {
+		return
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/play/progress", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Xo-Token", tok)
+		resp, err := r.client.Do(req)
+		if err == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
+}

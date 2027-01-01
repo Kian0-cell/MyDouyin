@@ -40,6 +40,7 @@ import (
 	"douyin/internal/rr"
 	"douyin/internal/tiktok"
 	"douyin/internal/tvbox"
+	"douyin/internal/xo"
 	"douyin/internal/xm"
 	"douyin/internal/yt"
 )
@@ -7475,6 +7476,19 @@ func Run() error {
 	mygo.App.OnSecondInstance(func(args []string, _ string) { cliQueue.push(args) })
 	previous := startLog(logDir()) // after the lock: a second instance would rotate the first's log
 	media.SyncLoopbackProxy()
+	if xoDataDir, derr := os.UserConfigDir(); derr == nil {
+		xoCacheDir, _ := appUserCacheDir()
+		if xinfo, xerr := xo.Default().Start(
+			filepath.Join(xoDataDir, "Douyin", "xo"),
+			filepath.Join(xoCacheDir, "Douyin", "xo-cache"),
+			xo.Config{DeviceName: "XoDouyin-Desktop", AppVersion: mygo.App.Version()},
+		); xerr == nil {
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			defer xo.Default().Stop()
+		} else {
+			log.Printf("xo-rust: standby (%v)", xerr)
+		}
+	}
 	stopWebViewProxy := startDefaultWebViewSmartProxy()
 	defer stopWebViewProxy()
 	var (

@@ -1006,17 +1006,20 @@ func (e *mfEngine) Frame(time.Time) (media.Picture, bool, bool) {
 				}
 			}
 			i := (e.shown + 1) % ringSize
-			transferred := e.transfer(i, int(w), int(h))
+			// Fast non-blocking probe on the next slot first; if the compositor still
+			// holds it, try remaining free slots with 0ms before waiting up to 16ms on
+			// the primary target slot — guarantees zero wasted 4K GPU passes AND zero drops.
+			transferred := e.transferTimeout(i, int(w), int(h), 0)
 			if !transferred && ringSize > 2 {
-				// If the next ring slot's keyed mutex is momentarily held by the
-				// compositor (e.g. 4K 60-120fps VSR), scan remaining free ring slots
-				// instead of stalling or dropping a frame.
 				for step := 1; step < ringSize-1 && !transferred; step++ {
 					alt := (i + step) % ringSize
-					if alt != e.shown && e.transfer(alt, int(w), int(h)) {
+					if alt != e.shown && e.transferTimeout(alt, int(w), int(h), 0) {
 						i, transferred = alt, true
 					}
 				}
+			}
+			if !transferred {
+				transferred = e.transferTimeout(i, int(w), int(h), 16)
 			}
 			if !transferred && e.vdev != nil && videoDeviceRemoved(e.vdev.dev) {
 				// Auto-recover from GPU TDR / sleep-wake / hybrid-GPU switch.
@@ -1102,6 +1105,10 @@ func (e *mfEngine) pollFirst() {
 // transfer converts the picture due into texture i of the ring, which it
 // makes, or makes again at another size, under its keyed mutex.
 func (e *mfEngine) transfer(i, w, h int) bool {
+	return e.transferTimeout(i, w, h, 16)
+}
+
+func (e *mfEngine) transferTimeout(i, w, h int, acquireTimeout uintptr) bool {
 	f := &e.ring[i]
 	mode := GetSuperResMode()
 	colorPreset := GetVideoColorPreset()
@@ -1110,7 +1117,7 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 		if mode != SuperResOff {
 			outW, outH = vsrOutputSize(w, h)
 		}
-		if e.transferWithVSR(f, w, h, outW, outH, mode, GetSuperResStrength()) {
+		if e.transferWithVSR(f, w, h, outW, outH, mode, GetSuperResStrength(), acquireTimeout) {
 			return true
 		}
 	}
@@ -1120,7 +1127,6 @@ func (e *mfEngine) transfer(i, w, h int) bool {
 			return false
 		}
 	}
-	const acquireTimeout = 8 // ms: avoid stalling UI thread; caller falls back to next ring slot
 	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
 		return false
 	}
@@ -1369,7 +1375,13 @@ func (e *mfEngine) observePTS(pts int64) {
 	if e.fpsEMA <= 0 {
 		e.fpsEMA = float64(dp)
 	} else {
-		e.fpsEMA = e.fpsEMA*0.8 + float64(dp)*0.2
+		// Reject sudden 2.5x+ single-frame B-frame/decode hiccup spikes so 4K/2K
+		// frame pacing stays rock-steady instead of oscillating between 30 and 60fps.
+		if float64(dp) > e.fpsEMA*2.5 || float64(dp) < e.fpsEMA*0.4 {
+			e.fpsEMA = e.fpsEMA*0.95 + float64(dp)*0.05
+		} else {
+			e.fpsEMA = e.fpsEMA*0.85 + float64(dp)*0.15
+		}
 	}
 	if e.fpsEMA > 0 {
 		snapped := snapStandardFPS(1e7 / e.fpsEMA)

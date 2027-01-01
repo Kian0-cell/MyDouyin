@@ -1139,9 +1139,10 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	call(ctx, ctxIASetPrimTopology, d3dTopologyTriangleList)
 	// Shader dispatch:
 	// - SuperResUltra or <=2.5M px (non-HFR) outputs: full 14-tap Dual-Scale Anime4K + 9-Tap RCAS + Wide Clarity.
-	// - High-pixel-rate 4K/60fps OR 90-120fps 2K+ outputs (Light/Medium/Strong): 10-tap 4K Edge-Thinning + 9-Tap RCAS + Micro-Clarity.
+	// - High-pixel-rate 2K/4K (>2.5M px or >=48fps 2K+/4K): 10-tap 4K Edge-Thinning + 9-Tap RCAS + Micro-Clarity
+	//   to keep 4 GB–8 GB GPUs locked at rock-steady 60/120fps without frame-time spikes.
 	ps := v.cas.ps
-	highFPS := ActiveVideoFPS() >= 85 && outW*outH > 2_000_000
+	highFPS := ActiveVideoFPS() >= 48 && outW*outH >= 2_000_000
 	if strength != SuperResUltra && v.cas.psFast != 0 && (outW*outH > 2_500_000 || highFPS || (inW*inH >= 2_000_000 && v.upscaled)) {
 		ps = v.cas.psFast
 	}
@@ -1152,12 +1153,15 @@ func (v *d3d11VSR) runCASPass(ctx, srv, rawSRV, rtv uintptr, inW, inH, srvW, srv
 	call(ctx, ctxPSSetShaderResources, 0, 2, uintptr(unsafe.Pointer(&srvs[0])))
 	call(ctx, ctxDraw, 3, 0)
 
-	// Reset all immediate-context pipeline stages so Media Foundation's shared
-	// DXVA decoder & TransferVideoFrame never inherit dirty shaders/viewports.
-	call(ctx, ctxClearState)
+	// Unbind only SRVs and RTV instead of calling heavy ctxClearState() every
+	// frame, avoiding driver command-queue pipeline flushes that cause 2K/4K FPS jitter.
+	var nullSRVs [2]uintptr
+	var nullRTV uintptr
+	call(ctx, ctxPSSetShaderResources, 0, 2, uintptr(unsafe.Pointer(&nullSRVs[0])))
+	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&nullRTV)), 0)
 }
 
-func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength) bool {
+func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mode SuperResMode, strength SuperResStrength, acquireTimeout uintptr) bool {
 	if e.vdev == nil {
 		return false
 	}
@@ -1178,6 +1182,14 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 			return false
 		}
 	}
+
+	// Acquire the shared ring slot's keyed mutex BEFORE running TransferVideoFrame
+	// or 2x VideoProcessorBlt! If the compositor is still presenting this slot,
+	// we fail fast without wasting a full 4K GPU decode + VSR pass.
+	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
+		return false
+	}
+	defer call(f.mutex, keyedReleaseSync, 0)
 
 	// 1. Decode native frame into private input texture via Media Foundation
 	// (or WIC software MFT upload when swDecode is active for non-8-aligned streams).
@@ -1201,12 +1213,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 				return false
 			}
 		}
-		const acquireTimeout = 8
-		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
-			return false
-		}
 		v.runCASPass(e.vdev.ctx, v.upSRV, v.srcSRV, f.rtv, inW, inH, v.upTexW, v.upTexH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
-		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
 
@@ -1219,12 +1226,7 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 				return false
 			}
 		}
-		const acquireTimeout = 8
-		if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
-			return false
-		}
 		v.runCASPass(e.vdev.ctx, v.srcSRV, v.srcSRV, f.rtv, inW, inH, v.srcTexW, v.srcTexH, v.srcTexW, v.srcTexH, targetW, targetH, strength, GetSuperResSplitCompare())
-		call(f.mutex, keyedReleaseSync, 0)
 		return true
 	}
 
@@ -1236,13 +1238,8 @@ func (e *mfEngine) transferWithVSR(f *sharedFrame, inW, inH, outW, outH int, mod
 			return false
 		}
 	}
-	const acquireTimeout = 100
-	if hr := call(f.mutex, keyedAcquireSync, 0, acquireTimeout); failed(hr) || hr == 0x102 {
-		return false
-	}
 	stream := vpStream{Enable: 1, pInputSurface: v.srcIV}
 	hr := call(v.vctx, vctxVideoProcessorBlt, v.proc, f.ov, 0, 1, uintptr(unsafe.Pointer(&stream)))
-	call(f.mutex, keyedReleaseSync, 0)
 	if failed(hr) {
 		v.failed = true
 		return false
