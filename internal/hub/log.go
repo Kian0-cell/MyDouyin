@@ -66,6 +66,8 @@ type Log struct {
 	now                 func() time.Time
 	writeFn             func(path string, data []byte) error
 	onRecord            func(Item)
+	onBookmark          func(Item, bool)
+	onSearch            func(string, Source)
 }
 
 // Pause is where 无痕模式 is on: everywhere or nowhere, but for the sources set
@@ -237,6 +239,26 @@ func (l *Log) SetOnRecord(fn func(Item)) {
 	l.mu.Unlock()
 }
 
+// SetOnBookmark registers an optional callback notified whenever a bookmark is added or removed.
+func (l *Log) SetOnBookmark(fn func(Item, bool)) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.onBookmark = fn
+	l.mu.Unlock()
+}
+
+// SetOnSearch registers an optional callback notified whenever a search query is recorded.
+func (l *Log) SetOnSearch(fn func(string, Source)) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.onSearch = fn
+	l.mu.Unlock()
+}
+
 func (l *Log) record(items []Item, synced bool) {
 	if l == nil || len(items) == 0 {
 		return
@@ -386,7 +408,6 @@ func (l *Log) RecordSearch(q string, source Source) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	for i, old := range l.searches {
 		if old.Source == source && strings.EqualFold(old.Text, q) {
 			l.searches = append(l.searches[:i], l.searches[i+1:]...)
@@ -400,6 +421,11 @@ func (l *Log) RecordSearch(q string, source Source) {
 	l.searches[i] = query
 	l.pruneSearchesLocked()
 	l.scheduleLocked()
+	cb := l.onSearch
+	l.mu.Unlock()
+	if cb != nil {
+		cb(q, source)
+	}
 }
 
 // SetSearchRetentionDays sets how many days search history is kept (0 uses

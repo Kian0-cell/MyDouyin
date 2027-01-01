@@ -16,6 +16,7 @@ import (
 
 	"douyin/internal/bili"
 	"douyin/internal/hub"
+	"douyin/internal/xo"
 )
 
 // biliRootKind selects which top-level MyBili tab is active in the dock.
@@ -369,6 +370,11 @@ func (b *biliApp) initImages(a *app) {
 	im := newImages(func(u string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
 		defer cancel()
+		if xo.Default().Active() && (strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")) {
+			if data, _, err := xo.Default().FetchImage(ctx, u, "https://www.bilibili.com/"); err == nil && len(data) > 0 {
+				return data, nil
+			}
+		}
 		return svc.FetchImage(ctx, u)
 	}, a.post)
 	if a.cacheDir != "" {

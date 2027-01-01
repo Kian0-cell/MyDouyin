@@ -58,6 +58,27 @@ func (a *app) openHubLog() {
 			Episode:     it.Episode,
 		})
 	})
+	l.SetOnBookmark(func(it hub.Item, add bool) {
+		if !xo.Default().Active() || it.ID == "" {
+			return
+		}
+		xo.Default().SyncBookmark(xo.ProgressPayload{
+			Source:      string(it.Source),
+			ID:          it.ID,
+			Title:       it.Title,
+			Author:      it.Author,
+			Cover:       it.Cover,
+			PositionSec: int(it.Progress / time.Second),
+			DurationSec: int(it.Duration / time.Second),
+			Episode:     it.Episode,
+		}, add)
+	})
+	l.SetOnSearch(func(q string, _ hub.Source) {
+		if !xo.Default().Active() || q == "" {
+			return
+		}
+		xo.Default().SyncSearch(q)
+	})
 	a.hub = l
 }
 

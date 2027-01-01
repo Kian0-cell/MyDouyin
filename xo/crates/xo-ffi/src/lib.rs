@@ -192,6 +192,7 @@ pub extern "C" fn XoCoreSignDouyin(
         let q = cstr_to_string(query);
         let b = cstr_to_string(body);
         let ua = cstr_to_string(user_agent);
+        xo_server::record_sign_served();
         xo_providers::douyin_sign::sign_abogus(&q, &b, &ua)
     })
     .unwrap_or_default();

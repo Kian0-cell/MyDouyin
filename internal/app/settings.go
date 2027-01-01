@@ -5122,12 +5122,53 @@ func (a *app) settingsAboutBody(s *settingsUI) {
 			})
 		})
 	}
+	s.group("自研 Xo Rust 内核（路线 A）", func() {
+		a.xoCoreStatusRows(c, s.row)
+	})
 	s.group("备份与同步", func() {
 		a.backupInlineRows(c, s.row, s.disclosure)
 		a.sessionVaultSettingsRow(c, s.row)
 	})
 	s.group("关于与更新", func() {
 		a.updateRows(c, s.row)
+	})
+}
+
+func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) {
+	if !xo.Default().Active() {
+		row("Xo Rust 内核状态", "当前待机（未在程序目录检测到 xo_core.dll，热更新或下次检查更新时将从 R2 自动静默补齐）", func() {
+			ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
+				Background(pal.hover).Children(func() {
+				ui.Text(c, tl("待机中")).FontSize(11.5).TextColor(pal.muted).SingleLine()
+			})
+		})
+		return
+	}
+	h := xo.Default().LiveHealth(func() { a.post(func() { a.redraw() }) })
+	cacheMB := float64(h.ImageCacheBytes) / (1024 * 1024)
+	hitRate := 0.0
+	if h.ImagesServed > 0 {
+		hitRate = float64(h.ImageCacheHits) * 100 / float64(h.ImagesServed)
+	}
+	summary := fmt.Sprintf("%s · %d 平台协议 · Rust 56 MiB 封面缓存 %.1f MB（%d 张，命中 %.0f%%）· 纯 Rust 签名 %d 次 · 活跃流 %d",
+		xo.Default().Version(), h.ModesCount, cacheMB, h.ImageCacheEntries, hitRate, h.SignsServed, h.ActiveSessions)
+	row("Xo Rust 内核运行中", summary, func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			if ui.Button(c.Key("xo-refresh"), tl("刷新")).Clicked() {
+				xo.Default().RefreshHealthAsync(func() { a.post(func() { a.redraw() }) })
+			}
+			if ui.Button(c.Key("xo-trim"), tl("释放 Rust 缓存")).Clicked() {
+				xo.Default().Trim(1)
+				xo.Default().RefreshHealthAsync(func() { a.post(func() { a.redraw() }) })
+				a.toast = "已释放 Xo Rust 图片缓存"
+			}
+		})
+	})
+	row("已托管模块", "抖音纯 Rust SM3+a_bogus 签名 · 7 天 AES-256-GCM 密库 · 抖音/B站封面 HTTP/2 LRU · 历史/收藏/搜索原子同步 · 7 平台 Rust 引擎", func() {
+		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
+			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
+			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
+		})
 	})
 }
 

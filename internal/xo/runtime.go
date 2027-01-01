@@ -37,13 +37,19 @@ type Info struct {
 
 // Health matches xo_protocol::HealthResponse.
 type Health struct {
-	OK             bool   `json:"ok"`
-	Engine         string `json:"engine"`
-	Version        string `json:"version"`
-	Protocol       string `json:"protocol"`
-	UptimeSec      uint64 `json:"uptimeSec"`
-	ModesCount     int    `json:"modesCount"`
-	ActiveSessions int    `json:"activeSessions"`
+	OK                bool   `json:"ok"`
+	Engine            string `json:"engine"`
+	Version           string `json:"version"`
+	Protocol          string `json:"protocol"`
+	UptimeSec         uint64 `json:"uptimeSec"`
+	ModesCount        int    `json:"modesCount"`
+	ActiveSessions    int    `json:"activeSessions"`
+	ImageCacheBytes   uint64 `json:"imageCacheBytes"`
+	ImageCacheEntries int    `json:"imageCacheEntries"`
+	ImagesServed      uint64 `json:"imagesServed"`
+	ImageCacheHits    uint64 `json:"imageCacheHits"`
+	StreamsServed     uint64 `json:"streamsServed"`
+	SignsServed       uint64 `json:"signsServed"`
 }
 
 // ProgressPayload matches xo_protocol::ProgressRequest.
@@ -60,12 +66,15 @@ type ProgressPayload struct {
 
 // Runtime manages the process-wide embedded Xo Rust Core instance.
 type Runtime struct {
-	mu      sync.RWMutex
-	active  bool
-	info    Info
-	ver     string
-	dllPath string
-	client  *http.Client
+	mu           sync.RWMutex
+	active       bool
+	info         Info
+	ver          string
+	dllPath      string
+	client       *http.Client
+	lastHealth   Health
+	lastHealthAt time.Time
+	healthBusy   bool
 }
 
 var defaultRuntime = &Runtime{
@@ -179,7 +188,182 @@ func (r *Runtime) Health(ctx context.Context) (Health, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
 		return Health{}, err
 	}
+	r.mu.Lock()
+	r.lastHealth = h
+	r.lastHealthAt = time.Now()
+	r.mu.Unlock()
 	return h, nil
+}
+
+// LiveHealth returns the latest cached Xo Rust Core health snapshot without blocking the UI thread,
+// automatically kicking off a throttled background refresh every 3 seconds when active.
+func (r *Runtime) LiveHealth(onUpdated func()) Health {
+	r.mu.Lock()
+	active := r.active
+	h := r.lastHealth
+	stale := time.Since(r.lastHealthAt) > 3*time.Second
+	busy := r.healthBusy
+	if active && stale && !busy {
+		r.healthBusy = true
+	} else {
+		stale = false
+	}
+	r.mu.Unlock()
+	if stale {
+		go func() {
+			defer func() {
+				r.mu.Lock()
+				r.healthBusy = false
+				r.mu.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := r.Health(ctx); err == nil && onUpdated != nil {
+				onUpdated()
+			}
+		}()
+	}
+	return h
+}
+
+// RefreshHealthAsync forces an immediate background refresh of Xo Rust Core telemetry.
+func (r *Runtime) RefreshHealthAsync(onUpdated func()) {
+	if !r.Active() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := r.Health(ctx); err == nil && onUpdated != nil {
+			onUpdated()
+		}
+	}()
+}
+
+// Suggest queries pure-Rust search suggestions / hot search words via GET /api/v1/search/suggest.
+func (r *Runtime) Suggest(ctx context.Context, mode, query string) ([]string, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return nil, errors.New("xo: core not active")
+	}
+	q := url.Values{}
+	if mode != "" {
+		q.Set("mode", mode)
+	}
+	if query != "" {
+		q.Set("q", query)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/search/suggest?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("xo: suggest HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Words []string `json:"words"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Words, nil
+}
+
+// SyncBookmark asynchronously mirrors Desktop bookmarks into Xo Rust Core's atomic store.
+func (r *Runtime) SyncBookmark(p ProgressPayload, add bool) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || p.Source == "" || p.ID == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var (
+			req *http.Request
+			err error
+		)
+		if add {
+			body, merr := json.Marshal(struct {
+				Source      string `json:"source"`
+				ID          string `json:"id"`
+				Title       string `json:"title,omitempty"`
+				Author      string `json:"author,omitempty"`
+				Cover       string `json:"cover,omitempty"`
+				PositionSec int    `json:"positionSec,omitempty"`
+				DurationSec int    `json:"durationSec,omitempty"`
+				Episode     int    `json:"episode,omitempty"`
+				UpdatedAt   string `json:"updatedAt"`
+			}{
+				Source:      p.Source,
+				ID:          p.ID,
+				Title:       p.Title,
+				Author:      p.Author,
+				Cover:       p.Cover,
+				PositionSec: p.PositionSec,
+				DurationSec: p.DurationSec,
+				Episode:     p.Episode,
+				UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+			})
+			if merr != nil {
+				return
+			}
+			req, err = http.NewRequestWithContext(ctx, http.MethodPut, base+"/api/v1/hub/bookmarks", bytes.NewReader(body))
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+		} else {
+			q := url.Values{"source": {p.Source}, "id": {p.ID}}
+			req, err = http.NewRequestWithContext(ctx, http.MethodDelete, base+"/api/v1/hub/bookmarks?"+q.Encode(), nil)
+		}
+		if err != nil {
+			return
+		}
+		req.Header.Set("X-Xo-Token", tok)
+		resp, derr := r.client.Do(req)
+		if derr == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
+}
+
+// SyncSearch asynchronously mirrors recent search queries into Xo Rust Core's atomic store.
+func (r *Runtime) SyncSearch(query string) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || query == "" {
+		return
+	}
+	body, err := json.Marshal(struct {
+		Q string `json:"q"`
+	}{Q: query})
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/search/recent", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Xo-Token", tok)
+		resp, derr := r.client.Do(req)
+		if derr == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
 }
 
 // ReportProgress asynchronously mirrors watch history & resume progress into Xo's atomic store.

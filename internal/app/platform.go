@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/media"
 	"douyin/internal/tiktok"
+	"douyin/internal/xo"
 )
 
 type platformSnapshot struct {
@@ -280,11 +282,21 @@ func (a *app) liveOptions() media.StreamOptions {
 }
 
 // fetchImage routes cover/avatar downloads to the matching platform client so
-// TikTok CDN images use the configured proxy, Referer, and cookies.
+// TikTok CDN images use the configured proxy, Referer, and cookies, while
+// domestic public images offload to Xo Rust Core's pooled HTTP/2 + 56 MiB
+// zero-GC LRU cache when xo_core.dll is active (with transparent Go fallback).
 func (a *app) fetchImage(u string) ([]byte, error) {
 	if strings.Contains(u, "tiktok") || (a.isTikTok() && a.tt != nil) {
 		if c := a.tt; c != nil {
 			return c.Image(u)
+		}
+	}
+	if xo.Default().Active() && (strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")) {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		data, _, err := xo.Default().FetchImage(ctx, u, "https://www.douyin.com/")
+		cancel()
+		if err == nil && len(data) > 0 {
+			return data, nil
 		}
 	}
 	if a.c != nil {

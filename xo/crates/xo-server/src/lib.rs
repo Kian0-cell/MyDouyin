@@ -8,8 +8,16 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+static GLOBAL_SIGNS_SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Records one native Rust signature computed by either C-ABI `XoCoreSignDouyin` or HTTP `/api/v1/sign/douyin`.
+pub fn record_sign_served() {
+    GLOBAL_SIGNS_SERVED.fetch_add(1, Ordering::Relaxed);
+}
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -178,7 +186,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/media/register", post(handle_register_media))
         .route("/api/v1/search", get(handle_search))
         .route("/api/v1/search/suggest", get(handle_suggest))
-        .route("/api/v1/search/recent", delete(handle_forget_search))
+        .route(
+            "/api/v1/search/recent",
+            post(handle_record_search).delete(handle_forget_search),
+        )
         .route("/api/v1/play", post(handle_play))
         .route("/api/v1/play/{id}", delete(handle_close_play))
         .route("/api/v1/play/progress", post(handle_progress))
@@ -281,6 +292,7 @@ fn api_err_response(err: ApiError) -> Response {
 type ApiResult<T> = Result<Json<T>, Response>;
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let ms = state.media.stats();
     Json(HealthResponse {
         ok: true,
         engine: XO_ENGINE_NAME.into(),
@@ -289,6 +301,12 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         uptime_sec: state.started_at.elapsed().as_secs(),
         modes_count: state.providers.len(),
         active_sessions: state.media.active_stream_count(),
+        image_cache_bytes: ms.image_cache_bytes,
+        image_cache_entries: ms.image_cache_entries,
+        images_served: ms.images_served,
+        image_cache_hits: ms.image_cache_hits,
+        streams_served: ms.streams_served,
+        signs_served: GLOBAL_SIGNS_SERVED.load(Ordering::Relaxed),
     })
 }
 
@@ -520,6 +538,22 @@ async fn handle_suggest(
         .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
     let res = provider.suggest(&q.q).await.map_err(api_err_response)?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct RecordSearchRequest {
+    q: String,
+}
+
+async fn handle_record_search(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RecordSearchRequest>,
+) -> ApiResult<Value> {
+    state
+        .storage
+        .record_search(&req.q)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -889,6 +923,7 @@ async fn handle_sign_douyin(
         req.user_agent.as_str()
     };
     let a_bogus = xo_providers::douyin_sign::sign_abogus(&req.query, &req.body, ua);
+    record_sign_served();
     let ms_token = state
         .storage
         .vault

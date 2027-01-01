@@ -19,10 +19,14 @@ func (l *Log) ToggleBookmark(it Item) (saved bool) {
 		return false
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	key := it.Key()
+	cb := l.onBookmark
 	if _, exists := l.bookmarks[key]; exists {
 		l.dropBookmarkLocked(key)
+		l.mu.Unlock()
+		if cb != nil {
+			cb(it, false)
+		}
 		return false
 	}
 	if hist, ok := l.watched[key]; ok {
@@ -31,6 +35,10 @@ func (l *Log) ToggleBookmark(it Item) (saved bool) {
 	it.SavedAt = l.now().UTC()
 	l.bookmarks[key] = it
 	l.scheduleLocked()
+	l.mu.Unlock()
+	if cb != nil {
+		cb(it, true)
+	}
 	return true
 }
 
@@ -45,8 +53,13 @@ func (l *Log) SaveBookmark(it Item) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.saveBookmarkLocked(it)
+	savedItem := l.bookmarks[it.Key()]
+	cb := l.onBookmark
+	l.mu.Unlock()
+	if cb != nil {
+		cb(savedItem, true)
+	}
 }
 
 func (l *Log) saveBookmarkLocked(it Item) {
@@ -75,11 +88,16 @@ func (l *Log) RemoveBookmark(src Source, id string) bool {
 	}
 	key := Item{Source: src, ID: id}.Key()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if _, exists := l.bookmarks[key]; !exists {
+		l.mu.Unlock()
 		return false
 	}
 	l.dropBookmarkLocked(key)
+	cb := l.onBookmark
+	l.mu.Unlock()
+	if cb != nil {
+		cb(Item{Source: src, ID: id}, false)
+	}
 	return true
 }
 

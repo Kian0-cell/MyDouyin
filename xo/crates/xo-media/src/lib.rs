@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,8 @@ use uuid::Uuid;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 pub const HEAD_CACHE_BYTES: usize = 256 * 1024;
-pub const IMAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-pub const IMAGE_CACHE_MAX_ENTRIES: usize = 256;
+pub const IMAGE_CACHE_MAX_BYTES: usize = 56 * 1024 * 1024;
+pub const IMAGE_CACHE_MAX_ENTRIES: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
@@ -110,11 +111,24 @@ impl ImageLru {
     }
 }
 
+/// Snapshot of `MediaProxy` live memory & serving metrics.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaStats {
+    pub image_cache_bytes: u64,
+    pub image_cache_entries: usize,
+    pub images_served: u64,
+    pub image_cache_hits: u64,
+    pub streams_served: u64,
+}
+
 /// Core async media proxy shared across HTTP handlers.
 pub struct MediaProxy {
     client: Client,
     streams: RwLock<HashMap<String, StreamEntry>>,
     images: RwLock<ImageLru>,
+    images_served: AtomicU64,
+    image_cache_hits: AtomicU64,
+    streams_served: AtomicU64,
 }
 
 impl MediaProxy {
@@ -138,7 +152,21 @@ impl MediaProxy {
             client,
             streams: RwLock::new(HashMap::new()),
             images: RwLock::new(ImageLru::new()),
+            images_served: AtomicU64::new(0),
+            image_cache_hits: AtomicU64::new(0),
+            streams_served: AtomicU64::new(0),
         })
+    }
+
+    pub fn stats(&self) -> MediaStats {
+        let img = self.images.read();
+        MediaStats {
+            image_cache_bytes: img.total_bytes as u64,
+            image_cache_entries: img.map.len(),
+            images_served: self.images_served.load(Ordering::Relaxed),
+            image_cache_hits: self.image_cache_hits.load(Ordering::Relaxed),
+            streams_served: self.streams_served.load(Ordering::Relaxed),
+        }
     }
 
     pub fn client(&self) -> &Client {
@@ -222,6 +250,7 @@ impl MediaProxy {
             req = req.headers(hmap);
             match req.send().await {
                 Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 206 => {
+                    self.streams_served.fetch_add(1, Ordering::Relaxed);
                     return Ok(resp);
                 }
                 Ok(resp) => {
@@ -235,10 +264,12 @@ impl MediaProxy {
         Err(last_err.unwrap_or_else(|| MediaError::NotFound(id.to_string())))
     }
 
-    /// Fetches an external image through the bounded LRU cache with SSRF protection.
+    /// Fetches an external image through the bounded 56 MiB LRU cache with SSRF protection.
     pub async fn fetch_image(&self, raw_url: &str, referer: Option<&str>) -> Result<CachedImage> {
         validate_public_http_url(raw_url)?;
         if let Some(hit) = self.images.read().get(raw_url) {
+            self.images_served.fetch_add(1, Ordering::Relaxed);
+            self.image_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
         let mut req = self.client.get(raw_url);
@@ -261,6 +292,7 @@ impl MediaProxy {
             content_type,
         };
         self.images.write().insert(raw_url.to_string(), item.clone());
+        self.images_served.fetch_add(1, Ordering::Relaxed);
         Ok(item)
     }
 }

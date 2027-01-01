@@ -82,6 +82,18 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if !found || loaded.VerifyFp != "verify_fp_12h" || loaded.MsToken != "ms_token_12h" || loaded.ReplyPageUntilUnix != 1999999999 {
 		t.Fatalf("LoadVerifyState mismatch: found=%v got=%+v", found, loaded)
 	}
+
+	rt.SyncBookmark(ProgressPayload{Source: "bili", ID: "BV1xoFav", Title: "Xo Rust Bookmark"}, true)
+	rt.SyncSearch("XoRustRouteA")
+	time.Sleep(120 * time.Millisecond)
+
+	h2, err := rt.Health(ctx)
+	if err != nil {
+		t.Fatalf("second Health failed: %v", err)
+	}
+	if h2.SignsServed == 0 {
+		t.Fatalf("expected SignsServed >= 1 after SignDouyin, got %+v", h2)
+	}
 }
 
 func TestApplyPendingDLLUpdatePromotesValidMZAndCleansOld(t *testing.T) {

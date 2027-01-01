@@ -4636,6 +4636,27 @@ func (a *app) loadDouyinHot() {
 		return
 	}
 	go func() {
+		if xo.Default().Active() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			words, err := xo.Default().Suggest(ctx, "douyin", "")
+			cancel()
+			if err == nil && len(words) > 0 {
+				hot := make([]dy.Hot, 0, len(words))
+				for _, w := range words {
+					if strings.TrimSpace(w) != "" {
+						hot = append(hot, dy.Hot{Word: w})
+					}
+				}
+				if len(hot) > 0 {
+					a.post(func() {
+						if !a.hideDouyinHot {
+							a.hot = hot
+						}
+					})
+					return
+				}
+			}
+		}
 		if hot, err := a.c.HotSearch(); err == nil {
 			a.post(func() {
 				if !a.hideDouyinHot {

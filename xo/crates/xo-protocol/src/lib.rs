@@ -128,6 +128,18 @@ pub struct HealthResponse {
     pub uptime_sec: u64,
     pub modes_count: usize,
     pub active_sessions: usize,
+    #[serde(default)]
+    pub image_cache_bytes: u64,
+    #[serde(default)]
+    pub image_cache_entries: usize,
+    #[serde(default)]
+    pub images_served: u64,
+    #[serde(default)]
+    pub image_cache_hits: u64,
+    #[serde(default)]
+    pub streams_served: u64,
+    #[serde(default)]
+    pub signs_served: u64,
 }
 
 /// Standard structured API error matching the upstream error envelope.
