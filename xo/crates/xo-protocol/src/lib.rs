@@ -156,6 +156,10 @@ pub struct HealthResponse {
     pub live_messages_relayed: u64,
     #[serde(default)]
     pub writes_served: u64,
+    #[serde(default)]
+    pub player_experimental_enabled: bool,
+    #[serde(default)]
+    pub player_backend: String,
 }
 
 /// Standard structured API error matching the upstream error envelope.

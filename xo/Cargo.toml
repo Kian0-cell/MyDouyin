@@ -4,6 +4,7 @@ members = [
     "crates/xo-protocol",
     "crates/xo-storage",
     "crates/xo-media",
+    "crates/xo-player",
     "crates/xo-providers",
     "crates/xo-server",
     "crates/xo-ffi",
@@ -11,11 +12,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+aes = "0.8"
 aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "json", "query"] }
@@ -23,6 +25,7 @@ base64 = "0.22"
 brotli = "9"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+ctr = "0.9"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
@@ -47,6 +50,7 @@ uuid = { version = "1", features = ["v4"] }
 xo-protocol = { path = "crates/xo-protocol" }
 xo-storage = { path = "crates/xo-storage" }
 xo-media = { path = "crates/xo-media" }
+xo-player = { path = "crates/xo-player" }
 xo-providers = { path = "crates/xo-providers" }
 xo-server = { path = "crates/xo-server" }
 

@@ -5,6 +5,7 @@ package xo
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,9 +56,11 @@ type Health struct {
 	VaultSessions      int    `json:"vaultSessions"`
 	DanmakuServed       uint64 `json:"danmakuServed"`
 	DownloadsCompleted  uint64 `json:"downloadsCompleted"`
-	LiveWsActive        int    `json:"liveWsActive"`
-	LiveMessagesRelayed uint64 `json:"liveMessagesRelayed"`
-	WritesServed        uint64 `json:"writesServed"`
+	LiveWsActive              int    `json:"liveWsActive"`
+	LiveMessagesRelayed       uint64 `json:"liveMessagesRelayed"`
+	WritesServed              uint64 `json:"writesServed"`
+	PlayerExperimentalEnabled bool   `json:"playerExperimentalEnabled"`
+	PlayerBackend             string `json:"playerBackend"`
 }
 
 // ProgressPayload matches xo_protocol::ProgressRequest.
@@ -83,6 +86,9 @@ type Runtime struct {
 	lastHealth   Health
 	lastHealthAt time.Time
 	healthBusy   bool
+	lastPlayer   PlayerStatus
+	lastPlayerAt time.Time
+	playerBusy   bool
 }
 
 var defaultRuntime = &Runtime{
@@ -1182,4 +1188,276 @@ func (r *Runtime) LiveDanmakuWSURL(mode, roomID string) string {
 	q.Set("roomId", roomID)
 	q.Set("token", tok)
 	return wsBase + "/api/v1/danmaku/ws?" + q.Encode()
+}
+
+// PlayerSuperResConfig matches xo_player::sr_shader::SuperResConfig.
+type PlayerSuperResConfig struct {
+	Mode        string  `json:"mode"` // "off" | "tap10" | "tap14"
+	Sharpness   float32 `json:"sharpness"`
+	ColorPreset string  `json:"colorPreset"`
+}
+
+// PlayerEQConfig matches xo_player::dsp::EqConfig.
+type PlayerEQConfig struct {
+	Enabled  bool        `json:"enabled"`
+	Preset   string      `json:"preset"`
+	PreampDB float64     `json:"preampDb"`
+	Bands    [10]float64 `json:"bands"`
+}
+
+// PlayerConfig matches xo_player::PlayerConfig.
+type PlayerConfig struct {
+	ExperimentalEnabled bool                 `json:"experimentalEnabled"`
+	SuperRes            PlayerSuperResConfig `json:"superRes"`
+	EQ                  PlayerEQConfig       `json:"eq"`
+	Tempo               float64              `json:"tempo"`
+	Volume              float32              `json:"volume"`
+	SMTCArtworkMode     string               `json:"smtcArtworkMode"`
+}
+
+// PlayerCapabilities matches xo_player::PlayerCapabilities.
+type PlayerCapabilities struct {
+	Backend string `json:"backend"`
+	MF      struct {
+		Ready            bool   `json:"ready"`
+		DXGIManagerReady bool   `json:"dxgiManagerReady"`
+		HWTransforms     bool   `json:"hwTransforms"`
+		Error            string `json:"error"`
+	} `json:"mf"`
+	D3D11SR struct {
+		Ready               bool   `json:"ready"`
+		AdapterName         string `json:"adapterName"`
+		FeatureLevel        string `json:"featureLevel"`
+		Shader10TapCompiled bool   `json:"shader10tapCompiled"`
+		Shader14TapCompiled bool   `json:"shader14tapCompiled"`
+		Error               string `json:"error"`
+	} `json:"d3d11Sr"`
+	WASAPI struct {
+		Ready         bool   `json:"ready"`
+		SampleRate    uint32 `json:"sampleRate"`
+		Channels      uint16 `json:"channels"`
+		BitsPerSample uint16 `json:"bitsPerSample"`
+		Error         string `json:"error"`
+	} `json:"wasapi"`
+	SMTC struct {
+		Ready            bool   `json:"ready"`
+		SmoothCompatible bool   `json:"smoothCompatible"`
+		Error            string `json:"error"`
+	} `json:"smtc"`
+	OCR struct {
+		Ready    bool   `json:"ready"`
+		Language string `json:"language"`
+		Error    string `json:"error"`
+	} `json:"ocr"`
+	RemuxFormats []string `json:"remuxFormats"`
+}
+
+// PlayerTelemetry matches xo_player::PlayerTelemetry.
+type PlayerTelemetry struct {
+	SMTCUpdates           uint64 `json:"smtcUpdates"`
+	OCRCalls              uint64 `json:"ocrCalls"`
+	DSPFramesProcessed    uint64 `json:"dspFramesProcessed"`
+	RemuxPacketsProcessed uint64 `json:"remuxPacketsProcessed"`
+}
+
+// PlayerStatus matches xo_player::PlayerStatus.
+type PlayerStatus struct {
+	ExperimentalEnabled bool               `json:"experimentalEnabled"`
+	Config              PlayerConfig       `json:"config"`
+	Capabilities        PlayerCapabilities `json:"capabilities"`
+	Telemetry           PlayerTelemetry    `json:"telemetry"`
+}
+
+// SetPlayerExperimental toggles the experimental xo-player Rust engine via C-ABI.
+func (r *Runtime) SetPlayerExperimental(on bool) {
+	if !r.Active() {
+		return
+	}
+	nativePlayerSetEnabled(on)
+}
+
+// PlayerStatus queries GET /api/v1/player/status (MF + D3D11 10/14-Tap 4K + WASAPI + SMTC + WinRT OCR probe).
+func (r *Runtime) PlayerStatus(ctx context.Context) (PlayerStatus, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return PlayerStatus{}, errors.New("xo: core not active")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/player/status", nil)
+	if err != nil {
+		return PlayerStatus{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return PlayerStatus{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return PlayerStatus{}, fmt.Errorf("xo: player status HTTP %d", resp.StatusCode)
+	}
+	var st PlayerStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return PlayerStatus{}, err
+	}
+	r.mu.Lock()
+	r.lastPlayer = st
+	r.lastPlayerAt = time.Now()
+	r.mu.Unlock()
+	return st, nil
+}
+
+// LivePlayerStatus returns the cached xo-player status without blocking the UI thread,
+// refreshing asynchronously when stale (> 10s).
+func (r *Runtime) LivePlayerStatus(onUpdated func()) PlayerStatus {
+	r.mu.Lock()
+	active := r.active
+	st := r.lastPlayer
+	stale := time.Since(r.lastPlayerAt) > 10*time.Second
+	busy := r.playerBusy
+	if active && stale && !busy {
+		r.playerBusy = true
+	} else {
+		stale = false
+	}
+	r.mu.Unlock()
+	if stale {
+		go func() {
+			defer func() {
+				r.mu.Lock()
+				r.playerBusy = false
+				r.mu.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if _, err := r.PlayerStatus(ctx); err == nil && onUpdated != nil {
+				onUpdated()
+			}
+		}()
+	}
+	return st
+}
+
+// UpdatePlayerConfig pushes experimental toggle, 10/14-Tap 4K SR, 10-band EQ, tempo & SMTC config into xo-player.
+func (r *Runtime) UpdatePlayerConfig(ctx context.Context, cfg PlayerConfig) (PlayerConfig, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return PlayerConfig{}, errors.New("xo: core not active")
+	}
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		return PlayerConfig{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/api/v1/player/config", bytes.NewReader(body))
+	if err != nil {
+		return PlayerConfig{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return PlayerConfig{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return PlayerConfig{}, fmt.Errorf("xo: player config HTTP %d", resp.StatusCode)
+	}
+	var saved PlayerConfig
+	if err := json.NewDecoder(resp.Body).Decode(&saved); err != nil {
+		return PlayerConfig{}, err
+	}
+	r.mu.Lock()
+	r.lastPlayer.ExperimentalEnabled = saved.ExperimentalEnabled
+	r.lastPlayer.Config = saved
+	r.mu.Unlock()
+	return saved, nil
+}
+
+// PushPlayerSMTC forwards Smooth-compatible SMTC metadata + PNG logo bytes into xo-player's windows-rs SMTC engine.
+func (r *Runtime) PushPlayerSMTC(ctx context.Context, title, artist string, playing bool, artworkMode string, pngBytes []byte) error {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return errors.New("xo: core not active")
+	}
+	payload := struct {
+		Title            string `json:"title"`
+		Artist           string `json:"artist"`
+		Playing          bool   `json:"playing"`
+		ArtworkMode      string `json:"artworkMode"`
+		ArtworkPNGBase64 string `json:"artworkPngBase64,omitempty"`
+	}{
+		Title:            title,
+		Artist:           artist,
+		Playing:          playing,
+		ArtworkMode:      artworkMode,
+		ArtworkPNGBase64: base64.StdEncoding.EncodeToString(pngBytes),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/player/smtc", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("xo: player smtc HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// RunPlayerOCR executes WinRT native hard-subtitle OCR via xo-player's windows-rs OCR engine.
+func (r *Runtime) RunPlayerOCR(ctx context.Context, width, height uint32, rgba []byte) (string, []string, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return "", nil, errors.New("xo: core not active")
+	}
+	body, err := json.Marshal(struct {
+		Width      uint32 `json:"width"`
+		Height     uint32 `json:"height"`
+		RGBABase64 string `json:"rgbaBase64"`
+	}{
+		Width:      width,
+		Height:     height,
+		RGBABase64: base64.StdEncoding.EncodeToString(rgba),
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/player/ocr", bytes.NewReader(body))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("xo: player ocr HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Text  string   `json:"text"`
+		Lines []string `json:"lines"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", nil, err
+	}
+	return out.Text, out.Lines, nil
 }

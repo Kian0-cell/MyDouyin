@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,6 +100,8 @@ type settings struct {
 	SubDetectMode         string        `json:"subDetectMode,omitempty"` // "official" (default), "auto_ocr", or "off"
 	OCRSubTranslate       bool          `json:"ocrSubTranslate,omitempty"`
 	R2ReleaseBase         string        `json:"r2ReleaseBase,omitempty"` // custom Cloudflare R2 / Pages /r2 URL for fast updates
+	XoRustPlayerExp       bool          `json:"xoRustPlayerExp,omitempty"` // experimental Rust xo-player grayscale toggle
+	XoPlayerSRMode        string        `json:"xoPlayerSRMode,omitempty"`  // "tap10" (default), "tap14", or "off"
 	DouyinDoubleClick     dyDoubleClick `json:"douyinDoubleClick,omitempty"`
 	DoubleSpaceLike       *bool         `json:"doubleSpaceLike,omitempty"`    // nil or true keeps double-tapping Space as like (#1179)
 	DouyinDefaultSpeed    float64       `json:"douyinDefaultSpeed,omitempty"` // 抖音全局默认倍速 (#576); 0 = 记住上次
@@ -494,6 +497,8 @@ func (s settings) equal(other settings) bool {
 		normalizeSubDetectMode(s.SubDetectMode) == normalizeSubDetectMode(other.SubDetectMode) &&
 		s.OCRSubTranslate == other.OCRSubTranslate &&
 		strings.TrimSpace(s.R2ReleaseBase) == strings.TrimSpace(other.R2ReleaseBase) &&
+		s.XoRustPlayerExp == other.XoRustPlayerExp &&
+		normalizeXoPlayerSRMode(s.XoPlayerSRMode) == normalizeXoPlayerSRMode(other.XoPlayerSRMode) &&
 		s.DouyinDoubleClick == other.DouyinDoubleClick &&
 		eqBoolPtr(s.DoubleSpaceLike, other.DoubleSpaceLike, true) &&
 		s.DouyinDefaultSpeed == other.DouyinDefaultSpeed &&
@@ -1006,6 +1011,9 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.ocrSub.translateOn = s.OCRSubTranslate
 	a.r2ReleaseBase = strings.TrimSpace(s.R2ReleaseBase)
 	netproxy.SetCustomReleaseBase(a.r2ReleaseBase)
+	a.xoRustPlayerExp = s.XoRustPlayerExp
+	a.xoPlayerSRMode = normalizeXoPlayerSRMode(s.XoPlayerSRMode)
+	a.syncXoRustPlayer()
 	a.upd.autoDownload = s.AutoDownloadUpdate
 	a.setReleaseSource(s.ReleaseSource)
 	a.biliAutoNext = s.biliAutoNext()
@@ -1624,6 +1632,8 @@ func (a *app) current() settings {
 		SubDetectMode:    normalizeSubDetectMode(a.subDetectMode),
 		OCRSubTranslate:  a.ocrSub.translateOn,
 		R2ReleaseBase:    strings.TrimSpace(a.r2ReleaseBase),
+		XoRustPlayerExp:  a.xoRustPlayerExp,
+		XoPlayerSRMode:   normalizeXoPlayerSRMode(a.xoPlayerSRMode),
 		DouyinDoubleClick:     a.douyinDoubleClick,
 		DoubleSpaceLike:       onOff(a.doubleSpaceLikeEnabled(), (*bool)(nil), new(false)),
 		DouyinDefaultSpeed:    a.defaultSpeedOf(modeDouyin),
@@ -3877,6 +3887,7 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			}
 		})
 		if runtime.GOOS == "windows" {
+			a.xoPlayerSettingsRows(c, s.row, s.seg)
 			s.row("插件视频软件解码", "Emby 等插件的 MP4 视频画面一顿一顿、掉帧，而外部播放器流畅时可开启：改用 CPU 解码，更费电，开播和拖动进度会慢一点。重新打开视频后生效", func() {
 				on := pluginSoftDecodeNow.Load()
 				if ui.Switch(c.Key("pluginSoftDecode"), &on).Label(tl("插件视频软件解码开关")).Changed() {
@@ -5289,12 +5300,124 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	})
-	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
+	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · xo-player Rust 播放器（实验） · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
 		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
 			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
 		})
 	})
+}
+
+func normalizeXoPlayerSRMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "tap14", "14-tap", "14tap":
+		return "tap14"
+	case "off":
+		return "off"
+	default:
+		return "tap10"
+	}
+}
+
+func (a *app) syncXoRustPlayer() {
+	if !xo.Default().Active() {
+		return
+	}
+	srMode := normalizeXoPlayerSRMode(a.xoPlayerSRMode)
+	eq := a.eq
+	spd := a.speedOf(a.mode)
+	if spd <= 0 {
+		spd = 1.0
+	}
+	vol := a.volume
+	if vol <= 0 && !a.muted {
+		vol = 1.0
+	}
+	cfg := xo.PlayerConfig{
+		ExperimentalEnabled: a.xoRustPlayerExp,
+		SuperRes: xo.PlayerSuperResConfig{
+			Mode:        srMode,
+			Sharpness:   0.55,
+			ColorPreset: normalizeVideoColorPreset(a.videoColorPreset),
+		},
+		EQ: xo.PlayerEQConfig{
+			Enabled:  eq.Enabled,
+			Preset:   eq.Preset,
+			PreampDB: eq.PreampDB,
+			Bands:    eq.Bands,
+		},
+		Tempo:           max(0.25, spd),
+		Volume:          float32(max(0.0, vol)),
+		SMTCArtworkMode: normalizeSMTCArtworkMode(a.smtcArtworkMode),
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = xo.Default().UpdatePlayerConfig(ctx, cfg)
+	}()
+}
+
+func (a *app) xoPlayerSettingsRows(
+	c *ui.Context,
+	row func(string, string, func()),
+	seg func(key, label, current string, opts []string, onChange func(string)),
+) {
+	st := xo.Default().LivePlayerStatus(func() { a.post(func() { a.redraw() }) })
+	desc := "灰度切换自研 Rust xo-player 引擎（windows-rs 直调 Media Foundation 硬件解码 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + CENC/DASH/FLV/TS 转封装 + Smooth SMTC + WinRT OCR）；关闭时 100% 保持原 Go 播放器"
+	if xo.Default().Active() && st.Capabilities.D3D11SR.AdapterName != "" {
+		desc = fmt.Sprintf(
+			"灰度切换自研 Rust xo-player（GPU：%s · MF %s · 10/14-Tap 着色器 %s · WASAPI %dHz · Smooth SMTC %s · WinRT OCR %s）；100%% 对齐前可随时无损切回 Go 播放器",
+			st.Capabilities.D3D11SR.AdapterName,
+			onOff(st.Capabilities.MF.Ready, "就绪", "待机"),
+			onOff(st.Capabilities.D3D11SR.Shader10TapCompiled && st.Capabilities.D3D11SR.Shader14TapCompiled, "已编译", "待机"),
+			st.Capabilities.WASAPI.SampleRate,
+			onOff(st.Capabilities.SMTC.SmoothCompatible, "就绪", "待机"),
+			onOff(st.Capabilities.OCR.Ready, st.Capabilities.OCR.Language, "待机"),
+		)
+	}
+	row("Xo Rust 播放器（实验）", desc, func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if a.xoRustPlayerExp && xo.Default().Active() {
+				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
+					Background(ui.Hex("#38bdf8").Alpha(0.16)).Border(1, ui.Hex("#38bdf8").Alpha(0.35)).Children(func() {
+					ui.Text(c, tl("灰度开启")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#38bdf8")).SingleLine()
+				})
+			}
+			if ui.Switch(c.Key("xoRustPlayerExp"), &a.xoRustPlayerExp).Label(tl("Xo Rust 播放器（实验）开关")).Changed() {
+				a.syncXoRustPlayer()
+				a.saveSettings()
+				if a.xoRustPlayerExp {
+					a.toast = "已开启 Xo Rust 播放器（实验）灰度通道"
+				} else {
+					a.toast = "已切回经典 Go 播放器"
+				}
+			}
+		})
+	})
+	if a.xoRustPlayerExp {
+		srOpts := []string{"10-Tap 极速 4K", "14-Tap 旗舰 4K", "关闭超分"}
+		curSR := srOpts[0]
+		switch normalizeXoPlayerSRMode(a.xoPlayerSRMode) {
+		case "tap14":
+			curSR = srOpts[1]
+		case "off":
+			curSR = srOpts[2]
+		}
+		row("Xo Rust D3D11 超分管线", "在 Xo Rust 播放器灰度模式下选择 D3D11 HLSL 着色器抽头精度：10-Tap 低负载边缘重建+RCAS，14-Tap 双轴 Lanczos3 旗舰 4K 重建", func() {
+			seg("xo-player-sr-mode", "Xo Rust 超分模式", curSR, srOpts, func(v string) {
+				switch v {
+				case srOpts[1]:
+					a.xoPlayerSRMode = "tap14"
+				case srOpts[2]:
+					a.xoPlayerSRMode = "off"
+				default:
+					a.xoPlayerSRMode = "tap10"
+				}
+				a.syncXoRustPlayer()
+				a.saveSettings()
+			})
+		})
+	}
 }
 
 type dmNotificationSettings struct {

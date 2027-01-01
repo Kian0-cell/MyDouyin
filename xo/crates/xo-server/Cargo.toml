@@ -22,6 +22,7 @@ tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 xo-media.workspace = true
+xo-player.workspace = true
 xo-protocol.workspace = true
 xo-providers.workspace = true
 xo-storage.workspace = true

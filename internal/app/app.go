@@ -803,6 +803,8 @@ type app struct {
 	ocrSub                             ocrSubState        // zero-AI native WinRT hard-subtitle OCR
 	r2ReleaseBase                      string             // optional custom Cloudflare R2 / Pages base URL for fast updates
 	r2ReleaseBox                       ui.Handle
+	xoRustPlayerExp                    bool               // experimental Rust xo-player grayscale switch (MF + D3D11 10/14-Tap 4K + WASAPI + SMTC + WinRT OCR)
+	xoPlayerSRMode                     string             // "tap10" (default), "tap14", or "off"
 	screenshotBusy                     bool               // async lossless screenshot in flight
 	dmText                             string             // the bullet comment being written
 	dmBox                              ui.Handle

@@ -181,6 +181,43 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if h4.WritesServed < 3 {
 		t.Fatalf("expected WritesServed >= 3, got %+v", h4)
 	}
+
+	// Verify xo-player 0.6.0 experimental toggle, config update, and Windows MF + D3D11 10/14-Tap 4K SR probe.
+	savedCfg, err := rt.UpdatePlayerConfig(ctx, PlayerConfig{
+		ExperimentalEnabled: true,
+		SuperRes: PlayerSuperResConfig{
+			Mode:        "tap14",
+			Sharpness:   0.65,
+			ColorPreset: "cinema",
+		},
+		EQ: PlayerEQConfig{
+			Enabled:  true,
+			Preset:   "harman",
+			PreampDB: -1.5,
+			Bands:    [10]float64{3.5, 4.0, 2.5, 0.5, -0.5, 0.5, 2.0, 3.0, 2.0, 1.0},
+		},
+		Tempo:           1.5,
+		Volume:          1.0,
+		SMTCArtworkMode: "logo",
+	})
+	if err != nil || !savedCfg.ExperimentalEnabled || savedCfg.SuperRes.Mode != "tap14" {
+		t.Fatalf("UpdatePlayerConfig failed: err=%v cfg=%+v", err, savedCfg)
+	}
+	pst, err := rt.PlayerStatus(ctx)
+	if err != nil {
+		t.Fatalf("PlayerStatus failed: %v", err)
+	}
+	if !pst.ExperimentalEnabled || !pst.Capabilities.MF.Ready || !pst.Capabilities.D3D11SR.Ready || !pst.Capabilities.D3D11SR.Shader10TapCompiled || !pst.Capabilities.D3D11SR.Shader14TapCompiled {
+		t.Fatalf("unexpected xo-player hardware probe: %+v", pst)
+	}
+	if len(pst.Capabilities.RemuxFormats) < 4 {
+		t.Fatalf("expected 4 remux formats (cenc/dash/flv/ts), got %+v", pst.Capabilities.RemuxFormats)
+	}
+	h5, err := rt.Health(ctx)
+	if err != nil || !h5.PlayerExperimentalEnabled {
+		t.Fatalf("expected Health.PlayerExperimentalEnabled=true, err=%v h=%+v", err, h5)
+	}
+	rt.SetPlayerExperimental(false)
 }
 
 func TestApplyPendingDLLUpdatePromotesValidMZAndCleansOld(t *testing.T) {

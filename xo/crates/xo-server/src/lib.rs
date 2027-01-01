@@ -49,6 +49,9 @@ use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 use xo_media::downloader::{download_file_resumable, DownloadOptions};
 use xo_media::{rewrite_hls_playlist, silent_wav_bytes, MediaProxy, HEAD_CACHE_BYTES};
+use xo_player::{
+    win_ocr::OcrRecognizeRequest, win_smtc::SmtcUpdateRequest, PlayerConfig, XoPlayerEngine,
+};
 use xo_protocol::{
     ApiError, AuthStatusResponse, CoreConfig, CoreEvent, CoreInfo, DanmakuResponse, DownloadJob,
     HealthResponse, HubItem, InteractRequest, InteractResponse, Mode, PlayRequest,
@@ -65,6 +68,7 @@ pub struct AppState {
     pub storage: Arc<XoStorage>,
     pub media: Arc<MediaProxy>,
     pub providers: Arc<ProviderRegistry>,
+    pub player: Arc<XoPlayerEngine>,
     pub live_hub: Arc<LiveRoomHub>,
     pub events: broadcast::Sender<CoreEvent>,
     pub active_downloads: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
@@ -94,6 +98,7 @@ impl XoCore {
         };
         let media = MediaProxy::new(proxy_opt);
         let providers = ProviderRegistry::build_default(media.clone(), storage.clone());
+        let player = XoPlayerEngine::new();
         let live_hub = LiveRoomHub::new(media.clone(), storage.clone());
         let (events, _) = broadcast::channel(256);
 
@@ -117,6 +122,7 @@ impl XoCore {
             storage,
             media,
             providers,
+            player,
             live_hub,
             events,
             active_downloads: Mutex::new(BTreeMap::new()),
@@ -248,6 +254,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/sign/douyin", post(handle_sign_douyin))
         .route("/api/v1/bili/sponsorblock", get(handle_bili_sponsorblock))
+        .route("/api/v1/player/status", get(handle_player_status))
+        .route("/api/v1/player/config", axum::routing::put(handle_player_config))
+        .route("/api/v1/player/smtc", post(handle_player_smtc))
+        .route("/api/v1/player/ocr", post(handle_player_ocr))
         .route("/api/v1/events", get(handle_events_ws))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -341,7 +351,52 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         live_ws_active: state.live_hub.active_count(),
         live_messages_relayed: state.live_hub.messages_relayed(),
         writes_served: GLOBAL_WRITES_SERVED.load(Ordering::Relaxed),
+        player_experimental_enabled: state.player.is_enabled(),
+        player_backend: state.player.backend_label(),
     })
+}
+
+async fn handle_player_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<xo_player::PlayerStatus> {
+    let player = state.player.clone();
+    let st = tokio::task::spawn_blocking(move || player.status())
+        .await
+        .unwrap_or_else(|_| state.player.status());
+    Json(st)
+}
+
+async fn handle_player_config(
+    State(state): State<Arc<AppState>>,
+    Json(cfg): Json<PlayerConfig>,
+) -> Json<PlayerConfig> {
+    let saved = state.player.update_config(cfg);
+    record_api_call();
+    Json(saved)
+}
+
+async fn handle_player_smtc(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SmtcUpdateRequest>,
+) -> ApiResult<Value> {
+    let player = state.player.clone();
+    let res = tokio::task::spawn_blocking(move || player.push_smtc(&req))
+        .await
+        .map_err(|e| api_err_response(ApiError::internal(format!("smtc task: {e}"))))?;
+    res.map_err(|e| api_err_response(ApiError::internal(e)))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_player_ocr(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OcrRecognizeRequest>,
+) -> ApiResult<xo_player::win_ocr::OcrRecognizeResult> {
+    let player = state.player.clone();
+    let res = tokio::task::spawn_blocking(move || player.run_ocr(&req))
+        .await
+        .map_err(|e| api_err_response(ApiError::internal(format!("ocr task: {e}"))))?;
+    let out = res.map_err(|e| api_err_response(ApiError::bad_request(e)))?;
+    Ok(Json(out))
 }
 
 async fn handle_list_modes(State(state): State<Arc<AppState>>) -> Json<Value> {

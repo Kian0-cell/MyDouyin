@@ -259,13 +259,36 @@ pub extern "C" fn MyDouyinCoreFreeString(ptr: *mut c_char) {
     XoCoreFreeString(ptr)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSetEnabled(enabled: c_int) {
+    let _ = catch_unwind(|| {
+        if let Some(core) = RUNNING.lock().clone() {
+            core.state().player.set_enabled(enabled != 0);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerProbe() -> *mut c_char {
+    let out = catch_unwind(|| {
+        let st = if let Some(core) = RUNNING.lock().clone() {
+            core.state().player.status()
+        } else {
+            xo_player::XoPlayerEngine::new().status()
+        };
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".into())
+    })
+    .unwrap_or_else(|_| "{}".into());
+    to_c_string(out)
+}
+
 // Keep all C-ABI entry points anchored so LTO / staticlib dead-code passes never drop them.
 #[repr(transparent)]
 struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 8] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 10] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -274,6 +297,8 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 8] = [
     ExportPtr(MyDouyinCoreFreeString as *const ()),
     ExportPtr(XoCoreSignDouyin as *const ()),
     ExportPtr(XoCoreSignBiliWbi as *const ()),
+    ExportPtr(XoPlayerSetEnabled as *const ()),
+    ExportPtr(XoPlayerProbe as *const ()),
 ];
 
 #[cfg(test)]

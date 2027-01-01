@@ -19,8 +19,10 @@ var (
 	procTrim    *syscall.LazyProc
 	procFreeStr    *syscall.LazyProc
 	procVersion    *syscall.LazyProc
-	procSignDouyin *syscall.LazyProc
-	procSignBiliWBI *syscall.LazyProc
+	procSignDouyin      *syscall.LazyProc
+	procSignBiliWBI     *syscall.LazyProc
+	procPlayerSetEnable *syscall.LazyProc
+	procPlayerProbe     *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -109,6 +111,8 @@ func loadDLL() (string, error) {
 		procVersion = d.NewProc("XoCoreVersion")
 		procSignDouyin = d.NewProc("XoCoreSignDouyin")
 		procSignBiliWBI = d.NewProc("XoCoreSignBiliWbi")
+		procPlayerSetEnable = d.NewProc("XoPlayerSetEnabled")
+		procPlayerProbe = d.NewProc("XoPlayerProbe")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -211,4 +215,23 @@ func nativeSignBiliWBI(paramsJSON, mixinKey string, wts int64) (string, bool) {
 		return "", false
 	}
 	return rid, true
+}
+
+func nativePlayerSetEnabled(on bool) {
+	if procPlayerSetEnable == nil || procPlayerSetEnable.Find() != nil {
+		return
+	}
+	var v uintptr
+	if on {
+		v = 1
+	}
+	_, _, _ = procPlayerSetEnable.Call(v)
+}
+
+func nativePlayerProbe() string {
+	if procPlayerProbe == nil || procPlayerProbe.Find() != nil {
+		return ""
+	}
+	ptr, _, _ := procPlayerProbe.Call()
+	return takeRustString(ptr)
 }
