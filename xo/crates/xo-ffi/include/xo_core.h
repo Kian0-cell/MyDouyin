@@ -13,6 +13,7 @@ void  XoCoreSuspend(void);
 char* XoCoreResume(void);
 void  XoCoreFreeString(char* s);
 char* XoCoreVersion(void);
+char* XoCoreSignDouyin(const char* query, const char* body, const char* userAgent);
 
 // Drop-in MyDouyinCore compatibility aliases (replaces upstream Go cmd/ioscore & cmd/tvcore)
 char* MyDouyinCoreStart(const char* dataDir, const char* cacheDir, const char* configJSON);

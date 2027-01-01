@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,6 +39,7 @@ import (
 	"douyin/internal/media"
 	"douyin/internal/plugin"
 	"douyin/internal/rr"
+	"douyin/internal/sign"
 	"douyin/internal/tiktok"
 	"douyin/internal/tvbox"
 	"douyin/internal/xo"
@@ -3516,9 +3518,9 @@ func (a *app) showSheetTab(sh *sheet, t sheetTab) {
 		if len(sh.items) == 0 && sh.next != nil {
 			a.moreComments(sh)
 		}
-		if !a.isTikTok() && a.commentsOnPage() {
-			a.web.warm()
-		}
+		// Do not speculatively spawn hidden WebView2 (8 msedgewebview2.exe processes)
+		// just for opening comments; Xo Rust pure a_bogus signing + 12h persisted
+		// verify tokens handle direct reads, waking WebView2 only on demand.
 	} else if f := sh.feed(t); f != nil && len(f.items) == 0 && f.page == nil {
 		a.moreFeed(sh, t)
 	}
@@ -7485,6 +7487,9 @@ func Run() error {
 	var cliQueue cliInbox
 	mygo.App.OnSecondInstance(func(args []string, _ string) { cliQueue.push(args) })
 	previous := startLog(logDir()) // after the lock: a second instance would rotate the first's log
+	// Gently tighten Go's GC target from 100% to 65% so idle heap headroom drops
+	// by ~35% without forcing an aggressive GOMEMLIMIT that stalls audio playback.
+	debug.SetGCPercent(65)
 	media.SyncLoopbackProxy()
 	if xoDataDir, derr := os.UserConfigDir(); derr == nil {
 		xoCacheDir, _ := appUserCacheDir()
@@ -7493,7 +7498,25 @@ func Run() error {
 			filepath.Join(xoCacheDir, "Douyin", "xo-cache"),
 			xo.Config{DeviceName: "XoDouyin-Desktop", AppVersion: mygo.App.Version()},
 		); xerr == nil {
-			log.Printf("xo-rust: active engine=%s api=%s dll=%s", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			sign.ExternalSigner = xo.Default().SignDouyin
+			dy.OnVerifyStateSaved = func(sessionHash, verifyFp, msToken string, replyPageUntilUnix int64) {
+				xo.Default().SyncVerifyState("douyin", xo.VerifyState{
+					SessionHash:        sessionHash,
+					ReplyPageUntilUnix: replyPageUntilUnix,
+					VerifyFp:           verifyFp,
+					MsToken:            msToken,
+				})
+			}
+			dy.OnVerifyStateLoad = func() (string, string, string, int64, bool) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				st, ok := xo.Default().LoadVerifyState(ctx, "douyin")
+				return st.SessionHash, st.VerifyFp, st.MsToken, st.ReplyPageUntilUnix, ok
+			}
+			dy.OnCookiesSynced = func(cookieHeader string) {
+				xo.Default().SyncSession("douyin", "", cookieHeader)
+			}
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s (native a_bogus + AES-256-GCM verify vault)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
 			defer xo.Default().Stop()
 		} else {
 			log.Printf("xo-rust: standby (%v)", xerr)

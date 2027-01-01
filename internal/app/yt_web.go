@@ -32,7 +32,7 @@ const (
 	// Making the page again takes 1.1 to 1.3 s with its scripts cached
 	// (macOS, 2026-12-24), partly while the watch page loads: kept from one
 	// video to the next, not while one plays or the lists are read.
-	ytWebIdleInYT     = 2 * time.Minute
+	ytWebIdleInYT     = 30 * time.Second
 	ytWebIdleAway     = 15 * time.Second
 	ytJSCacheMaxFiles = 4
 	ytSigningCacheTTL = 24 * time.Hour

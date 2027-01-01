@@ -10,6 +10,7 @@
 
 pub mod bili;
 pub mod douyin;
+pub mod douyin_sign;
 pub mod fanqie;
 pub mod hongguo;
 pub mod live;

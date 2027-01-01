@@ -38,8 +38,93 @@ impl DouyinProvider {
             .filter(|c| !c.trim().is_empty())
     }
 
+    fn cached_ms_token(&self) -> Option<String> {
+        let sess = self.storage.vault.get(&Mode::Douyin)?;
+        if let Some(tok) = sess.tokens.get("msToken").filter(|s| !s.trim().is_empty()) {
+            return Some(tok.clone());
+        }
+        for part in sess.cookie_header.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == "msToken" && !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn absorb_set_cookies(&self, headers: &reqwest::header::HeaderMap) {
+        let renewable = [
+            "msToken",
+            "s_v_web_id",
+            "ttwid",
+            "UIFID",
+            "UIFID_TEMP",
+            "odin_tt",
+            "sid_guard",
+            "session_tlb_tag",
+            "d_ticket",
+            "passport_csrf_token",
+            "_bd_ticket_crypt_cookie",
+            "bd_ticket_guard_client_data",
+        ];
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for val in headers.get_all(reqwest::header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            let Some(kv) = raw.split(';').next() else {
+                continue;
+            };
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            if !v.is_empty() && renewable.contains(&k) {
+                updates.push((k.to_string(), v.to_string()));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let Some(mut sess) = self.storage.vault.get(&Mode::Douyin) else {
+            return;
+        };
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for part in sess.cookie_header.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if !k.trim().is_empty() {
+                    map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        let mut changed = false;
+        for (k, v) in updates {
+            if map.get(&k).map(String::as_str) != Some(v.as_str()) {
+                map.insert(k.clone(), v.clone());
+                changed = true;
+            }
+            if k == "msToken" || k == "s_v_web_id" {
+                sess.tokens.insert(k, v);
+            }
+        }
+        if changed {
+            sess.cookie_header = map
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = self.storage.vault.set(&Mode::Douyin, sess);
+        }
+    }
+
     async fn get_json(&self, url: &str, referer: &str) -> ProviderResult<Value> {
-        let mut req = self.media.client().get(url).header("Referer", referer);
+        let signed_url = crate::douyin_sign::sign_douyin_url(
+            url,
+            xo_media::DEFAULT_UA,
+            self.cached_ms_token().as_deref(),
+        );
+        let mut req = self.media.client().get(&signed_url).header("Referer", referer);
         if let Some(cookie) = self.cookie_header() {
             req = req.header("Cookie", cookie);
         }
@@ -47,6 +132,7 @@ impl DouyinProvider {
             .send()
             .await
             .map_err(|e| ApiError::upstream(format!("douyin request failed: {e}")))?;
+        self.absorb_set_cookies(resp.headers());
         resp.json::<Value>()
             .await
             .map_err(|e| ApiError::upstream(format!("douyin json decode failed: {e}")))

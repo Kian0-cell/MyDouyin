@@ -208,6 +208,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/status", get(handle_auth_status))
         .route("/api/v1/auth/{mode}/import", post(handle_auth_import))
         .route("/api/v1/auth/{mode}/logout", post(handle_auth_logout))
+        .route(
+            "/api/v1/auth/{mode}/verify-state",
+            get(handle_get_verify_state).put(handle_put_verify_state),
+        )
+        .route("/api/v1/sign/douyin", post(handle_sign_douyin))
         .route("/api/v1/events", get(handle_events_ws))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -864,6 +869,103 @@ async fn handle_auth_logout(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignDouyinRequest {
+    query: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    user_agent: String,
+}
+
+async fn handle_sign_douyin(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SignDouyinRequest>,
+) -> Json<Value> {
+    let ua = if req.user_agent.trim().is_empty() {
+        xo_media::DEFAULT_UA
+    } else {
+        req.user_agent.as_str()
+    };
+    let a_bogus = xo_providers::douyin_sign::sign_abogus(&req.query, &req.body, ua);
+    let ms_token = state
+        .storage
+        .vault
+        .get(&Mode::Douyin)
+        .and_then(|s| s.tokens.get("msToken").cloned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| xo_providers::douyin_sign::generate_ms_token(128));
+    Json(json!({
+        "aBogus": a_bogus,
+        "msToken": ms_token
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyStatePayload {
+    #[serde(default)]
+    session_hash: String,
+    #[serde(default)]
+    reply_page_until_unix: i64,
+    #[serde(default)]
+    verify_fp: String,
+    #[serde(default)]
+    ms_token: String,
+}
+
+async fn handle_get_verify_state(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+) -> Json<Value> {
+    let mode = Mode::parse(&mode_raw);
+    let sess = state.storage.vault.get(&mode).unwrap_or_default();
+    let until = sess
+        .tokens
+        .get("replyPageUntilUnix")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    Json(json!({
+        "sessionHash": sess.tokens.get("sessionHash").cloned().unwrap_or_default(),
+        "replyPageUntilUnix": until,
+        "verifyFp": sess.tokens.get("s_v_web_id").cloned().unwrap_or_default(),
+        "msToken": sess.tokens.get("msToken").cloned().unwrap_or_default(),
+        "updatedAtUnix": sess.updated_at_unix
+    }))
+}
+
+async fn handle_put_verify_state(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Json(req): Json<VerifyStatePayload>,
+) -> ApiResult<Value> {
+    let mode = Mode::parse(&mode_raw);
+    let mut sess = state.storage.vault.get(&mode).unwrap_or_default();
+    if !req.session_hash.is_empty() {
+        sess.tokens
+            .insert("sessionHash".into(), req.session_hash);
+    }
+    if req.reply_page_until_unix > 0 {
+        sess.tokens.insert(
+            "replyPageUntilUnix".into(),
+            req.reply_page_until_unix.to_string(),
+        );
+    }
+    if !req.verify_fp.is_empty() {
+        sess.tokens.insert("s_v_web_id".into(), req.verify_fp);
+    }
+    if !req.ms_token.is_empty() {
+        sess.tokens.insert("msToken".into(), req.ms_token);
+    }
+    state
+        .storage
+        .vault
+        .set(&mode, sess)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn handle_events_ws(
     State(state): State<Arc<AppState>>,
     ws: WebSocketUpgrade,
@@ -1108,6 +1210,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tv_del["sources"].as_array().unwrap().len(), 0);
+
+        // 7. Pure-Rust Douyin a_bogus signer & persistent encrypted 12h verify-state.
+        let signed: Value = client
+            .post(format!("{}/api/v1/sign/douyin", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .json(&json!({
+                "query": "device_platform=webapp&aid=6383&count=12",
+                "body": "",
+                "userAgent": "Mozilla/5.0 Chrome/134.0.0.0"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(signed["aBogus"].as_str().unwrap().len() > 100);
+        assert!(signed["msToken"].as_str().unwrap().len() >= 32);
+
+        let vs_put = client
+            .put(format!("{}/api/v1/auth/douyin/verify-state", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .json(&json!({
+                "sessionHash": "hash123",
+                "replyPageUntilUnix": 1999999999i64,
+                "verifyFp": "verify_test_fp",
+                "msToken": "ms_test_tok_999"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vs_put.status(), 200);
+
+        let vs_get: Value = client
+            .get(format!("{}/api/v1/auth/douyin/verify-state", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vs_get["verifyFp"], "verify_test_fp");
+        assert_eq!(vs_get["msToken"], "ms_test_tok_999");
+        assert_eq!(vs_get["replyPageUntilUnix"], 1999999999i64);
 
         core.stop();
         let _ = fs::remove_dir_all(&dir);

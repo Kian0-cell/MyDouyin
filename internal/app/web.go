@@ -55,7 +55,7 @@ const (
 	douyinHome   = dy.LoginURL // no video plays there; logged out, it shows the login
 	webIdle      = 10 * time.Second
 	fullWebIdle  = 30 * time.Second
-	signPageIdle = 20 * time.Minute // keep lightweight signPage warm across 5-min watch flushes & writes
+	signPageIdle = 30 * time.Second // auto-teardown hidden WebView2 after 30s; 12h trust + tokens stay persisted in Xo AES-256-GCM vault
 )
 
 // safariUA ends WebKit's own user agent as Safari's, which Douyin's pages
@@ -163,7 +163,10 @@ func (w *web) expire(gen int) {
 	if gen != w.idleGen || w.v == nil {
 		return
 	}
-	if w.busy > 0 || w.a.loginOpen || w.layout || w.a.commentsOnPage() {
+	// Only hold WebView2 while actively running a script, showing login/captcha,
+	// or pinned in layout; long-lived 12h verification tokens are persisted in
+	// verify-state.json + Xo AES-256-GCM vault so idle WebView2 tears down after 30s.
+	if w.busy > 0 || w.a.loginOpen || w.layout {
 		w.touch()
 		return
 	}
@@ -196,6 +199,9 @@ func (w *web) warm() {
 
 func (w *web) destroy() {
 	if w.v != nil {
+		if w.a != nil && w.a.c != nil {
+			w.a.c.FlushCookies()
+		}
 		w.v.Destroy()
 		w.v = nil
 		if w.a != nil {

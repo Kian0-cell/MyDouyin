@@ -44,11 +44,11 @@ func TestVerifyStatePersistsAcrossRestartsAndIsolatesAccounts(t *testing.T) {
 		t.Fatal("KeepReplyPage should enable RepliesOnPage")
 	}
 
-	// Simulate app restart 2 hours later (well past old 10-minute cliff, within new 12-hour window).
-	now = baseNow.Add(2 * time.Hour)
+	// Simulate app restart 5 days later (within the unified 7-day verification & token window).
+	now = baseNow.Add(5 * 24 * time.Hour)
 	c2 := startClient()
 	if !c2.RepliesOnPage() {
-		t.Fatal("RepliesOnPage should remain active 2 hours later across app restart")
+		t.Fatal("RepliesOnPage should remain active 5 days later across app restart")
 	}
 
 	// Simulate cookies.json missing s_v_web_id on reload: verify-state.json must backfill verifyFp.

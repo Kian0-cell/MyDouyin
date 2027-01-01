@@ -52,9 +52,19 @@ func New(userAgent string) *Signer {
 	return &Signer{UserAgent: userAgent, BrowserInfo: DefaultBrowserInfo, rng: rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))}
 }
 
+// ExternalSigner optionally delegates live a_bogus signing to the embedded Xo
+// Rust Core (`XoCoreSignDouyin`) so signing runs natively in Rust with zero Go
+// heap churn; falls back transparently to Go when unset or unavailable.
+var ExternalSigner func(query, body, userAgent string) (string, bool)
+
 // Sign returns a_bogus for a query string (without a_bogus itself) and the
 // request body ("" for GET).
 func (s *Signer) Sign(query, body string) string {
+	if fn := ExternalSigner; fn != nil {
+		if sig, ok := fn(query, body, s.UserAgent); ok && sig != "" {
+			return sig
+		}
+	}
 	return s.sign(query, body, time.Now().UnixMilli())
 }
 

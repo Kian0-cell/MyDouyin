@@ -11,3 +11,5 @@ func nativeStart(_, _, _ string) (string, string, string, error) {
 func nativeStop() {}
 
 func nativeTrim(_ int) {}
+
+func nativeSignDouyin(_, _, _ string) (string, bool) { return "", false }

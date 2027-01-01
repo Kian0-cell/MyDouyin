@@ -13,6 +13,7 @@ parking_lot.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 xo-protocol.workspace = true
+xo-providers.workspace = true
 xo-server.workspace = true
 
 [dev-dependencies]

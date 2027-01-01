@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sync"
@@ -293,6 +294,109 @@ func (r *Runtime) ImageProxyURL(rawURL, referer string) string {
 	}
 	q.Set("token", tok)
 	return base + "/api/v1/image?" + q.Encode()
+}
+
+// VerifyState mirrors Douyin's 12h verification trust window & renewable tokens inside Xo's AES-256-GCM vault.
+type VerifyState struct {
+	SessionHash        string `json:"sessionHash"`
+	ReplyPageUntilUnix int64  `json:"replyPageUntilUnix"`
+	VerifyFp           string `json:"verifyFp"`
+	MsToken            string `json:"msToken"`
+	UpdatedAtUnix      int64  `json:"updatedAtUnix,omitempty"`
+}
+
+// SignDouyin computes Douyin's `a_bogus` signature directly inside Xo Rust Core
+// via in-process C-ABI (< 30 us, zero WebView2, zero Go GC allocation).
+func (r *Runtime) SignDouyin(query, body, userAgent string) (string, bool) {
+	if !r.Active() {
+		return "", false
+	}
+	return nativeSignDouyin(query, body, userAgent)
+}
+
+// SyncVerifyState persists long-storage verification state (12h trust + verifyFp + msToken)
+// into Xo's AES-256-GCM encrypted vault so WebView2 can safely tear down after 30s idle.
+func (r *Runtime) SyncVerifyState(mode string, st VerifyState) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || mode == "" {
+		return
+	}
+	body, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/api/v1/auth/"+url.PathEscape(mode)+"/verify-state", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Xo-Token", tok)
+		resp, err := r.client.Do(req)
+		if err == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
+}
+
+// LoadVerifyState restores persisted verification state from Xo's AES-256-GCM encrypted vault.
+func (r *Runtime) LoadVerifyState(ctx context.Context, mode string) (VerifyState, bool) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || mode == "" {
+		return VerifyState{}, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/auth/"+url.PathEscape(mode)+"/verify-state", nil)
+	if err != nil {
+		return VerifyState{}, false
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return VerifyState{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return VerifyState{}, false
+	}
+	var st VerifyState
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return VerifyState{}, false
+	}
+	if st.SessionHash == "" && st.VerifyFp == "" && st.MsToken == "" && st.ReplyPageUntilUnix == 0 {
+		return VerifyState{}, false
+	}
+	return st, true
+}
+
+// FetchImage fetches an image through Xo Rust Core's pooled HTTP/2 + bounded LRU image cache.
+func (r *Runtime) FetchImage(ctx context.Context, rawURL, referer string) ([]byte, string, error) {
+	proxyURL := r.ImageProxyURL(rawURL, referer)
+	if proxyURL == rawURL || proxyURL == "" {
+		return nil, "", errors.New("xo: core not active")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("xo: image HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	return data, resp.Header.Get("Content-Type"), nil
 }
 
 // SyncSession asynchronously mirrors a platform's Cookie header into Xo's AES-256-GCM vault.

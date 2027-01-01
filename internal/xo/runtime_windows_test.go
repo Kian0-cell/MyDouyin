@@ -64,5 +64,22 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if imgURL == "" || imgURL == "https://p3-pc-sign.douyinpic.com/cover.jpg" {
 		t.Fatalf("expected loopback image proxy url, got %q", imgURL)
 	}
+
+	sig, ok := rt.SignDouyin("device_platform=webapp&aid=6383&count=12", "", "Mozilla/5.0 Chrome/134.0.0.0")
+	if !ok || len(sig) < 100 {
+		t.Fatalf("XoCoreSignDouyin failed: ok=%v len=%d", ok, len(sig))
+	}
+
+	rt.SyncVerifyState("douyin", VerifyState{
+		SessionHash:        "sess_hash_12h",
+		ReplyPageUntilUnix: 1999999999,
+		VerifyFp:           "verify_fp_12h",
+		MsToken:            "ms_token_12h",
+	})
 	time.Sleep(120 * time.Millisecond)
+
+	loaded, found := rt.LoadVerifyState(ctx, "douyin")
+	if !found || loaded.VerifyFp != "verify_fp_12h" || loaded.MsToken != "ms_token_12h" || loaded.ReplyPageUntilUnix != 1999999999 {
+		t.Fatalf("LoadVerifyState mismatch: found=%v got=%+v", found, loaded)
+	}
 }

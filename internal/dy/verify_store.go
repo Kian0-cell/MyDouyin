@@ -9,7 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
+)
+
+// Optional hooks wired by Desktop to mirror long-storage verification state &
+// renewed cookies into Xo Rust Core's AES-256-GCM encrypted vault so tearing
+// down hidden WebView2 after 30s idle never loses 12h verification trust.
+var (
+	OnVerifyStateSaved func(sessionHash, verifyFp, msToken string, replyPageUntilUnix int64)
+	OnVerifyStateLoad  func() (sessionHash, verifyFp, msToken string, replyPageUntilUnix int64, ok bool)
+	OnCookiesSynced    func(cookieHeader string)
 )
 
 const (
@@ -63,6 +73,9 @@ func (c *Client) saveVerifyState(untilNano int64) {
 	if b, err := json.Marshal(st); err == nil {
 		_ = writePrivate(path, b)
 	}
+	if fn := OnVerifyStateSaved; fn != nil {
+		fn(st.SessionHash, st.VerifyFp, st.MsToken, untilNano/int64(time.Second))
+	}
 }
 
 func (c *Client) clearVerifyState() {
@@ -76,16 +89,31 @@ func (c *Client) clearVerifyState() {
 // restoreVerifyState restores a persisted verification window and backfills
 // verifyFp / msToken for the same account session on startup or ReloadCookies.
 func (c *Client) restoreVerifyState(l *login) {
-	path, ok := c.verifyStateFilePath()
-	if !ok || l == nil {
-		return
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	if l == nil {
 		return
 	}
 	var st verifyState
-	if json.Unmarshal(raw, &st) != nil {
+	loaded := false
+	if path, ok := c.verifyStateFilePath(); ok {
+		if raw, err := os.ReadFile(path); err == nil && json.Unmarshal(raw, &st) == nil {
+			loaded = true
+		}
+	}
+	if !loaded {
+		if fn := OnVerifyStateLoad; fn != nil {
+			if sh, fp, ms, untilSec, ok := fn(); ok {
+				st = verifyState{
+					SessionHash:    sh,
+					ReplyPageUntil: untilSec * int64(time.Second),
+					VerifyFp:       fp,
+					MsToken:        ms,
+					UpdatedAt:      c.now().Unix(),
+				}
+				loaded = true
+			}
+		}
+	}
+	if !loaded {
 		return
 	}
 	if st.SessionHash != sessionHashForLogin(*l) {
@@ -263,6 +291,17 @@ func (c *Client) absorbResponseCookies(rc []*http.Cookie) {
 					if writePrivate(file, b) == nil {
 						c.savedCookies = b
 						c.lastCookieFlush = now
+						if fn := OnCookiesSynced; fn != nil {
+							var parts []string
+							for _, ck := range merged {
+								if ck.Name != "" {
+									parts = append(parts, ck.Name+"="+ck.Value)
+								}
+							}
+							if len(parts) > 0 {
+								fn(strings.Join(parts, "; "))
+							}
+						}
 					}
 				}
 			}

@@ -181,6 +181,23 @@ pub extern "C" fn XoCoreVersion() -> *mut c_char {
     ))
 }
 
+/// Computes a pure-Rust Douyin `a_bogus` signature directly in-process (< 30 us, zero WebView2).
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreSignDouyin(
+    query: *const c_char,
+    body: *const c_char,
+    user_agent: *const c_char,
+) -> *mut c_char {
+    let out = catch_unwind(|| {
+        let q = cstr_to_string(query);
+        let b = cstr_to_string(body);
+        let ua = cstr_to_string(user_agent);
+        xo_providers::douyin_sign::sign_abogus(&q, &b, &ua)
+    })
+    .unwrap_or_default();
+    to_c_string(out)
+}
+
 // ============================================================================
 // Drop-in MyDouyinCore C-ABI compatibility exports (replaces cmd/ioscore & cmd/tvcore)
 // ============================================================================
@@ -251,6 +268,14 @@ mod tests {
         MyDouyinCoreFreeString(resumed_ptr);
         let resumed: CoreInfo = serde_json::from_str(&resumed_str).unwrap();
         assert_eq!(resumed.api_base_url, info.api_base_url);
+
+        let q = CString::new("device_platform=webapp&aid=6383").unwrap();
+        let b = CString::new("").unwrap();
+        let ua = CString::new("Mozilla/5.0 Chrome/134.0.0.0").unwrap();
+        let sig_ptr = XoCoreSignDouyin(q.as_ptr(), b.as_ptr(), ua.as_ptr());
+        let sig = unsafe { CStr::from_ptr(sig_ptr) }.to_string_lossy().into_owned();
+        XoCoreFreeString(sig_ptr);
+        assert!(sig.len() > 100);
 
         MyDouyinCoreStop();
         let _ = fs::remove_dir_all(&dir);

@@ -17,8 +17,9 @@ var (
 	procStart   *syscall.LazyProc
 	procStop    *syscall.LazyProc
 	procTrim    *syscall.LazyProc
-	procFreeStr *syscall.LazyProc
-	procVersion *syscall.LazyProc
+	procFreeStr    *syscall.LazyProc
+	procVersion    *syscall.LazyProc
+	procSignDouyin *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -67,6 +68,7 @@ func loadDLL() (string, error) {
 		procTrim = d.NewProc("XoCoreTrim")
 		procFreeStr = d.NewProc("XoCoreFreeString")
 		procVersion = d.NewProc("XoCoreVersion")
+		procSignDouyin = d.NewProc("XoCoreSignDouyin")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -132,4 +134,23 @@ func nativeTrim(level int) {
 	if procTrim != nil {
 		_, _, _ = procTrim.Call(uintptr(level))
 	}
+}
+
+func nativeSignDouyin(query, body, userAgent string) (string, bool) {
+	if procSignDouyin == nil || procSignDouyin.Find() != nil {
+		return "", false
+	}
+	q := cstr(query)
+	b := cstr(body)
+	ua := cstr(userAgent)
+	ptr, _, _ := procSignDouyin.Call(
+		uintptr(unsafe.Pointer(&q[0])),
+		uintptr(unsafe.Pointer(&b[0])),
+		uintptr(unsafe.Pointer(&ua[0])),
+	)
+	sig := takeRustString(ptr)
+	if sig == "" {
+		return "", false
+	}
+	return sig, true
 }

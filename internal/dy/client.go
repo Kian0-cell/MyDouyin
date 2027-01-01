@@ -74,7 +74,7 @@ type Client struct {
 }
 
 const (
-	replyPageCooldown     = 12 * time.Hour
+	replyPageCooldown     = 7 * 24 * time.Hour // 7-day persistent verification trust mirrored to Xo AES-256-GCM vault
 	generalVerifyCooldown = 10 * time.Minute
 )
 
