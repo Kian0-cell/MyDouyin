@@ -208,16 +208,14 @@ struct SharedControl {
     /// Pending seek target in microseconds; < 0 means no pending seek.
     seek_req_us: AtomicI64,
 
-    // Published playback state (read lock-free by XoPlayerSessionPoll)
+    // Published playback state: (nt_handle, native_id, out_w, out_h, frame_seq) are updated
+    // atomically together under `published` so Go's Poll() NEVER sees a torn (handle, native_id) pair!
     state: AtomicU32,
-    out_w: AtomicU32,
-    out_h: AtomicU32,
     duration_us: AtomicI64,
     position_us: AtomicI64,
     interval_us: AtomicI64,
-    published_handle: AtomicU64,
-    published_native_id: AtomicU64,
     frame_seq: AtomicU64,
+    published: Mutex<(u64, u64, u32, u32, u64)>,
 
     // On-demand CPU RGBA snapshot (ONLY populated when readback_session is requested by OCR/Screenshot,
     // NEVER stalling the 2K/4K GPU render pipeline during normal playback!)
@@ -243,20 +241,25 @@ impl SharedControl {
             vol_bits: AtomicU64::new((cfg.volume as f64).clamp(0.0, 4.0).to_bits()),
             seek_req_us: AtomicI64::new(-1),
             state: AtomicU32::new(STATE_LOADING),
-            out_w: AtomicU32::new(0),
-            out_h: AtomicU32::new(0),
             duration_us: AtomicI64::new(0),
             position_us: AtomicI64::new(0),
             interval_us: AtomicI64::new(16_667),
-            published_handle: AtomicU64::new(0),
-            published_native_id: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
+            published: Mutex::new((0, 0, 0, 0, 0)),
             readback_req: AtomicBool::new(false),
             readback_seq: AtomicU64::new(0),
             last_rgba: Mutex::new((0, 0, Vec::new())),
             sources: Mutex::new(Vec::new()),
             last_error: Mutex::new(String::new()),
         })
+    }
+
+    fn publish_frame(&self, nt_handle: u64, native_id: u64, ow: u32, oh: u32) -> u64 {
+        let mut p = self.published.lock();
+        let next_seq = p.4 + 1;
+        *p = (nt_handle, native_id, ow, oh, next_seq);
+        self.frame_seq.store(next_seq, Ordering::Release);
+        next_seq
     }
 
     fn set_failed(&self, msg: String) {
@@ -277,16 +280,17 @@ impl SharedControl {
     }
 
     fn snapshot(&self) -> XoFramePacket {
+        let (nt_handle, native_id, width, height, frame_seq) = *self.published.lock();
         XoFramePacket {
             state: self.state.load(Ordering::Acquire),
-            width: self.out_w.load(Ordering::Relaxed),
-            height: self.out_h.load(Ordering::Relaxed),
+            width,
+            height,
             duration_us: self.duration_us.load(Ordering::Relaxed),
             position_us: self.position_us.load(Ordering::Relaxed),
             interval_us: self.interval_us.load(Ordering::Relaxed),
-            nt_handle: self.published_handle.load(Ordering::Acquire) as usize,
-            native_id: self.published_native_id.load(Ordering::Acquire),
-            frame_seq: self.frame_seq.load(Ordering::Acquire),
+            nt_handle: nt_handle as usize,
+            native_id,
+            frame_seq,
         }
     }
 }
@@ -759,20 +763,16 @@ impl D3d11SrRenderer {
         Ok(())
     }
 
-    /// Uploads one decoded GPU frame (either BGRA or zero-copy DXGI_FORMAT_NV12!),
-    /// runs our D3D11 NV12->BGRA (when NV12) + 10-Tap / 14-Tap 4K HLSL shader directly
-    /// into the next shared ring texture (keyed mutex key 0), and returns `(nt_handle, native_id, out_w, out_h)`.
-    fn render_gpu_tex(
+    /// Stages one decoded GPU frame (either BGRA or zero-copy DXGI_FORMAT_NV12) IMMEDIATELY
+    /// into our private `self.src_tex` while `IMFSample` is still alive, so the DXVA DPB slice
+    /// can be safely returned to the decoder with ZERO risk of out-of-order overwrite!
+    fn stage_gpu_tex(
         &mut self,
         gpu_tex: &ID3D11Texture2D,
         subresource: u32,
         src_w: u32,
         src_h: u32,
-        sr_mode: SrMode,
-        sharpness: f32,
-        color_mode: f32,
-        capture_rgba: Option<&mut (u32, u32, Vec<u8>)>,
-    ) -> Result<(HANDLE, u64, u32, u32), String> {
+    ) -> Result<(u32, u32), String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { gpu_tex.GetDesc(&mut desc) };
         if desc.Format == DXGI_FORMAT_NV12 {
@@ -821,6 +821,20 @@ impl D3d11SrRenderer {
                 }
             }
         }
+        // Submit the copy immediately before IMFSample drops so GPU executes copy before DXVA reuses slice!
+        unsafe { self.ctx.Flush() };
+        Ok((src_w, src_h))
+    }
+
+    fn render_staged_src(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        sr_mode: SrMode,
+        sharpness: f32,
+        color_mode: f32,
+        capture_rgba: Option<&mut (u32, u32, Vec<u8>)>,
+    ) -> Result<(HANDLE, u64, u32, u32), String> {
         let (handle, native_id, out_w, out_h, slot_idx) =
             self.run_sr_pass(src_w, src_h, sr_mode, sharpness, color_mode)?;
         if let Some(cap) = capture_rgba {
@@ -832,6 +846,22 @@ impl D3d11SrRenderer {
             }
         }
         Ok((handle, native_id, out_w, out_h))
+    }
+
+    #[allow(dead_code)]
+    fn render_gpu_tex(
+        &mut self,
+        gpu_tex: &ID3D11Texture2D,
+        subresource: u32,
+        src_w: u32,
+        src_h: u32,
+        sr_mode: SrMode,
+        sharpness: f32,
+        color_mode: f32,
+        capture_rgba: Option<&mut (u32, u32, Vec<u8>)>,
+    ) -> Result<(HANDLE, u64, u32, u32), String> {
+        self.stage_gpu_tex(gpu_tex, subresource, src_w, src_h)?;
+        self.render_staged_src(src_w, src_h, sr_mode, sharpness, color_mode, capture_rgba)
     }
 
     fn render_nv12_cpu(
@@ -1003,7 +1033,7 @@ impl D3d11SrRenderer {
 
         unsafe {
             slot.mutex
-                .AcquireSync(0, 16)
+                .AcquireSync(0, 100)
                 .map_err(|e| format!("AcquireSync: {e}"))?;
 
             let vp = D3D11_VIEWPORT {
@@ -1725,7 +1755,13 @@ fn configure_source_reader(
 }
 
 enum DecodedVideoFrame {
+    StagedGpu {
+        w: u32,
+        h: u32,
+    },
     Gpu {
+        #[allow(dead_code)]
+        sample: IMFSample,
         tex: ID3D11Texture2D,
         subresource: u32,
         w: u32,
@@ -1749,7 +1785,7 @@ enum DecodedVideoFrame {
 }
 
 fn extract_video_frame(
-    sample: &IMFSample,
+    sample: IMFSample,
     pix_fmt: VideoPixelFormat,
     coded_w: u32,
     coded_h: u32,
@@ -1757,7 +1793,7 @@ fn extract_video_frame(
     disp_h: u32,
     default_stride: i32,
 ) -> Option<DecodedVideoFrame> {
-    // Fast path 1: Zero-copy D3D11 GPU texture via IMFDXGIBuffer (handles both BGRA and NV12!)
+    // Fast path 1: Zero-copy D3D11 GPU texture via IMFDXGIBuffer (keep IMFSample alive!)
     if let Ok(buf) = unsafe { sample.GetBufferByIndex(0) } {
         if let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() {
             let mut tex_opt: Option<ID3D11Texture2D> = None;
@@ -1771,6 +1807,7 @@ fn extract_video_frame(
                 if let Some(tex) = tex_opt {
                     let sub = unsafe { dxgi_buf.GetSubresourceIndex().unwrap_or(0) };
                     return Some(DecodedVideoFrame::Gpu {
+                        sample,
                         tex,
                         subresource: sub,
                         w: disp_w,
@@ -2030,6 +2067,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let mut video_eos = !has_video;
     let mut audio_eos = !has_audio;
     let mut last_audio_pts_us: i64 = 0;
+    let mut last_presented_pts_us: i64 = -1;
 
     let mut cached_video: Option<(i64, DecodedVideoFrame)> = None;
 
@@ -2058,6 +2096,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             clock_anchor_wall = Instant::now();
             clock_initialized = true;
             last_audio_pts_us = seek_us;
+            last_presented_pts_us = -1;
             ctrl.position_us.store(seek_us, Ordering::Relaxed);
             if ctrl.state.load(Ordering::Relaxed) == STATE_ENDED {
                 ctrl.state.store(STATE_READY, Ordering::Release);
@@ -2235,16 +2274,39 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     }
                 }
                 if let Some(s) = sample {
-                    if let Some(frame) = extract_video_frame(
-                        &s,
-                        pix_fmt,
-                        coded_w,
-                        coded_h,
-                        src_w,
-                        src_h,
-                        default_stride,
-                    ) {
-                        cached_video = Some((ts_100ns / 10, frame));
+                    let vpts_us = ts_100ns / 10;
+                    // Guard against non-monotonic backwards B-frame PTS jumping backwards on screen!
+                    let is_stale_backwards = !is_live
+                        && last_presented_pts_us >= 0
+                        && vpts_us < last_presented_pts_us;
+                    if !is_stale_backwards {
+                        if let Some(frame) = extract_video_frame(
+                            s,
+                            pix_fmt,
+                            coded_w,
+                            coded_h,
+                            src_w,
+                            src_h,
+                            default_stride,
+                        ) {
+                            // CRITICAL: Stage DXVA GPU textures IMMEDIATELY into renderer.src_tex while
+                            // IMFSample is STILL ALIVE, then drop IMFSample so the DXVA DPB pool can NEVER
+                            // overwrite our slice while waiting for PTS (eliminates forward/backward frame jumping!).
+                            let ready_frame = match frame {
+                                DecodedVideoFrame::Gpu {
+                                    sample: _keep_alive,
+                                    tex,
+                                    subresource,
+                                    w,
+                                    h,
+                                } => match renderer.stage_gpu_tex(&tex, subresource, w, h) {
+                                    Ok((sw, sh)) => DecodedVideoFrame::StagedGpu { w: sw, h: sh },
+                                    Err(_) => continue,
+                                },
+                                other => other,
+                            };
+                            cached_video = Some((vpts_us, ready_frame));
+                        }
                     }
                 }
             }
@@ -2269,6 +2331,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             if is_live && delta_us.abs() > 2_000_000 {
                 clock_anchor_pts_us = vpts_us;
                 clock_anchor_wall = Instant::now();
+                last_presented_pts_us = -1;
                 delta_us = 0;
             }
 
@@ -2305,7 +2368,16 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     None
                 };
                 let res = match frame {
+                    DecodedVideoFrame::StagedGpu { w, h } => renderer.render_staged_src(
+                        w,
+                        h,
+                        pcfg.super_res.mode,
+                        pcfg.super_res.sharpness,
+                        color_mode,
+                        cap_guard.as_deref_mut(),
+                    ),
                     DecodedVideoFrame::Gpu {
+                        sample: _keep_alive,
                         tex,
                         subresource,
                         w,
@@ -2363,15 +2435,13 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 }
 
                 if let Ok((nt_handle, native_id, ow, oh)) = res {
-                    ctrl.out_w.store(ow, Ordering::Relaxed);
-                    ctrl.out_h.store(oh, Ordering::Relaxed);
-                    ctrl.published_handle
-                        .store(nt_handle.0 as u64, Ordering::Release);
-                    ctrl.published_native_id.store(native_id, Ordering::Release);
-                    ctrl.frame_seq.fetch_add(1, Ordering::Release);
+                    ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
                     TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
                     ctrl.state.store(STATE_READY, Ordering::Release);
+                    last_presented_pts_us = vpts_us;
                 }
+            } else {
+                last_presented_pts_us = vpts_us;
             }
             ctrl.position_us
                 .store(vpts_us.max(last_audio_pts_us.min(vpts_us)), Ordering::Relaxed);
@@ -2598,6 +2668,51 @@ mod tests {
         assert!(
             readback.iter().any(|&b| b > 100),
             "expected non-black upscaled pixels from D3D11 10-Tap HLSL shader"
+        );
+    }
+
+    #[test]
+    fn real_mp4_dxva_dpb_frames_stay_strictly_monotonic_without_backwards_jump() {
+        let _ = ensure_mf_started();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let p = manifest_dir.join("../../../cmd/drama-preview/clips/1.mp4");
+        if !p.exists() {
+            return;
+        }
+        let engine = XoPlayerEngine::new();
+        let sid = open_session(engine, p.to_str().unwrap());
+        assert_ne!(sid, 0);
+        set_session_muted(sid, true);
+        let mut last_seq = 0u64;
+        let mut last_pos = -1i64;
+        let mut distinct_frames = 0usize;
+        for _ in 0..250 {
+            if let Some(pkt) = poll_session(sid) {
+                assert_ne!(pkt.state, STATE_FAILED, "unexpected failure");
+                if pkt.frame_seq > last_seq {
+                    assert!(
+                        pkt.position_us >= last_pos,
+                        "frame_seq={} jumped backwards: {} < {}",
+                        pkt.frame_seq,
+                        pkt.position_us,
+                        last_pos
+                    );
+                    assert_ne!(pkt.nt_handle, 0);
+                    assert_ne!(pkt.native_id, 0);
+                    last_seq = pkt.frame_seq;
+                    last_pos = pkt.position_us;
+                    distinct_frames += 1;
+                    if distinct_frames >= 12 {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        close_session(sid);
+        assert!(
+            distinct_frames >= 12,
+            "expected >=12 monotonic frames from 1.mp4, got {distinct_frames}"
         );
     }
 
