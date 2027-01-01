@@ -1231,8 +1231,8 @@ pub struct HttpRangeByteSource {
 }
 
 impl HttpRangeByteSource {
-    /// Probes `url` with a `Range: bytes=0-65535` request; returns `Ok(Some(src))` when the server
-    /// supports byte ranges and reports a finite content length.
+    /// Probes `url` with a `Range: bytes=0-262143` (256 KiB) request matching Go proxy's RAM head cache;
+    /// returns `Ok(Some(src))` when the server supports byte ranges and reports a finite content length.
     pub fn try_open(url: &str) -> Result<Option<Arc<Self>>, String> {
         let loopback = is_loopback_url(url);
         let client = build_http_client(loopback);
@@ -1241,7 +1241,7 @@ impl HttpRangeByteSource {
         io_runtime().block_on(async move {
             let resp = client
                 .get(&url_owned)
-                .header(reqwest::header::RANGE, "bytes=0-65535")
+                .header(reqwest::header::RANGE, "bytes=0-262143")
                 .send()
                 .await
                 .map_err(|e| format!("range probe {url_owned}: {e}"))?;
@@ -1310,19 +1310,50 @@ impl HttpRangeByteSource {
         let url = self.url.clone();
         let hdr = format!("bytes={start}-{end_inclusive}");
         io_runtime().block_on(async move {
-            let resp = client
-                .get(&url)
-                .header(reqwest::header::RANGE, hdr)
-                .send()
-                .await
-                .map_err(|e| format!("range GET {url}: {e}"))?;
-            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(format!("range HTTP {} for {url}", resp.status()));
+            let mut last_err = String::new();
+            for _attempt in 0..2 {
+                let resp = match client
+                    .get(&url)
+                    .header(reqwest::header::RANGE, &hdr)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("range GET {url}: {e}");
+                        continue;
+                    }
+                };
+                let status = resp.status();
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    match resp.bytes().await {
+                        Ok(b) => return Ok(b.to_vec()),
+                        Err(e) => {
+                            last_err = format!("range read {url}: {e}");
+                            continue;
+                        }
+                    }
+                }
+                if status.is_success() {
+                    // Server ignored Range and returned 200 OK full body; slice safely if possible
+                    match resp.bytes().await {
+                        Ok(b) => {
+                            let s = start as usize;
+                            let e = ((end_inclusive as usize) + 1).min(b.len());
+                            if s < b.len() && s < e {
+                                return Ok(b[s..e].to_vec());
+                            }
+                            return Ok(Vec::new());
+                        }
+                        Err(e) => {
+                            last_err = format!("full read {url}: {e}");
+                            continue;
+                        }
+                    }
+                }
+                last_err = format!("range HTTP {status} for {url}");
             }
-            resp.bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("range read {url}: {e}"))
+            Err(last_err)
         })
     }
 }

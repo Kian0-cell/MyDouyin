@@ -32,6 +32,7 @@ pub struct XoComByteStream {
     attrs: IMFAttributes,
     pos: AtomicU64,
     eos: AtomicBool,
+    local_closed: AtomicBool,
     io_lock: Mutex<()>,
 }
 
@@ -61,34 +62,61 @@ impl XoComByteStream {
             attrs,
             pos: AtomicU64::new(0),
             eos: AtomicBool::new(false),
+            local_closed: AtomicBool::new(false),
             io_lock: Mutex::new(()),
         };
         Ok(obj.into())
     }
 
+    /// Fills `buf` completely unless true EOF is reached.
+    /// CRITICAL: Media Foundation's MP4 Byte Stream Handler (`mfmp4srcsnk.dll`) treats
+    /// any short read on a seekable stream (`bytes_read < cb` before EOF) as a truncated
+    /// `moov`/box and fails with `0xC00D36C4 (MF_E_UNSUPPORTED_BYTESTREAM_TYPE)`!
     fn read_sync_into(&self, buf: &mut [u8]) -> Result<u32> {
-        let _guard = self.io_lock.lock();
-        let off = self.pos.load(Ordering::Relaxed);
-        match self.src.read_at(off, buf) {
-            Ok(0) => {
-                self.eos.store(true, Ordering::Relaxed);
-                Ok(0)
-            }
-            Ok(n) => {
-                self.pos.fetch_add(n as u64, Ordering::Relaxed);
-                self.eos.store(false, Ordering::Relaxed);
-                Ok(n as u32)
-            }
-            Err(_) => Err(Error::from(E_FAIL)),
+        if self.local_closed.load(Ordering::Relaxed) {
+            return Ok(0);
         }
+        let _guard = self.io_lock.lock();
+        let mut total = 0usize;
+        while total < buf.len() {
+            if self.local_closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let off = self.pos.load(Ordering::Relaxed);
+            match self.src.read_at(off, &mut buf[total..]) {
+                Ok(0) => {
+                    if total == 0 {
+                        self.eos.store(true, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    self.pos.fetch_add(n as u64, Ordering::Relaxed);
+                    self.eos.store(false, Ordering::Relaxed);
+                    total += n;
+                    // For non-seekable live streams, returning once we have at least some
+                    // data avoids stalling playback waiting to fill huge 256 KiB probe buffers,
+                    // while seekable streams MUST fill the entire requested buffer until EOF.
+                    if !self.src.is_seekable() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(Error::from(E_FAIL));
+                }
+            }
+        }
+        Ok(total as u32)
     }
 }
 
-impl Drop for XoComByteStream {
-    fn drop(&mut self) {
-        self.src.close();
-    }
-}
+// Note: Do NOT call `self.src.close()` in Drop or IMFByteStream::Close!
+// `SharedControl` / `SourceCleanupGuard` / `close_session` owns closing the underlying
+// `XoByteSource` so that retrying Stage A (DXGI) -> Stage B (Hw) -> Stage C (Sw)
+// never poisons the shared byte source with `closed = true` (`0xC00D36BB`).
 
 impl IMFByteStream_Impl for XoComByteStream_Impl {
     fn GetCapabilities(&self) -> Result<u32> {
@@ -256,7 +284,7 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
     }
 
     fn Close(&self) -> Result<()> {
-        self.src.close();
+        self.local_closed.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -425,6 +453,37 @@ mod tests {
                 );
                 eprintln!("[test] MFCreateSourceReaderFromByteStream(None) => {:?}", r1.as_ref().map(|_| "OK"));
                 r1.expect("MFCreateSourceReaderFromByteStream(None) failed");
+
+                // Regression test for Douyin 22MB+ MP4s: wrap 1.mp4 in a source that only
+                // yields at most 4096 bytes per read_at call (forcing every MF 256KiB read to
+                // straddle multiple cache chunks) AND verify repeated opens don't poison src!
+                struct ChunkedSource(MemoryByteSource);
+                impl XoByteSource for ChunkedSource {
+                    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::result::Result<usize, String> {
+                        let cap = dst.len().min(4096);
+                        self.0.read_at(offset, &mut dst[..cap])
+                    }
+                    fn len(&self) -> Option<u64> { self.0.len() }
+                    fn is_seekable(&self) -> bool { true }
+                    fn content_type(&self) -> &str { self.0.content_type() }
+                    fn close(&self) { self.0.close(); }
+                }
+                let shared_src: Arc<dyn XoByteSource> =
+                    Arc::new(ChunkedSource(MemoryByteSource::new(std::fs::read(&sample_mp4).unwrap())));
+                for attempt in 0..2 {
+                    let bs_chunked = XoComByteStream::create(shared_src.clone()).unwrap();
+                    let r_chunked = windows::Win32::Media::MediaFoundation::MFCreateSourceReaderFromByteStream(
+                        &bs_chunked,
+                        None,
+                    );
+                    assert!(
+                        r_chunked.is_ok(),
+                        "chunked 4KiB read_at open attempt {attempt} failed: {:?}",
+                        r_chunked.err()
+                    );
+                    drop(r_chunked);
+                    drop(bs_chunked);
+                }
             }
         }
     }

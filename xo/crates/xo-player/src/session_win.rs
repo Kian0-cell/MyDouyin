@@ -2198,7 +2198,13 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     Some(&mut sample),
                 )
             };
-            if hr.is_err() || (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            if let Err(e) = hr {
+                if ctrl.frame_seq.load(Ordering::Relaxed) == 0 {
+                    ctrl.set_failed(format!("ReadSample(video frame0): {e}"));
+                    return;
+                }
+                video_eos = true;
+            } else if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
                 video_eos = true;
             } else {
                 if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
