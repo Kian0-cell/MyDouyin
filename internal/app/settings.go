@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"douyin/internal/aisub"
@@ -100,7 +101,7 @@ type settings struct {
 	SubDetectMode         string        `json:"subDetectMode,omitempty"` // "official" (default), "auto_ocr", or "off"
 	OCRSubTranslate       bool          `json:"ocrSubTranslate,omitempty"`
 	R2ReleaseBase         string        `json:"r2ReleaseBase,omitempty"` // custom Cloudflare R2 / Pages /r2 URL for fast updates
-	XoRustPlayerExp       bool          `json:"xoRustPlayerExp,omitempty"` // experimental Rust xo-player grayscale toggle
+	XoRustPlayerExp       *bool         `json:"xoRustPlayerExp,omitempty"` // nil or true = self-developed Rust xo-player engine ON by default
 	XoPlayerSRMode        string        `json:"xoPlayerSRMode,omitempty"`  // "tap10" (default), "tap14", or "off"
 	DouyinDoubleClick     dyDoubleClick `json:"douyinDoubleClick,omitempty"`
 	DoubleSpaceLike       *bool         `json:"doubleSpaceLike,omitempty"`    // nil or true keeps double-tapping Space as like (#1179)
@@ -497,7 +498,7 @@ func (s settings) equal(other settings) bool {
 		normalizeSubDetectMode(s.SubDetectMode) == normalizeSubDetectMode(other.SubDetectMode) &&
 		s.OCRSubTranslate == other.OCRSubTranslate &&
 		strings.TrimSpace(s.R2ReleaseBase) == strings.TrimSpace(other.R2ReleaseBase) &&
-		s.XoRustPlayerExp == other.XoRustPlayerExp &&
+		eqBoolPtr(s.XoRustPlayerExp, other.XoRustPlayerExp, true) &&
 		normalizeXoPlayerSRMode(s.XoPlayerSRMode) == normalizeXoPlayerSRMode(other.XoPlayerSRMode) &&
 		s.DouyinDoubleClick == other.DouyinDoubleClick &&
 		eqBoolPtr(s.DoubleSpaceLike, other.DoubleSpaceLike, true) &&
@@ -1011,8 +1012,9 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.ocrSub.translateOn = s.OCRSubTranslate
 	a.r2ReleaseBase = strings.TrimSpace(s.R2ReleaseBase)
 	netproxy.SetCustomReleaseBase(a.r2ReleaseBase)
-	a.xoRustPlayerExp = s.XoRustPlayerExp
+	a.xoRustPlayerOff = s.XoRustPlayerExp != nil && !*s.XoRustPlayerExp
 	a.xoPlayerSRMode = normalizeXoPlayerSRMode(s.XoPlayerSRMode)
+	xoRustPlayerGlobalOn.Store(a.xoRustPlayerEnabled())
 	a.syncXoRustPlayer()
 	a.upd.autoDownload = s.AutoDownloadUpdate
 	a.setReleaseSource(s.ReleaseSource)
@@ -1632,7 +1634,7 @@ func (a *app) current() settings {
 		SubDetectMode:    normalizeSubDetectMode(a.subDetectMode),
 		OCRSubTranslate:  a.ocrSub.translateOn,
 		R2ReleaseBase:    strings.TrimSpace(a.r2ReleaseBase),
-		XoRustPlayerExp:  a.xoRustPlayerExp,
+		XoRustPlayerExp:  onOff(a.xoRustPlayerEnabled(), (*bool)(nil), new(false)),
 		XoPlayerSRMode:   normalizeXoPlayerSRMode(a.xoPlayerSRMode),
 		DouyinDoubleClick:     a.douyinDoubleClick,
 		DoubleSpaceLike:       onOff(a.doubleSpaceLikeEnabled(), (*bool)(nil), new(false)),
@@ -5308,6 +5310,16 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 	})
 }
 
+var xoRustPlayerGlobalOn = func() *atomic.Bool {
+	b := &atomic.Bool{}
+	b.Store(true)
+	return b
+}()
+
+func (a *app) xoRustPlayerEnabled() bool {
+	return !a.xoRustPlayerOff
+}
+
 func normalizeXoPlayerSRMode(m string) string {
 	switch strings.ToLower(strings.TrimSpace(m)) {
 	case "tap14", "14-tap", "14tap":
@@ -5320,6 +5332,8 @@ func normalizeXoPlayerSRMode(m string) string {
 }
 
 func (a *app) syncXoRustPlayer() {
+	on := a.xoRustPlayerEnabled()
+	xoRustPlayerGlobalOn.Store(on)
 	if !xo.Default().Active() {
 		return
 	}
@@ -5334,7 +5348,7 @@ func (a *app) syncXoRustPlayer() {
 		vol = 1.0
 	}
 	cfg := xo.PlayerConfig{
-		ExperimentalEnabled: a.xoRustPlayerExp,
+		ExperimentalEnabled: on,
 		SuperRes: xo.PlayerSuperResConfig{
 			Mode:        srMode,
 			Sharpness:   0.55,
@@ -5362,39 +5376,43 @@ func (a *app) xoPlayerSettingsRows(
 	row func(string, string, func()),
 	seg func(key, label, current string, opts []string, onChange func(string)),
 ) {
+	on := a.xoRustPlayerEnabled()
 	st := xo.Default().LivePlayerStatus(func() { a.post(func() { a.redraw() }) })
-	desc := "灰度切换自研 Rust xo-player 引擎（windows-rs 直调 Media Foundation 硬件解码 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + CENC/DASH/FLV/TS 转封装 + Smooth SMTC + WinRT OCR）；关闭时 100% 保持原 Go 播放器"
+	desc := "默认全面启用自研 Rust xo-player 播放器内核（windows-rs 直调 Media Foundation 硬件解码 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + CENC/DASH/FLV/TS 转封装 + Smooth SMTC + WinRT OCR）；桌面界面继续使用 Go 稳定外壳"
 	if xo.Default().Active() && st.Capabilities.D3D11SR.AdapterName != "" {
 		desc = fmt.Sprintf(
-			"灰度切换自研 Rust xo-player（GPU：%s · MF %s · 10/14-Tap 着色器 %s · WASAPI %dHz · Smooth SMTC %s · WinRT OCR %s）；100%% 对齐前可随时无损切回 Go 播放器",
+			"自研 Rust xo-player 运行中（GPU：%s · MF %s · 10/14-Tap 4K 着色器 %s · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次））；关闭可临时回退传统 Go 播放器",
 			st.Capabilities.D3D11SR.AdapterName,
 			onOff(st.Capabilities.MF.Ready, "就绪", "待机"),
 			onOff(st.Capabilities.D3D11SR.Shader10TapCompiled && st.Capabilities.D3D11SR.Shader14TapCompiled, "已编译", "待机"),
 			st.Capabilities.WASAPI.SampleRate,
 			onOff(st.Capabilities.SMTC.SmoothCompatible, "就绪", "待机"),
+			st.Telemetry.SMTCUpdates,
 			onOff(st.Capabilities.OCR.Ready, st.Capabilities.OCR.Language, "待机"),
+			st.Telemetry.OCRCalls,
 		)
 	}
-	row("Xo Rust 播放器（实验）", desc, func() {
+	row("自研 Xo Rust 播放器引擎", desc, func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if a.xoRustPlayerExp && xo.Default().Active() {
+			if on && xo.Default().Active() {
 				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
-					Background(ui.Hex("#38bdf8").Alpha(0.16)).Border(1, ui.Hex("#38bdf8").Alpha(0.35)).Children(func() {
-					ui.Text(c, tl("灰度开启")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#38bdf8")).SingleLine()
+					Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
+					ui.Text(c, tl("已全面启用")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
 				})
 			}
-			if ui.Switch(c.Key("xoRustPlayerExp"), &a.xoRustPlayerExp).Label(tl("Xo Rust 播放器（实验）开关")).Changed() {
+			if ui.Switch(c.Key("xoRustPlayerExp"), &on).Label(tl("自研 Xo Rust 播放器引擎开关")).Changed() {
+				a.xoRustPlayerOff = !on
 				a.syncXoRustPlayer()
 				a.saveSettings()
-				if a.xoRustPlayerExp {
-					a.toast = "已开启 Xo Rust 播放器（实验）灰度通道"
+				if on {
+					a.toast = "已启用自研 Xo Rust 播放器引擎"
 				} else {
-					a.toast = "已切回经典 Go 播放器"
+					a.toast = "已临时切回传统 Go 播放器"
 				}
 			}
 		})
 	})
-	if a.xoRustPlayerExp {
+	if on {
 		srOpts := []string{"10-Tap 极速 4K", "14-Tap 旗舰 4K", "关闭超分"}
 		curSR := srOpts[0]
 		switch normalizeXoPlayerSRMode(a.xoPlayerSRMode) {
@@ -5403,7 +5421,7 @@ func (a *app) xoPlayerSettingsRows(
 		case "off":
 			curSR = srOpts[2]
 		}
-		row("Xo Rust D3D11 超分管线", "在 Xo Rust 播放器灰度模式下选择 D3D11 HLSL 着色器抽头精度：10-Tap 低负载边缘重建+RCAS，14-Tap 双轴 Lanczos3 旗舰 4K 重建", func() {
+		row("Xo Rust D3D11 超分管线", "选择自研播放器 D3D11 HLSL 超分着色器抽头精度：10-Tap 低负载边缘重建+RCAS，14-Tap 双轴 Lanczos3 旗舰 4K 重建", func() {
 			seg("xo-player-sr-mode", "Xo Rust 超分模式", curSR, srOpts, func(v string) {
 				switch v {
 				case srOpts[1]:

@@ -18,6 +18,8 @@ import (
 
 	"github.com/egoist/mygo"
 	_ "golang.org/x/image/webp"
+
+	"douyin/internal/xo"
 )
 
 // SMTC / Smooth artwork modes: users can pick XoDouyin's brand logo (default,
@@ -198,12 +200,29 @@ func (a *app) syncNowPlaying() {
 			Artwork:  artBytes,
 			Duration: s.dur, Position: s.at, Rate: s.rate, State: state, Commands: meta.commands,
 		})
+		a.mirrorNowPlayingToXoPlayer(meta.title, meta.artist, s.playing, artBytes)
 	case state != n.state || n.jumped(s.at, now, runtime.GOOS == "windows"):
 		host.SetPlayback(state, s.at)
+		if state != n.state {
+			a.mirrorNowPlayingToXoPlayer(meta.title, meta.artist, s.playing, artBytes)
+		}
 	default:
 		return
 	}
 	n.meta, n.state, n.at, n.since = meta, state, s.at, now
+}
+
+func (a *app) mirrorNowPlayingToXoPlayer(title, artist string, playing bool, artBytes []byte) {
+	if runtime.GOOS != "windows" || !a.xoRustPlayerEnabled() || !xo.Default().Active() {
+		return
+	}
+	mode := normalizeSMTCArtworkMode(a.smtcArtworkMode)
+	artCopy := append([]byte(nil), artBytes...)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = xo.Default().PushPlayerSMTC(ctx, title, artist, playing, mode, artCopy)
+	}()
 }
 
 // nowPlayingModeLogoPNG returns the embedded PNG logo for mode m, always
@@ -328,6 +347,7 @@ func normalizeSMTCImageBytes(raw []byte) []byte {
 func (a *app) setSMTCArtworkMode(mode string) {
 	a.smtcArtworkMode = normalizeSMTCArtworkMode(mode)
 	a.syncNowPlaying()
+	a.syncXoRustPlayer()
 }
 
 func (a *app) modeCoverURL() string {

@@ -3,6 +3,7 @@
 package ocr
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -556,6 +557,37 @@ func recognizeOnThread(engine, bufFactory, sbStatics uintptr, img *image.RGBA) (
 func (e *Engine) RecognizeLinesRGBA(img *image.RGBA) ([]Line, error) {
 	if e == nil || img == nil {
 		return nil, errors.New("ocr engine unavailable")
+	}
+	if fn := ExternalRecognizer; fn != nil {
+		b := img.Bounds()
+		w, h := b.Dx(), b.Dy()
+		if w > 0 && h > 0 && len(img.Pix) >= w*h*4 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, rawLines, err := fn(ctx, uint32(w), uint32(h), img.Pix[:w*h*4])
+			cancel()
+			if err == nil && len(rawLines) > 0 {
+				out := make([]Line, 0, len(rawLines))
+				step := float32(1.0) / float32(len(rawLines)+1)
+				for i, txt := range rawLines {
+					cleaned := CleanSubtitleText(txt)
+					if cleaned == "" {
+						continue
+					}
+					out = append(out, Line{
+						Text:      cleaned,
+						X:         0.1,
+						Y:         step * float32(i+1),
+						W:         0.8,
+						H:         min(float32(0.28), step*0.8),
+						PixelH:    max(float32(16), float32(h)*0.18),
+						WordCount: len([]rune(cleaned)),
+					})
+				}
+				if len(out) > 0 {
+					return out, nil
+				}
+			}
+		}
 	}
 	e.mu.Lock()
 	closed := e.closed

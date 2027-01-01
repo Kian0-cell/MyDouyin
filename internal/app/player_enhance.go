@@ -68,6 +68,7 @@ func (a *app) applyVideoColorPreset() {
 	default:
 		uivideo.SetVideoColorPreset(uivideo.VideoColorStandard)
 	}
+	a.syncXoRustPlayer()
 }
 
 func (a *app) cycleVideoColorPreset() {

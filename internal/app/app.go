@@ -37,6 +37,7 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/live/livehub"
 	"douyin/internal/media"
+	"douyin/internal/ocr"
 	"douyin/internal/plugin"
 	"douyin/internal/rr"
 	"douyin/internal/sign"
@@ -803,7 +804,7 @@ type app struct {
 	ocrSub                             ocrSubState        // zero-AI native WinRT hard-subtitle OCR
 	r2ReleaseBase                      string             // optional custom Cloudflare R2 / Pages base URL for fast updates
 	r2ReleaseBox                       ui.Handle
-	xoRustPlayerExp                    bool               // experimental Rust xo-player grayscale switch (MF + D3D11 10/14-Tap 4K + WASAPI + SMTC + WinRT OCR)
+	xoRustPlayerOff                    bool               // false (default) = self-developed Rust xo-player engine enabled globally
 	xoPlayerSRMode                     string             // "tap10" (default), "tap14", or "off"
 	screenshotBusy                     bool               // async lossless screenshot in flight
 	dmText                             string             // the bullet comment being written
@@ -2620,6 +2621,9 @@ func (a *app) setVolumeBoost(on bool, pct int) {
 func (a *app) setVolume(v float64, muted bool) {
 	prevVol, prevMuted := a.volume, a.muted
 	a.volume, a.muted = max(0, min(a.maxVolume(), cleanVolume(v))), muted
+	if a.volume != prevVol || a.muted != prevMuted {
+		a.syncXoRustPlayer()
+	}
 	if a.showsPlayer() && (a.volume != prevVol || a.muted != prevMuted) {
 		if a.muted || a.volume <= 0.001 {
 			a.triggerViewingOSDBar("🔇 已静音", "", 0, 1400*time.Millisecond)
@@ -3100,6 +3104,7 @@ func (a *app) setSpeed(m appMode, s float64) {
 	a.rememberAuthorSpeed(s)
 	a.speedDue = time.Time{}
 	a.applyRate()
+	a.syncXoRustPlayer()
 	if cur := a.speedOf(m); cur != prev && a.showsPlayer() {
 		a.triggerViewingOSD(fmt.Sprintf("⚡ 播放倍速 %.2gx", cur), "", 1500*time.Millisecond)
 	}
@@ -7799,7 +7804,14 @@ func Run() error {
 			dy.ExternalDownloader = func(ctx context.Context, rawURL, dst string, headers map[string]string, progress func(done, total int64)) error {
 				return xo.Default().DownloadToFile(ctx, "douyin", filepath.Base(dst), filepath.Base(dst), rawURL, dst, headers, progress)
 			}
-			log.Printf("xo-rust: active engine=%s api=%s dll=%s (a_bogus + WBI + AES-256-GCM vault + HTTP/2 stream/download + Bili feed/danmaku/SponsorBlock)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			xo.Default().SetPlayerExperimental(true)
+			ocr.ExternalRecognizer = func(ctx context.Context, width, height uint32, rgba []byte) (string, []string, error) {
+				if !xoRustPlayerGlobalOn.Load() || !xo.Default().Active() {
+					return "", nil, errors.New("xo-player standby")
+				}
+				return xo.Default().RunPlayerOCR(ctx, width, height, rgba)
+			}
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s (xo-player default ON + a_bogus + WBI + AES-256-GCM vault + HTTP/2 stream/download + Bili feed/danmaku/SponsorBlock)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
 			defer xo.Default().Stop()
 		} else {
 			log.Printf("xo-rust: standby (%v)", xerr)

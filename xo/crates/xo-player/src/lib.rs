@@ -60,7 +60,7 @@ fn default_smtc_mode() -> String {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
-            experimental_enabled: false,
+            experimental_enabled: true,
             super_res: SuperResConfig::default(),
             eq: EqConfig::default(),
             tempo: 1.0,
@@ -115,7 +115,7 @@ pub struct XoPlayerEngine {
 impl XoPlayerEngine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            enabled: AtomicBool::new(false),
+            enabled: AtomicBool::new(true),
             config: RwLock::new(PlayerConfig::default()),
             caps: RwLock::new(None),
             dsp: Mutex::new(AudioDspChain::new(48_000, 2)),
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn xo_player_engine_toggle_config_and_probe_work() {
         let engine = XoPlayerEngine::new();
-        assert!(!engine.is_enabled());
+        assert!(engine.is_enabled());
 
         let mut cfg = PlayerConfig::default();
         cfg.experimental_enabled = true;
