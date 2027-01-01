@@ -1,7 +1,5 @@
 package dev.margbug.mydouyin.tv.player
 
-import dev.margbug.mydouyin.tv.ui.awaitMain
-import dev.margbug.mydouyin.tv.ui.runMain
 import android.Manifest
 import android.content.pm.ActivityInfo
 import androidx.activity.ComponentActivity
@@ -9,14 +7,19 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -24,8 +27,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.media3.common.C
 import androidx.media3.common.VideoSize
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.core.AuthModeStatus
 import dev.margbug.mydouyin.tv.core.AuthStatus
 import dev.margbug.mydouyin.tv.core.Comment
@@ -51,16 +60,21 @@ import dev.margbug.mydouyin.tv.ui.CoreUi
 import dev.margbug.mydouyin.tv.ui.LocalFillsScreen
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
+import dev.margbug.mydouyin.tv.ui.awaitMain
+import dev.margbug.mydouyin.tv.ui.phone.LIVE_LANDSCAPE_DIVIDER_TAG
+import dev.margbug.mydouyin.tv.ui.phone.LONG_PANEL_TAG
+import dev.margbug.mydouyin.tv.ui.phone.LONG_STAGE_TAG
 import dev.margbug.mydouyin.tv.ui.phone.LongPanelTab
 import dev.margbug.mydouyin.tv.ui.phone.OVERVIEW_TAG
+import dev.margbug.mydouyin.tv.ui.phone.PhoneCastSheet
 import dev.margbug.mydouyin.tv.ui.phone.StageSwipe
 import dev.margbug.mydouyin.tv.ui.phone.phoneLongFullscreenRotates
 import dev.margbug.mydouyin.tv.ui.phone.phoneLongStageHeight
 import dev.margbug.mydouyin.tv.ui.phone.phoneLongTabs
-import dev.margbug.mydouyin.tv.ui.phone.PhoneCastSheet
 import dev.margbug.mydouyin.tv.ui.phone.stageSwipeFor
+import dev.margbug.mydouyin.tv.ui.runMain
+import dev.margbug.mydouyin.tv.ui.saveUiCapture
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
-import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.mockwebserver.Dispatcher
@@ -80,6 +94,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowPowerManager
 
@@ -117,6 +132,10 @@ class PhoneLongPlayerTest {
                         MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("c-$mode", author = "观众", text = "评论-$mode")))))
                     }
                     path.endsWith("/detail") -> MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(detailFor(path.removePrefix("/api/v1/modes/").substringBefore('/'))))
+                    // A broadcast's last ten minutes, as the core lists one with DVR; its segments never come.
+                    path == "/dvr.m3u8" -> MockResponse().setBody(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:1\n" + (1..120).joinToString("") { "#EXTINF:5.000,\nloading.mp4?$it\n" },
+                    )
                     path == "/loading.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     else -> MockResponse().addHeader("Connection", "close").setResponseCode(404)
                 }
@@ -179,6 +198,61 @@ class PhoneLongPlayerTest {
 
     private fun session(source: Mode, id: String, vararg episodes: Episode, actions: PlayActions = PlayActions()) =
         PlaySession("s-$id", source, id, title = "标题-$id", author = "作者-$id", authorId = "u-$id", streamUrl = "", episodes = episodes.toList(), actions = actions)
+
+    /** #1937: on a landscape tablet a video has its 简介 and 评论 beside it; 全屏 is the picture alone. */
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun landscapeTabletShowsAVideosDetailsAndCommentsBesideIt() {
+        open(session(Mode.BILI, "BV1", Episode(0, "p1", title = "第一集"), Episode(1, "p2", title = "第二集")))
+        render()
+        compose.waitForIdle()
+        compose.onNodeWithText("选集 (2)").assertIsDisplayed()
+        val stage = compose.onNodeWithTag(LONG_STAGE_TAG).getUnclippedBoundsInRoot()
+        val panel = compose.onNodeWithTag(LONG_PANEL_TAG).getUnclippedBoundsInRoot()
+        assertTrue("picture left of the panel: $stage $panel", stage.right < panel.left)
+        assertEquals("both as tall as the screen", stage.height.value, panel.height.value, 1f)
+        compose.saveUiCapture("1937-tablet-overview")
+
+        compose.onNodeWithText("评论").performClick()
+        waitFor { compose.onAllNodes(hasText("评论-bili")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("评论-bili").assertIsDisplayed()
+        compose.saveUiCapture("1937-tablet-comments")
+
+        compose.onNodeWithTag(LIVE_LANDSCAPE_DIVIDER_TAG).performTouchInput { swipe(center, center - Offset(160f, 0f), 250) }
+        compose.waitForIdle()
+        val wider = compose.onNodeWithTag(LONG_PANEL_TAG).getUnclippedBoundsInRoot()
+        assertTrue("the divider widens it: ${panel.width} to ${wider.width}", wider.width > panel.width + 20.dp)
+
+        compose.onNodeWithContentDescription("全屏").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertDoesNotExist()
+        assertEquals(1280f, compose.onNodeWithTag(LONG_STAGE_TAG).getUnclippedBoundsInRoot().width.value, 1f)
+        compose.saveUiCapture("1937-tablet-fullscreen")
+        compose.onNodeWithContentDescription("展开详情栏").performClick()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertExists()
+        // In full screen both the arrow and the bar's key are 退出全屏.
+        compose.onAllNodesWithContentDescription("退出全屏").onFirst().performClick()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertExists()
+        compose.onNodeWithContentDescription("全屏").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertDoesNotExist()
+        compose.onAllNodesWithContentDescription("退出全屏").onFirst().performClick()
+
+        compose.onNodeWithContentDescription("关闭详情栏").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertDoesNotExist()
+        compose.onNodeWithContentDescription("展开详情栏").performClick()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertExists()
+    }
+
+    @Test @Config(qualifiers = "w844dp-h412dp-land-xhdpi")
+    fun landscapePhoneKeepsAVideoFullScreen() {
+        open(session(Mode.BILI, "BV1"))
+        render()
+        compose.waitForIdle()
+        compose.onNodeWithTag(LONG_PANEL_TAG).assertDoesNotExist()
+        compose.onNodeWithContentDescription("展开详情栏").assertDoesNotExist()
+        assertEquals(844f, compose.onNodeWithTag(LONG_STAGE_TAG).getUnclippedBoundsInRoot().width.value, 1f)
+    }
 
     @Test @Config(qualifiers = "w844dp-h412dp-land-xhdpi")
     fun landscapeLockExitsToDetailsAndCanReenterWithoutRotating() {
@@ -310,6 +384,28 @@ class PhoneLongPlayerTest {
         compose.onNodeWithText("弹幕").performClick()
         compose.onNodeWithText("主播好").assertExists()
         compose.onNodeWithText("粉丝团").assertExists()
+    }
+
+    /** #1863: YouTube's DVR through the real ExoPlayer: back by seek and 从头播放, and 回到直播 to the live point. */
+    @Test fun broadcastWithDvrRewindsAndReturnsToLive() {
+        val s = session(Mode.YOUTUBE, "live").copy(isLive = true, liveDvr = true, streamType = "hls", streamUrl = server.url("/dvr.m3u8").toString())
+        vm.intent(UiIntent.PlayLong(live = true))
+        val pb = vm.playback
+        val back = compose.activity.getString(R.string.live_back)
+        compose.runMain { pb.open(s, PlayRequest(s.source, s.id)) }
+        render()
+        waitFor { pb.durationMs() == 600_000L }
+        compose.runMain { assertEquals(0L, pb.behindLiveMs()) }
+        compose.onNodeWithText("LIVE").assertExists()
+        compose.onNodeWithText(back).assertDoesNotExist()
+
+        compose.runMain { pb.seekBy(-120) }
+        waitFor { pb.behindLiveMs() == 120_000L }
+        waitFor { compose.onAllNodesWithText(back).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(compose.activity.getString(R.string.live_from_start)).performClick()
+        waitFor { pb.positionMs() == 0L }
+        compose.onNodeWithText(back).performClick()
+        waitFor { pb.behindLiveMs() == 0L && pb.positionMs() > 500_000L }
     }
 
     @Test fun castSendsTheEpisodePlayingToTheTelevisionAndStops() {

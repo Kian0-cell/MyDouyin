@@ -11,9 +11,8 @@ import {
   getServers,
   hasPassword,
   listDir,
+  listThumbs,
   mediaHeaders,
-  normalizeBaseUrl,
-  parseJSON,
   removeServer,
   SEC_TMDB_KEY,
   Server,
@@ -26,9 +25,11 @@ import {
 } from "./api.ts";
 import { fetchDanmaku } from "./danmu.ts";
 import {
+  coverOf,
   Episode,
   extension,
   getIndex,
+  isImage,
   isSubtitle,
   isVideo,
   naturalCompare,
@@ -45,6 +46,8 @@ import {
   worksOf,
 } from "./library.ts";
 import { forgetMeta, keptMeta, loadCredits, loadMeta, Meta, metaKey } from "./tmdb.ts";
+import { normalizeBaseUrl } from "mydouyin:kit/http";
+import { parseJSON } from "mydouyin:kit/text";
 
 declare const host: {
   kvGet(key: string): string | undefined;
@@ -62,10 +65,13 @@ const FIRST_SCAN_MS = 8000;
 const RESCAN_MS = 3000;
 const SERVER_DOWN_MS = 60_000;
 const SHELF_CARDS = 18;
+const POSTERS_MS = 4000; // a page waits no longer for thumbnails
+const POSTERS_PARALLEL = 3;
 const KV_PROGRESS = "progress";
 const PROGRESS_KEPT = 600;
 const PROGRESS_WRITE_MS = 30_000; // a router's flash and a phone's need no write a second
 const WATCHED_AT = 0.92;
+const MAX_IMAGE_BYTES = 12 << 20; // the host loads no larger picture
 
 // Ids name what they open: w:<server>:<work key>, d:<server>:<folder path>,
 // f:<server>:<file path>. A file is an episode's id and its play token.
@@ -148,6 +154,7 @@ function workCard(srv: Server, w: Work, meta?: Meta) {
     id: workId(srv, w),
     work_id: workId(srv, w),
     title: meta?.title || w.title,
+    tooltip: splitPath(w.episodes[0].files[0]).name,
     content_kind: w.series ? "series" : "movie",
     kind_label: w.series ? "剧集" : "电影",
     year: w.year || meta?.year || 0,
@@ -167,12 +174,68 @@ function fileCard(srv: Server, path: string, size: number, p?: Progress) {
   return {
     id: fileId(srv, path),
     title: stem(name),
+    tooltip: name,
     content_kind: "video",
     remarks: [extension(name).toUpperCase(), sizeLabel(size)].filter((s) => s !== "").join(" · "),
     playable: true,
     cover_aspect: "16:9",
     ...progressFields(p),
   };
+}
+
+function imageCard(srv: Server, path: string, size: number) {
+  const { name } = splitPath(path);
+  return {
+    id: fileId(srv, path),
+    title: stem(name),
+    tooltip: name,
+    content_kind: "gallery",
+    remarks: [extension(name).toUpperCase(), sizeLabel(size)].filter((s) => s !== "").join(" · "),
+    cover_aspect: "16:9",
+  };
+}
+
+// imageHeaders sign in for a picture on one of the servers, as mediaHeaders do
+// for a video. Its address stays without the password.
+export function imageHeaders(url: string): Record<string, string> {
+  const srv = getServers().find((s) => url.startsWith(s.url + "/"));
+  return srv ? mediaHeaders(srv) : {};
+}
+
+// Filmed is a card and the video it is of, with the picture kept beside that.
+type Filmed<T> = { card: T; srv: Server; path: string; cover?: string };
+
+// withPosters gives the cards TMDB has no poster for what a folder's cards
+// show: the picture kept beside the video, else the drive's own thumbnail,
+// asked for a folder at a time.
+async function withPosters<T extends object>(items: Filmed<T>[]) {
+  const posterOf = (card: T) => (card as { poster_url?: string }).poster_url;
+  const folders = new Map<string, { srv: Server; dir: string; thumbs: Record<string, string> }>();
+  const folderOf = (it: Filmed<T>) => it.srv.id + splitPath(it.path).dir;
+  for (const it of items) {
+    if (!posterOf(it.card) && !it.cover) folders.set(folderOf(it), { srv: it.srv, dir: splitPath(it.path).dir, thumbs: {} });
+  }
+  const queue = [...folders.values()];
+  const deadline = host.nowMillis() + POSTERS_MS;
+  const load = async () => {
+    const f = queue.shift();
+    if (f && host.nowMillis() < deadline) f.thumbs = await listThumbs(f.srv, f.dir);
+  };
+  await load(); // alone, as it may sign in
+  await Promise.all(
+    Array.from({ length: POSTERS_PARALLEL }, async () => {
+      while (queue.length > 0) await load();
+    }),
+  );
+  return items.map((it) => ({
+    ...it.card,
+    poster_url:
+      posterOf(it.card) || (it.cover ? fileUrl(it.srv, it.cover) : folders.get(folderOf(it))!.thumbs[splitPath(it.path).name] || ""),
+  }));
+}
+
+function filmed<T>(card: T, srv: Server, ep: Episode): Filmed<T> {
+  return { card, srv, path: ep.files[0], cover: ep.cover };
 }
 
 type Placed = { srv: Server; work: Work };
@@ -184,7 +247,7 @@ function allWorks(): Placed[] {
 
 async function workCards(placed: Placed[]) {
   const metas = await loadMeta(placed.map((p) => p.work), getPrefs());
-  return placed.map(({ srv, work }) => workCard(srv, work, metas[metaKey(work)]));
+  return withPosters(placed.map(({ srv, work }) => filmed(workCard(srv, work, metas[metaKey(work)]), srv, work.episodes[0])));
 }
 
 // ---- browsing ----
@@ -192,37 +255,43 @@ async function workCards(placed: Placed[]) {
 export async function channels() {
   const home = { id: "home", title: "首页", kind: "shelves" };
   if (enabledServers().length === 0) return [home];
-  const sort = {
-    key: "sort",
-    label: "排序",
-    options: [
-      { value: "updated", label: "最近更新" },
-      { value: "name", label: "名称" },
-      { value: "year", label: "年份" },
-      { value: "score", label: "评分" },
-    ],
-  };
   return [
     home,
-    { id: "series", title: "剧集", kind: "grid", cardAspect: "2:3", filters: [sort] },
-    { id: "movies", title: "电影", kind: "grid", cardAspect: "2:3", filters: [sort] },
-    {
-      id: "folders",
-      title: "文件夹",
-      kind: "grid",
-      cardAspect: "16:9",
-      filters: [
-        {
-          key: "sort",
-          label: "排序",
-          options: [
-            { value: "name", label: "名称" },
-            { value: "updated", label: "最近更新" },
-          ],
-        },
-      ],
-    },
+    ...["series", "movies", "folders"].map((id, i) => ({
+      id, title: ["剧集", "电影", "文件夹"][i], kind: "grid",
+      cardAspect: id === "folders" ? "16:9" : "2:3",
+      filters: [{ key: "sort", label: "排序", options: sortOptions(id) }],
+    })),
   ];
+}
+
+function sortOptions(list: string) {
+  const labels: Record<string, string> = {
+    name: "名称升序", name_desc: "名称降序", updated: "修改时间↓", oldest: "修改时间↑",
+    folder: "按文件夹", year: "年份", score: "评分",
+  };
+  const values = list === "folders" ? ["name", "name_desc", "updated", "oldest"]
+    : ["updated", "oldest", "name", "name_desc", "folder", "year", "score"];
+  const saved = host.kvGet("sort:" + list);
+  if (saved && values.includes(saved)) values.unshift(...values.splice(values.indexOf(saved), 1));
+  return values.map((value) => ({ value, label: labels[value] }));
+}
+
+function sortWorks(works: Placed[], sort: string, metas: Record<string, Meta>) {
+  const title = (p: Placed) => metas[metaKey(p.work)]?.title || p.work.title;
+  const dir = (p: Placed) => p.srv.name + splitPath(p.work.episodes[0].files[0]).dir;
+  const score = (p: Placed) => metas[metaKey(p.work)]?.score || 0;
+  works.sort((a, b) => {
+    let delta = 0;
+    switch (sort) {
+      case "updated": delta = b.work.mtime - a.work.mtime; break;
+      case "oldest": delta = a.work.mtime - b.work.mtime; break;
+      case "folder": delta = naturalCompare(dir(a), dir(b)); break;
+      case "year": delta = b.work.year - a.work.year; break;
+      case "score": delta = score(b) - score(a); break;
+    }
+    return delta || (sort === "name_desc" ? -1 : 1) * naturalCompare(title(a), title(b));
+  });
 }
 
 // scanLibrary goes on with every server's scan for a while and tells whether
@@ -247,12 +316,12 @@ async function scanLibrary(): Promise<boolean> {
   return unfinished;
 }
 
-function resumeCards() {
+function resumeCards(): Filmed<object>[] {
   const all = getProgress();
   const servers = new Map(enabledServers().map((s) => [s.id, s]));
   const metas = keptMeta();
   const seen = new Set<string>();
-  const cards = [];
+  const cards: Filmed<object>[] = [];
   for (const [id, p] of Object.entries(all).sort((a, b) => b[1].at - a[1].at)) {
     const srv = servers.get(id.split(":")[1]);
     if (!srv || seen.has(p.work)) continue;
@@ -263,17 +332,19 @@ function resumeCards() {
     const work = p.work.startsWith("w:") ? worksOf(srv).find((w) => workId(srv, w) === p.work) : undefined;
     const ep = work?.episodes.find((e) => e.files.includes(path));
     if (!work || !ep) {
-      cards.push(card);
+      cards.push({ card, srv, path });
       continue;
     }
     const meta = metas[metaKey(work)];
-    cards.push({
+    const episode = {
       ...workCard(srv, work, meta),
+      tooltip: card.tooltip,
       ...progressFields(p),
       poster_url: meta?.backdrop || meta?.poster || "",
       cover_aspect: "16:9",
       remarks: work.series ? host.episodeLabel(ep.season, ep.number, ep.name) : "",
-    });
+    };
+    cards.push({ card: episode, srv, path, cover: ep.cover });
   }
   return cards;
 }
@@ -284,12 +355,17 @@ export async function homeFeed(cursor: string) {
   const works = allWorks();
   const series = works.filter((p) => p.work.series);
   const movies = works.filter((p) => !p.work.series);
+  const metas = keptMeta();
+  const seriesOrder = sortOptions("series")[0];
+  const movieOrder = sortOptions("movies")[0];
+  sortWorks(series, seriesOrder.value, metas);
+  sortWorks(movies, movieOrder.value, metas);
   const cards = await workCards([...series.slice(0, SHELF_CARDS), ...movies.slice(0, SHELF_CARDS)]);
   const seriesShown = Math.min(series.length, SHELF_CARDS);
   const sections = [
-    { id: "resume", title: "继续观看", more: "resume", card_aspect: "16:9", cards: cursor ? [] : resumeCards().slice(0, SHELF_CARDS) },
-    { id: "series", title: "最近更新的剧集", more: "series", card_aspect: "2:3", cards: cards.slice(0, seriesShown) },
-    { id: "movies", title: "最近添加的电影", more: "movies", card_aspect: "2:3", cards: cards.slice(seriesShown) },
+    { id: "resume", title: "继续观看", more: "resume", card_aspect: "16:9", cards: cursor ? [] : await withPosters(resumeCards().slice(0, SHELF_CARDS)) },
+    { id: "series", title: `剧集 · ${seriesOrder.label}`, more: "series", card_aspect: "2:3", cards: cards.slice(0, seriesShown) },
+    { id: "movies", title: `电影 · ${movieOrder.label}`, more: "movies", card_aspect: "2:3", cards: cards.slice(seriesShown) },
   ].filter((s) => s.cards.length > 0);
   // The next page of an unfinished library is the rest of its scan.
   const scanned = enabledServers().reduce((n, srv) => n + scannedFolders(srv), 0);
@@ -302,16 +378,42 @@ function paged<T>(items: T[], page: number, limit: number): { items: T[]; page: 
 }
 
 async function folderCards(srv: Server, path: string, sort: string) {
-  const entries = (await listDir(srv, path)).filter((e) => (e.dir ? !/^[.@#$]/.test(e.name) : isVideo(e.name)));
+  const all = await listDir(srv, path);
+  const images = all.filter((e) => !e.dir && isImage(e.name)).map((e) => e.name);
+  const covers = new Map(all.filter((e) => !e.dir && isVideo(e.name)).map((e) => [e.name, coverOf(e.name, images)]));
+  const thumbs = images.length > 0 || covers.size > 0 ? await listThumbs(srv, path) : {};
+  const folderPosters = new Map<string, string>();
+  if (all.some((e) => e.dir)) {
+    for (const [dir, files] of getIndex(srv)?.dirs || []) {
+      if (splitPath(dir).dir !== path) continue;
+      const art = files.find((f) => f[3] && /^(poster|folder|cover)\./i.test(f[3]))?.[3] || files.find((f) => f[3])?.[3];
+      if (art) folderPosters.set(dir, fileUrl(srv, `${dir}/${art}`));
+    }
+  }
+  const shown = [...covers.values()]; // on their video's card, not as cards of their own
+  const entries = all.filter((e) => (e.dir ? !/^[.@#$]/.test(e.name) : covers.has(e.name) || (isImage(e.name) && !shown.includes(e.name))));
   entries.sort(
     (a, b) =>
-      Number(b.dir) - Number(a.dir) || (sort === "updated" ? b.mtime - a.mtime : 0) || naturalCompare(a.name, b.name),
+      Number(b.dir) - Number(a.dir) ||
+      (sort === "updated" ? b.mtime - a.mtime : sort === "oldest" ? a.mtime - b.mtime : 0) ||
+      (sort === "name_desc" ? -1 : 1) * naturalCompare(a.name, b.name),
   );
   const progress = getProgress();
   return entries.map((e) => {
     const child = `${path}/${e.name}`;
-    if (!e.dir) return fileCard(srv, child, e.size, progress[fileId(srv, child)]);
-    return { id: folderId(srv, child), title: e.name, content_kind: "list", remarks: "文件夹", cover_aspect: "16:9" };
+    if (covers.has(e.name)) {
+      const cover = covers.get(e.name);
+      const poster_url = thumbs[cover || e.name] || (cover ? fileUrl(srv, `${path}/${cover}`) : "");
+      return { ...fileCard(srv, child, e.size, progress[fileId(srv, child)]), poster_url };
+    }
+    if (!e.dir) {
+      const poster_url = thumbs[e.name] || (e.size <= MAX_IMAGE_BYTES ? fileUrl(srv, child) : "");
+      return { ...imageCard(srv, child, e.size), poster_url };
+    }
+    return {
+      id: folderId(srv, child), title: e.name, tooltip: e.name, content_kind: "list", remarks: "文件夹", cover_aspect: "16:9",
+      poster_url: folderPosters.get(child) || thumbs[e.name],
+    };
   });
 }
 
@@ -326,8 +428,14 @@ export async function browseCatalog(q: {
   const page = Math.max(1, q?.page || 1);
   const limit = Math.max(1, Math.min(100, q?.limit || 24));
   const list = q?.filters?.list || q?.kind || "";
-  const sort = q?.filters?.sort || q?.sort || "";
+  let sort = q?.filters?.sort || q?.sort || "";
   const term = titleKey(q?.query || "");
+  const channel = list.startsWith("d:") ? "folders" : list;
+  if (!term && ["folders", "movies", "series"].includes(channel)) {
+    const options = sortOptions(channel);
+    if (!options.some((o) => o.value === sort)) sort = options[0].value;
+    else if (page === 1 && sort !== options[0].value) host.kvSet("sort:" + channel, sort);
+  }
 
   if (!term && (list === "folders" || list.startsWith("d:"))) {
     const servers = enabledServers();
@@ -343,19 +451,14 @@ export async function browseCatalog(q: {
   }
   if (!term && list === "resume") {
     const p = paged(resumeCards(), page, limit);
-    return { cards: p.items, page, has_more: p.has_more, card_aspect: "16:9" };
+    return { cards: await withPosters(p.items), page, has_more: p.has_more, card_aspect: "16:9" };
   }
 
   const metas = keptMeta();
   let works = allWorks();
   if (term) works = works.filter(({ work }) => matches(work, metas[metaKey(work)], term));
   else if (list === "series" || list === "movies") works = works.filter(({ work }) => work.series === (list === "series"));
-  if (sort === "name") works.sort((a, b) => naturalCompare(a.work.title, b.work.title));
-  else if (sort === "year") works.sort((a, b) => b.work.year - a.work.year);
-  else if (sort === "score") {
-    const score = (p: Placed) => metas[metaKey(p.work)]?.score || 0;
-    works.sort((a, b) => score(b) - score(a));
-  }
+  if (sort) sortWorks(works, sort, metas);
   const p = paged(works, page, limit);
   return { cards: await workCards(p.items), page, has_more: p.has_more, card_aspect: "2:3" };
 }
@@ -402,8 +505,9 @@ export async function detail(id: string) {
     const prefs = getPrefs();
     const meta = (await loadMeta([work], prefs))[metaKey(work)];
     const credits = await loadCredits(work, meta, prefs);
+    const [posted] = await withPosters([filmed(workCard(srv, work, meta), srv, work.episodes[0])]);
     const card = {
-      ...workCard(srv, work, meta),
+      ...posted,
       genres: credits?.genres,
       area: credits?.area,
       directors: credits?.directors,
@@ -419,9 +523,14 @@ export async function detail(id: string) {
     };
   }
   if (kind !== "f") throw new Error("这是一个文件夹，请从「文件夹」里打开");
-  const entry = (await siblings(srv, rest)).find((e) => e.name === splitPath(rest).name);
+  const { dir, name } = splitPath(rest);
+  const files = (await listDir(srv, dir)).filter((e) => !e.dir);
+  const entry = files.find((e) => e.name === name);
   if (!entry) throw new Error("文件不在这个文件夹里了，可能被移动或删除");
-  return { card: fileCard(srv, rest, entry.size, getProgress()[id]), description: rest };
+  if (isImage(name)) return { card: imageCard(srv, rest, entry.size), images: [{ url: fileUrl(srv, rest) }], description: rest };
+  const cover = coverOf(name, files.map((e) => e.name).filter(isImage));
+  const [card] = await withPosters([{ card: fileCard(srv, rest, entry.size, getProgress()[id]), srv, path: rest, cover: cover && `${dir}/${cover}` }]);
+  return { card, description: rest };
 }
 
 function seasonName(ep: Episode, series: boolean): string {
@@ -728,7 +837,7 @@ export function settingsSchema() {
       key: "roots",
       kind: "text",
       label: "影视目录（可选）",
-      description: "只整理这些目录，多个用逗号分开；留空整理全部。网盘很大时建议填写",
+      description: "只整理这些目录，多个用逗号分开；留空整理全部。网盘很大时建议填写。放有 .nomedia 文件的文件夹不进影视库，仍可在「文件夹」里浏览",
       placeholder: "/电影, /剧集",
       value: draft.roots || "",
       action_id: "set_roots",
@@ -772,7 +881,7 @@ export function settingsSchema() {
           key: "tmdb_key",
           kind: "password",
           label: "TMDB API 密钥（可选）",
-          description: "填写后自动补全海报、简介、评分与演职员；不填按文件名展示",
+          description: "填写后自动匹配影视海报、简介和评分。也可在视频旁放同名图片或 poster.jpg、folder.jpg、cover.jpg，重新整理后显示。Alist / OpenList 可提供缩略图，普通 WebDAV 不自动截帧。",
           placeholder: hasTmdbKey ? "已保存 TMDB 密钥（留空不变）" : "填写 TMDB API Key",
           value: "",
           has_secret: hasTmdbKey,

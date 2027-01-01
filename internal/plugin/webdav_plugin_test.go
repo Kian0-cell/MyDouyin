@@ -255,12 +255,206 @@ func TestWebDAVLibraryAndPlayback(t *testing.T) {
 	}
 }
 
+// A folder's cards show its pictures, which need the login, a video's own
+// cover, and the thumbnails Alist's API has of the rest. So do the library's
+// cards, asking Alist for a folder once (#1846).
+func TestWebDAVFolderThumbnails(t *testing.T) {
+	t.Parallel()
+	alist, _ := newAlist(t, map[string]string{
+		"/相册/海边 1.jpg":     "JPEG",
+		"/相册/film.mkv":     "v",
+		"/相册/film.jpg":     "COVER",
+		"/相册/holiday.mp4":  "v",
+		"/相册/no thumb.mp4": "v",
+	})
+	dav := alist.Config.Handler
+	var asked atomic.Int32
+	alist.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		switch {
+		case r.URL.Path == "/api/auth/login" && strings.Contains(string(body), `"password":"密码 pw"`):
+			_, _ = io.WriteString(w, `{"code":200,"data":{"token":"tk"}}`)
+		case r.URL.Path == "/api/fs/list" && r.Header.Get("Authorization") == "tk" && strings.Contains(string(body), `"path":"/相册"`):
+			asked.Add(1)
+			_, _ = io.WriteString(w, `{"code":200,"data":{"content":[{"name":"holiday.mp4","thumb":"https://thumb.example/h.jpg"},{"name":"no thumb.mp4","thumb":""}]}}`)
+		default:
+			dav.ServeHTTP(w, r)
+		}
+	})
+	inst := openTestWebDAV(t, RegistryOptions{})
+	ctx := context.Background()
+	webdavAction(t, inst, "test_and_save", map[string]string{"server_url": alist.URL, "username": "alice", "password": "密码 pw"})
+	list := func(id string) []CatalogCard {
+		t.Helper()
+		pg, err := inst.BrowseCatalog(ctx, BrowseQuery{Page: 1, Limit: 50, Filters: map[string]string{"list": id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pg.Cards
+	}
+	cards := list(list("folders")[0].ID)
+	if cardTitles(cards) != "film|holiday|no thumb|海边 1" {
+		t.Fatalf("cards = %s", cardTitles(cards))
+	}
+	if h, n := cardNamed(t, cards, "holiday"), cardNamed(t, cards, "no thumb"); h.PosterURL != "https://thumb.example/h.jpg" || n.PosterURL != "" {
+		t.Errorf("videos' covers = %q, %q", h.PosterURL, n.PosterURL)
+	}
+	for title, want := range map[string]string{"海边 1": "JPEG", "film": "COVER"} {
+		raw := cardNamed(t, cards, title).PosterURL
+		data, _, handled, err := inst.(ImageFetcher).FetchImage(ctx, raw)
+		if !handled || err != nil || string(data) != want || strings.Contains(raw, "pw") {
+			t.Errorf("%s: %q = %q, %v, %v", title, raw, data, handled, err)
+		}
+	}
+	home, err := inst.HomeFeed(ctx, "")
+	if err != nil || len(home.Sections) != 1 {
+		t.Fatalf("home = %+v, %v", home, err)
+	}
+	for _, films := range [][]CatalogCard{home.Sections[0].Cards, list("movies")} {
+		for _, title := range []string{"film", "holiday", "no thumb"} {
+			if got, want := cardNamed(t, films, title).PosterURL, cardNamed(t, cards, title).PosterURL; got != want {
+				t.Errorf("the library's %s shows %q, its folder %q", title, got, want)
+			}
+		}
+	}
+	if det, err := inst.Detail(ctx, cardNamed(t, home.Sections[0].Cards, "holiday").ID); err != nil || det.Card.PosterURL != "https://thumb.example/h.jpg" {
+		t.Errorf("opened holiday = %+v, %v", det, err)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("Alist was asked for the folder %d times", n)
+	}
+	if _, _, handled, _ := inst.(ImageFetcher).FetchImage(ctx, "https://thumb.example/h.jpg"); handled {
+		t.Error("a CDN's picture was asked for with the server's login")
+	}
+	photo := cardNamed(t, cards, "海边 1")
+	if det, err := inst.Detail(ctx, photo.ID); err != nil || photo.ContentKind != ContentKindGallery || len(det.Images) != 1 || det.Images[0].URL != photo.PosterURL {
+		t.Errorf("opened picture = %+v, %v", det, err)
+	}
+}
+
+// #1856: a folder with .nomedia, and those in it, stay out of the library and
+// can still be browsed and played from the folders page.
+func TestWebDAVNoMediaFolder(t *testing.T) {
+	t.Parallel()
+	alist, _ := newAlist(t, map[string]string{
+		"/电影/沙丘2.2024.mkv":       "dune",
+		"/课程/.nomedia":           "",
+		"/课程/第1课.mp4":            "v",
+		"/课程/精讲/精讲 S01E01 上.mp4": "v",
+	})
+	inst := openTestWebDAV(t, RegistryOptions{})
+	ctx := context.Background()
+	webdavAction(t, inst, "test_and_save", map[string]string{"server_url": alist.URL, "username": "alice", "password": "密码 pw"})
+	home, err := inst.HomeFeed(ctx, "")
+	if err != nil || len(home.Sections) != 1 || cardTitles(home.Sections[0].Cards) != "沙丘2" {
+		t.Fatalf("home = %+v, %v", home, err)
+	}
+	list := func(id string) []CatalogCard {
+		t.Helper()
+		pg, err := inst.BrowseCatalog(ctx, BrowseQuery{Page: 1, Limit: 50, Filters: map[string]string{"list": id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pg.Cards
+	}
+	course := list(cardNamed(t, list("folders"), "课程").ID)
+	if cardTitles(course) != "第1课|精讲" {
+		t.Fatalf("课程 = %s", cardTitles(course))
+	}
+	eps, err := inst.AllEpisodes(ctx, cardNamed(t, course, "第1课").ID)
+	if err != nil || len(eps) != 1 {
+		t.Fatalf("episodes = %+v, %v", eps, err)
+	}
+	if _, err := inst.ResolvePlayable(ctx, eps[0].Token, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWebDAVCatalogOrder(t *testing.T) {
+	alist, _ := newAlist(t, map[string]string{
+		"/目录2/片10.mp4": "a", "/目录2/片2.mp4": "b", "/目录10/片1.mp4": "c",
+	})
+	inst := openTestWebDAV(t, RegistryOptions{})
+	ctx := context.Background()
+	webdavAction(t, inst, "test_and_save", map[string]string{"server_url": alist.URL, "username": "alice", "password": "密码 pw"})
+	browse := func(kind, order, want string) []CatalogCard {
+		t.Helper()
+		page, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: kind, Sort: order, Page: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, card := range page.Cards {
+			names = append(names, card.Title)
+		}
+		if got := strings.Join(names, "|"); got != want {
+			t.Errorf("%s/%s: got %q, want %q", kind, order, got, want)
+		}
+		return page.Cards
+	}
+	browse("movies", "name", "片1|片2|片10")
+	browse("movies", "folder", "片2|片10|片1")
+	root := browse("folders", "name_desc", "目录10|目录2")
+	browse(cardNamed(t, root, "目录2").ID, "", "片10|片2")
+	browse("movies", "", "片2|片10|片1")
+	channels, err := inst.Channels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range channels {
+		if want := map[string]string{"movies": "folder", "folders": "name_desc", "series": "updated"}[ch.ID]; want != "" && ch.Filters[0].Options[0].Value != want {
+			t.Errorf("%s default = %s", ch.ID, ch.Filters[0].Options[0].Value)
+		}
+	}
+	home, err := inst.HomeFeed(ctx, "")
+	if err != nil || len(home.Sections) != 1 || home.Sections[0].Cards[0].Title != "片2" {
+		t.Fatal(home, err)
+	}
+}
+
+func TestWebDAVSeasonPoster(t *testing.T) {
+	alist, _ := newAlist(t, map[string]string{
+		"/是,大臣 S02/是,大臣.S02E01.mkv": "one",
+		"/是,大臣 S02/是,大臣.S02E02.mkv": "two",
+		"/是,大臣 S02/Poster.JPG":      "poster",
+		"/是,大臣 S02/是,大臣.S02E02.jpg": "still",
+	})
+	inst := openTestWebDAV(t, RegistryOptions{})
+	ctx := context.Background()
+	webdavAction(t, inst, "test_and_save", map[string]string{"server_url": alist.URL, "username": "alice", "password": "密码 pw"})
+	home, err := inst.HomeFeed(ctx, "")
+	if err != nil || len(home.Sections) != 1 || len(home.Sections[0].Cards) != 1 {
+		t.Fatalf("home = %+v, %v", home, err)
+	}
+	check := func(card CatalogCard, want string) {
+		t.Helper()
+		data, _, handled, err := inst.(ImageFetcher).FetchImage(ctx, card.PosterURL)
+		if err != nil || !handled || string(data) != want {
+			t.Errorf("%s: got %q, %v, want %s", card.Title, data, err, want)
+		}
+	}
+	check(home.Sections[0].Cards[0], "poster")
+	root, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: "folders"})
+	if err != nil || len(root.Cards) != 1 {
+		t.Fatal(root, err)
+	}
+	check(root.Cards[0], "poster")
+	folder, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: root.Cards[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(cardNamed(t, folder.Cards, "是,大臣.S02E02"), "still")
+}
+
 // How file names are read, one folder each.
 func TestWebDAVFileNames(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ files, series, movies string }{
 		{"/下载/繁花.第01集.4K.mp4;/下载/繁花.第02集.4K.mp4;/下载/狂飙.EP03.mkv", "狂飙|繁花", ""},
 		{"/动漫/[Sub] Frieren - 05 [1080p].mkv;/动漫/[Sub][Bocchi][02][1080P].mkv", "Bocchi|Frieren", ""},
+		{"/九五至尊/九五至尊EP20.mkv;/九五至尊/九五至尊EP01.mp4;/电影/Deep10.mkv", "九五至尊", "Deep10"},
+		{"/电影/夏日.trailer.mkv;/电影/预告片.mp4;/BDMV/STREAM/00001.m2ts", "", "00001|夏日.trailer|预告片"},
 		{"/电影/300.mkv;/电影/Heat (1995)/Heat.mkv;/电影/流浪地球 国语中字.mp4", "", "300|Heat|流浪地球"},
 		{"/漫长的季节/漫长的季节 第一季/01.mp4;/漫长的季节/漫长的季节 第一季/02.mp4", "漫长的季节", ""},
 		{"/电影/Dune.2021.mkv;/电影/Dune.1984.mkv", "", "Dune|Dune"},

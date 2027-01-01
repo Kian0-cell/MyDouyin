@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"douyin/internal/live/livehub"
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
+	"douyin/internal/securestore"
 )
 
 func init() { constructors[ModeLive] = newLiveMode }
@@ -56,23 +58,25 @@ var newLiveStreamClient = func(m *liveMode, p live.Platform) *http.Client {
 }
 
 const (
-	liveChLive    = "live"
-	liveChAll     = "all"
-	liveChHuya    = "huya"
-	liveChDouyu   = "douyu"
-	liveChBili    = "bilibili"
-	liveChDouyin  = "douyin"
-	liveChTwitch  = "twitch"
-	liveChKick    = "kick"
-	liveChSOOP    = "soop"
-	liveChRecBili = "rec_bili"
-	liveChRecDY   = "rec_dy"
-	liveChRecHuya = "rec_huya"
-	liveChRecDyu  = "rec_douyu"
-	liveChRecTw   = "rec_twitch"
-	liveChRecKick = "rec_kick"
-	liveChRecSOOP = "rec_soop"
-	liveGroupPref = "group:"
+	liveChLive     = "live"
+	liveChAll      = "all"
+	liveChHuya     = "huya"
+	liveChDouyu    = "douyu"
+	liveChBili     = "bilibili"
+	liveChDouyin   = "douyin"
+	liveChTwitch   = "twitch"
+	liveChKick     = "kick"
+	liveChSOOP     = "soop"
+	liveChPanda    = "pandatv"
+	liveChRecBili  = "rec_bili"
+	liveChRecDY    = "rec_dy"
+	liveChRecHuya  = "rec_huya"
+	liveChRecDyu   = "rec_douyu"
+	liveChRecTw    = "rec_twitch"
+	liveChRecKick  = "rec_kick"
+	liveChRecSOOP  = "rec_soop"
+	liveChRecPanda = "rec_pandatv"
+	liveGroupPref  = "group:"
 
 	liveH264RouteID     = "h264-fallback"
 	liveH264RoutePrefix = "h264:"
@@ -91,8 +95,13 @@ type liveMode struct {
 	dy            *dy.Client
 	dyPages       *cursorPages[dy.Video]
 	hotPages      *cursorPages[live.SearchRoom]
+	areas         *adaptCache[[]live.Area]
 	hotCtx        context.Context // the hot lists', which outlive the request that starts one
 	stopHot       context.CancelFunc
+
+	qrMu                          sync.Mutex
+	qr                            *liveQR
+	huyaLoginBase, douyuLoginBase string // "" is the platforms' own; tests point them elsewhere
 }
 
 func newLiveMode(e *env) (adapter, error) {
@@ -100,6 +109,7 @@ func newLiveMode(e *env) (adapter, error) {
 		e:        e,
 		dyPages:  newCursorPages[dy.Video](),
 		hotPages: newCursorPages[live.SearchRoom](),
+		areas:    newAdaptCache[[]live.Area](8),
 	}
 	m.hotCtx, m.stopHot = context.WithCancel(context.Background())
 	if e.settings != nil {
@@ -144,9 +154,13 @@ func newLiveMode(e *env) (adapter, error) {
 	lh, err := livehub.New(livehub.Config{
 		HTTPClient:            newLiveHTTPClient(nil),
 		OverseasHTTPClient:    newLiveHTTPClient(&m.proxy),
+		PandaTVAutoProxy:      m.proxy.UsesAutoProxy,
 		FollowsPath:           followsPath,
-		HuyaCookies:           func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
-		DouyuCookies:          func() string { return readLiveCookieHeader(douyuCookiePath) },
+		HuyaCookies:           func() string { return liveCredential(e.profileDir, live.PlatformHuya) },
+		DouyuCookies:          func() string { return liveCredential(e.profileDir, live.PlatformDouyu) },
+		TwitchToken:           func() string { return liveCredential(e.profileDir, live.PlatformTwitch) },
+		SOOPCookies:           func() string { return liveCredential(e.profileDir, live.PlatformSOOP) },
+		PandaTVCookies:        func() string { return liveCredential(e.profileDir, live.PlatformPandaTV) },
 		DouyuCookiesUpdated:   func(cs []*http.Cookie) { mergeLiveCookieFile(douyuCookiePath, cs, ".douyu.com") },
 		DouyuCookiesUpdatedAt: func() time.Time { return liveCookieFileModTime(douyuCookiePath) },
 		Bili:                  biliSvc,
@@ -176,6 +190,7 @@ func (m *liveMode) SetProxy(raw string) error {
 func (m *liveMode) Trim() {
 	m.dyPages.clear()
 	m.hotPages.clear()
+	m.areas.clear()
 }
 
 func (m *liveMode) Close() {
@@ -341,6 +356,8 @@ func livePlatformLabel(p live.Platform) string {
 		return "Kick"
 	case live.PlatformSOOP:
 		return "SOOP"
+	case live.PlatformPandaTV:
+		return "PandaTV"
 	default:
 		return string(p)
 	}
@@ -382,25 +399,26 @@ func normalizeLiveCoverURL(raw string) string {
 	return raw
 }
 
+var liveDirectories = []struct {
+	channel  string
+	platform live.Platform
+}{
+	{liveChRecHuya, live.PlatformHuya}, {liveChRecDyu, live.PlatformDouyu},
+	{liveChRecBili, live.PlatformBili}, {liveChRecDY, live.PlatformDouyin},
+	{liveChRecTw, live.PlatformTwitch}, {liveChRecKick, live.PlatformKick},
+	{liveChRecSOOP, live.PlatformSOOP}, {liveChRecPanda, live.PlatformPandaTV},
+}
+
 func (m *liveMode) Channels(context.Context) ([]ChannelTab, error) {
-	tabs := []ChannelTab{
-		{ID: liveChLive, Title: "开播中", Kind: "live"},
-		{ID: liveChAll, Title: "全部关注", Kind: "live"},
-		{ID: liveChHuya, Title: "虎牙", Kind: "live"},
-		{ID: liveChDouyu, Title: "斗鱼", Kind: "live"},
-		{ID: liveChBili, Title: "B站", Kind: "live"},
-		{ID: liveChDouyin, Title: "抖音", Kind: "live"},
-		{ID: liveChTwitch, Title: "Twitch", Kind: "live"},
-		{ID: liveChKick, Title: "Kick", Kind: "live"},
-		{ID: liveChSOOP, Title: "SOOP", Kind: "live"},
-		{ID: liveChRecHuya, Title: "虎牙热门", Kind: "live"},
-		{ID: liveChRecDyu, Title: "斗鱼热门", Kind: "live"},
-		{ID: liveChRecBili, Title: "B站热门", Kind: "live"},
-		{ID: liveChRecDY, Title: "抖音热门", Kind: "live"},
-		{ID: liveChRecTw, Title: "Twitch热门", Kind: "live"},
-		{ID: liveChRecKick, Title: "Kick热门", Kind: "live"},
-		{ID: liveChRecSOOP, Title: "SOOP热门", Kind: "live"},
+	tabs := []ChannelTab{{ID: liveChLive, Title: "关注", Kind: "live"}}
+	for _, d := range liveDirectories {
+		tabs = append(tabs, ChannelTab{ID: d.channel, Title: livePlatformLabel(d.platform), Kind: "live"})
 	}
+	return tabs, nil
+}
+
+func (m *liveMode) followFilter() FilterGroup {
+	filter := FilterGroup{Key: "follow", Label: "关注", Options: []FilterOption{{Value: liveChLive, Label: "开播中"}, {Value: liveChAll, Label: "全部关注"}}}
 	if fs := m.hub.Follows(); fs != nil {
 		channels := fs.List()
 		populated := make(map[string]bool)
@@ -411,15 +429,11 @@ func (m *liveMode) Channels(context.Context) ([]ChannelTab, error) {
 		}
 		for _, g := range fs.Groups() {
 			if g != "" && g != "全部" && populated[g] {
-				tabs = append(tabs, ChannelTab{
-					ID:    liveGroupPref + g,
-					Title: g,
-					Kind:  "live",
-				})
+				filter.Options = append(filter.Options, FilterOption{Value: liveGroupPref + g, Label: g})
 			}
 		}
 	}
-	return tabs, nil
+	return filter
 }
 
 func (m *liveMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
@@ -427,30 +441,27 @@ func (m *liveMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if ch == "" {
 		ch = liveChLive
 	}
-	switch ch {
-	case liveChRecBili:
-		return m.feedRecBili(ctx, q.Cursor)
-	case liveChRecDY:
-		return m.feedRecDouyin(ctx, q.Cursor)
-	case liveChRecHuya:
-		return m.feedHot(ctx, live.PlatformHuya, q.Cursor)
-	case liveChRecDyu:
-		return m.feedHot(ctx, live.PlatformDouyu, q.Cursor)
-	case liveChRecTw, liveChRecKick, liveChRecSOOP:
-		p := live.PlatformTwitch
-		switch ch {
-		case liveChRecKick:
-			p = live.PlatformKick
-		case liveChRecSOOP:
-			p = live.PlatformSOOP
+	for _, d := range liveDirectories {
+		if ch == d.channel {
+			return m.directory(ctx, d.platform, q)
 		}
-		page, err := m.feedHot(ctx, p, q.Cursor)
-		var said *Error
-		if err != nil && !errors.As(err, &said) && ctx.Err() == nil {
-			return page, ErrNeedProxy("连不上 " + livePlatformLabel(p) + "，请检查设置里的海外代理")
+	}
+	if ch == liveChLive {
+		selected := q.Filter.Get("follow")
+		group, grouped := strings.CutPrefix(selected, liveGroupPref)
+		if !grouped {
+			group = ""
 		}
+		if selected != liveChAll && group == "" {
+			selected = liveChLive
+		}
+		page, err := m.feedFollowed(ctx, selected, group)
+		page.Filters = []FilterGroup{m.followFilter()}
 		return page, err
-	case liveChLive, liveChAll, liveChHuya, liveChDouyu, liveChBili, liveChDouyin, liveChTwitch, liveChKick, liveChSOOP:
+	}
+	// Older clients can still request a saved follow tab directly.
+	switch ch {
+	case liveChAll, liveChHuya, liveChDouyu, liveChBili, liveChDouyin, liveChTwitch, liveChKick, liveChSOOP, liveChPanda:
 		return m.feedFollowed(ctx, ch, "")
 	default:
 		if g, ok := strings.CutPrefix(ch, liveGroupPref); ok && g != "" {
@@ -463,8 +474,79 @@ func (m *liveMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	}
 }
 
-func (m *liveMode) feedHot(ctx context.Context, p live.Platform, cursor string) (FeedPage, error) {
-	rooms, next, err := m.hotPages.page(ctx, "hot_"+string(p), cursor, func() dy.Pager[live.SearchRoom] {
+// liveAreaFilters walks only the selected branch. A heading without rooms
+// (Huya) opens its first child, as in the desktop hall.
+func liveAreaFilters(nodes []live.Area, values url.Values) ([]FilterGroup, string) {
+	var filters []FilterGroup
+	var id string
+	for len(nodes) > 0 {
+		key := "area" + strconv.Itoa(len(filters))
+		row := FilterGroup{Key: key, Label: "分类"}
+		if len(filters) == 0 {
+			row.Options = []FilterOption{{Label: "推荐"}}
+		} else if id != "" {
+			row.Options = []FilterOption{{Label: "全部"}}
+		}
+		var chosen *live.Area
+		for i, node := range nodes {
+			value := node.ID
+			if value == "" {
+				value = "group:" + node.Name
+			}
+			row.Options = append(row.Options, FilterOption{Value: value, Label: node.Name})
+			if values.Get(key) == value {
+				chosen = &nodes[i]
+			}
+		}
+		if chosen == nil && len(filters) > 0 && id == "" {
+			chosen = &nodes[0]
+		}
+		filters = append(filters, row)
+		if chosen == nil {
+			break
+		}
+		id, nodes = chosen.ID, chosen.Children
+	}
+	return filters, id
+}
+
+func (m *liveMode) directory(ctx context.Context, p live.Platform, q FeedQuery) (FeedPage, error) {
+	areas, ok := m.areas.get(string(p))
+	if !ok {
+		areaCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		var err error
+		areas, err = m.hub.Areas(areaCtx, p)
+		if err == nil {
+			m.areas.put(string(p), areas)
+		} else if q.Filter.Get("area0") != "" {
+			return FeedPage{}, err
+		}
+	}
+	filters, id := liveAreaFilters(areas, q.Filter)
+	var page FeedPage
+	var err error
+	switch {
+	case id == "" && p == live.PlatformBili:
+		page, err = m.feedRecBili(ctx, q.Cursor)
+	case id == "" && p == live.PlatformDouyin:
+		page, err = m.feedRecDouyin(ctx, q.Cursor)
+	default:
+		page, err = m.feedHot(ctx, p, id, q.Cursor)
+	}
+	var said *Error
+	if live.Overseas(p) && err != nil && !errors.As(err, &said) && ctx.Err() == nil {
+		return page, ErrNeedProxy("连不上 " + livePlatformLabel(p) + "，请检查设置里的海外代理")
+	}
+	page.Filters = filters
+	return page, err
+}
+
+func (m *liveMode) feedHot(ctx context.Context, p live.Platform, area, cursor string) (FeedPage, error) {
+	rooms, next, err := m.hotPages.page(ctx, "hot_"+string(p)+":"+area, cursor, func() dy.Pager[live.SearchRoom] {
+		if area != "" {
+			return m.hub.AreaRooms(m.hotCtx, p, area)
+		}
 		return m.hub.Hot(m.hotCtx, p)
 	})
 	if err != nil {
@@ -473,7 +555,11 @@ func (m *liveMode) feedHot(ctx context.Context, p live.Platform, cursor string) 
 	items := make([]MediaCard, 0, len(rooms))
 	for _, r := range rooms {
 		c := m.searchRoomCard(r)
-		c.Extra["group"] = livePlatformLabel(p) + "热门"
+		group := livePlatformLabel(p) + "热门"
+		if area != "" {
+			group = firstNonEmptyString(r.Category, livePlatformLabel(p))
+		}
+		c.Extra["group"] = group
 		items = append(items, c)
 	}
 	return FeedPage{Items: items, NextCursor: next, HasMore: next != ""}, nil
@@ -535,6 +621,8 @@ func liveTabMatchesPlatform(tab string, p live.Platform) bool {
 		return p == live.PlatformKick
 	case liveChSOOP:
 		return p == live.PlatformSOOP
+	case liveChPanda:
+		return p == live.PlatformPandaTV
 	default:
 		return true
 	}
@@ -560,7 +648,7 @@ func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPag
 		}
 		filtered = append(filtered, ch)
 	}
-	wantAccountFollows := m.hub != nil && tab != liveChHuya
+	wantAccountFollows := m.hub != nil
 	if len(filtered) == 0 && !wantAccountFollows {
 		return FeedPage{Items: []MediaCard{}}, nil
 	}
@@ -1005,6 +1093,9 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 		if m.overseasProxy.Load() || m.hub.SOOPReachable() {
 			hubPlatforms = append(hubPlatforms, live.PlatformSOOP)
 		}
+		if m.overseasProxy.Load() || m.hub.PandaTVReachable() {
+			hubPlatforms = append(hubPlatforms, live.PlatformPandaTV)
+		}
 		hubLists = make([][]live.SearchRoom, len(hubPlatforms))
 		hubErrs = make([]error, len(hubPlatforms))
 		for i, plat := range hubPlatforms {
@@ -1383,7 +1474,7 @@ func (m *liveMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) 
 		headers["Referer"] = plan.Referer
 	}
 
-	opts := media.StreamOptions{Headers: headers, Client: newLiveStreamClient(m, p)}
+	opts := media.StreamOptions{Headers: headers, Client: cmp.Or(plan.MediaClient, newLiveStreamClient(m, p))}
 	var proxiedURL string
 	if p == live.PlatformBili && lineID == "" && len(plan.Lines) > 1 {
 		urls := make([]string, len(plan.Lines))
@@ -1563,13 +1654,14 @@ func (m *liveMode) Image(ctx context.Context, rawURL string) ([]byte, string, bo
 	return data, resp.Header.Get("Content-Type"), true, nil
 }
 
+var liveCookiePlatforms = []live.Platform{live.PlatformHuya, live.PlatformDouyu, live.PlatformTwitch, live.PlatformSOOP, live.PlatformPandaTV}
+
 func (m *liveMode) Auth(context.Context) AuthState {
 	var parts []string
-	if readLiveCookieHeader(filepath.Join(m.e.profileDir, "huya-cookies.json")) != "" {
-		parts = append(parts, "虎牙")
-	}
-	if readLiveCookieHeader(filepath.Join(m.e.profileDir, "douyu-cookies.json")) != "" {
-		parts = append(parts, "斗鱼")
+	for _, p := range liveCookiePlatforms {
+		if liveCredential(m.e.profileDir, p) != "" {
+			parts = append(parts, livePlatformLabel(p))
+		}
 	}
 	return AuthState{
 		SignedIn:  len(parts) > 0,
@@ -1579,18 +1671,20 @@ func (m *liveMode) Auth(context.Context) AuthState {
 	}
 }
 
-func (m *liveMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
+func (m *liveMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
 	platform, header, normalized, err := parseLiveAuthImport(raw)
 	if err != nil {
 		return AuthState{}, err
 	}
 	if header == "" {
-		return AuthState{}, errBadRequest("未解析到有效的虎牙或斗鱼 Cookie")
+		return AuthState{}, errBadRequest("未解析到有效的直播登录 Cookie")
 	}
-	fileName := "huya-cookies.json"
-	if platform == live.PlatformDouyu {
-		fileName = "douyu-cookies.json"
+	if platform == live.PlatformPandaTV {
+		if err := m.hub.PandaTV().VerifyLogin(ctx, header); err != nil {
+			return AuthState{}, errBadRequest(err.Error())
+		}
 	}
+	fileName := string(platform) + "-cookies.json"
 	if err := writeFileAtomic(filepath.Join(m.e.profileDir, fileName), normalized); err != nil {
 		return AuthState{}, err
 	}
@@ -1598,30 +1692,32 @@ func (m *liveMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) 
 }
 
 func (m *liveMode) Logout(context.Context) error {
-	_ = os.Remove(filepath.Join(m.e.profileDir, "huya-cookies.json"))
-	_ = os.Remove(filepath.Join(m.e.profileDir, "douyu-cookies.json"))
+	for _, p := range liveCookiePlatforms {
+		_ = os.Remove(filepath.Join(m.e.profileDir, string(p)+"-cookies.json"))
+	}
 	return nil
 }
 
 func hasLiveCookieFiles(profileDir string) bool {
-	if profileDir == "" {
-		return false
-	}
-	return readLiveCookieHeader(filepath.Join(profileDir, "huya-cookies.json")) != "" ||
-		readLiveCookieHeader(filepath.Join(profileDir, "douyu-cookies.json")) != ""
+	return slices.ContainsFunc(liveCookiePlatforms, func(p live.Platform) bool {
+		return liveCredential(profileDir, p) != ""
+	})
 }
 
-func readLiveCookieHeader(path string) string {
-	if path == "" {
+func liveCredential(dir string, p live.Platform) string {
+	if dir == "" {
 		return ""
 	}
-	data, err := os.ReadFile(path)
+	data, err := securestore.ReadFile(filepath.Join(dir, string(p)+"-cookies.json"))
 	if err != nil {
 		return ""
 	}
-	_, hdr, _, err := parseLiveCookiePayload(data)
+	_, hdr, list, err := parseLiveCookiePayload(data)
 	if err != nil {
 		return ""
+	}
+	if live.Overseas(p) {
+		_, hdr = livehub.OverseasLogin(p, list)
 	}
 	return hdr
 }
@@ -1646,7 +1742,7 @@ func mergeLiveCookieFile(path string, incoming []*http.Cookie, defaultDomain str
 	liveCookieFileMu.Lock()
 	defer liveCookieFileMu.Unlock()
 
-	raw, err := os.ReadFile(path)
+	raw, err := securestore.ReadFile(path)
 	if err != nil {
 		return
 	}
@@ -1691,6 +1787,12 @@ func parseLiveAuthImport(raw []byte) (live.Platform, string, []byte, error) {
 			explicit = live.PlatformHuya
 		case "douyu", "dy", "斗鱼":
 			explicit = live.PlatformDouyu
+		case "twitch":
+			explicit = live.PlatformTwitch
+		case "pandatv":
+			explicit = live.PlatformPandaTV
+		case "soop":
+			explicit = live.PlatformSOOP
 		}
 		switch {
 		case len(env.Cookies) > 0:
@@ -1708,8 +1810,11 @@ func parseLiveAuthImport(raw []byte) (live.Platform, string, []byte, error) {
 	if p == "" {
 		p = inferred
 	}
-	if p != live.PlatformHuya && p != live.PlatformDouyu {
-		return "", "", nil, errBadRequest("无法识别是虎牙还是斗鱼 Cookie（请导入含 .huya.com / yyuid 或 .douyu.com / acf_uid 的 Cookie）")
+	if !slices.Contains(liveCookiePlatforms, p) {
+		return "", "", nil, errBadRequest("请导入虎牙、斗鱼、Twitch、SOOP 或 PandaTV 登录 Cookie")
+	}
+	if live.Overseas(p) {
+		cs, hdr = livehub.OverseasLogin(p, cs)
 	}
 	norm, err := json.Marshal(cs)
 	if err != nil {
@@ -1769,6 +1874,12 @@ func parseLiveCookiePayload(raw []byte) (live.Platform, string, []dy.Cookie, err
 		dom := strings.ToLower(c.Domain)
 		lname := strings.ToLower(name)
 		switch {
+		case platform == "" && name == "auth-token":
+			platform = live.PlatformTwitch
+		case platform == "" && name == "sessKey":
+			platform = live.PlatformPandaTV
+		case platform == "" && name == "AuthTicket":
+			platform = live.PlatformSOOP
 		case strings.Contains(dom, "huya.com"), lname == "yyuid", lname == "udb_biztoken", lname == "udb_passdata":
 			if platform == "" {
 				platform = live.PlatformHuya
@@ -1784,7 +1895,7 @@ func parseLiveCookiePayload(raw []byte) (live.Platform, string, []dy.Cookie, err
 
 // parsePlainCookieText parses Cookie header strings ("k1=v1; k2=v2" or
 // "Cookie: ..."), Netscape cookies.txt tab-separated lines, or newline-delimited
-// key=value pairs for Huya and Douyu without enforcing TikTok session cookie names.
+// key=value pairs for MyLive.
 func parsePlainCookieText(raw string) []dy.Cookie {
 	var out []dy.Cookie
 	seen := map[string]int{}

@@ -5,12 +5,14 @@ go 1.27.3
 require (
 	github.com/MoeForge/moejs v0.1.1
 	github.com/andybalholm/brotli v1.3.0
+	github.com/andybalholm/cascadia v1.3.5
 	github.com/beilunyang/openhongguo v0.4.1
 	github.com/coder/websocket v1.8.15
 	github.com/darui3018823/opus v1.9.1
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v0.11.1
 	github.com/gen2brain/h265 v0.2.7
+	github.com/margbug01/opendy v0.0.0-00010101000000-000000000000
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261202032733-168022f7de66
 	golang.org/x/image v0.46.0
@@ -23,12 +25,12 @@ require (
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
-	github.com/andybalholm/cascadia v1.3.5 // indirect
 	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/hajimehoshi/go-mp3 v0.3.4 // indirect
 	github.com/klauspost/compress v1.18.6 // indirect
-	github.com/margbug01/opendy v0.0.0-00010101000000-000000000000
+	github.com/tphakala/go-aac v0.7.1 // indirect
+	github.com/tphakala/simd v1.11.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/crypto v0.57.0 // indirect

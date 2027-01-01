@@ -59,18 +59,24 @@ for slice in "${SLICES[@]}"; do
   lib="$ROOT/xo/target/$target/release/libxo_core.a"
   [[ -f "$lib" ]] || { echo "missing static library: $lib" >&2; exit 1; }
 
-  syms="$(nm -gU "$lib" 2>/dev/null | awk '{print $NF}' | grep '^_MyDouyinCore' | sort -u)"
+  # Verify exported C-ABI symbols (keep grep guarded against pipefail if nm format varies).
+  syms="$(nm -gU "$lib" 2>/dev/null | awk '{print $NF}' | grep '^_MyDouyinCore' | sort -u || true)"
   want="$(printf '%s\n' "${SYMBOLS[@]}")"
   if [[ "$syms" != "$want" ]]; then
-    echo "$lib exports:" >&2; echo "$syms" >&2
-    echo "want:" >&2; echo "$want" >&2
+    echo "ERROR: $lib exported MyDouyinCore symbols mismatch:" >&2
+    echo "--- got ---" >&2
+    echo "$syms" >&2
+    echo "--- want ---" >&2
+    echo "$want" >&2
+    echo "--- sample nm output ---" >&2
+    nm -gU "$lib" 2>/dev/null | grep -iE 'MyDouyinCore|XoCore' | head -n 30 >&2 || true
     exit 1
   fi
   echo "    $(du -h "$lib" | cut -f1 | tr -d ' ')  ${lib#$ROOT/}  (${#SYMBOLS[@]} MyDouyinCore + XoCore symbols)"
   XCF_ARGS+=(-library "$lib" -headers "$HEADERS")
 done
 
-xcodebuild -create-xcframework "${XCF_ARGS[@]}" -output "$OUT/MyDouyinCore.xcframework" >/dev/null
+xcodebuild -create-xcframework "${XCF_ARGS[@]}" -output "$OUT/MyDouyinCore.xcframework"
 
 if [[ -n "$COPY_TO" ]]; then
   mkdir -p "$COPY_TO"

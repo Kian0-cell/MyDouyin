@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -88,6 +86,7 @@ type channel struct {
 	Livestream *struct {
 		SessionTitle string `json:"session_title"`
 		IsLive       bool   `json:"is_live"`
+		StartTime    string `json:"start_time"` // UTC
 		ViewerCount  int64  `json:"viewer_count"`
 		Thumbnail    struct {
 			URL string `json:"url"`
@@ -104,9 +103,11 @@ type channel struct {
 func (ch channel) roomStatus(roomID string) live.RoomStatus {
 	state := live.StateOffline
 	var title, category, cover string
+	var started time.Time
 	if ch.Livestream != nil && ch.Livestream.IsLive {
 		state = live.StateLive
 		title = ch.Livestream.SessionTitle
+		started = live.StartClock(ch.Livestream.StartTime, 0)
 		cover = ch.Livestream.Thumbnail.URL
 		if len(ch.Livestream.Categories) > 0 {
 			category = ch.Livestream.Categories[0].Name
@@ -122,6 +123,7 @@ func (ch channel) roomStatus(roomID string) live.RoomStatus {
 		Cover:      cover,
 		Avatar:     ch.User.ProfilePic,
 		State:      state,
+		StartedAt:  started,
 		CheckedAt:  time.Now(),
 	}
 }
@@ -212,86 +214,6 @@ func (c *Client) CheckStatus(ctx context.Context, roomID string) (live.RoomStatu
 	return ch.roomStatus(strings.ToLower(ch.Slug)), nil
 }
 
-type masterVariant struct {
-	ID        string
-	Label     string
-	Bandwidth int
-	Height    int
-	URL       string
-}
-
-func parseAttrs(raw string) map[string]string {
-	out := make(map[string]string)
-	for raw != "" {
-		key, rest, ok := strings.Cut(raw, "=")
-		if !ok {
-			break
-		}
-		var value string
-		if strings.HasPrefix(rest, `"`) {
-			end := strings.IndexByte(rest[1:], '"')
-			if end < 0 {
-				break
-			}
-			value, rest = rest[1:1+end], rest[2+end:]
-		} else if i := strings.IndexByte(rest, ','); i >= 0 {
-			value, rest = rest[:i], rest[i:]
-		} else {
-			value, rest = rest, ""
-		}
-		out[strings.TrimSpace(key)] = value
-		raw = strings.TrimPrefix(rest, ",")
-	}
-	return out
-}
-
-func parseMaster(body string, base *url.URL) []masterVariant {
-	labels := make(map[string]string)
-	var out []masterVariant
-	var pending *masterVariant
-	for line := range strings.SplitSeq(body, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "#EXT-X-MEDIA:"):
-			attrs := parseAttrs(strings.TrimPrefix(line, "#EXT-X-MEDIA:"))
-			if attrs["TYPE"] == "VIDEO" {
-				labels[attrs["GROUP-ID"]] = attrs["NAME"]
-			}
-		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
-			attrs := parseAttrs(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
-			v := masterVariant{ID: attrs["VIDEO"], Label: attrs["NAME"]}
-			v.Bandwidth, _ = strconv.Atoi(attrs["BANDWIDTH"])
-			if _, height, ok := strings.Cut(attrs["RESOLUTION"], "x"); ok {
-				v.Height, _ = strconv.Atoi(height)
-			}
-			if v.Label == "" {
-				v.Label = labels[v.ID]
-			}
-			pending = &v
-		case line != "" && !strings.HasPrefix(line, "#") && pending != nil:
-			v := *pending
-			pending = nil
-			if v.ID == "" || v.Height == 0 {
-				continue
-			}
-			u, err := url.Parse(line)
-			if err != nil {
-				continue
-			}
-			if !u.IsAbs() {
-				u = base.ResolveReference(u)
-			}
-			v.URL = u.String()
-			if v.Label == "" {
-				v.Label = v.ID
-			}
-			out = append(out, v)
-		}
-	}
-	slices.SortStableFunc(out, func(a, b masterVariant) int { return b.Bandwidth - a.Bandwidth })
-	return out
-}
-
 func (c *Client) ResolveStream(ctx context.Context, req live.StreamRequest) (live.StreamPlan, error) {
 	ch, err := c.channel(ctx, req.RoomID)
 	if err != nil {
@@ -332,29 +254,10 @@ func (c *Client) ResolveStream(ctx context.Context, req live.StreamRequest) (liv
 		return live.StreamPlan{}, fmt.Errorf("kick: playback playlist status %d", resp.StatusCode)
 	}
 	base, _ := url.Parse(ch.PlaybackURL)
-	variants := parseMaster(string(body), base)
-	if len(variants) == 0 {
+	plan.HlsURL, plan.Qualities = live.PickHLSVariant(string(body), base, req)
+	if plan.HlsURL == "" {
 		return live.StreamPlan{}, errors.New("kick: playback playlist listed no video variants")
 	}
-	selected := 0
-	for i, v := range variants {
-		if req.QualityID != "" && (v.ID == req.QualityID || v.Label == req.QualityID) {
-			selected = i
-			break
-		}
-	}
-	if req.QualityID == "" && !req.AutoHighest {
-		for i, v := range variants {
-			if v.Height <= 720 {
-				selected = i
-				break
-			}
-		}
-	}
-	for i, v := range variants {
-		plan.Qualities = append(plan.Qualities, live.Quality{ID: v.ID, Label: v.Label, Bitrate: v.Bandwidth / 1000, Active: i == selected})
-	}
-	plan.HlsURL = variants[selected].URL
 	return plan, nil
 }
 
@@ -437,6 +340,58 @@ func (c *Client) HotRooms(ctx context.Context, page int) ([]live.SearchRoom, boo
 		})
 	}
 	return rooms, false, nil
+}
+
+func (c *Client) Areas(ctx context.Context) ([]live.Area, error) {
+	var reply struct{ Data []struct{ Slug, Name string } }
+	if err := c.getJSON(ctx, strings.TrimRight(c.BaseURL, "/")+"/api/v1/subcategories?limit=50", &reply); err != nil {
+		return nil, err
+	}
+	var areas []live.Area
+	for _, item := range reply.Data {
+		if item.Slug != "" && item.Name != "" {
+			areas = append(areas, live.Area{ID: item.Slug, Name: item.Name})
+		}
+	}
+	return areas, nil
+}
+
+func (c *Client) AreaRooms(ctx context.Context, area string, page int) ([]live.SearchRoom, bool, error) {
+	var reply struct {
+		Next string `json:"next_page_url"`
+		Data []struct {
+			Title     string `json:"session_title"`
+			Live      bool   `json:"is_live"`
+			Viewers   int64  `json:"viewer_count"`
+			Thumbnail struct{ Src string }
+			Channel   struct {
+				Slug string
+				User struct{ Username, ProfilePic string }
+			}
+			Categories []struct{ Slug, Name string }
+		}
+	}
+	u := fmt.Sprintf("%s/stream/livestreams/en?page=%d&limit=30&subcategory=%s", strings.TrimRight(c.BaseURL, "/"), page, url.QueryEscape(area))
+	if err := c.getJSON(ctx, u, &reply); err != nil {
+		return nil, false, err
+	}
+	var rooms []live.SearchRoom
+	for _, r := range reply.Data {
+		if !r.Live || r.Channel.Slug == "" {
+			continue
+		}
+		// An unknown subcategory can return the unfiltered directory.
+		for _, category := range r.Categories {
+			if category.Slug != area {
+				continue
+			}
+			rooms = append(rooms, live.SearchRoom{Platform: live.PlatformKick, RoomID: strings.ToLower(r.Channel.Slug),
+				Anchor: firstNonEmpty(r.Channel.User.Username, r.Channel.Slug), Title: r.Title, Category: category.Name,
+				Cover: r.Thumbnail.Src, Avatar: r.Channel.User.ProfilePic, Online: r.Viewers, State: live.StateLive})
+			break
+		}
+	}
+	return rooms, reply.Next != "", nil
 }
 
 func onAir(on bool) live.LiveState {

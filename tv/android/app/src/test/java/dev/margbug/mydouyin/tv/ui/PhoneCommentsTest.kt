@@ -39,6 +39,7 @@ import dev.margbug.mydouyin.tv.ui.phone.deleteEmoteBackward
 import dev.margbug.mydouyin.tv.ui.phone.douyinCommentTime
 import dev.margbug.mydouyin.tv.ui.phone.insertEmote
 import dev.margbug.mydouyin.tv.ui.phone.orderComments
+import dev.margbug.mydouyin.tv.ui.phone.orderReplyRows
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.encodeToString
 import okhttp3.mockwebserver.Dispatcher
@@ -93,7 +94,10 @@ class PhoneCommentsTest {
                         if (likeFails) MockResponse().addHeader("Connection", "close").setResponseCode(500).setBody("""{"code":"upstream","message":"点赞失败"}""")
                         else MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(CommentLikeResult(liked = true)))
                     "/api/v1/modes/youtube/comments" -> MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(
-                        if (url.queryParameter("replyId") == null) CommentPage(items = listOf(
+                        if (url.queryParameter("id") == "uncounted") {
+                            val from = url.queryParameter("cursor").orEmpty().toIntOrNull() ?: 0
+                            CommentPage(List(20) { Comment("c${from + it}", text = "t") }, nextCursor = if (from == 0) "20" else "", hasMore = from == 0)
+                        } else if (url.queryParameter("replyId") == null) CommentPage(items = listOf(
                             Comment("en", text = "So good", replyCount = 1, translatable = true),
                             Comment("zh", text = "真不错"),
                         )) else CommentPage(items = listOf(Comment("en1", text = "Agreed", translatable = true))),
@@ -249,6 +253,29 @@ class PhoneCommentsTest {
         waitFor { shown("So good") == 1 && shown("Agreed") == 1 }
     }
 
+    /** #1863: a first page that names no total and has more after it is not the whole count. */
+    @Test fun firstPageWithoutATotalDoesNotFixTheCount() {
+        val core = CoreClient(CoreEndpoint(apiBaseUrl = server.url("/").toString(), token = "t"))
+        val target = commentTargetFor(PlaySession("s", Mode.YOUTUBE, "uncounted", streamUrl = ""))
+        lateinit var plain: CommentsController
+        lateinit var seeded: CommentsController
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            plain = androidx.compose.runtime.remember { CommentsController(core, scope, target) }
+            seeded = androidx.compose.runtime.remember { CommentsController(core, scope, target.copy(seedCount = 500)) }
+        }
+        fun load(reset: Boolean, items: Int) {
+            compose.runOnIdle { listOf(plain, seeded).forEach { it.load(CommentScope.SERIES, reset) } }
+            waitFor { plain.thread.items.size == items && seeded.thread.items.size == items }
+        }
+        load(reset = true, items = 20)
+        assertEquals(0L, plain.thread.total)
+        assertEquals(500L, seeded.countFor(CommentScope.SERIES))
+        load(reset = false, items = 40)
+        assertEquals(40L, plain.countFor(CommentScope.SERIES))
+        assertEquals(500L, seeded.countFor(CommentScope.SERIES))
+    }
+
     /** #1616: TikTok holding back the comments themselves is passed on the phone, which then loads them. */
     @Test fun heldBackCommentsOfferVerificationAndLoadOncePassed() {
         heldBack = true
@@ -280,6 +307,20 @@ class PhoneCommentsTest {
         assertEquals("11-05", douyinCommentTime("2026-11-05 03:46", now))
         assertEquals("2025-11-05", douyinCommentTime("2025-11-05 03:46", now))
         assertEquals("3小时前", douyinCommentTime("3小时前", now))
+    }
+
+    @Test fun orderReplyRowsNestsByReplyToReplyId() {
+        fun rep(id: String, parent: String = "") = CommentReply(id = id, author = id, text = id, replyToReplyId = parent)
+        val ordered = orderReplyRows(listOf(
+            rep("a"), rep("b", "a"), rep("c", "b"), rep("d", "a"), rep("e", "missing"), rep("f", "b"),
+        ))
+        assertEquals(listOf("a", "b", "c", "f", "d", "e"), ordered.map { it.reply.id })
+        assertEquals(listOf(0, 1, 2, 2, 1, 0), ordered.map { it.depth })
+        assertTrue(orderReplyRows(emptyList()).isEmpty())
+
+        val cyclic = orderReplyRows(listOf(rep("x", "y"), rep("y", "x"), rep("z", "z")))
+        assertEquals(3, cyclic.size)
+        assertEquals(0, cyclic.first { it.reply.id == "z" }.depth)
     }
 
     private fun waitFor(condition: () -> Boolean) {

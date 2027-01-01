@@ -24,6 +24,7 @@ func main() {
 	// so music & video audio never chop during GPU/VSR/decode bursts.
 	audio.SetLatency(audio.LatencyPlayback)
 	app.InitRuntimePaths()
+	app.ProtectLogins()
 	if code, handled := app.RunCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}

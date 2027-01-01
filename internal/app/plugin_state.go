@@ -622,6 +622,7 @@ type pluginApp struct {
 	wf            pluginWaterfall
 	feed          pluginFeed
 	tl            pluginTimeline
+	video         pluginVideoState
 	ui            pluginUIScale
 	noteSegsCache noteSegCache
 
@@ -644,6 +645,7 @@ type pluginApp struct {
 	homePreload   pluginHomePreload
 
 	catFilters         map[string]string
+	catalogSort        map[string]string
 	catalog            *pluginCardList
 	dynChannels        []plugin.ChannelSpec
 	dynChannelsLoaded  bool
@@ -802,6 +804,9 @@ func (p *pluginApp) availableRoots() []pluginRootKind {
 	if pluginIsTimeline(p) {
 		return []pluginRootKind{pluginRootTimeline}
 	}
+	if pluginIsVideo(p) {
+		return []pluginRootKind{pluginRootHome}
+	}
 	var out []pluginRootKind
 	for _, entry := range []struct {
 		capName string
@@ -877,6 +882,9 @@ func (p *pluginApp) resetCatalogFiltersForChannel(ch plugin.ChannelSpec) {
 	for _, fg := range ch.Filters {
 		if len(fg.Options) > 0 {
 			p.catFilters[fg.Key] = fg.Options[0].Value
+		}
+		if sort := p.catalogSort[ch.ID]; fg.Key == "sort" && sort != "" && slices.ContainsFunc(fg.Options, func(o plugin.FilterOption) bool { return o.Value == sort }) {
+			p.catFilters[fg.Key] = sort
 		}
 	}
 }
@@ -1027,7 +1035,7 @@ func (p *pluginApp) initImages(a *app) {
 		Transport: tr,
 		Timeout:   15 * time.Second,
 	}
-	if pluginIsRedditTimeline(p) && !testing.Testing() {
+	if p.timelineSpec().HostTranslate && !testing.Testing() {
 		p.tl.host.svc = yt.New(yt.Config{HTTPClient: hc})
 	}
 	referer := strings.TrimSpace(p.manifest.Network.ImageReferer)
@@ -1292,6 +1300,9 @@ func (p *pluginApp) inputFocused(c *ui.Context) bool {
 		if top.player != nil && top.player.comments != nil && c.Focused(top.player.comments.inputBox) {
 			return true
 		}
+		if top.comicReader != nil && c.Focused(top.comicReader.pageBox) {
+			return true
+		}
 	}
 	return false
 }
@@ -1432,6 +1443,10 @@ func (a *app) pluginRefreshRootFor(p *pluginApp) bool {
 			return true
 		}
 	case pluginRootHome:
+		if pluginIsVideo(p) {
+			a.pluginVideoLoad(p, pluginVideoCurrentChannel(p), false)
+			return true
+		}
 		did := false
 		if p.hasCap(plugin.CapHome) {
 			a.pluginLoadHomeFor(p, false)
@@ -1519,6 +1534,10 @@ func (a *app) pluginEnsureLoadedFor(p *pluginApp) {
 	case pluginRootFeed:
 		a.pluginFeedEnsure(p)
 	case pluginRootHome:
+		if pluginIsVideo(p) {
+			a.pluginVideoEnsure(p)
+			return
+		}
 		if p.hasCap(plugin.CapHome) && !p.homeLoaded && !p.homeLoading && p.homeErr == "" {
 			a.pluginLoadHomeFor(p, false)
 		}

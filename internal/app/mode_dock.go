@@ -20,10 +20,11 @@ var (
 	dockSpecDownloads = dockSpec{id: dyDockDownloads, label: "下载列表", icon: iconDownload}
 )
 
-// 聚合直播's two lists, as dockSpec.root.
+// 聚合直播's lists, as dockSpec.root.
 const (
 	liveDockFollows = iota
 	liveDockHot
+	liveDockHistory
 )
 
 var modeDockCatalogs = map[appMode]*dockCatalog{
@@ -76,6 +77,7 @@ func liveDockSpecs() []dockSpec {
 	specs := []dockSpec{
 		{id: "follows", icon: iconFollow, label: "我的订阅", isPage: true, root: liveDockFollows},
 		{id: "hot", icon: iconLive, label: "热门直播", isPage: true, root: liveDockHot},
+		{id: "history", icon: iconHistory, label: "历史记录", isPage: true, root: liveDockHistory},
 	}
 	for _, p := range liveFilterPlatforms {
 		specs = append(specs, dockSpec{id: livePlatformDockID(p), label: livePlatformLabel(p)})
@@ -114,6 +116,14 @@ func pluginDockCatalog(p *pluginApp) *dockCatalog {
 	case pluginIsWaterfall(p):
 		for _, ch := range p.waterfallChannels() {
 			add(pluginDockChannel+ch.ID, pluginWaterfallChannelIcon(p, ch.ID), pluginFirstNonEmpty(ch.Title, ch.ID), pluginRootWaterfall)
+		}
+	case pluginIsVideo(p):
+		for _, ch := range pluginVideoChannels(p) {
+			lbl := pluginFirstNonEmpty(ch.Title, ch.ID)
+			if ch.ID == "home" {
+				lbl = "首页"
+			}
+			add(pluginDockChannel+ch.ID, pluginVideoChannelIcon(p, ch), lbl, pluginRootHome)
 		}
 	default:
 		for _, root := range p.availableRoots() {
@@ -407,7 +417,7 @@ func (a *app) landInstance(inst any) {
 			x.root, x.subTab = xmRoots[to].root, xmRoots[to].tab
 		}
 	case *liveApp:
-		x.hot.open = a.shownDockRoot(modeLive, onOff(x.hot.open, liveDockHot, liveDockFollows)) == liveDockHot
+		x.shelf = a.shownDockRoot(modeLive, x.shelf)
 	case *pluginApp:
 		if x == nil {
 			return
@@ -434,6 +444,8 @@ func (a *app) landInstance(inst any) {
 		if ch, ok := strings.CutPrefix(first, pluginDockChannel); ok {
 			if pluginIsFeed(x) {
 				x.feed.chanID = ch
+			} else if pluginIsVideo(x) {
+				x.video.chanID = ch
 			} else {
 				x.wf.chanID = ch
 			}
@@ -498,13 +510,16 @@ func (a *app) startInstance(inst any) {
 			x.root, x.subTab = xmRoots[i].root, xmRoots[i].tab
 		}
 	case *liveApp:
-		x.hot.open = a.startRoot(modeLive, liveDockFollows) == liveDockHot
+		x.shelf = a.startRoot(modeLive, liveDockFollows)
 	case *pluginApp:
 		id := a.startPages[x.mode().String()]
 		sp, known := pluginDockCatalog(x).byID[id]
 		if ch, ok := strings.CutPrefix(id, pluginDockChannel); ok {
 			if pluginIsFeed(x) {
 				x.feed.chanID = ch
+			} else if pluginIsVideo(x) {
+				x.video.chanID = ch
+				x.root = pluginRootHome
 			} else {
 				x.wf.chanID = ch
 			}

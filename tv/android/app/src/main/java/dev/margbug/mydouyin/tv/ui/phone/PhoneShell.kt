@@ -73,9 +73,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import android.content.res.Configuration
-import dev.margbug.mydouyin.tv.core.ChannelTab
 import dev.margbug.mydouyin.tv.core.relatedSearches
-import dev.margbug.mydouyin.tv.ui.DOUYIN_RECOMMEND_CHANNELS
+import dev.margbug.mydouyin.tv.ui.DOUYIN_SWIPE_CHANNELS
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -92,6 +91,7 @@ import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.INBOX_TAB
 import dev.margbug.mydouyin.tv.ui.Load
 import dev.margbug.mydouyin.tv.ui.LocalCoverUrl
 import dev.margbug.mydouyin.tv.ui.ModeIcon
@@ -129,18 +129,24 @@ internal val PhoneDockBottomClearance = 104.dp
 /** What the floating dock itself takes above the navigation bar: its 62dp and 8dp on each side. */
 private val PhoneDockHeight = 78.dp
 
-/** The four touch destinations, shared by the phone dock and the tablet sidebar (iOS `AppTab`). */
+/** The touch destinations, shared by the phone dock and the tablet sidebar (iOS `AppTab`). */
 internal enum class ShellTab(val label: String, val icon: ImageVector) {
     DISCOVER("发现", PhoneIcons.Discover),
     SEARCH("搜索", PhoneIcons.Search),
     LIBRARY("片库", PhoneIcons.Library),
+    ME("我的", PhoneIcons.User),
     SETTINGS("设置", PhoneIcons.Settings),
 }
+
+/** The tabs shown: 我的 goes with the platforms it is of, once all are hidden. */
+internal val AppViewModel.shellTabs: List<ShellTab>
+    get() = if (myPageModes.isEmpty()) ShellTab.entries - ShellTab.ME else ShellTab.entries
 
 internal fun AppViewModel.activeShellTab(): ShellTab = when (page) {
     Page.FEED -> ShellTab.DISCOVER
     Page.SEARCH -> ShellTab.SEARCH
     Page.HISTORY -> ShellTab.LIBRARY
+    Page.ME -> ShellTab.ME
     Page.SETTINGS, Page.COMPANION -> ShellTab.SETTINGS
 }
 
@@ -149,6 +155,7 @@ internal fun AppViewModel.selectShellTab(tab: ShellTab) = when (tab) {
     ShellTab.DISCOVER -> showPage(Page.FEED)
     ShellTab.SEARCH -> openSearchTab()
     ShellTab.LIBRARY -> showPage(Page.HISTORY)
+    ShellTab.ME -> showPage(Page.ME)
     ShellTab.SETTINGS -> showPage(Page.SETTINGS)
 }
 
@@ -278,31 +285,42 @@ private val ImmersiveHeaderTokens = BlackHoleDarkTokens.copy(
 @Composable
 private fun PhoneBrowseHeader(vm: AppViewModel, modifier: Modifier = Modifier) {
     val tokens = MyDouyinColors.current
-    val channels = vm.channels.valueOrNull.orEmpty()
+    val info = vm.modeInfo()
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(tokens.headerFrosted),
     ) {
-        // The channel strip alone, as iOS has it on a phone (#1269, #1342): the dock's 发现 switches
-        // platform and 搜索 searches. Only a mode's own action sits beside the tabs.
+        // The platform switch, the channel strip and a mode's own action. Searching is the dock's. Holding the dock's
+        // 发现 switches platform too, which nobody finds by themselves (#1699).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp),
+                .height(52.dp)
+                .padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            PhoneModePill(
+                mode = vm.mode,
+                label = info.label,
+                apiBaseUrl = vm.client?.endpoint?.apiBaseUrl,
+                info = info,
+                accent = LocalAccent.current,
+                onClick = { vm.intent(UiIntent.OpenModePicker) },
+                iconOnly = true,
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                if (channels.size > 1 || vm.mode == Mode.DOUYIN) {
-                    ChannelTabs(vm, Modifier.fillMaxWidth(), PaddingValues(horizontal = 10.dp))
+                val tabs = vm.stripTabs
+                if (tabs.size > 1 || INBOX_TAB in tabs) {
+                    ChannelTabs(vm, Modifier.fillMaxWidth(), PaddingValues(horizontal = 4.dp))
                 } else {
-                    PhoneText(vm.modeInfo().label, Modifier.padding(start = 18.dp), style = PhoneTypography.sectionTitle, maxLines = 1)
+                    PhoneText(info.label, Modifier.padding(start = 10.dp), style = PhoneTypography.sectionTitle, maxLines = 1)
                 }
             }
             HeaderModeActions(vm)
@@ -320,7 +338,7 @@ private fun PhoneBrowseHeader(vm: AppViewModel, modifier: Modifier = Modifier) {
 @Composable
 private fun HeaderModeActions(vm: AppViewModel) {
     val tokens = MyDouyinColors.current
-    val gridToggle = vm.mode == Mode.DOUYIN && vm.channelId in DOUYIN_RECOMMEND_CHANNELS
+    val gridToggle = vm.mode == Mode.DOUYIN && vm.channelId in DOUYIN_SWIPE_CHANNELS
     val importBooks = vm.mode == Mode.FANQIE && vm.channelId == "shelf"
     val bookSources = vm.mode == Mode.FANQIE && !importBooks
     val comicSources = vm.supportsComicSources(vm.mode)
@@ -411,18 +429,11 @@ internal fun Modifier.aboveDock(): Modifier = navigationBarsPadding()
     .padding(bottom = PhoneDockHeight)
     .consumeWindowInsets(WindowInsets.systemGestures.only(WindowInsetsSides.Bottom))
 
-private const val INBOX_TAB_ID = "phone:inbox"
-
 @Composable
 private fun ChannelTabs(vm: AppViewModel, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues()) {
     val tokens = MyDouyinColors.current
     val accent = LocalAccent.current
-    // 私信 is a tab beside 推荐, as on iOS.
-    val channels = vm.channels.valueOrNull.orEmpty().let { list ->
-        if (vm.mode != Mode.DOUYIN) return@let list
-        val at = list.indexOfFirst { it.id == "recommend" }.let { if (it >= 0) it + 1 else list.size }
-        list.toMutableList().apply { add(at, ChannelTab(INBOX_TAB_ID, "私信")) }
-    }
+    val channels = vm.stripTabs
     val listState = rememberLazyListState()
     LaunchedEffect(vm.mode, vm.channelId, channels) {
         val index = channels.indexOfFirst { it.id == vm.channelId }
@@ -445,7 +456,7 @@ private fun ChannelTabs(vm: AppViewModel, modifier: Modifier = Modifier, content
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .semantics { selected = active }
-                    .clickable(role = Role.Tab) { if (tab.id == INBOX_TAB_ID) vm.openDms() else vm.selectChannel(tab) }
+                    .clickable(role = Role.Tab) { if (tab == INBOX_TAB) vm.openDms() else vm.selectChannel(tab) }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
@@ -487,7 +498,10 @@ private fun HeaderSearchButton(vm: AppViewModel) {
     )
 }
 
-/** The active-mode capsule (icon, label, accent dot, chevron) that opens the mode deck; the tablet sidebar reuses it. */
+/**
+ * The active-mode capsule (icon, label, accent dot, chevron) that opens the mode deck, in the tablet sidebar.
+ * [iconOnly] leaves the icon and chevron, for the phone's header, whose tabs need the room.
+ */
 @Composable
 internal fun PhoneModePill(
     mode: Mode,
@@ -497,6 +511,7 @@ internal fun PhoneModePill(
     accent: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    iconOnly: Boolean = false,
 ) {
     val tokens = MyDouyinColors.current
     Row(
@@ -519,18 +534,20 @@ internal fun PhoneModePill(
                 .size(22.dp)
                 .clip(RoundedCornerShape(6.dp)),
         )
-        PhoneText(
-            text = label,
-            style = PhoneTypography.label.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-            maxLines = 1,
-            modifier = Modifier.widthIn(max = 84.dp),
-        )
-        Box(
-            modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(accent),
-        )
+        if (!iconOnly) {
+            PhoneText(
+                text = label,
+                style = PhoneTypography.label.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                modifier = Modifier.widthIn(max = 84.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+        }
         PhoneIcon(
             icon = PhoneIcons.ChevronDown,
             contentDescription = null,
@@ -552,6 +569,7 @@ private fun PhoneFloatingDock(
     val haptics = rememberPhoneHaptics()
     val audioSession = vm.backgroundAudio.session
     val active = vm.activeShellTab()
+    val tabs = vm.shellTabs
 
     DockSurface(
         glass = vm.liquidGlassDock,
@@ -568,8 +586,8 @@ private fun PhoneFloatingDock(
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DockTabs(active, vm.liquidGlassDock, accent, Modifier.weight(1f).fillMaxHeight()) {
-                ShellTab.entries.forEach { tab ->
+            DockTabs(tabs.indexOf(active), tabs.size, vm.liquidGlassDock, accent, Modifier.weight(1f).fillMaxHeight()) {
+                tabs.forEach { tab ->
                     DockTabItem(
                         tab = tab,
                         active = tab == active,
@@ -579,11 +597,11 @@ private fun PhoneFloatingDock(
                             .fillMaxHeight(),
                         onClick = {
                             if (tab != active) haptics.tap()
-                            // Tapping 发现 again opens the platform switcher, and 搜索 from a video that
+                            // Tapping 发现 again reloads it from the top (#1755), and 搜索 from a video that
                             // names related words offers them (#1491), both as iOS does.
                             val related = vm.currentPlayerCard()?.takeIf { it.source == vm.mode && it.relatedSearches.isNotEmpty() }
                             when {
-                                tab == ShellTab.DISCOVER && active == ShellTab.DISCOVER -> vm.intent(UiIntent.OpenModePicker)
+                                tab == ShellTab.DISCOVER && active == ShellTab.DISCOVER -> vm.refreshDiscover()
                                 tab == ShellTab.SEARCH && active == ShellTab.DISCOVER && related != null -> vm.openModeSearch()
                                 else -> vm.selectShellTab(tab)
                             }
@@ -649,16 +667,16 @@ private val DockTabGap = 2.dp
  * the other catch up, so it stretches and thins on the way like a drop, then springs back (#1400).
  */
 @Composable
-private fun DockTabs(active: ShellTab, glass: Boolean, accent: Color, modifier: Modifier, tabs: @Composable RowScope.() -> Unit) {
+private fun DockTabs(active: Int, count: Int, glass: Boolean, accent: Color, modifier: Modifier, tabs: @Composable RowScope.() -> Unit) {
     val tokens = MyDouyinColors.current
     BoxWithConstraints(modifier) {
-        val step = (maxWidth + DockTabGap) / ShellTab.entries.size
+        val step = (maxWidth + DockTabGap) / count
         val rest = step - DockTabGap
-        val travel = remember { DockTravel(active.ordinal) }.also { it.to(active.ordinal) }
+        val travel = remember { DockTravel(active) }.also { it.to(active) }
         val ahead = spring<Dp>(dampingRatio = 0.74f, stiffness = 620f)
         val behind = spring<Dp>(dampingRatio = 0.80f, stiffness = 210f)
-        val left by animateDpAsState(step * active.ordinal, if (travel.rightward) behind else ahead, label = "dockCapsuleLeft")
-        val right by animateDpAsState(step * active.ordinal + rest, if (travel.rightward) ahead else behind, label = "dockCapsuleRight")
+        val left by animateDpAsState(step * active, if (travel.rightward) behind else ahead, label = "dockCapsuleLeft")
+        val right by animateDpAsState(step * active + rest, if (travel.rightward) ahead else behind, label = "dockCapsuleRight")
         Box(
             Modifier
                 .layout { measurable, constraints ->

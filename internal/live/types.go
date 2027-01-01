@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ const (
 	PlatformTwitch  Platform = "twitch"
 	PlatformKick    Platform = "kick"
 	PlatformSOOP    Platform = "soop"
+	PlatformPandaTV Platform = "pandatv"
 	PlatformWeb     Platform = "web"
 )
 
@@ -37,7 +39,7 @@ var (
 
 func IsLivePlatform(p Platform) bool {
 	switch p {
-	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformYouTube, PlatformTwitch, PlatformKick, PlatformSOOP:
+	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformYouTube, PlatformTwitch, PlatformKick, PlatformSOOP, PlatformPandaTV:
 		return true
 	default:
 		return false
@@ -47,7 +49,7 @@ func IsLivePlatform(p Platform) bool {
 // Overseas tells whether p is reached through the overseas proxy that TikTok
 // and YouTube use; the domestic platforms connect directly.
 func Overseas(p Platform) bool {
-	return p == PlatformTwitch || p == PlatformKick || p == PlatformSOOP
+	return p == PlatformTwitch || p == PlatformKick || p == PlatformSOOP || p == PlatformPandaTV
 }
 
 // OverseasImageHost tells whether host serves an overseas platform's covers
@@ -58,7 +60,8 @@ func OverseasImageHost(host string) bool {
 		host == "files.kick.com" || strings.HasSuffix(host, ".files.kick.com") ||
 		host == "liveimg.sooplive.com" || strings.HasSuffix(host, ".liveimg.sooplive.com") ||
 		host == "res.sooplive.com" || strings.HasSuffix(host, ".res.sooplive.com") ||
-		host == "profile.img.sooplive.com" || strings.HasSuffix(host, ".profile.img.sooplive.com")
+		host == "profile.img.sooplive.com" || strings.HasSuffix(host, ".profile.img.sooplive.com") ||
+		host == "cdn.pandalive.co.kr"
 }
 
 func IsValidPlatform(p Platform) bool {
@@ -120,6 +123,11 @@ func CanonicalURL(platform Platform, roomID string) string {
 			return "https://play.sooplive.com"
 		}
 		return "https://play.sooplive.com/" + strings.ToLower(cleanID)
+	case PlatformPandaTV:
+		if cleanID == "" {
+			return "https://www.pandalive.co.kr"
+		}
+		return "https://www.pandalive.co.kr/play/" + strings.ToLower(cleanID)
 	case PlatformYouTube:
 		switch {
 		case IsYouTubeChannelID(cleanID):
@@ -154,7 +162,30 @@ type RoomStatus struct {
 	Cover      string    `json:"cover,omitempty"`
 	Avatar     string    `json:"avatar,omitempty"`
 	State      LiveState `json:"state"`
-	CheckedAt  time.Time `json:"checkedAt"`
+	// StartedAt is when the room on air went live, zero where the platform
+	// does not say.
+	StartedAt time.Time `json:"startedAt,omitzero"`
+	CheckedAt time.Time `json:"checkedAt"`
+}
+
+// StartUnix is a RoomStatus.StartedAt a platform gives in Unix seconds, zero
+// for none.
+func StartUnix(sec int64) time.Time {
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
+// StartClock is one given as a site's wall clock, "2026-12-31 11:43:32", in
+// its zone, hours east of UTC. What is no such time, as Bilibili's
+// "0000-00-00 00:00:00" for a room off air, is none.
+func StartClock(s string, zone int) time.Time {
+	t, err := time.ParseInLocation(time.DateTime, strings.TrimSpace(s), time.FixedZone("", zone*3600))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // FollowSync is what came of asking one platform's account for the rooms it
@@ -162,10 +193,9 @@ type RoomStatus struct {
 type FollowSync int
 
 const (
-	FollowSignedOut   FollowSync = iota // no account signed in: nothing asked
-	FollowSynced                        // Rooms are the followed rooms on air now
-	FollowUnsupported                   // signed in, but the follow list can't be read
-	FollowFailed                        // the request failed: Err says why
+	FollowSignedOut FollowSync = iota // no account signed in: nothing asked
+	FollowSynced                      // Rooms are the followed rooms on air now
+	FollowFailed                      // the request failed: Err says why
 )
 
 // AccountFollows is one platform's answer to which followed rooms are live.
@@ -197,6 +227,8 @@ type Line struct {
 }
 
 type StreamPlan struct {
+	// MediaClient pins playback to the route that obtained the signed URL.
+	MediaClient *http.Client `json:"-"`
 	// DesktopSource carries provider-specific playback state (e.g. a YouTube
 	// adaptive stream session). Never export it to the TV API or persist it.
 	DesktopSource  any               `json:"-"`

@@ -1,5 +1,8 @@
 package dev.margbug.mydouyin.tv.ui
 
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -72,7 +75,7 @@ internal fun LocalT3Setting(vm: AppViewModel) {
         valueColor = if (enabled) LocalAccent.current else TvColors.textDim,
     ) { vm.updateSettings { it.copy(tvboxLocalT3 = !it.tvboxLocalT3) } }
     Text(
-        "电脑关机、未配对或桌面引擎不可用时，由这台设备下载并运行订阅代码，只支持含 classes.dex 的 JAR，不支持 Python 或 JS 脚本。请仅使用可信订阅。",
+        "电脑关机、未配对或桌面引擎不可用时，由这台设备下载并运行订阅代码，只支持含 classes.dex 的 JAR，不支持 Python 或 JS 脚本，这些仅桌面伴侣可用。网盘源要登录时会弹出二维码。请仅使用可信订阅。",
         style = MaterialTheme.typography.bodySmall,
         color = TvColors.textDim,
     )
@@ -88,6 +91,9 @@ internal fun T3Diagnostics(local: List<String>, skipped: List<String>) {
     }
 }
 
+/** The row of a 多仓 subscription's 仓, which are the subscription's own: switched between, not deleted (#1849). */
+internal const val DEPOT_KIND = "depot"
+
 /** Subscriptions, disks and live sources. Supports both phone push and inline adding with custom User-Agent. */
 @Composable
 fun SourcesPane(vm: AppViewModel) {
@@ -99,6 +105,7 @@ fun SourcesPane(vm: AppViewModel) {
     var addUserAgent by rememberSaveable { mutableStateOf("") }
     var addError by rememberSaveable { mutableStateOf("") }
     var submitting by rememberSaveable { mutableStateOf(false) }
+    val file = rememberLauncherForActivityResult(OpenDocument()) { uri -> if (uri != null) vm.importSourceFile(uri) }
 
     Column(Modifier.fillMaxSize().padding(top = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -128,6 +135,13 @@ fun SourcesPane(vm: AppViewModel) {
                             },
                             selected = addFormOpen,
                         )
+                        PillButton("导入文件", {
+                            try {
+                                file.launch(arrayOf("*/*"))
+                            } catch (_: ActivityNotFoundException) {
+                                vm.showToast("这台设备没有文件选择器，请用手机添加")
+                            }
+                        })
                         PillButton("从电脑同步", { vm.showPage(Page.COMPANION) })
                     }
                 }
@@ -192,6 +206,7 @@ fun SourcesPane(vm: AppViewModel) {
                     }
                 }
                 item { SourceRow("订阅", "sub", s.value.subscriptions, s.value.activeSubId, vm) { vm.activateSource(it.id) } }
+                if (s.value.depots.size > 1) item { SourceRow("仓库线路", DEPOT_KIND, s.value.depots, "", vm) { vm.activateDepot(it.id) } }
                 item { SourceRow("网盘", "disk", s.value.disks, "", vm) { vm.openDisk(it.id, it.name) } }
                 item { SourceRow("直播源", "live", s.value.lives, "", vm) { vm.channelOf(ChannelKind.LIVE)?.let(vm::selectChannel) } }
                 item(key = "tvbox-proxy") {
@@ -268,7 +283,7 @@ private fun AddSourceForm(
         SourceInputField(
             label = "地址",
             value = url,
-            placeholder = "https://...",
+            placeholder = if (kind == "live") "https://..." else "https://...（单仓、多仓链接都可以）",
             keyboardType = KeyboardType.Uri,
             onValueChange = onUrlChange,
         )
@@ -355,8 +370,8 @@ private fun SourceRow(title: String, kind: String, list: List<SourceEntry>, acti
                 val active = src.active || src.id == activeId
                 TvSurface(
                     onClick = { onOpen(src) },
-                    onLongClick = { vm.deleteSource(src.id, src.kind.ifEmpty { kind }) },
-                    modifier = Modifier.size(width = 236.dp, height = 84.dp),
+                    onLongClick = if (kind == DEPOT_KIND) null else ({ vm.deleteSource(src.id, src.kind.ifEmpty { kind }) }),
+                    modifier = Modifier.size(width = LocalUiSize.current.forText(236.dp), height = LocalUiSize.current.forText(84.dp)),
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -508,7 +523,7 @@ fun LivePane(vm: AppViewModel) {
                 return
             }
             Row(Modifier.fillMaxSize().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                LazyColumn(Modifier.width(170.dp).fillMaxHeight().focusRestorer(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)) {
+                LazyColumn(Modifier.width(LocalUiSize.current.forText(170.dp)).fillMaxHeight().focusRestorer(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)) {
                     itemsIndexed(groups, key = { i, it -> "${it.name}#$i" }) { i, grp ->
                         PillButton("${grp.name} ${grp.channels.size}", { selected = i }, Modifier.fillMaxWidth(), selected = i == selected, onFocus = { if (it) selected = i })
                     }
@@ -524,7 +539,7 @@ fun LivePane(vm: AppViewModel) {
 private fun LiveChannelGrid(vm: AppViewModel, groups: List<LiveGroup>, group: Int, modifier: Modifier) {
     val isTv = LocalIsTv.current
     BoxWithConstraints(modifier) {
-        val columns = if (isTv) 3 else tabletColumns(maxWidth - 8.dp, 164.dp, 12.dp)
+        val columns = if (isTv) (if (LocalUiSize.current.far) 2 else 3) else tabletColumns(maxWidth - 8.dp, 164.dp, 12.dp)
         CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
             LazyVerticalGrid(
                 GridCells.Fixed(columns),

@@ -23,18 +23,18 @@ import (
 
 	"douyin/internal/bili"
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 	livepkg "douyin/internal/live"
 	"douyin/internal/live/livehub"
 	"douyin/internal/live/youtube"
 	"douyin/internal/netproxy"
+	"douyin/internal/securestore"
 	"douyin/internal/tiktok"
 	"douyin/internal/yt"
 )
 
 const (
-	liveFollowsFile      = "live-follows.json"
-	liveHuyaCookiesFile  = "huya-cookies.json"
-	liveDouyuCookiesFile = "douyu-cookies.json"
+	liveFollowsFile = "live-follows.json"
 
 	liveAutoGroupValue    = "__auto__"
 	liveStatusPollEvery   = 90 * time.Second
@@ -52,14 +52,39 @@ const (
 	liveLayout2x1    liveGridLayout = "2x1"
 	liveLayout1Plus2 liveGridLayout = "1+2"
 	liveLayout2x2    liveGridLayout = "2x2"
+	liveLayout2x3    liveGridLayout = "2x3"
+	liveLayout3x3    liveGridLayout = "3x3"
 )
 
+const liveMaxCells = 9
+
+// allLiveLayouts go by how many panes they show.
 var allLiveLayouts = []liveGridLayout{
 	liveLayout1x1,
 	liveLayout1x2,
 	liveLayout2x1,
 	liveLayout1Plus2,
 	liveLayout2x2,
+	liveLayout2x3,
+	liveLayout3x3,
+}
+
+// liveLayoutFor is the smallest grid that shows n rooms.
+func liveLayoutFor(n int) liveGridLayout {
+	i := slices.IndexFunc(allLiveLayouts, func(ly liveGridLayout) bool { return ly.visibleCount() >= n })
+	return allLiveLayouts[i]
+}
+
+// cols is how many panes the top row has.
+func (ly liveGridLayout) cols() int {
+	switch ly {
+	case liveLayout1x2, liveLayout1Plus2, liveLayout2x2:
+		return 2
+	case liveLayout2x3, liveLayout3x3:
+		return 3
+	default:
+		return 1
+	}
 }
 
 func (ly liveGridLayout) visibleCount() int {
@@ -70,6 +95,10 @@ func (ly liveGridLayout) visibleCount() int {
 		return 3
 	case liveLayout2x2:
 		return 4
+	case liveLayout2x3:
+		return 6
+	case liveLayout3x3:
+		return 9
 	default:
 		return 1
 	}
@@ -85,6 +114,10 @@ func (ly liveGridLayout) description() string {
 		return "主副三屏 (1+2)"
 	case liveLayout2x2:
 		return "四宫格同看 (2x2)"
+	case liveLayout2x3:
+		return "六宫格同看 (2x3)"
+	case liveLayout3x3:
+		return "九宫格同看 (3x3)"
 	default:
 		return "单屏专注 (1x1)"
 	}
@@ -99,11 +132,10 @@ var livePlatforms = []livepkg.Platform{
 	livepkg.PlatformTwitch,
 	livepkg.PlatformKick,
 	livepkg.PlatformSOOP,
+	livepkg.PlatformPandaTV,
 }
 
-// Twitch, Kick and SOOP play and show chat without an account. YouTube shares its
-// sign-in session with the YouTube mode.
-var liveAccountPlatforms = append(slices.Clone(livePlatforms[:4]), livepkg.PlatformYouTube)
+var liveAccountPlatforms = append(slices.Clone(livePlatforms[:4]), livepkg.PlatformYouTube, livepkg.PlatformTwitch, livepkg.PlatformSOOP, livepkg.PlatformPandaTV)
 
 func liveHasAccount(p livepkg.Platform) bool {
 	return slices.Contains(liveAccountPlatforms, p)
@@ -129,6 +161,8 @@ func livePlatformLabel(p livepkg.Platform) string {
 		return "Kick"
 	case livepkg.PlatformSOOP:
 		return "SOOP"
+	case livepkg.PlatformPandaTV:
+		return "PandaTV"
 	default:
 		return "网页"
 	}
@@ -156,6 +190,8 @@ func livePlatformLogo(p livepkg.Platform) *ui.Bitmap {
 		return platKickLogo
 	case livepkg.PlatformSOOP:
 		return platSOOPLogo
+	case livepkg.PlatformPandaTV:
+		return platPandaTVLogo
 	case livepkg.PlatformYouTube:
 		return youtubeLogo
 	default:
@@ -229,6 +265,8 @@ func livePlatformColor(p livepkg.Platform) ui.Color {
 		return ui.Hex("#53FC18")
 	case livepkg.PlatformSOOP:
 		return ui.Hex("#1666FF")
+	case livepkg.PlatformPandaTV:
+		return ui.Hex("#2FBF9B")
 	default:
 		return liveAccent
 	}
@@ -276,6 +314,18 @@ type liveService interface {
 	AreaRooms(ctx context.Context, platform livepkg.Platform, area string) dy.Pager[livepkg.SearchRoom]
 }
 
+// Tabs using the same hub must update the same credentials its clients read.
+type liveCookies struct {
+	cookieMu             sync.RWMutex
+	douyuPersistMu       sync.Mutex
+	huyaCookieStr        string
+	douyuCookieStr       string
+	huyaLoggedIn         bool
+	douyuLoggedIn        bool
+	douyuCookieUpdatedAt time.Time
+	overseas             map[livepkg.Platform][]dy.Cookie
+}
+
 // liveApp holds all runtime state for MyLive (modeLive).
 type liveApp struct {
 	hub           *livehub.Hub
@@ -294,33 +344,28 @@ type liveApp struct {
 	overseasClient *http.Client
 	overseasMedia  *http.Client
 
-	cookieMu             sync.RWMutex
-	douyuPersistMu       sync.Mutex
-	huyaCookieStr        string
-	douyuCookieStr       string
-	huyaLoggedIn         bool
-	douyuLoggedIn        bool
-	douyuCookieUpdatedAt time.Time
+	*liveCookies
 
 	windows   []*liveWindow
 	nextWinID uint64
 
 	// Multi-pane stage state
 	layout                 liveGridLayout
+	layoutFixed            bool    // picked in the toolbar: closing a room leaves its pane empty (#1871)
 	colPct                 float32 // 20..80 (percent for SplitPercent; 50 = 0.5 ratio)
 	rowPct                 float32 // 20..80 (percent for SplitVerticalPercent; 50 = 0.5 ratio)
-	focusedSlot            int     // 0..3
-	maximizedSlot          int     // -1 = none, 0..3 = temporarily maximized cell
+	focusedSlot            int     // 0..8
+	maximizedSlot          int     // -1 = none, 0..8 = temporarily maximized cell
 	fullscreenRestoresGrid bool    // entering fullscreen from multi-cell grid temporarily set maximizedSlot
-	soloSlot               int     // -1 = off, 0..3 = solo audio slot
+	soloSlot               int     // -1 = off, 0..8 = solo audio slot
 	globalMuted            bool
 	autoHighest            bool
 	danmakuOn              bool
 	dmSettingsOpen         bool
 	chatOpen               bool
-	dyChat                 *liveWebPage // the signed-in Douyin room page the last send opened
-	pipSlot                int          // the cell 小窗 plays, -1 for none
-	cells                  [4]*liveCell // Moving a room keeps its player and in-flight callbacks together.
+	dyChat                 *liveWebPage            // the signed-in Douyin room page: the focused room's, or the last send's
+	pipSlot                int                     // the cell 小窗 plays, -1 for none
+	cells                  [liveMaxCells]*liveCell // Moving a room keeps its player and in-flight callbacks together.
 
 	// A delete asked once: its button's key and when (liveConfirmBtn).
 	confirmKey string
@@ -374,11 +419,17 @@ type liveApp struct {
 	discoverResults    []livepkg.SearchRoom
 	discoverList       ui.ListState
 
-	hot  liveHot  // live_hot_1494.go
-	hall liveHall // live_hall_1680.go
+	shelf       int     // what the sidebar lists: liveDockFollows, liveDockHot or liveDockHistory
+	hot         liveHot // live_hot_1494.go
+	historyList ui.ListState
+	hall        liveHall // live_hall_1680.go
 
 	// Drag-to-partition state
 	drag liveChanDragTrack
+
+	// A room dropped on another pane, moved there as the next frame begins
+	moveCell *liveCell
+	moveTo   int
 
 	drawer liveDrawer // 快速换台 in 全屏 (live_hub_drawer.go)
 
@@ -408,7 +459,8 @@ func (a *app) newLiveGrid() *liveApp {
 func newLiveApp(danmakuOn bool) *liveApp {
 	session, cancel := context.WithCancel(context.Background())
 	l := &liveApp{
-		session: session, cancelSession: cancel,
+		liveCookies: &liveCookies{overseas: make(map[livepkg.Platform][]dy.Cookie)},
+		session:     session, cancelSession: cancel,
 		layout:        liveLayout1x1,
 		colPct:        50,
 		rowPct:        50,
@@ -447,14 +499,10 @@ func (a *app) liveCookiePath(p livepkg.Platform) string {
 	if dir == "" {
 		return ""
 	}
-	switch p {
-	case livepkg.PlatformHuya:
-		return filepath.Join(dir, liveHuyaCookiesFile)
-	case livepkg.PlatformDouyu:
-		return filepath.Join(dir, liveDouyuCookiesFile)
-	default:
+	if _, site := liveAuthURLAndSite(p); site == "" {
 		return ""
 	}
+	return filepath.Join(dir, string(p)+"-cookies.json")
 }
 
 func parseCookieHeaderFromBytes(raw []byte) (header string, loggedIn bool) {
@@ -521,7 +569,7 @@ func (l *liveApp) reloadDiskCookies(a *app) {
 	var hyIn, dyuIn bool
 	var dyuAt time.Time
 	if p := a.liveCookiePath(livepkg.PlatformHuya); p != "" {
-		if b, err := os.ReadFile(p); err == nil {
+		if b, err := securestore.ReadFile(p); err == nil {
 			var list []dy.Cookie
 			if json.Unmarshal(b, &list) == nil { // as liveSaveCookies writes it
 				hyStr, hyIn = formatCookiePairs(huyaChatCookies(list, time.Now()))
@@ -531,7 +579,7 @@ func (l *liveApp) reloadDiskCookies(a *app) {
 		}
 	}
 	if p := a.liveCookiePath(livepkg.PlatformDouyu); p != "" {
-		if b, err := os.ReadFile(p); err == nil {
+		if b, err := securestore.ReadFile(p); err == nil {
 			dyuStr, dyuIn = parseCookieHeaderFromBytes(b)
 			if dyuIn {
 				if st, serr := os.Stat(p); serr == nil {
@@ -540,11 +588,25 @@ func (l *liveApp) reloadDiskCookies(a *app) {
 			}
 		}
 	}
+	overseas := make(map[livepkg.Platform][]dy.Cookie)
+	for _, p := range []livepkg.Platform{livepkg.PlatformTwitch, livepkg.PlatformSOOP, livepkg.PlatformPandaTV} {
+		if b, err := securestore.ReadFile(a.liveCookiePath(p)); err == nil {
+			overseas[p] = parseLiveCookieListBytes(b, "")
+		}
+	}
 	l.cookieMu.Lock()
+	l.overseas = overseas
 	l.huyaCookieStr, l.huyaLoggedIn = hyStr, hyIn
 	l.douyuCookieStr, l.douyuLoggedIn = dyuStr, dyuIn
 	l.douyuCookieUpdatedAt = dyuAt
 	l.cookieMu.Unlock()
+}
+
+func (l *liveApp) overseasCredential(p livepkg.Platform) string {
+	l.cookieMu.RLock()
+	defer l.cookieMu.RUnlock()
+	_, credential := livehub.OverseasLogin(p, l.overseas[p])
+	return credential
 }
 
 func (l *liveApp) huyaCookies() string {
@@ -566,7 +628,19 @@ func (l *liveApp) douyuCookiesUpdatedAt() time.Time {
 }
 
 func (a *app) livePlatformLoggedIn(l *liveApp, p livepkg.Platform) bool {
-	if l == nil || a.liveAnonymous {
+	if a.liveAnonymous {
+		return false
+	}
+	switch p {
+	case livepkg.PlatformBili:
+		return a.bili != nil && (a.bili.signedIn || a.bili.svc != nil && a.bili.svc.LoggedIn())
+	case livepkg.PlatformDouyin:
+		signedIn, _ := a.douyinAccountState()
+		return signedIn || a.c != nil && a.c.SignedIn()
+	case livepkg.PlatformYouTube:
+		return a.yt != nil && a.yt.svc != nil && a.yt.svc.HasSession()
+	}
+	if l == nil {
 		return false
 	}
 	switch p {
@@ -578,12 +652,8 @@ func (a *app) livePlatformLoggedIn(l *liveApp, p livepkg.Platform) bool {
 		l.cookieMu.RLock()
 		defer l.cookieMu.RUnlock()
 		return l.douyuLoggedIn
-	case livepkg.PlatformBili:
-		return a.bili != nil && a.bili.svc != nil && a.bili.svc.LoggedIn()
-	case livepkg.PlatformDouyin:
-		return a.signedIn || (a.c != nil && a.c.SignedIn())
-	case livepkg.PlatformYouTube:
-		return a.yt != nil && a.yt.svc != nil && a.yt.svc.HasSession()
+	case livepkg.PlatformTwitch, livepkg.PlatformSOOP, livepkg.PlatformPandaTV:
+		return l.overseasCredential(p) != ""
 	default:
 		return false
 	}
@@ -628,6 +698,7 @@ func (a *app) ensureLive() *liveApp {
 	cfg := livehub.Config{
 		HTTPClient:         hc,
 		OverseasHTTPClient: l.overseasClient,
+		PandaTVAutoProxy:   l.overseasProxy.UsesAutoProxy,
 		FollowsPath:        a.liveFollowsPath(),
 		DouyinWSSign: func(ctx context.Context, _, _, stub string) (string, error) {
 			return a.signGuestLiveStub(ctx, stub)
@@ -641,12 +712,16 @@ func (a *app) ensureLive() *liveApp {
 		l.reloadDiskCookies(a)
 		cfg.HuyaCookies = l.huyaCookies
 		cfg.DouyuCookies = l.douyuCookies
+		cfg.TwitchToken = func() string { return l.overseasCredential(livepkg.PlatformTwitch) }
+		cfg.SOOPCookies = func() string { return l.overseasCredential(livepkg.PlatformSOOP) }
+		cfg.PandaTVCookies = func() string { return l.overseasCredential(livepkg.PlatformPandaTV) }
 		cfg.DouyuCookiesUpdated = a.liveMergeDouyuCookies
 		cfg.DouyuCookiesUpdatedAt = l.douyuCookiesUpdatedAt
 		cfg.Bili = a.ensureBili().svc
-		cfg.Douyin = a.c
+		cfg.Douyin = a.defaultClient()
+		cfg.DouyinGuest = func() bool { return a.hub.Pause().For(hub.Live) }
 		cfg.DouyinChat = func(ctx context.Context, webRID, text string) (dy.LiveMessage, error) {
-			return a.liveSendDouyinChat(ctx, l, webRID, text)
+			return ctx.Value(liveDouyinChat{}).(livehub.DouyinChatSender)(ctx, webRID, text)
 		}
 		l.ytSvc = a.ensureYT().svc
 	}
@@ -737,13 +812,13 @@ func (a *app) liveEnsureActiveLoaded() {
 	l := a.ensureLive()
 	wasSuspended := l.modeSuspended
 	l.modeSuspended = false
-	if !l.discoverOpen && !l.hot.open {
+	if !l.discoverOpen && l.shelf != liveDockHot {
 		if l.initialLoaded {
 			a.landInstance(l)
 		} else {
 			a.startInstance(l)
 		}
-		if l.hot.open { // 启动页, or 我的订阅 is hidden
+		if l.shelf == liveDockHot { // 启动页, or 我的订阅 is hidden
 			a.liveReloadHot(l)
 		}
 	}
@@ -776,6 +851,7 @@ func (a *app) liveDetachCellSurfaces() {
 func (a *app) liveSuspend() {
 	if a.yt != nil {
 		a.ytCloseLogin()
+		a.ytCloseWebLoginView()
 		a.yt.accountOpen = false
 	}
 	if a.ml != nil {
@@ -783,6 +859,9 @@ func (a *app) liveSuspend() {
 		a.liveCloseAuthDialog()
 		a.liveClosePip()
 		l.modeSuspended = true
+		if l.dyChat != nil && !l.dyChat.sending() {
+			a.setMyLiveDouyinPage(l, "") // the account leaves the room with the viewer
+		}
 		l.dmSettingsOpen = false
 		for _, cell := range l.cells {
 			cell.menuOpen = ""
@@ -866,7 +945,7 @@ func (a *app) liveClose() {
 }
 
 func (a *app) liveModalOpen() bool {
-	return a.mode == modeLive && (a.ml != nil && a.ml.auth.open || a.yt != nil && (a.yt.loginOpen || a.yt.accountOpen))
+	return a.mode == modeLive && (a.ml != nil && a.ml.auth.open || a.yt != nil && (a.yt.loginOpen || a.yt.accountOpen || a.yt.webLoginView != nil))
 }
 
 func (l *liveApp) inputFocused(c *ui.Context) bool {
@@ -944,7 +1023,7 @@ func (a *app) liveKeys(c *ui.Context) {
 	if l == nil || l.inputFocused(c) || c.FocusTakesText() {
 		return
 	}
-	soloKeys := [4]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4}
+	soloKeys := [liveMaxCells]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
 	for idx, k := range soloKeys {
 		slotIdx := idx
 		c.OnShortcut(0, k, func() {
@@ -961,6 +1040,16 @@ func (a *app) liveKeys(c *ui.Context) {
 	c.OnShortcut(0, ui.KeyR, func() {
 		if !c.ShortcutRepeated() {
 			a.liveReloadCell(l.focusedSlot)
+		}
+	})
+	c.OnShortcut(liveRotateKey.mods, liveRotateKey.key, func() {
+		if !c.ShortcutRepeated() && a.livePlaying() && !a.pipOn {
+			a.liveRotateCell(l.cells[l.focusedPlaySlot()])
+		}
+	})
+	c.OnShortcut(liveResetRotationKey.mods, liveResetRotationKey.key, func() {
+		if !c.ShortcutRepeated() && a.livePlaying() && !a.pipOn {
+			a.liveResetCellRotation(l.cells[l.focusedPlaySlot()])
 		}
 	})
 	c.OnShortcut(0, ui.KeyTab, func() {
@@ -1067,10 +1156,16 @@ func (l *liveApp) service() liveService {
 	return nil
 }
 
+func (a *app) liveHasFollowAccount(l *liveApp) bool {
+	return slices.ContainsFunc(liveAccountPlatforms, func(p livepkg.Platform) bool {
+		return (!livepkg.Overseas(p) || p == livepkg.PlatformPandaTV) && a.livePlatformLoggedIn(l, p)
+	})
+}
+
 // liveWantsStatusPoll: there are subscriptions to check, or a signed-in
 // account whose followed rooms on air the list shows.
 func (a *app) liveWantsStatusPoll(l *liveApp) bool {
-	return l.follows != nil && len(l.follows.List()) > 0 || a.liveLoggedInCount(l) > 0
+	return l.follows != nil && len(l.follows.List()) > 0 || a.liveHasFollowAccount(l)
 }
 
 // liveRefreshStatuses checks the subscriptions' rooms and asks each
@@ -1910,7 +2005,13 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 				ui.Row(c.Key("live-discover-bar")).Height(26).AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Icon(c, iconSearch).Size(12, 12).TextColor(pal.accent)
 					rawText(c, l.discoverKeyword).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-					back := onOff(l.hot.open, "返回热门", "返回订阅")
+					back := "返回订阅"
+					switch l.shelf {
+					case liveDockHot:
+						back = "返回热门"
+					case liveDockHistory:
+						back = "返回历史"
+					}
 					backBtn := ui.ButtonBase(c.Key("live-discover-close")).Row().Height(24).PaddingX(8).Gap(4).Radius(6).
 						AlignItems(ui.Center).FocusRing(false).Background(pal.pillBg).Border(1, pal.pillBorder).
 						Label(tl(back))
@@ -1926,7 +2027,11 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 				})
 				return
 			}
-			if l.hot.open {
+			if l.shelf == liveDockHistory {
+				a.liveHistoryBar(c, l)
+				return
+			}
+			if l.shelf == liveDockHot {
 				ui.Row(c.Key("live-hot-bar")).Height(24).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, tl("各平台正在热播，点击即看")).FontSize(11.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					if iconButton(c.Key("live-hot-refresh"), iconRefresh, 12, pal.muted, "刷新热门直播").Clicked() {
@@ -2002,8 +2107,10 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 		// 3. Scrollable Shelf: Live Cross-Platform Search Results OR Followed Channels
 		if l.discoverOpen {
 			a.liveDiscoverShelf(c, l)
-		} else if l.hot.open {
+		} else if l.shelf == liveDockHot {
 			a.liveHotShelf(c, l)
+		} else if l.shelf == liveDockHistory {
+			a.liveHistoryShelf(c, l)
 		} else {
 			a.liveAccountNotices(c, l)
 			a.liveGroupedChannels(c, l)
@@ -2202,7 +2309,7 @@ func (a *app) liveDiscoverRow(c *ui.Context, l *liveApp, rm livepkg.SearchRoom) 
 			Drag(dragPayload).ContextMenu(a.liveRoomMenu(dragPayload))
 		a.browserCardInput(openBtn, openInTab)
 		openBtn.Children(func() {
-			if l.hot.open && !l.discoverOpen {
+			if l.shelf == liveDockHot && !l.discoverOpen {
 				liveRoomThumb(c, l, rm)
 			} else {
 				liveAnchorFace(c, l, rm.Platform, rm.Avatar, 34, isLive, isLive)
@@ -2260,6 +2367,13 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 	playing := l.isChannelPlaying(ch)
 	isLive := st.State == livepkg.StateLive
 	isReplay := st.State == livepkg.StateReplay
+	onAirFor := ""
+	tip := tl("点击切换，或拖动到右侧画面自动分屏")
+	if isLive {
+		if onAirFor = liveOnAirFor(st.StartedAt, a.clockNow()); onAirFor != "" {
+			tip = tl(st.StartedAt.Local().Format("15:04")+" 开播") + " · " + tip
+		}
+	}
 
 	if l.editingChanID == ch.ID {
 		ui.Column(c.Key("chan-edit:"+ch.ID)).Margin(2, 0).Padding(8, 10).Gap(7).Radius(9).
@@ -2335,7 +2449,7 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 		mainBtn := ui.ButtonBase(c.Key("chan-open:" + ch.ID)).Row().Grow(1).MinWidth(0).Height(46).Gap(9).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
 			Label(rawStr(ch.Name)).
-			Tooltip(tl("点击切换，或拖动到右侧画面自动分屏")).
+			Tooltip(rawStr(tip)).
 			Drag(dragPayload).ContextMenu(a.liveRoomMenu(dragPayload))
 		a.browserCardInput(mainBtn, openInTab)
 		mainBtn.Children(func() {
@@ -2393,6 +2507,12 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 			})
 		} else {
 			switch {
+			case onAirFor != "": // about as wide as 未开播, for the name to keep its room
+				ui.Column(c.Key("chan-since:" + ch.ID)).Shrink(0).Gap(2).AlignItems(ui.End).Children(func() {
+					ui.Text(c, tl(onOff(playing, "播放中", "已播"))).FontSize(10.5).FontWeight(boldWeight(onOff(playing, 600, 400))).
+						TextColor(onOff(playing, pal.accent, pal.faint)).SingleLine()
+					rawText(c, onAirFor).FontSize(10.5).FontWeight(boldWeight(600)).FontFeatures(digitFeatures(c)).TextColor(ui.Hex("#10b981")).SingleLine()
+				})
 			case playing:
 				ui.Text(c, tl("播放中")).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine().Shrink(0)
 			case isReplay:

@@ -449,109 +449,123 @@ func (a *app) liveChatDrawer(c *ui.Context, spec liveChatDrawerSpec) {
 		})
 		ui.Box(c).Height(1).Background(pal.hairline)
 
-		// Filter items according to global gift toggle, active filter pill, and local muted users.
-		filtered := make([]liveChatItem, 0, len(spec.Items))
-		for _, m := range spec.Items {
-			if len(st.mutedUsers) > 0 && m.User != "" && st.mutedUsers[m.User] {
-				continue
-			}
-			if a.liveHideGifts && m.Kind == liveChatGift {
-				continue
-			}
-			switch st.filter {
-			case liveFilterChatOnly:
-				if m.Kind == liveChatGift {
-					continue
-				}
-			case liveFilterGiftsOnly:
-				if m.Kind != liveChatGift && m.Kind != liveChatSuperChat {
-					continue
-				}
-			case liveFilterVIPOnly:
-				if m.Badge == "" && m.Kind != liveChatSuperChat {
-					continue
-				}
-			}
-			filtered = append(filtered, m)
-		}
-
-		canSend := spec.OnSend != nil && spec.Draft != nil && (spec.CanSend == nil || spec.CanSend())
-
-		if len(filtered) == 0 || spec.List == nil {
-			emptyOnline := spec.EmptyOnlineText
-			if emptyOnline == "" {
-				emptyOnline = "等待直播间实时弹幕…"
-			}
-			emptyConnecting := spec.EmptyConnectingText
-			if emptyConnecting == "" {
-				emptyConnecting = "正在连接直播弹幕服务器…"
-			}
-			ui.Column(c).Grow(1).Center().Padding(20).Children(func() {
-				ui.Text(c, tl(onOff(spec.Connected, emptyOnline, emptyConnecting))).FontSize(12.5).TextColor(pal.faint)
-			})
-		} else {
-			items := filtered
-			spec.List.FollowEnd = !st.scrollPaused
-			spec.List.KeepOffset = st.scrollPaused
-			spec.List.Key = func(row int) any {
-				if row >= 0 && row < len(items) && items[row].Key != nil {
-					return items[row].Key
-				}
-				return row
-			}
-			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-				ui.List(c.Key(key+"-list"), spec.List, len(items), func(row int) {
-					a.liveChatRow(c, items[row], canSend, spec.Draft, spec.Input, st)
-				}).Grow(1)
-				if st.scrollPaused {
-					ui.Row(c.Key(key+"-resume-wrap")).Absolute().Left(0).Right(0).Bottom(10).Justify(ui.Center).PassThrough().Children(func() {
-						btn := ui.ButtonBase(c.Key(key+"-resume")).Height(28).PaddingX(12).Radius(14).Center().FocusRing(false).
-							Background(pal.accent).Shadow(0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.22)).Label(tl("回到最新弹幕"))
-						btn.Children(func() {
-							ui.Text(c, tl("↓ 恢复实时滚屏")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
-						})
-						if btn.Clicked() {
-							st.scrollPaused = false
-						}
-					})
-				}
-			})
-		}
-
-		// Unified zero-glass capsule composer at bottom.
-		switch {
-		case canSend:
-			placeholder := spec.Placeholder
-			if placeholder == "" {
-				placeholder = "说点什么…"
-			}
-			a.liveCapsuleComposer(c, liveCapsuleComposerSpec{
-				Key:         key + "-composer",
-				SignedIn:    true,
-				Draft:       spec.Draft,
-				Input:       spec.Input,
-				Sending:     spec.Sending,
-				Placeholder: placeholder,
-				InputLabel:  "直播弹幕输入框",
-				SendLabel:   "发送",
-				QuickOpen:   &st.quickOpen,
-				OnSend:      spec.OnSend,
-				OnQuickSend: func(phrase string) {
-					*spec.Draft = phrase
-					st.quickOpen = false
-					spec.OnSend()
-				},
-			})
-		case spec.ReadOnlyHint != "":
-			a.liveCapsuleComposer(c, liveCapsuleComposerSpec{
-				Key:        key + "-readonly",
-				SignedIn:   false,
-				LoginHint:  spec.ReadOnlyHint,
-				LoginLabel: onOff(spec.ReadOnlyActionLabel != "", spec.ReadOnlyActionLabel, "去登录"),
-				OnLogin:    spec.ReadOnlyAction,
-			})
-		}
+		a.liveChatBodyWithState(c, key, spec, st)
 	})
+}
+
+// liveChatBody is the drawer under its header: the lines, which follow the
+// newest, and our unified zero-glass capsule composer or read-only hint.
+func (a *app) liveChatBody(c *ui.Context, key string, spec liveChatDrawerSpec) {
+	wrap := ui.Column(c.Key(key + "-body")).Grow(1).MinHeight(0)
+	st := ui.Local(wrap, "drawerState", func() drawerLocalState { return drawerLocalState{} })
+	wrap.Children(func() {
+		a.liveChatBodyWithState(c, key, spec, st)
+	})
+}
+
+func (a *app) liveChatBodyWithState(c *ui.Context, key string, spec liveChatDrawerSpec, st *drawerLocalState) {
+	// Filter items according to global gift toggle, active filter pill, and local muted users.
+	filtered := make([]liveChatItem, 0, len(spec.Items))
+	for _, m := range spec.Items {
+		if len(st.mutedUsers) > 0 && m.User != "" && st.mutedUsers[m.User] {
+			continue
+		}
+		if a.liveHideGifts && m.Kind == liveChatGift {
+			continue
+		}
+		switch st.filter {
+		case liveFilterChatOnly:
+			if m.Kind == liveChatGift {
+				continue
+			}
+		case liveFilterGiftsOnly:
+			if m.Kind != liveChatGift && m.Kind != liveChatSuperChat {
+				continue
+			}
+		case liveFilterVIPOnly:
+			if m.Badge == "" && m.Kind != liveChatSuperChat {
+				continue
+			}
+		}
+		filtered = append(filtered, m)
+	}
+
+	canSend := spec.OnSend != nil && spec.Draft != nil && (spec.CanSend == nil || spec.CanSend())
+
+	if len(filtered) == 0 || spec.List == nil {
+		emptyOnline := spec.EmptyOnlineText
+		if emptyOnline == "" {
+			emptyOnline = "等待直播间实时弹幕…"
+		}
+		emptyConnecting := spec.EmptyConnectingText
+		if emptyConnecting == "" {
+			emptyConnecting = "正在连接直播弹幕服务器…"
+		}
+		ui.Column(c).Grow(1).Center().Padding(20).Children(func() {
+			ui.Text(c, tl(onOff(spec.Connected, emptyOnline, emptyConnecting))).FontSize(12.5).TextColor(pal.faint)
+		})
+	} else {
+		items := filtered
+		spec.List.FollowEnd = !st.scrollPaused
+		spec.List.KeepOffset = st.scrollPaused
+		spec.List.Key = func(row int) any {
+			if row >= 0 && row < len(items) && items[row].Key != nil {
+				return items[row].Key
+			}
+			return row
+		}
+		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
+			ui.List(c.Key(key+"-list"), spec.List, len(items), func(row int) {
+				a.liveChatRow(c, items[row], canSend, spec.Draft, spec.Input, st)
+			}).Grow(1)
+			if st.scrollPaused {
+				ui.Row(c.Key(key+"-resume-wrap")).Absolute().Left(0).Right(0).Bottom(10).Justify(ui.Center).PassThrough().Children(func() {
+					btn := ui.ButtonBase(c.Key(key+"-resume")).Height(28).PaddingX(12).Radius(14).Center().FocusRing(false).
+						Background(pal.accent).Shadow(0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.22)).Label(tl("回到最新弹幕"))
+					btn.Children(func() {
+						ui.Text(c, tl("↓ 恢复实时滚屏")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
+					})
+					if btn.Clicked() {
+						st.scrollPaused = false
+					}
+				})
+			}
+		})
+	}
+
+	// Unified zero-glass capsule composer at bottom.
+	switch {
+	case canSend:
+		placeholder := spec.Placeholder
+		if placeholder == "" {
+			placeholder = "说点什么…"
+		}
+		a.liveCapsuleComposer(c, liveCapsuleComposerSpec{
+			Key:         key + "-composer",
+			SignedIn:    true,
+			Draft:       spec.Draft,
+			Input:       spec.Input,
+			Sending:     spec.Sending,
+			Placeholder: placeholder,
+			InputLabel:  "直播弹幕输入框",
+			SendLabel:   "发送",
+			QuickOpen:   &st.quickOpen,
+			OnSend:      spec.OnSend,
+			OnQuickSend: func(phrase string) {
+				*spec.Draft = phrase
+				st.quickOpen = false
+				spec.OnSend()
+			},
+		})
+	case spec.ReadOnlyHint != "":
+		a.liveCapsuleComposer(c, liveCapsuleComposerSpec{
+			Key:        key + "-readonly",
+			SignedIn:   false,
+			LoginHint:  spec.ReadOnlyHint,
+			LoginLabel: onOff(spec.ReadOnlyActionLabel != "", spec.ReadOnlyActionLabel, "去登录"),
+			OnLogin:    spec.ReadOnlyAction,
+		})
+	}
 }
 
 func (a *app) liveChatRow(c *ui.Context, m liveChatItem, canSend bool, draft *string, input *ui.Handle, st *drawerLocalState) {

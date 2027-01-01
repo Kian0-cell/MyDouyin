@@ -277,6 +277,8 @@ actor CoreRuntime {
             deviceId: deviceID,
             deviceName: deviceName,
             appVersion: version + "-ios",
+            platform: "ios",
+            hostVersion: version,
             systemProxy: currentSystemProxyURL(),
             enableRemoteWeb: false,
             utcOffsetSec: TimeZone.current.secondsFromGMT(),

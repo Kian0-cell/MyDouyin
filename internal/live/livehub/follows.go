@@ -2,9 +2,9 @@ package livehub
 
 import (
 	"context"
+	"log"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,17 +20,20 @@ const biliFollowPages = 10
 // (a proxy refusing the connection, an expired login) keeps the others'.
 // The answers come in the order of the platforms asked.
 func (h *Hub) AccountFollows(ctx context.Context) []live.AccountFollows {
-	asks := []struct {
+	type source struct {
 		platform live.Platform
 		ask      func(context.Context) live.AccountFollows
-	}{
+	}
+	asks := []source{
 		{live.PlatformHuya, h.huyaFollows},
 		{live.PlatformDouyu, h.douyuFollows},
 		{live.PlatformBili, h.biliFollows},
 		{live.PlatformDouyin, h.douyinFollows},
 	}
-	// Only explicitly registered desktop platforms can extend account sync.
-	// The default TV/IPTV hub keeps its original four platform answers.
+	if h.pandatv != nil && h.pandatv.Cookies != nil && h.pandatv.Cookies() != "" {
+		asks = append(asks, source{live.PlatformPandaTV, h.pandatv.AccountFollows})
+	}
+	// Desktop-only providers opt into account sync when registered.
 	var desktop []live.Platform
 	for platform := range h.providers {
 		if live.IsDesktopOnly(platform) {
@@ -42,10 +45,7 @@ func (h *Hub) AccountFollows(ctx context.Context) []live.AccountFollows {
 		if provider, ok := h.providers[platform].(interface {
 			AccountFollows(context.Context) live.AccountFollows
 		}); ok {
-			asks = append(asks, struct {
-				platform live.Platform
-				ask      func(context.Context) live.AccountFollows
-			}{platform, provider.AccountFollows})
+			asks = append(asks, source{platform, provider.AccountFollows})
 		}
 	}
 	out := make([]live.AccountFollows, len(asks))
@@ -64,14 +64,12 @@ func (h *Hub) AccountFollows(ctx context.Context) []live.AccountFollows {
 	return out
 }
 
-// huyaFollows: Huya's follow list (huyauserui.getUserSubscribeToInfoList)
-// is only served over its binary Tars protocol, which this client does not
-// speak, so a signed-in Huya account is reported as unsupported.
-func (h *Hub) huyaFollows(context.Context) live.AccountFollows {
-	if h.huyaCookies == nil || strings.TrimSpace(h.huyaCookies()) == "" {
+func (h *Hub) huyaFollows(ctx context.Context) live.AccountFollows {
+	if !h.huya.CanChat() {
 		return live.AccountFollows{Sync: live.FollowSignedOut}
 	}
-	return live.AccountFollows{Sync: live.FollowUnsupported}
+	rooms, err := h.huya.FollowedLive(ctx)
+	return live.AccountFollows{Sync: live.FollowSynced, Rooms: rooms, Err: err}
 }
 
 func (h *Hub) douyuFollows(ctx context.Context) live.AccountFollows {
@@ -112,7 +110,29 @@ func (h *Hub) biliFollows(ctx context.Context) live.AccountFollows {
 			break
 		}
 	}
+	h.biliStarts(ctx, rooms)
 	return live.AccountFollows{Sync: live.FollowSynced, Rooms: rooms}
+}
+
+// biliStarts fills in when each room went on air, which the follow list leaves
+// out: one request for every 30 rooms. Failing, it leaves them unknown.
+func (h *Hub) biliStarts(ctx context.Context, rooms []live.RoomStatus) {
+	b, ok := h.bili.(BiliBatchChecker)
+	if !ok || len(rooms) == 0 {
+		return
+	}
+	ids := make([]int64, len(rooms))
+	for i, r := range rooms {
+		ids[i], _ = strconv.ParseInt(r.RoomID, 10, 64)
+	}
+	info, err := b.LiveRoomStatusesBatch(ctx, ids)
+	if err != nil {
+		log.Printf("livehub: Bilibili start times: %v", err)
+		return
+	}
+	for i, id := range ids {
+		rooms[i].StartedAt = live.StartClock(info[id].LiveTime, 8)
+	}
 }
 
 func (h *Hub) douyinFollows(ctx context.Context) live.AccountFollows {
@@ -135,6 +155,7 @@ func (h *Hub) douyinFollows(ctx context.Context) live.AccountFollows {
 			Cover:      v.Cover,
 			Avatar:     v.Avatar,
 			State:      live.StateLive,
+			StartedAt:  douyinStartedAt(v.Live.RoomID),
 			CheckedAt:  now,
 		})
 	}

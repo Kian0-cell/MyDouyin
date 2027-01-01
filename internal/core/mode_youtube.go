@@ -36,6 +36,17 @@ type ytAccounts interface {
 	RemoveAccount(id string) error
 }
 
+// ytWebLogin is the sign-in by YouTube's web cookies. While one is kept it is
+// the account in use, so choosing a TV login has to clear it.
+type ytWebLogin interface {
+	SetWebCookie(ctx context.Context, raw string) (yt.Account, error)
+	HasWebLogin() bool
+	ClearWebCookie() error
+}
+
+// ytWebAccount is the web sign-in's ID among the saved accounts.
+const ytWebAccount = "web"
+
 type ytWatchLater interface {
 	RemoveFromWatchLater(ctx context.Context, videoID string) error
 }
@@ -62,6 +73,7 @@ type ytMode struct {
 	mu       sync.Mutex
 	devCodes map[string]string // QR session → device code
 	comments tokenCache        // video → its comments' first token
+	totals   tokenCache        // video → how many comments its page says it has
 	replies  tokenCache        // comment ID → its replies' first token
 	channels []yt.SubChannel   // the subscribed channels, 订阅's channel filter
 	tokens   tokenCache        // video → its card's feedback token (yt.Video.FeedbackToken)
@@ -101,6 +113,10 @@ func newYTMode(e *env) (adapter, error) {
 		PreferH264: !av1,
 
 		AnonymousFirst: func() bool { return !e.settings.Get().YouTubeSignedPlay },
+		Locale: func() (string, string) {
+			s := e.settings.Get()
+			return s.YouTubeLanguage, s.YouTubeRegion
+		},
 	}
 	svc := newYTService(cfg)
 	return &ytMode{
@@ -261,6 +277,9 @@ func (m *ytMode) RemoveHistory(id string) error {
 }
 
 func (m *ytMode) HistoryAccount() string {
+	if m.webSignedIn() {
+		return ytWebAccount
+	}
 	acc, ok := m.svc.(ytAccounts)
 	if !ok {
 		return ""
@@ -542,13 +561,16 @@ func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	if d.ID == "" {
 		d.ID = q.ID
 	}
-	m.noteComments(d.ID, d.CommentsToken)
+	m.noteComments(d.ID, d)
 	card := m.cardWithCover(d.Video, d.Video.Cover)
 	if d.SubCountText != "" {
 		card.Extra["authorFans"] = d.SubCountText
 	}
 	if likes := parseCountText(d.LikesText); likes > 0 {
 		card.Extra["likeCount"] = likes
+	}
+	if n := parseCountText(d.CommentsText); n > 0 {
+		card.Extra["commentCount"] = n
 	}
 	signed := m.svc.HasSession()
 	var tags []string
@@ -578,13 +600,15 @@ func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	}, nil
 }
 
-func (m *ytMode) noteComments(id, token string) {
-	if token == "" {
-		return
-	}
+func (m *ytMode) noteComments(id string, d yt.VideoDetail) {
 	m.mu.Lock()
-	m.comments.put(id, token, 200)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if d.CommentsToken != "" {
+		m.comments.put(id, d.CommentsToken, 200)
+	}
+	if d.CommentsText != "" {
+		m.totals.put(id, d.CommentsText, 200)
+	}
 }
 
 func (m *ytMode) noteReplyToken(commentID, token string) {
@@ -610,7 +634,7 @@ func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 				return CommentPage{}, m.err(err)
 			}
 			token = d.CommentsToken
-			m.noteComments(id, token)
+			m.noteComments(id, d)
 		}
 		if token == "" {
 			return CommentPage{Items: []Comment{}}, nil
@@ -625,6 +649,11 @@ func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 		Total:      parseCountText(p.TotalText),
 		NextCursor: p.Continuation,
 		HasMore:    p.Continuation != "",
+	}
+	if cursor == "" && out.Total == 0 {
+		m.mu.Lock()
+		out.Total = parseCountText(m.totals.m[id])
+		m.mu.Unlock()
 	}
 	for _, c := range p.Items {
 		m.noteReplyToken(c.ID, c.ReplyToken)
@@ -700,9 +729,9 @@ func (m *ytMode) TranslateTexts(ctx context.Context, texts []string) ([]string, 
 // countText is the first number of a count's text: its digits, thousands set
 // apart by commas or spaces, a fraction, and a unit. A letter unit is not
 // one that begins a word, as in 12 Kommentare.
-var countText = regexp.MustCompile(`(\d+(?:[, \x{a0}\x{202f}]\d{3})*)(?:[.,](\d+))?[ \x{a0}\x{202f}]*(?:([KkMmBb])(?:\P{Latin}|$)|([万萬亿億]))?`)
+var countText = regexp.MustCompile(`(\d+(?:[, \x{a0}\x{202f}]\d{3})*)(?:[.,](\d+))?[ \x{a0}\x{202f}]*(?:([KkMmBb])(?:\P{Latin}|$)|([万萬亿億천만억]))?`)
 
-var countUnits = map[string]float64{"": 1, "K": 1e3, "M": 1e6, "B": 1e9, "万": 1e4, "萬": 1e4, "亿": 1e8, "億": 1e8}
+var countUnits = map[string]float64{"": 1, "K": 1e3, "M": 1e6, "B": 1e9, "万": 1e4, "萬": 1e4, "亿": 1e8, "億": 1e8, "천": 1e3, "만": 1e4, "억": 1e8}
 
 // parseCountText reads a count as sites print it, whatever words go with it:
 // 1234, 1.2K, 3.4M, 1.2万 条评论, 4,532 Comments; 0 for text with none.
@@ -828,7 +857,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		return PlaySession{}, ErrUnsupported("YouTube 提示：" + ws.PlayabilityErr)
 	}
 	d := ws.Detail
-	m.noteComments(id, d.CommentsToken)
+	m.noteComments(id, d)
 	var segments func() []SkipSegment
 	if !ws.IsLive {
 		segments = m.skipSegments(id)
@@ -841,7 +870,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		Subtitle: joinNonEmpty(" · ", d.ViewText, d.PublishText),
 		Actions: PlayActions{
 			CanLike: signed, Liked: d.Liked, CanCollect: signed, CanFollow: signed && d.ChannelID != "",
-			Followed: d.Subscribed, LikeCount: parseCountText(d.LikesText),
+			Followed: d.Subscribed, LikeCount: parseCountText(d.LikesText), CommentCount: parseCountText(d.CommentsText),
 		},
 		Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{}, Subtitles: []Subtitle{},
 	}
@@ -862,7 +891,11 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		}
 	}
 	s.setVolumeGain(ws.Loudness)
-	opts := media.StreamOptions{Headers: m.svc.MediaHeaders(), Client: m.svc.MediaClient(), Loudness: ws.Loudness}
+	mediaHeaders := m.svc.MediaHeaders()
+	if ws.StreamUA != "" {
+		mediaHeaders = yt.MediaHeadersFor(ws)
+	}
+	opts := media.StreamOptions{Headers: mediaHeaders, Client: m.svc.MediaClient(), Loudness: ws.Loudness}
 	if ws.PlaysHLS() {
 		u, err := m.stream(scope, ctx, ws.HLSManifestURL, opts, false)
 		if err != nil {
@@ -888,7 +921,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	if err != nil {
 		return PlaySession{}, m.err(err)
 	}
-	s.StreamURL, s.StreamType = u, "hls"
+	s.StreamURL, s.StreamType, s.LiveDVR = u, "hls", ws.DVRSegment > 0
 	if vf.Width > 0 && vf.Height > 0 {
 		s.AspectRatio = float64(vf.Width) / float64(vf.Height)
 		s.IsVertical = vf.Height > vf.Width
@@ -1004,7 +1037,7 @@ func (m *ytMode) sabrSource(ws *yt.WatchSession, vf, af *yt.Format, solved strin
 	src := &media.SABRSource{
 		VideoID: ws.VideoID, StreamingURL: solved, UstreamerConfig: ws.UstreamerConfig, PoToken: po,
 		ClientNameID: ws.SABRClient(), ClientVersion: ws.ClientVersion, Video: ytSABRTrack(*vf),
-		Duration: time.Duration(ws.Detail.DurationSec) * time.Second, Live: ws.IsLive,
+		Duration: time.Duration(ws.Detail.DurationSec) * time.Second, Live: ws.IsLive, DVR: ws.DVRSegment,
 		OnMintPo: func(ctx context.Context) ([]byte, error) {
 			if current().TVClient {
 				return nil, nil
@@ -1271,7 +1304,39 @@ func (m *ytMode) CreateCollectFolder(ctx context.Context, req CollectFolderCreat
 
 func (m *ytMode) Auth(context.Context) AuthState {
 	_, multi := m.svc.(ytAccounts)
-	return AuthState{SignedIn: m.svc.HasSession(), Account: m.svc.CurrentAccount().Name, CanQR: true, MultiAccount: multi}
+	return AuthState{SignedIn: m.svc.HasSession(), Account: m.svc.CurrentAccount().Name, CanQR: true, CanImport: true, MultiAccount: multi}
+}
+
+func (m *ytMode) webSignedIn() bool {
+	w, ok := m.svc.(ytWebLogin)
+	return ok && w.HasWebLogin()
+}
+
+// ImportAuth signs in with youtube.com's cookies.
+func (m *ytMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
+	w, ok := m.svc.(ytWebLogin)
+	if !ok {
+		return AuthState{}, ErrUnsupported("YouTube 暂不支持导入登录")
+	}
+	cookie, err := extractPluginCookie(raw)
+	if err != nil {
+		return AuthState{}, errBadRequest(err.Error())
+	}
+	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
+	defer cancel()
+	if _, err := w.SetWebCookie(ctx, cookie); err != nil {
+		return AuthState{}, errBadRequest(err.Error())
+	}
+	m.forgetAccount()
+	return m.Auth(ctx), nil
+}
+
+// leaveWebLogin makes the TV login the account in use again.
+func (m *ytMode) leaveWebLogin() error {
+	if !m.webSignedIn() {
+		return nil
+	}
+	return m.svc.(ytWebLogin).ClearWebCookie()
 }
 
 func (m *ytMode) Accounts(context.Context) []SavedAccount {
@@ -1279,22 +1344,40 @@ func (m *ytMode) Accounts(context.Context) []SavedAccount {
 	if !ok {
 		return []SavedAccount{}
 	}
-	saved := acc.Accounts()
-	out := make([]SavedAccount, len(saved))
-	for i, a := range saved {
-		out[i] = SavedAccount{
-			ID: a.ID, Name: adaptFirst(a.Account.Name, a.Account.Handle, "YouTube 账号"), Handle: a.Account.Handle,
-			Avatar: m.imageURL(a.Account.Avatar), Active: a.Active,
-		}
+	web := m.webSignedIn()
+	out := []SavedAccount{}
+	add := func(id string, a yt.Account, active bool) {
+		out = append(out, SavedAccount{
+			ID: id, Name: adaptFirst(a.Name, a.Handle, "YouTube 账号"), Handle: a.Handle,
+			Avatar: m.imageURL(a.Avatar), Active: active,
+		})
+	}
+	if web {
+		add(ytWebAccount, m.svc.CurrentAccount(), true)
+	}
+	for _, a := range acc.Accounts() {
+		add(a.ID, a.Account, a.Active && !web)
 	}
 	return out
 }
 
 func (m *ytMode) SwitchAccount(_ context.Context, id string) error {
-	return m.changeAccount(id, ytAccounts.SwitchAccount)
+	if id == ytWebAccount && m.webSignedIn() {
+		return nil
+	}
+	return m.changeAccount(id, func(acc ytAccounts, id string) error {
+		if err := acc.SwitchAccount(id); err != nil {
+			return err
+		}
+		return m.leaveWebLogin()
+	})
 }
 
 func (m *ytMode) RemoveAccount(_ context.Context, id string) error {
+	if id == ytWebAccount && m.webSignedIn() {
+		m.forgetAccount()
+		return m.leaveWebLogin()
+	}
 	return m.changeAccount(id, ytAccounts.RemoveAccount)
 }
 
@@ -1370,6 +1453,9 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 		m.mu.Lock()
 		delete(m.devCodes, sid)
 		m.mu.Unlock()
+		if err := m.leaveWebLogin(); err != nil {
+			return QRPoll{}, err
+		}
 		m.forgetAccount() // a login takes over from the account in use
 		return QRPoll{Status: QRConfirmed, Account: r.Account.Name, Message: r.Message}, nil
 	case yt.DeviceAuthSlowDown:
@@ -1384,6 +1470,9 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 
 func (m *ytMode) Logout(context.Context) error {
 	m.forgetAccount()
+	if m.webSignedIn() {
+		return m.leaveWebLogin() // a TV login kept beside it takes its place
+	}
 	return m.svc.Logout()
 }
 

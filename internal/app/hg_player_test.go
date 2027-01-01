@@ -95,6 +95,13 @@ func (f *fakeHGVideoPlayer) Duration() time.Duration {
 	return f.dur
 }
 
+// Ended is whether it played to its very end, as a real player reports.
+func (f *fakeHGVideoPlayer) Ended() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dur > 0 && f.pos >= f.dur
+}
+
 func (f *fakeHGVideoPlayer) Seeking() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -465,7 +472,7 @@ func TestHGPlayerSwipeResumeAndClose(t *testing.T) {
 	a.hgStepEpisode(1)
 	opened(1, 0).setPos(34 * time.Second)
 	a.hgStepEpisode(-1)
-	opened(0, 23).setPos(87 * time.Second)
+	opened(0, 23).setPos(89 * time.Second)
 	a.hgStepEpisode(1)
 	opened(1, 34)
 	a.hgStepEpisode(-1)

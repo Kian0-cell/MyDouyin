@@ -138,6 +138,16 @@ struct MediaCard: Hashable, Sendable {
         durationSec > 0 && badge.range(of: #"^\d+(:\d{2}){1,2}$"#, options: .regularExpression) != nil ? "" : badge
     }
 
+    /// The 第六季 a 红果 title names, which tells one work of a series from the next and goes first when the title is cut (#1753).
+    var titleSeason: String {
+        guard source == .hongguo,
+              let match = Self.seasonPattern.matches(in: title, range: NSRange(title.startIndex..., in: title)).last
+        else { return "" }
+        return (title as NSString).substring(with: match.range)
+    }
+
+    private static let seasonPattern = try! NSRegularExpression(pattern: #"第\s*[0-9一二三四五六七八九十百零两]+\s*[季部期辑]"#)
+
     /// Where a tap on the card goes. Anything playable plays at once; the detail page is reached
     /// from its long-press menu, and episodes and seasons are picked inside the player.
     var destination: CardDestination {
@@ -481,6 +491,7 @@ struct CommentReplyItem: Hashable, Sendable {
     var avatarURL: URL? = nil
     var avatarMood: ArtworkMood = .slateCobalt
     var replyTo: String = ""
+    var replyToReplyId: String = ""
     var location: String = ""
     var likeCount: Int = 0
     var liked: Bool = false
@@ -536,6 +547,7 @@ struct CommentItem: Hashable, Sendable {
     var isVIP: Bool = false
     var isAuthor: Bool = false
     var replyTo: String = ""
+    var replyToReplyId: String = ""
     var score: String = ""
     var segments: [CommentSegment] = []
     var translatable: Bool = false
@@ -601,6 +613,8 @@ struct SearchSectionData: Hashable, Sendable {
     /// The verification the error asks for, which this device can show itself (#1748).
     var verify: CoreVerifyChallenge?
     var nextCursor: String = ""
+    /// Fetches the search's other sections, which come after these (#1690).
+    var restCursor: String = ""
 }
 
 struct TvboxSourceItem: Hashable, Sendable {
@@ -955,6 +969,9 @@ struct AppSettings: Hashable, Sendable {
     var appearance: AppAppearanceMode = .system
     var oledAmbientGlow: Bool = true
     var shortVideoScale: VideoScaleOption = .fitCenter
+    /// Picture rotation and mirror for this device's player; kept by the app, not the core.
+    var videoRotation: VideoRotation = .normal
+    var videoMirror: VideoMirror = .none
     /// The swipe feed leaves out the author, date and title, its right rail staying (#1673). Kept by the app, not the core.
     var hidesShortCaption: Bool = false
     /// 红果隐藏进度条: no progress bar over a drama but while it is paused (#1711). Kept by the app, not the core.

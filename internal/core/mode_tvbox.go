@@ -28,6 +28,7 @@ const (
 	tvboxSpiderTimeout     = 45 * time.Second // a T3 engine may wait on a netdisk login
 	tvboxSpiderInitTimeout = 90 * time.Second // cold JAR download + dex2jar + unidbg init on Home
 	tvboxConfigTimeout     = 30 * time.Second
+	tvboxSourcesWait       = 5 * time.Second // for the active subscription, by the list of sources
 	tvboxSearchTimeout     = 15 * time.Second
 	tvboxSearchSites       = 24
 	tvboxCacheTTL          = 15 * time.Minute
@@ -296,7 +297,7 @@ func (t *tvboxMode) vodConfig(ctx context.Context) (*tvbox.LoadedConfig, error) 
 	return cfg, nil
 }
 
-// A type-3 API can also be a Python or JS URL. Only the desktop may
+// A type-3 API can also be a Python or drpy URL. Only the desktop may
 // understand those. Don't spend the local search budget on script URLs.
 func (t *tvboxMode) localOnly() bool {
 	return t.e.settings.Get().TVBoxLocalT3 && (t.e.companion() == nil || t.svc.CompanionStatus().BaseURL == "")
@@ -305,7 +306,7 @@ func (t *tvboxMode) localOnly() bool {
 func dexCandidate(s tvbox.Site) bool { return tvbox.DexSpider(s.API, s.Jar) }
 
 func (t *tvboxMode) androidSite(s tvbox.Site) (works, skipped bool) {
-	if s.Type == tvbox.SiteSpider && !dexCandidate(s) && t.localOnly() {
+	if s.Type == tvbox.SiteSpider && !s.IsJSSpider() && !dexCandidate(s) && t.localOnly() {
 		return false, true
 	}
 	return t.svc.AndroidSite(s)
@@ -327,7 +328,7 @@ func (t *tvboxMode) engineError(sites []tvbox.Site, skippedDex int, search bool)
 		if candidate {
 			return localT3Err(nil)
 		}
-		return ErrUnsupported("本机 T3 只支持含 classes.dex 的 JAR，不能运行 Python（.py）或 JS 脚本。请换用 DEX、CMS 或 T4 片源")
+		return ErrUnsupported("本机 T3 只支持含 classes.dex 的 JAR，不能运行 Python（.py）或 drpy 脚本。请换用 DEX、纯 JS、CMS 或 T4 片源")
 	}
 	e := ErrNeedCompanion(tvboxNeedCompanion)
 	if search {
@@ -350,11 +351,14 @@ func (t *tvboxMode) engineError(sites []tvbox.Site, skippedDex int, search bool)
 func localT3Err(why *tvbox.AndroidSpiderError) *Error {
 	msg := "本机解析 T3 失败，请稍后重试或更换兼容的 DEX 片源"
 	if why == nil {
-		return ErrUpstream(errors.New("本机解析 T3 没有得到结果，请稍后重试。需要弹窗或扫码登录的片源不能在本机解析，可改用桌面客厅伴侣或切换其他源"))
+		return ErrUpstream(errors.New("本机解析 T3 没有得到结果，请稍后重试，或切换其他源"))
 	}
 	switch why.Stage {
 	case "ui":
-		msg = "这个片源需要弹窗或扫码登录，不能在本机静默解析。请改用桌面客厅伴侣，或切换其他源"
+		msg = "这个片源需要弹窗，但本机没能显示出来。请回到 MyDouyin 前台重试，还不行就改用桌面客厅伴侣或切换其他源"
+	case "scan", "dismissed":
+		return &Error{Status: http.StatusBadGateway, Code: "upstream", Action: ActionRetry,
+			Message: "片源要先扫码登录网盘。重试时请用对应的网盘 App 扫描屏幕上弹出的二维码；没有弹出时，可改用桌面客厅伴侣或切换其他源"}
 	case "loading":
 		return ErrUpstream(errors.New("本机还在下载或加载这个片源的 JAR，请稍等片刻再重试"))
 	case "busy":
@@ -365,6 +369,9 @@ func localT3Err(why *tvbox.AndroidSpiderError) *Error {
 		msg = "这个片源连续让本机 T3 引擎崩溃，已暂停运行 1 小时，请更换片源"
 	case "process":
 		msg = "这个片源的原生代码让本机 T3 引擎崩溃了，请重试或更换片源"
+	}
+	if strings.HasSuffix(why.Reason, "UnsatisfiedLinkError") {
+		msg = "这个片源的原生库不支持这台设备，仅桌面客厅伴侣可用。请连接伴侣，或切换其他源"
 	}
 	detail := why.Stage
 	if why.Reason != "" && why.Reason != why.Stage {
@@ -515,13 +522,16 @@ func (t *tvboxMode) siteErr(site tvbox.Site, err error) error {
 	if errors.As(err, &e) {
 		return err
 	}
+	if site.IsJSSpider() {
+		return tvboxErr(err)
+	}
 	// A spider the paired engine cannot run may run on this TV once 本机解析 T3
 	// is on: the code lets the app offer it in one press (#1058).
 	if errors.Is(err, tvbox.ErrNeedsAndroidDexLoader) && t.isPaired() && !t.e.settings.Get().TVBoxLocalT3 {
 		return &Error{Status: http.StatusBadGateway, Code: codeNeedLocalT3, Message: err.Error(), Action: ActionCompanion}
 	}
 	if site.Type == tvbox.SiteSpider && unscanned(err) && t.localOnly() {
-		return localT3Err(&tvbox.AndroidSpiderError{Stage: "ui"})
+		return localT3Err(&tvbox.AndroidSpiderError{Stage: "scan"})
 	}
 	if site.Type == tvbox.SiteSpider && (errors.Is(err, tvbox.ErrUnsupportedType3) || !t.svc.CompanionStatus().Running) {
 		return t.engineError([]tvbox.Site{site}, 0, false)
@@ -997,12 +1007,13 @@ func (t *tvboxMode) searchDiagnostics(cfg *tvbox.LoadedConfig) (local, skipped [
 	return local, skipped
 }
 
+// allSpiderSites reports whether every site needs the T3 engine.
 func allSpiderSites(sites []tvbox.Site) bool {
 	if len(sites) == 0 {
 		return false
 	}
 	for _, s := range sites {
-		if s.Type != tvbox.SiteSpider {
+		if s.Type != tvbox.SiteSpider || s.IsJSSpider() {
 			return false
 		}
 	}
@@ -1186,9 +1197,9 @@ func (t *tvboxMode) SearchFiltered(ctx context.Context, q, cursor string, filter
 func (t *tvboxMode) Image(ctx context.Context, raw string) ([]byte, string, bool, error) {
 	data, err := t.svc.FetchImage(ctx, raw, nil)
 	if err != nil {
-		return nil, "", false, ErrUpstream(err)
+		return nil, "", false, err
 	}
-	return data, http.DetectContentType(data), true, nil
+	return data, hgImageType(data), true, nil
 }
 
 // Recent is MyTV's own history, the desktop's when a companion synced it.

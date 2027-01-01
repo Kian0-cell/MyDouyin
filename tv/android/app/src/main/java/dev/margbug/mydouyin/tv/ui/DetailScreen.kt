@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.image.savedPost
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.Episode
@@ -68,6 +70,8 @@ import dev.margbug.mydouyin.tv.ui.theme.Glyph
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 const val EPISODES_PER_GROUP = 30
 
@@ -205,7 +209,7 @@ private fun WideDetailScreen(
                     Column(Modifier.width(560.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(card.title, style = MaterialTheme.typography.displaySmall, color = TvColors.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val meta = listOfNotNull(
-                            card.author.takeIf { (card.source == Mode.FANQIE || card.source == Mode.XIMALAYA || vm.isComicMode(card.source)) && it.isNotEmpty() },
+                            card.author.takeIf { (card.source == Mode.FANQIE || card.source == Mode.XIMALAYA || vm.isComicMode(card.source) || vm.readsAsBook(card)) && it.isNotEmpty() },
                             card.score.takeIf { it.isNotEmpty() }?.let { "评分 $it" },
                             det?.year?.takeIf { it.isNotEmpty() },
                             det?.area?.takeIf { it.isNotEmpty() },
@@ -219,7 +223,7 @@ private fun WideDetailScreen(
                         if (det != null && det.actors.isNotEmpty()) {
                             val roleLabel = when {
                                 card.source == Mode.XIMALAYA -> "主播："
-                                vm.isComicMode(card.source) -> "作者："
+                                vm.isComicMode(card.source) || vm.readsAsBook(card) -> "作者："
                                 else -> "主演："
                             }
                             Text(roleLabel + det.actors.take(6).joinToString(" / "), style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, maxLines = 1)
@@ -250,6 +254,14 @@ private fun WideDetailScreen(
     }
 }
 
+/** The buttons under the head: more than a line of them wraps on a TV and scrolls under a finger. */
+@Composable
+private fun DetailActions(buttons: @Composable () -> Unit) {
+    val spacing = Arrangement.spacedBy(12.dp)
+    if (LocalIsTv.current) FlowRow(Modifier.focusRestorer(), spacing, spacing) { buttons() }
+    else Row(Modifier.horizontalScroll(rememberScrollState()), spacing) { buttons() }
+}
+
 private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
     vm: AppViewModel,
     ui: DetailUi,
@@ -261,24 +273,35 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
 ) {
     val route = det.routes.firstOrNull { it.id == ui.routeId } ?: det.routes.firstOrNull()
     val episodes = route?.episodes.orEmpty()
-    val resumeEp = episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
     val card = det.card ?: ui.card
     val source = card.source
+    // The core has no reading place for a plugin's book: 继续阅读 goes by the chapter last read here, and the plugin opens its own place.
+    val pluginBook = source != Mode.FANQIE && vm.readsAsBook(card)
+    val resumeEp = if (pluginBook) {
+        val last = vm.lastReadChapter(card.id)
+        episodes.firstOrNull { last.isNotEmpty() && it.extra["episodeId"]?.jsonPrimitive?.contentOrNull == last }
+    } else {
+        episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
+    }
     val collection = card.isCollection && episodes.size > 1
     // A book (MyFanqie) or comic reads its chapters; it has been read when the core names a resume route.
     val comic = vm.isComicMode(source)
-    val book = source == Mode.FANQIE || comic
+    val book = source == Mode.FANQIE || comic || pluginBook
     val audio = source == Mode.XIMALAYA
-    val canResume = resumeEp != null && if (book) det.resumeRouteId.isNotEmpty() || det.resumeEpisodeIndex > 0 else det.resumePositionSec > 0
+    val canResume = resumeEp != null && if (pluginBook) true else if (book) det.resumeRouteId.isNotEmpty() || det.resumeEpisodeIndex > 0 else det.resumePositionSec > 0
     if (det.notice.isNotEmpty()) item("notice") {
         Text(det.notice, Modifier.widthIn(max = 720.dp), style = MaterialTheme.typography.bodyLarge, color = TvColors.textDim)
     }
     // With no site open yet there is nothing to play: the remote starts on the sites.
     val unopened = det.routes.isEmpty() && det.sources.isNotEmpty()
     if (!unopened) item("actions") {
-        val modifier = if (LocalIsTv.current) Modifier.focusRestorer() else Modifier.horizontalScroll(rememberScrollState())
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = modifier) {
-            PillButton(
+        DetailActions {
+            if (isTv && card.hongguoUpcoming) PillButton(
+                if (vm.hongguoReservations.waiting(card) != null) "已预约" else "预约上线提醒",
+                { vm.hongguoReservations.open(card) },
+                Modifier.focusRequester(play),
+                selected = true,
+            ) else PillButton(
                 when {
                     book && canResume -> "继续阅读 ${resumeEp.title}"
                     book -> "开始阅读"
@@ -289,7 +312,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                     audio && resumeEp != null && det.resumeEpisodeIndex > 0 -> "播放 ${resumeEp.title.ifEmpty { "第${resumeEp.index + 1}集" }}"
                     else -> "播放"
                 },
-                { vm.playFromDetail(resumeEp?.index ?: episodes.firstOrNull()?.index ?: 0, resume = canResume) },
+                { vm.playFromDetail(resumeEp?.index ?: episodes.firstOrNull()?.index ?: 0, resume = canResume || pluginBook) },
                 Modifier.focusRequester(play),
                 selected = true,
                 leading = Glyph.Play,
@@ -308,7 +331,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                 PillButton(label, { vm.toggleDetailAction(InteractAction.COLLECT) }, selected = det.collected, leading = if (det.collected) Glyph.Star else Glyph.StarOutline)
             }
             if (card.cover.isNotBlank()) {
-                PillButton("下载封面", { vm.downloadCover(vm.coverUrl(card)) }, leading = Glyph.Download)
+                PillButton("下载封面", { vm.downloadCover(vm.coverUrl(card), vm.savedPost(card)) }, leading = Glyph.Download)
             }
             if (det.canFollow) {
                 val producer = card.producer
@@ -350,6 +373,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                     itemsIndexed(det.routes, key = { i, r -> "${r.id}:$i" }) { _, r ->
                         PillButton("${r.name.ifEmpty { r.id }} (${r.episodes.size})", { vm.selectRoute(r.id) }, selected = r.id == route?.id)
                     }
+                }
+            }
+        }
+    }
+    val upcomingSeasons = if (isTv) det.related.filter { it.hongguoUpcoming && it.seasonLabel.isNotEmpty() } else emptyList()
+    if (upcomingSeasons.isNotEmpty()) item("upcoming_seasons") {
+        Column {
+            SectionTitle("待上线")
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
+                itemsIndexed(upcomingSeasons, key = { i, c -> "${c.id}:$i" }) { _, c ->
+                    val booked = vm.hongguoReservations.waiting(c) != null
+                    PillButton("${c.seasonLabel} · ${if (booked) "已预约" else "预约上线提醒"}", { vm.hongguoReservations.open(c) }, selected = booked)
                 }
             }
         }
@@ -408,10 +443,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                         modifier = Modifier.focusRestorer(),
                     ) {
                         itemsIndexed(shown, key = { i, e -> "${e.index}:${e.id}:$i" }) { _, ep ->
-                            val here = canResume && ep.index == det.resumeEpisodeIndex
+                            val here = canResume && ep.index == resumeEp.index
                             PillButton(
                                 ep.title.ifEmpty { "第${ep.index + 1}集" },
                                 { vm.playFromDetail(ep.index, resume = source == Mode.HONGGUO || here) },
+                                // A long title wraps, so all of it is on the screen at once.
+                                if (LocalUiSize.current.far) Modifier.widthIn(max = 480.dp) else Modifier,
                                 selected = here,
                                 watched = ep.watched,
                             )
@@ -422,7 +459,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
         }
         if (!isTv && book) {
             itemsIndexed(shown, key = { i, e -> "book_ch:${e.index}:$i" }) { _, ep ->
-                val here = canResume && ep.index == det.resumeEpisodeIndex
+                val here = canResume && ep.index == resumeEp.index
                 val accent = LocalAccent.current
                 TvSurface(
                     onClick = { vm.playFromDetail(ep.index, resume = here) },
@@ -480,8 +517,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                     itemsIndexed(det.related, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, c ->
                         val key = "related/${c.id}/$i"
                         MediaCardView(
-                            c, if (c.aspect == Aspect.LANDSCAPE) Aspect.LANDSCAPE else Aspect.POSTER,
-                            onClick = { vm.openDetail(c) },
+                            vm.hongguoReservations.marked(c), if (c.aspect == Aspect.LANDSCAPE) Aspect.LANDSCAPE else Aspect.POSTER,
+                            onClick = { if (isTv && c.hongguoUpcoming) vm.hongguoReservations.open(c) else vm.openDetail(c) },
                             onLongClick = { vm.openCardMenu(c, key, det.related, null) },
                             onFocused = { vm.onCardFocused(c, key, det.related) },
                         )

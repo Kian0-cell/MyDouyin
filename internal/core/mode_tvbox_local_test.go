@@ -343,14 +343,15 @@ func TestTVBoxPairedDexLoaderFailureOffersLocalT3(t *testing.T) {
 	}
 }
 
-// The device's own engine shows no dialogs, so a play that wants a netdisk
-// login says so at once and leaves the config center's login card, whose
-// dialog crashed the engine, alone (#1611).
-func TestTVBoxLocalT3LoginNeedsDesktop(t *testing.T) {
+// The device's own engine shows a netdisk's code itself while core asks for the
+// play, which it marks for that (#1943). One left unscanned says so, and leaves
+// the config center's login card alone (#1611).
+func TestTVBoxLocalT3ShowsItsOwnCode(t *testing.T) {
 	c := startCore(t, Config{ConfigDir: t.TempDir()})
 	conn := dialWS(t, c, "/api/v1/native/bridge")
 	ctx := context.WithValue(context.Background(), tvboxClientKey{}, true)
 	var actions atomic.Int32
+	var screen atomic.Value
 	go func() {
 		for {
 			var req bridgeRequest
@@ -359,12 +360,14 @@ func TestTVBoxLocalT3LoginNeedsDesktop(t *testing.T) {
 			}
 			result := map[string]any{"code": 0, "data": "{}"}
 			if req.Method == "/spider/call" {
-				switch req.Params.(map[string]any)["method"] {
+				params := req.Params.(map[string]any)
+				switch params["method"] {
 				case "homeContent":
 					result["data"] = `{"list":[{"vod_id":"x","vod_name":"登入自己网盘","action":"LoginShow"}]}`
 				case "detailContent":
 					result["data"] = `{"list":[{"vod_id":"7","vod_name":"三体","vod_play_from":"优汐智1","vod_play_url":"第1集$pan/7"}]}`
 				case "playerContent":
+					screen.Store(params["screen"])
 					result["data"] = `{"parse":0,"url":"","msg":"未扫码登录无法播放"}`
 				case "action":
 					actions.Add(1)
@@ -392,10 +395,59 @@ func TestTVBoxLocalT3LoginNeedsDesktop(t *testing.T) {
 	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_, err = a.Play(limited, nil, PlayRequest{Source: ModeTVBox, ID: "seed::7"})
-	if err == nil || !strings.Contains(err.Error(), "桌面客厅伴侣") || !strings.Contains(err.Error(), "切换其他源") {
+	if err == nil || asError(err).Action != ActionRetry || !strings.Contains(err.Error(), "扫描屏幕上弹出的二维码") {
 		t.Errorf("play: %v", err)
+	}
+	if screen.Load() != "1" {
+		t.Errorf("the engine was not told that the play may show a code: %v", screen.Load())
 	}
 	if n := actions.Load(); n != 0 {
 		t.Errorf("%d login dialogs opened on the device", n)
+	}
+}
+
+// A plain JS site needs neither the paired engine nor 本机解析 T3, and its
+// own failure must not ask for one.
+func TestTVBoxJSSiteNeedsNoEngine(t *testing.T) {
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.js":
+			fmt.Fprint(w, `const page = {list: [{vod_id: "1", vod_name: "电影"}]}; export default {home: () => page, search: () => page};`)
+		case "/bad.js":
+			fmt.Fprint(w, `export default {home() { throw new Error("源站改版"); }};`)
+		default:
+			fmt.Fprint(w, `{"sites":[{"key":"ok","name":"好站","type":3,"api":"./ok.js"},{"key":"bad","name":"坏站","type":3,"api":"./bad.js"}]}`)
+		}
+	}))
+	defer sub.Close()
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", URL: sub.URL + "/tv.json"}, nil); st != 200 {
+		t.Fatal(st)
+	}
+	m, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, local := range []bool{false, true} {
+		if call(t, c, "PUT", "/api/v1/settings", map[string]bool{"tvboxLocalT3": local}, nil) != 200 {
+			t.Fatal("toggle")
+		}
+		page, err := m.Feed(context.Background(), FeedQuery{Channel: "library"})
+		if err != nil || len(page.Items) != 1 || page.Items[0].ID != "ok::1" {
+			t.Fatalf("library, local T3 %v: %+v, %v", local, page, err)
+		}
+		section, err := m.Search(context.Background(), "电影", "")
+		if err != nil || len(section.Items) != 1 || len(section.SkippedType3) != 0 {
+			t.Fatalf("search, local T3 %v: %+v, %v", local, section, err)
+		}
+		var e *Error
+		_, err = m.Feed(context.Background(), FeedQuery{Channel: "library", Filter: map[string][]string{"site": {"bad"}}})
+		if err == nil || errors.As(err, &e) && e.Action == ActionCompanion || !strings.Contains(err.Error(), "源站改版") {
+			t.Fatalf("bad site, local T3 %v: %v", local, err)
+		}
+	}
+	var sources struct{ Sites []tvboxSiteView }
+	if call(t, c, "GET", "/api/v1/tvbox/sources", nil, &sources) != 200 || len(sources.Sites) != 2 || sources.Sites[0].Type != "JS" {
+		t.Fatalf("sources %+v", sources)
 	}
 }

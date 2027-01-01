@@ -1,5 +1,9 @@
 package app
 
+// readSignPage aliases signPage for upstream read-only pageGet callers while
+// preserving our full security SDK + DTraitSDK configuration.
+const readSignPage = signPage
+
 // signPage is a lightweight same-origin HTML host loaded at douyinHome for
 // Douyin write requests and pageGet reads. It loads only Douyin's official
 // security scripts (secsdk, webmssdk, sdk-glue/bdms, ucSecureConsumerSDK for

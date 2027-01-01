@@ -13,9 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-authors = ["XoDouyin Team"]
 license = "MIT"
-description = "Xo — Self-developed high-performance Rust media core replacing the upstream Go core"
 
 [workspace.dependencies]
 aes-gcm = "0.10"
@@ -53,4 +51,4 @@ xo-server = { path = "crates/xo-server" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"

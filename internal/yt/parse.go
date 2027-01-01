@@ -521,6 +521,16 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 		v.ChannelID = bid
 	}
 
+	// A 联合创作 has a stack of avatars that opens the list of its channels,
+	// the one it was uploaded to first, in place of that channel's own.
+	for _, li := range findAll(getPath(md, "image", "avatarStackViewModel"), "listItemViewModel") {
+		if bid := asString(getPath(li, "rendererContext", "commandContext", "onTap", "innertubeCommand", "browseEndpoint", "browseId")); strings.HasPrefix(bid, "UC") {
+			v.ChannelID, v.Author = bid, textOf(li["title"])
+			v.AuthorAvatar = bestThumbnail(getPath(li, "leadingAccessory", "avatarViewModel", "image"))
+			break
+		}
+	}
+
 	// Metadata rows: row 0 = channel name, row 1 = views + publish time
 	rows := asSlice(getPath(md, "metadata", "contentMetadataViewModel", "metadataRows"))
 	for i, r := range rows {
@@ -530,8 +540,8 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 			if txt == "" {
 				continue
 			}
-			if i == 0 && j == 0 && v.Author == "" {
-				v.Author = txt
+			if i == 0 && j == 0 {
+				v.Author = cmp.Or(v.Author, txt)
 			} else if v.ViewText == "" {
 				v.ViewText = txt
 			} else if v.PublishText == "" {
@@ -927,6 +937,9 @@ func parseWatchInitialData(initData map[string]any, detail *VideoDetail) {
 					detail.FullDescription = desc
 				}
 			}
+			if p := asMap(x["engagementPanelSectionListRenderer"]); p["panelIdentifier"] == "engagement-panel-comments-section" {
+				detail.CommentsText = panelCount(asMap(p["header"]))
+			}
 			// Comments section continuation token.
 			if detail.CommentsToken == "" {
 				if is := asMap(x["itemSectionRenderer"]); is != nil {
@@ -998,6 +1011,11 @@ func findLikes(node any, detail *VideoDetail) {
 	}
 }
 
+// panelCount is the number beside a panel's title, 246万 of 评论 246万.
+func panelCount(header map[string]any) string {
+	return textOf(getPath(header, "engagementPanelTitleHeaderRenderer", "contextualInfo"))
+}
+
 // parseCommentsResponse decodes both YouTube's modern Entity Store comments
 // (commentViewModel + commentEntityPayload) and legacy commentRenderer trees.
 func parseCommentsResponse(root map[string]any) CommentPage {
@@ -1015,6 +1033,7 @@ func parseCommentsResponse(root map[string]any) CommentPage {
 	}
 
 	var page CommentPage
+	var rounded string // the count as 246万, for a page without the full one
 	seen := map[string]bool{}
 
 	var walk func(node any)
@@ -1023,7 +1042,9 @@ func parseCommentsResponse(root map[string]any) CommentPage {
 		case map[string]any:
 			if hdr := asMap(x["commentsHeaderRenderer"]); hdr != nil && page.TotalText == "" {
 				page.TotalText = textOf(hdr["countText"])
+				rounded = cmp.Or(rounded, textOf(hdr["commentsCount"]))
 			}
+			rounded = cmp.Or(rounded, panelCount(x))
 			if ct := asMap(x["commentThreadRenderer"]); ct != nil {
 				var c Comment
 				var ok bool
@@ -1085,6 +1106,7 @@ func parseCommentsResponse(root map[string]any) CommentPage {
 		}
 	}
 	walk(root)
+	page.TotalText = cmp.Or(page.TotalText, rounded)
 	page.HasMore = page.Continuation != ""
 	return page
 }

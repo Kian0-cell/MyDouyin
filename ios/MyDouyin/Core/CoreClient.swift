@@ -235,8 +235,9 @@ final class CoreClient: Sendable {
     // MARK: - Search
 
     /// `mode` nil searches every mode.
+    /// A new search takes the first sections as soon as they are there, the others by `restCursor` (#1690).
     func search(query: String, mode: ModeID?, cursor: String = "") async throws -> CoreSearchResponse {
-        try await get(["search"], query: ["q": query, "mode": mode?.rawValue ?? "all", "cursor": cursor])
+        try await get(["search"], query: ["q": query, "mode": mode?.rawValue ?? "all", "cursor": cursor, "staged": "1"])
     }
 
     func suggest(query: String, mode: ModeID) async throws -> CoreSuggestResponse {
@@ -682,8 +683,9 @@ final class CoreClient: Sendable {
         try await get(["auth", "status"])
     }
 
-    func qrStart(mode: ModeID) async throws -> CoreQRStart {
-        try await send("POST", ["auth", mode.rawValue, "qr", "start"], body: [String: String]())
+    /// `site` is one of the mode's `qrLogins`, nil for a mode with a single QR login.
+    func qrStart(mode: ModeID, site: String? = nil) async throws -> CoreQRStart {
+        try await send("POST", ["auth", mode.rawValue, "qr", "start"], body: site.map { ["site": $0] } ?? [:])
     }
 
     func qrPoll(mode: ModeID, sessionId: String) async throws -> CoreQRPoll {

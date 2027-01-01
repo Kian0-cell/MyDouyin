@@ -13,6 +13,8 @@ import (
 	"douyin/internal/bili"
 	"douyin/internal/dy"
 	"douyin/internal/hub"
+	"douyin/internal/securestore"
+	"douyin/internal/yt"
 )
 
 // Short-video display scale modes for touch/mobile playback (Settings.ShortVideoScale).
@@ -107,6 +109,11 @@ type Settings struct {
 	// only what YouTube wants a sign-in for.
 	YouTubeSignedPlay bool   `json:"youtubeSignedPlay"`
 	BiliAudioQuality  string `json:"biliAudioQuality"`
+	// YouTubeLanguage and YouTubeRegion are the content language and region
+	// YouTube is asked for, of yt.Languages and yt.Regions; "" is 自动. They
+	// have the desktop's names, whose sync brings them (#1863).
+	YouTubeLanguage string `json:"youtubeLanguage,omitempty"`
+	YouTubeRegion   string `json:"youtubeRegion,omitempty"`
 	// HiddenModes lists platforms the user chose to hide; at least one mode in
 	// AllModes always remains visible.
 	HiddenModes []Mode `json:"hiddenModes,omitempty"`
@@ -139,9 +146,23 @@ type Settings struct {
 	// seek 10 s. Off, the sides tap like the middle, so a pause tap is never
 	// taken for a seek (#1231).
 	DoubleTapSeek bool `json:"doubleTapSeek"`
-	// DanmakuBelowHeader starts the danmaku of a phone's 推荐 under its top tabs
-	// rather than at the top of the screen, behind them (#1639).
-	DanmakuBelowHeader bool `json:"danmakuBelowHeader"`
+	// DanmakuBehindHeader starts the danmaku of a phone's 推荐 at the top of the
+	// screen, behind its top tabs, rather than under them (#1639). It is off
+	// by default (#1700): 0.4.20's danmakuBelowHeader, its opposite, was saved
+	// false on every device that changed any setting, so it is not read.
+	DanmakuBehindHeader bool `json:"danmakuBehindHeader"`
+	// AutoNextShuffle has AutoNext pick the next Bilibili or YouTube video at
+	// random from the list the last one was opened from, not in order (#1742).
+	AutoNextShuffle bool `json:"autoNextShuffle"`
+	// DouyinPauseAtEnd has a phone stop at the end of each Douyin video,
+	// whatever AutoNext is, rather than loop it or go on (#1820).
+	DouyinPauseAtEnd bool `json:"douyinPauseAtEnd"`
+	// DouyinCompactRail has a phone's Douyin feed keep like, collect and
+	// listen behind one key of its right rail, which leaves four (#1845).
+	DouyinCompactRail bool `json:"douyinCompactRail"`
+	// ShowAINotice shows Douyin's notice that AI made a video under its
+	// caption (#1685), off until turned on (#1698).
+	ShowAINotice bool `json:"showAINotice"`
 	// BackgroundPlayback keeps a phone video's sound playing after the app
 	// leaves the screen, with a media notification.
 	BackgroundPlayback bool `json:"backgroundPlayback"`
@@ -169,6 +190,9 @@ type Settings struct {
 	// 2026-12 (#1108), so there is no default server.
 	BiliSponsor       bool   `json:"biliSponsor"`
 	BiliSponsorServer string `json:"biliSponsorServer"`
+	// BiliSponsorPolicy is one of bili.SponsorPolicies by segment category,
+	// where the user picked one (#1716); clients have their own defaults.
+	BiliSponsorPolicy map[string]string `json:"biliSponsorPolicy"`
 }
 
 // incognitoPause is where 无痕模式 is on, as the settings have it.
@@ -336,6 +360,7 @@ func cloneSettings(s Settings) Settings {
 	s.HiddenDouyinPickTabs = slices.Clone(s.HiddenDouyinPickTabs)
 	s.PluginMarketURLs = slices.Clone(s.PluginMarketURLs)
 	s.IncognitoSources = maps.Collect(maps.All(s.IncognitoSources)) // {}, not null, when there are none
+	s.BiliSponsorPolicy = maps.Collect(maps.All(s.BiliSponsorPolicy))
 	s.DouyinFilter.BlockedAuthors = append([]dy.BlockedAuthor{}, s.DouyinFilter.BlockedAuthors...)
 	s.DouyinFilter.Keywords = append([]string{}, s.DouyinFilter.Keywords...)
 	return s
@@ -401,6 +426,9 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	if !slices.Contains(youtubeQualities, next.YouTubeQuality) {
 		return old, old, errBadRequest("未知 YouTube 画质")
 	}
+	if !yt.HasLocale(yt.Languages, next.YouTubeLanguage) || !yt.HasLocale(yt.Regions, next.YouTubeRegion) {
+		return old, old, errBadRequest("未知 YouTube 内容语言或地区")
+	}
 	if !bili.ValidAudioTier(next.BiliAudioQuality) {
 		return old, old, errBadRequest("未知 B 站音质：" + next.BiliAudioQuality)
 	}
@@ -408,6 +436,11 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	if next.BiliSponsorServer != "" {
 		if err := bili.CheckSponsorServer(next.BiliSponsorServer); err != nil {
 			return old, old, errBadRequest(err.Error())
+		}
+	}
+	for cat, p := range next.BiliSponsorPolicy {
+		if !slices.Contains(bili.SponsorCategories, cat) || !slices.Contains(bili.SponsorPolicies, p) {
+			return old, old, errBadRequest("未知空降类型或处理方式：" + cat + " " + p)
 		}
 	}
 	if next.DefaultSpeed == 0 {
@@ -484,6 +517,9 @@ func (st *settingsStore) write(s Settings) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	if securestore.IsLogin(path) {
+		return securestore.WriteFileNoSync(path, data)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}

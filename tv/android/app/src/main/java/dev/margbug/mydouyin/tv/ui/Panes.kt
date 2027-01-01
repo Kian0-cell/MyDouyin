@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -56,6 +58,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -100,6 +103,7 @@ import dev.margbug.mydouyin.tv.core.INCOGNITO_HISTORY_NOTE
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.isXhs
 import dev.margbug.mydouyin.tv.core.SavedCompanion
 import dev.margbug.mydouyin.tv.core.SearchResponse
 import dev.margbug.mydouyin.tv.core.SearchSection
@@ -109,11 +113,14 @@ import kotlinx.serialization.json.jsonPrimitive
 import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.TvUpdate
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
-import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.core.pickId
 import dev.margbug.mydouyin.tv.player.DANMAKU_LINES
+import dev.margbug.mydouyin.tv.player.SponsorCategory
+import dev.margbug.mydouyin.tv.player.SponsorPolicy
 import dev.margbug.mydouyin.tv.player.danmakuLinesLabel
+import dev.margbug.mydouyin.tv.player.sponsorPolicy
+import dev.margbug.mydouyin.tv.remote.RemoteMachine
 import dev.margbug.mydouyin.tv.ui.phone.PhoneCompanionScreen
 import dev.margbug.mydouyin.tv.ui.phone.PhoneLibraryScreen
 import dev.margbug.mydouyin.tv.ui.phone.PhoneSearchScreen
@@ -135,12 +142,22 @@ internal const val SEARCH_IME_FOCUSED_HINT = "确认键打开输入法 · 返回
 internal const val SEARCH_BOX_LABEL = "搜索框"
 
 /**
- * The search box. The remote keyboards below type into it, and OK on it opens the TV's own input
- * method, for Chinese, voice or a Bluetooth keyboard (#1203). Focus alone does not raise the input
- * method, so moving through the page never covers it, and Back closes it before leaving the page.
+ * A text box for a remote. OK on it opens the TV's own input method, for letters, Chinese, voice or a
+ * Bluetooth keyboard (#1203). Focus alone does not raise the input method, so moving through the page
+ * never covers it, and Back closes it before leaving the page. A keyboard's Enter submits what was
+ * typed; so does a remote sending Enter for OK over text already there, unless [enterOpens].
  */
 @Composable
-private fun SearchImeField(vm: AppViewModel, text: String, placeholder: String) {
+internal fun TvImeField(
+    text: String,
+    onText: (String) -> Unit,
+    placeholder: String,
+    label: String,
+    keyboardOptions: KeyboardOptions,
+    onFocus: (Boolean) -> Unit,
+    onSubmit: (String) -> Unit,
+    enterOpens: Boolean = false,
+) {
     var focused by remember { mutableStateOf(false) }
     // Typing, and so the input method, only once OK asked for it: a read-only field opens no input
     // session on focus. Turning editable while focused opens one, which raises the input method;
@@ -155,79 +172,100 @@ private fun SearchImeField(vm: AppViewModel, text: String, placeholder: String) 
         editing = true
     }
     val state = rememberTextFieldState(text)
+    val currentText by rememberUpdatedState(text)
+    val currentOnText by rememberUpdatedState(onText)
     LaunchedEffect(text) { if (state.text.toString() != text) state.setTextAndPlaceCursorAtEnd(text) }
-    LaunchedEffect(state) { snapshotFlow { state.text.toString() }.collect { if (it != vm.search.text) vm.setSearchText(it) } }
-    DisposableEffect(Unit) { onDispose { vm.searchFieldFocused = false } }
+    LaunchedEffect(state) { snapshotFlow { state.text.toString() }.collect { if (it != currentText) currentOnText(it) } }
     fun submit() {
         editing = false
-        vm.submitSearch(state.text.toString())
+        onSubmit(state.text.toString())
     }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        BasicTextField(
-            state = state,
-            readOnly = !editing,
-            lineLimits = TextFieldLineLimits.SingleLine,
-            textStyle = MaterialTheme.typography.titleMedium.copy(color = TvColors.text),
-            cursorBrush = SolidColor(LocalAccent.current),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            onKeyboardAction = { submit() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics { contentDescription = SEARCH_BOX_LABEL }
-                .onFocusChanged {
-                    focused = it.isFocused
-                    if (!it.isFocused) editing = false
-                    vm.searchFieldFocused = it.isFocused
-                    if (it.isFocused) vm.onNonCardContentFocused()
+    BasicTextField(
+        state = state,
+        readOnly = !editing,
+        lineLimits = TextFieldLineLimits.SingleLine,
+        textStyle = MaterialTheme.typography.titleMedium.copy(color = TvColors.text),
+        cursorBrush = SolidColor(LocalAccent.current),
+        keyboardOptions = keyboardOptions,
+        onKeyboardAction = { submit() },
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = label }
+            .onFocusChanged {
+                focused = it.isFocused
+                if (!it.isFocused) editing = false
+                onFocus(it.isFocused)
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (!editing) raises++
                 }
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        if (!editing) raises++
+            }
+            .onPreviewKeyEvent { e ->
+                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (e.key) {
+                    Key.DirectionCenter -> raises++
+                    Key.Enter, Key.NumPadEnter -> if (state.text.isBlank() || enterOpens && !editing) raises++ else submit()
+                    Key.Backspace -> {
+                        if (editing || state.text.isEmpty()) return@onPreviewKeyEvent false
+                        state.setTextAndPlaceCursorAtEnd(state.text.dropLast(1).toString())
+                        editing = true
                     }
-                }
-                .onPreviewKeyEvent { e ->
-                    if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (e.key) {
-                        Key.DirectionCenter -> raises++
-                        // A keyboard's Enter searches what it typed; a remote sending Enter for OK opens the input method on an empty box.
-                        Key.Enter, Key.NumPadEnter -> if (state.text.isBlank()) raises++ else submit()
-                        Key.Backspace -> {
-                            if (editing || state.text.isEmpty()) return@onPreviewKeyEvent false
-                            vm.backspace()
-                            editing = true
-                        }
-                        else -> {
-                            if (!editing && e.nativeKeyEvent.isPrintingKey) {
-                                val ch = e.nativeKeyEvent.unicodeChar
-                                if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(ch)) {
-                                    state.setTextAndPlaceCursorAtEnd(state.text.toString() + ch.toChar())
-                                    editing = true
-                                    return@onPreviewKeyEvent true
-                                }
+                    else -> {
+                        if (!editing && e.nativeKeyEvent.isPrintingKey) {
+                            val ch = e.nativeKeyEvent.unicodeChar
+                            if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(ch)) {
+                                state.setTextAndPlaceCursorAtEnd(state.text.toString() + ch.toChar())
+                                editing = true
+                                return@onPreviewKeyEvent true
                             }
-                            return@onPreviewKeyEvent false
                         }
+                        return@onPreviewKeyEvent false
                     }
-                    true
                 }
-                .background(if (focused) TvColors.surfaceHigh else TvColors.surface, RoundedCornerShape(10.dp))
-                .border(TvDims.focusBorder, if (focused) TvColors.focusRing else Color.Transparent, RoundedCornerShape(10.dp))
-                .padding(14.dp),
-            decorator = { field ->
-                // One height typed or not, so the keypad below never jumps.
-                Box(Modifier.height(26.dp), contentAlignment = Alignment.CenterStart) {
-                    if (state.text.isEmpty()) {
-                        Text(placeholder, style = MaterialTheme.typography.titleMedium, color = TvColors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    field()
+                true
+            }
+            .background(if (focused) TvColors.surfaceHigh else TvColors.surface, RoundedCornerShape(10.dp))
+            .border(TvDims.focusBorder, if (focused) TvColors.focusRing else Color.Transparent, RoundedCornerShape(10.dp))
+            .padding(14.dp),
+        decorator = { field ->
+            // One height typed or not, so the keypad below never jumps.
+            Box(Modifier.height(LocalUiSize.current.forText(26.dp)), contentAlignment = Alignment.CenterStart) {
+                if (state.text.isEmpty()) {
+                    Text(placeholder, style = MaterialTheme.typography.titleMedium, color = TvColors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                field()
+            }
+        },
+    )
+}
+
+/** The search box, which the remote keyboards below type into too. */
+@Composable
+private fun SearchImeField(vm: AppViewModel, text: String, placeholder: String) {
+    var focused by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { vm.searchFieldFocused = false } }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        TvImeField(
+            text = text,
+            onText = vm::setSearchText,
+            placeholder = placeholder,
+            label = SEARCH_BOX_LABEL,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            onFocus = {
+                focused = it
+                vm.searchFieldFocused = it
+                if (it) vm.onNonCardContentFocused()
             },
+            onSubmit = vm::submitSearch,
         )
         Text(
             if (focused) SEARCH_IME_FOCUSED_HINT else SEARCH_IME_HINT,
             style = MaterialTheme.typography.labelSmall,
             color = if (focused) LocalAccent.current else TvColors.textDim,
+            // Large, one hint wraps and the other does not: the keypad below must not jump.
+            minLines = if (LocalUiSize.current.far) 2 else 1,
         )
     }
 }
@@ -281,7 +319,8 @@ fun SearchPane(vm: AppViewModel) {
             }
         }
         Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            Column(Modifier.width(264.dp).focusRestorer(firstKeyFocus), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val keys = if (LocalUiSize.current.far) Modifier.verticalScroll(rememberScrollState()) else Modifier
+            Column(Modifier.width(264.dp).focusRestorer(firstKeyFocus).then(keys), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SearchImeField(
                     vm,
                     s.text,
@@ -289,12 +328,12 @@ fun SearchPane(vm: AppViewModel) {
                     else if (s.layout == KeyboardLayout.T9) "按数字键选首字母" else "输入拼音首字母或英文",
                 )
                 if (s.layout == KeyboardLayout.T9) T9Keypad(vm, s.picking, firstKeyFocus) else LetterKeypad(vm, firstKeyFocus)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     PillButton("删除", vm::backspace, leading = Glyph.Backspace, onFocus = { if (it) vm.onNonCardContentFocused() })
                     PillButton("清空", vm::clearInput, onFocus = { if (it) vm.onNonCardContentFocused() })
                     PillButton(if (s.layout == KeyboardLayout.T9) "A–Z" else "T9", vm::toggleKeyboard, onFocus = { if (it) vm.onNonCardContentFocused() })
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     PillButton("搜索", { vm.submitSearch(s.text) }, selected = true, onFocus = { if (it) vm.onNonCardContentFocused() })
                     PillButton("手机输入", vm::openPhoneRemote, leading = Glyph.Phone, onFocus = { if (it) vm.onNonCardContentFocused() })
                 }
@@ -358,10 +397,11 @@ fun SearchPane(vm: AppViewModel) {
                         }
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                             val listWidth = maxWidth
+                            val size = LocalUiSize.current
                             CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
                                 LazyColumn(Modifier.fillMaxSize().focusRestorer(), verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 120.dp)) {
                                     searchResultItems(
-                                        vm, submission, r.value, listWidth, isTv = true,
+                                        vm, submission, r.value, listWidth, isTv = true, size = size,
                                         novelTagFilter = submission.bookFilter[FANQIE_SEARCH_TAG_KEY].orEmpty(),
                                         novelScoreFilter = submission.bookFilter[FANQIE_SEARCH_SCORE_KEY].orEmpty(),
                                         onResetNovelFilters = vm::clearBookFilter,
@@ -400,12 +440,12 @@ internal fun sectionGridAspect(section: SearchSection): Aspect {
     return counts.filterKeys { it != Aspect.LANDSCAPE }.maxBy { it.value }.key
 }
 
-internal fun searchGridColumns(availableWidth: Dp, isTv: Boolean, aspect: Aspect): Int {
+internal fun searchGridColumns(availableWidth: Dp, isTv: Boolean, aspect: Aspect, size: UiSize = UiSize()): Int {
     val spacing = 12.dp
     if (!isTv) return touchGridColumns(availableWidth, aspect, spacing)
-    val targetWidth = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp
+    val targetWidth = size.forCard(if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp)
     val cols = tabletColumns((availableWidth - 12.dp).coerceAtLeast(targetWidth), targetWidth, spacing)
-    return cols.coerceIn(2, if (aspect == Aspect.LANDSCAPE) 4 else 5)
+    return cols.coerceIn(if (size.far && aspect == Aspect.LANDSCAPE) 1 else 2, if (aspect == Aspect.LANDSCAPE) 4 else 5)
 }
 
 internal fun nearRowEnd(lastVisible: Int?, total: Int): Boolean =
@@ -479,6 +519,7 @@ private fun LazyListScope.searchResultItems(
     availableWidth: Dp,
     isTv: Boolean,
     gridInset: Dp = 4.dp,
+    size: UiSize = UiSize(),
     novelTagFilter: String = "",
     novelScoreFilter: String = "",
     onResetNovelFilters: (() -> Unit)? = null,
@@ -547,8 +588,8 @@ private fun LazyListScope.searchResultItems(
         } else if (section.renderAsGrid(singleMode)) {
             val sectionAspect = if (hongguo) Aspect.PORTRAIT else sectionGridAspect(section)
             val columns = if (hongguo) {
-                hongguoColumns(availableWidth - gridInset * 2, isTv, list)
-            } else searchGridColumns(availableWidth, isTv, sectionAspect)
+                hongguoColumns(availableWidth - gridInset * 2, isTv, list, size)
+            } else searchGridColumns(availableWidth, isTv, sectionAspect, size)
             val rows = section.items.chunked(columns)
             val qKey = searchQueueFeedKey(submission.query, secKey)
             itemsIndexed(rows, key = { rowIndex, row -> "sec-grid:$secKey:$rowIndex:${row.first().id}" }) { rowIndex, row ->
@@ -611,6 +652,8 @@ private fun LazyListScope.searchResultItems(
                             PillButton("去抖音验证", { vm.startLogin(Mode.DOUYIN, preferWeb = true, searchQuery = submission.query) })
                         } else if (verify) {
                             PillButton("连接桌面伴侣", { vm.showPage(Page.COMPANION) })
+                        } else if (section.verify != null) {
+                            PillButton(section.verify.actionLabel, { vm.startVerification(section.source, section.verify) { vm.retrySearch(section) } })
                         } else if (section.errorCode == "need_login") {
                             PillButton("登录", { vm.startLogin(section.source, preferWeb = !isTv) })
                         } else if (section.errorCode == NEED_LOCAL_T3) {
@@ -619,10 +662,7 @@ private fun LazyListScope.searchResultItems(
                         if (loadingMore) {
                             Text("正在加载更多…", color = TvColors.textDim)
                         } else {
-                            PillButton("重试加载", {
-                                if (section.nextCursor.isEmpty() || section.errorCode == "cursor_expired") vm.retrySearch()
-                                else vm.loadMoreSearch(section, retry = true)
-                            })
+                            PillButton("重试加载", { vm.retrySearch(section) })
                         }
                     }
                 }
@@ -673,7 +713,7 @@ private fun SearchHorizontalRow(
                     aspect = aspect,
                     onClick = { vm.openCard(card, section.items, qKey) },
                     onLongClick = { vm.openCardMenu(card, focusKey, section.items, qKey) },
-                    width = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp,
+                    width = LocalUiSize.current.forCard(if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp),
                     onFocused = {
                         vm.onCardFocused(card, focusKey, section.items, qKey)
                         if (isTv && section.nextCursor.isNotEmpty() && nearRowEnd(index, section.items.size)) {
@@ -705,7 +745,7 @@ private fun UserCardView(card: MediaCard, onClick: () -> Unit, onFocused: (() ->
     TvSurface(
         onClick = onClick,
         onFocus = onFocused?.let { cb -> { if (it) cb() } },
-        modifier = Modifier.width(176.dp),
+        modifier = Modifier.width(LocalUiSize.current.forText(176.dp)),
         shape = RoundedCornerShape(14.dp),
     ) {
         Row(
@@ -978,7 +1018,11 @@ fun HistoryPane(vm: AppViewModel) {
     val sources = if (local) records.valueOrNull.orEmpty().map { it.source }.distinct() else emptyList()
     val selected = sources.firstOrNull { it.id == filter }
     Column(Modifier.fillMaxSize().padding(top = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            itemVerticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Text(if (local) "本地收藏" else "继续观看 · 七端同步", style = MaterialTheme.typography.headlineSmall, color = TvColors.text)
             if (picks == null) PillButton(if (local) "返回继续观看" else "本地收藏", { vm.showBookmarks(!local) })
             val shown = if (local) emptyList() else vm.history.valueOrNull.orEmpty()
@@ -1013,17 +1057,22 @@ fun HistoryPane(vm: AppViewModel) {
             } else {
                 val cards = if (selected == null) h.value else h.value.filter { it.source == selected }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val columns = if (isTv) 4 else tabletColumns(maxWidth - 12.dp, cardWidth(Aspect.LANDSCAPE), 16.dp)
+                    val columns = if (isTv) tvGridColumns(Aspect.LANDSCAPE, LocalUiSize.current) else tabletColumns(maxWidth - 12.dp, cardWidth(Aspect.LANDSCAPE), 16.dp)
+                    val grid = rememberLazyGridState()
+                    val cardKeys = remember(cards) { cardKeys(cards) }
+                    val focusKeys = remember(cardKeys, local) { if (local) cards.map { "bookmarks/${collectKey(it)}" } else cardKeys.map { "history/$it" } }
+                    FollowFocusedCard(vm, focusKeys, { grid.layoutInfo.visibleItemsInfo.map { it.index } }, { grid.scrollToItem(it) })
                     CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
                         LazyVerticalGrid(
                             GridCells.Fixed(columns),
                             Modifier.fillMaxSize().focusRestorer(),
+                            state = grid,
                             contentPadding = PaddingValues(top = 16.dp, bottom = if (isTv) 120.dp else 20.dp, start = 6.dp, end = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            itemsIndexed(cards, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, card ->
-                                val focusKey = if (local) "bookmarks/${collectKey(card)}" else "history/${card.source.id}/${card.id}/$i"
+                            itemsIndexed(cards, key = { i, _ -> cardKeys[i] }) { i, card ->
+                                val focusKey = focusKeys[i]
                                 MediaCardView(
                                     card.copy(badge = card.badge.ifEmpty { vm.modeInfo(card.source).label }),
                                     Aspect.LANDSCAPE,
@@ -1121,6 +1170,8 @@ internal data class PlatformSettingsVisibility(
     val showShortVideoSkipLive: Boolean,
     val showDouyinOptions: Boolean,
     val showTikTokRegion: Boolean,
+    /** 横屏视频自动横屏播放, for 抖音 and 小红书 (#1723). */
+    val showFeedAutoLandscape: Boolean,
     val accountModes: List<Mode>,
 )
 
@@ -1136,6 +1187,7 @@ internal fun platformSettingsVisibility(
         showShortVideoSkipLive = shortVideoVisible,
         showDouyinOptions = douyinVisible,
         showTikTokRegion = tiktokVisible,
+        showFeedAutoLandscape = douyinVisible || modeInfos.any { it.id.isXhs && it.id !in hiddenModes },
         accountModes = accountSettingsModes(hiddenModes, modeInfos),
     )
 }
@@ -1256,23 +1308,12 @@ private fun LazyListScope.generalSettingsItems(
                 set { it.copy(defaultMode = nextDefaultMode(it.defaultMode, hidden, vm.modes)) }
             }
             SettingRow("自动连播下一集", onOff(s.autoplayNext)) { set { it.copy(autoplayNext = !it.autoplayNext) } }
+            SettingRow("B 站和 YouTube 连播顺序", if (s.autoNextShuffle) "随机" else "按列表顺序") { set { it.copy(autoNextShuffle = !it.autoNextShuffle) } }
             SettingRow("跳过片头片尾", onOff(s.skipIntroOutro)) { set { it.copy(skipIntroOutro = !it.skipIntroOutro) } }
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                androidx.compose.foundation.layout.FlowRow(
-                    maxItemsInEachRow = if (maxWidth >= 560.dp) 2 else 1,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(Modifier.weight(1f)) {
-                        SettingRow("音量均衡", onOff(s.loudnessNorm)) { set { it.copy(loudnessNorm = !it.loudnessNorm) } }
-                    }
-                    Box(Modifier.weight(1f)) {
-                        val rates = dev.margbug.mydouyin.tv.player.PlaybackController
-                        SettingRow("默认播放倍速", "${rates.normalizeDefaultSpeed(s.defaultSpeed)}x") {
-                            set { it.copy(defaultSpeed = cycle(rates.SPEEDS, rates.normalizeDefaultSpeed(it.defaultSpeed))) }
-                        }
-                    }
-                }
+            SettingRow("音量均衡", onOff(s.loudnessNorm)) { set { it.copy(loudnessNorm = !it.loudnessNorm) } }
+            val rates = dev.margbug.mydouyin.tv.player.PlaybackController
+            SettingRow("默认播放倍速", "${rates.normalizeDefaultSpeed(s.defaultSpeed)}x") {
+                set { it.copy(defaultSpeed = cycle(rates.SPEEDS, rates.normalizeDefaultSpeed(it.defaultSpeed))) }
             }
         }
     }
@@ -1290,6 +1331,11 @@ private fun LazyListScope.generalSettingsItems(
             vm.cycleTvUpDownKeyBehavior()
         }
     }
+    if (isTv) item {
+        SettingRow("遥控器左右键快进 / 快退", "${vm.tvSeekStepSec} 秒") {
+            vm.chooseTvSeekStep(cycle(RemoteMachine.SEEK_STEPS_SEC, vm.tvSeekStepSec))
+        }
+    }
     item { SettingsHeader("外观") }
     item {
         SettingRow("外观主题", vm.themeMode.label) {
@@ -1297,6 +1343,12 @@ private fun LazyListScope.generalSettingsItems(
         }
     }
     item { SettingRow("界面模式", vm.interfaceMode.label) { vm.cycleInterfaceMode() } }
+    if (isTv) item(key = "far-view") {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingRow("观看距离", if (vm.tvFarView) "远距离 · 再按恢复标准" else "标准") { vm.toggleTvFarView() }
+            if (vm.tvFarView) SettingRow("界面字号", uiScaleLabel(vm.tvTextScale)) { vm.cycleTvTextScale() }
+        }
+    }
     item(key = "app-icon") { TvAppIconSetting(vm) }
     item {
         if (isTv) {
@@ -1470,6 +1522,9 @@ private fun LazyListScope.platformAccountSettingsItems(
                 SettingRow(stringResource(R.string.dy_keyword, word), stringResource(R.string.dy_keyword_remove)) { vm.removeDouyinKeyword(word) }
             }
             item {
+                SettingRow(stringResource(R.string.dy_ai_notice), onOff(s.showAINotice)) { set { it.copy(showAINotice = !it.showAINotice) } }
+            }
+            item {
                 SettingRow(stringResource(R.string.dy_skip_ads), onOff(s.skipAds)) { set { it.copy(skipAds = !it.skipAds) } }
             }
             if (s.skipAds) {
@@ -1531,7 +1586,10 @@ private fun LazyListScope.platformAccountSettingsItems(
             }
         }
         item { SettingRow("B 站空降助手", biliSponsorSummary(s)) { set { it.copy(biliSponsor = !it.biliSponsor) } } }
-        if (s.biliSponsor) item { BiliSponsorServerField(vm) }
+        if (s.biliSponsor) {
+            item { BiliSponsorServerField(vm) }
+            sponsorPolicyRows(vm)
+        }
     }
     if (Mode.YOUTUBE !in hidden) {
         item { SettingsHeader("YouTube") }
@@ -1547,10 +1605,12 @@ private fun LazyListScope.platformAccountSettingsItems(
         }
         item { SettingRow("YouTube 浏览布局", if (vm.youtubeList) "单列列表" else "网格") { vm.toggleYouTubeLayout() } }
         item {
-            SettingRow("YouTube 空降助手（SponsorBlock）", if (vm.youtubeSponsorBlock) "开 · 跳过赞助、片头与片尾" else "关") {
+            SettingRow("YouTube 空降助手（SponsorBlock）", if (vm.youtubeSponsorBlock) "开 · ${sponsorAutoSummary(s)}" else "关") {
                 vm.setYouTubeSponsorBlock(!vm.youtubeSponsorBlock)
             }
         }
+        // B站's rows above set both.
+        if (vm.youtubeSponsorBlock && (Mode.BILI in hidden || !s.biliSponsor)) sponsorPolicyRows(vm)
     }
     item { SettingsHeader("网络与代理") }
     item { SettingRow("海外代理（YouTube / TikTok）", s.proxyUrl.ifEmpty { "跟随系统" } + " · 用手机修改") { vm.openPhoneRemote() } }
@@ -1583,20 +1643,15 @@ private fun LazyListScope.platformAccountSettingsItems(
                     st?.account?.takeIf { it.isNotBlank() },
                     if (st?.multiAccount == true) "切换 / 添加账号" else "管理",
                 ).joinToString(" · ")
-                m == Mode.LIVE -> "未导入 · 用手机导入虎牙/斗鱼 Cookie"
-                !isTv && WebLoginSite.forMode(m) != null -> "未登录 · 网页登录"
+                !isTv && info.webLogins.size == 1 -> "未登录 · 网页登录"
+                info.qrLogins.isNotEmpty() -> "未登录 · 扫码 / 网页登录"
+                !modeSupportsQrLogin(m, info) && info.webLogins.isNotEmpty() -> "未登录 · 网页登录 / 手机导入"
                 !modeSupportsQrLogin(m, info) -> "未登录 · 手机导入 / 桌面伴侣"
                 isTv -> "未登录 · OK 扫码"
                 else -> "未登录 · 扫码登录"
             }
             SettingRow(info.label, action) {
-                when {
-                    signedIn -> vm.openAccount(m)
-                    m == Mode.LIVE -> vm.openPhoneRemote()
-                    !isTv && WebLoginSite.forMode(m) != null -> vm.startLogin(m, preferWeb = true)
-                    !modeSupportsQrLogin(m, info) -> vm.openPhoneRemote(m)
-                    else -> vm.startLogin(m, preferWeb = !isTv)
-                }
+                if (signedIn) vm.openAccount(m) else vm.startLogin(m, preferWeb = !isTv)
             }
         }
     }
@@ -1808,12 +1863,12 @@ internal fun SettingRow(
     val labelStyle = MaterialTheme.typography.bodyLarge
     TvSurface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().height(52.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
         shape = RoundedCornerShape(12.dp),
         onFocus = { focused = it },
         focusScale = 1.0f,
     ) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 18.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 label,
                 style = if (focused) labelStyle.copy(fontWeight = FontWeight.SemiBold) else labelStyle,
@@ -1960,7 +2015,7 @@ fun CompanionPane(vm: AppViewModel) {
             is Load.Failed -> Text(p.error.message, color = TvColors.danger)
             is Load.Ready -> if (p.value.isEmpty()) {
                 Text(
-                    "没找到。确认电脑和电视在同一个 Wi-Fi 且已开启「客厅伴侣服务」；若 5G Wi-Fi 下搜不到，点「手动输入地址」填写电脑显示的 IP:端口。",
+                    "没找到。确认电脑和电视在同一个 Wi-Fi 且已开启「客厅伴侣服务」；若 5G Wi-Fi 下搜不到，点「手动输入地址」填写电脑显示的 IP:端口，或域名:端口。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TvColors.textDim,
                 )
@@ -1976,7 +2031,7 @@ fun CompanionPane(vm: AppViewModel) {
                                     vm.beginPairing(peer)
                                 }
                             },
-                            modifier = Modifier.size(width = 236.dp, height = 96.dp),
+                            modifier = Modifier.size(width = LocalUiSize.current.forText(236.dp), height = LocalUiSize.current.forText(96.dp)),
                             shape = RoundedCornerShape(14.dp),
                         ) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2143,7 +2198,18 @@ private fun PairingPad(vm: AppViewModel, p: PairUi) {
 internal fun biliSponsorSummary(s: TvSettings): String = when {
     !s.biliSponsor -> "关"
     s.biliSponsorServer.isEmpty() -> "开 · 请先填写服务器"
-    else -> "开 · 跳过广告、片头与片尾"
+    else -> "开 · ${sponsorAutoSummary(s)}"
+}
+
+/** The types of segment 空降助手 skips by itself. */
+internal fun sponsorAutoSummary(s: TvSettings): String =
+    SponsorCategory.entries.filter { s.sponsorPolicy(it) == SponsorPolicy.AUTO }.joinToString("、") { it.label }
+        .let { if (it.isEmpty()) "没有自动跳过的类型" else "自动跳过$it" }
+
+/** What 空降助手 does with each type of segment (#1716); OK goes to the next. */
+private fun LazyListScope.sponsorPolicyRows(vm: AppViewModel) = items(SponsorCategory.entries) { category ->
+    val policy = vm.settings.sponsorPolicy(category)
+    SettingRow("空降 · ${category.label}", policy.label) { vm.setSponsorPolicy(category, cycle(SponsorPolicy.entries, policy)) }
 }
 
 /** The 空降助手 server, saved via the keyboard's 完成 or the 保存 button below it. */

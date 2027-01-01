@@ -354,6 +354,61 @@ final class Wave1PlayerLiveHongguoTests: XCTestCase {
         XCTAssertTrue(compactTexts.contains("继续观看"), "compact row must show watch status pill: \(compactTexts)")
     }
 
+    /// #1753: a 红果 title shows its season whole on two lines, or on the line below when even those cut it, and the
+    /// posters of a row stay one height.
+    func testHongguoPostersAlwaysNameTheirSeason() throws {
+        let titles = ["持械入宋：第十季", "全球终考第四季", "非遗游神：我扮神明的那些年重生归来后我无敌于天下第三季"]
+        let repo = CoreMediaRepository(client: try makeClient())
+        let cards = titles.map { repo.card(CoreMediaCard(source: .hongguo, id: $0, title: $0, subtitle: "TOP 16", totalEpisodes: 104)) }
+        let expected = ["TOP 16", "TOP 16", "第三季 · TOP 16"]
+        let row = UIStackView()
+        row.alignment = .top
+        row.spacing = 10
+        row.backgroundColor = Theme.canvas
+
+        func fit(_ cell: UICollectionViewCell, width: CGFloat) -> CGSize {
+            let size = cell.contentView.systemLayoutSizeFitting(
+                CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+            )
+            cell.frame = CGRect(origin: .zero, size: size)
+            cell.widthAnchor.constraint(equalToConstant: size.width).isActive = true
+            cell.heightAnchor.constraint(equalToConstant: size.height).isActive = true
+            row.addArrangedSubview(cell)
+            cell.layoutIfNeeded()
+            return size
+        }
+
+        let posters = cards.map { card in
+            let cell = DramaPosterCardCell()
+            cell.configure(with: card, aspectOverride: .portrait)
+            return cell
+        }
+        let heights = posters.map { fit($0, width: 112).height }
+        XCTAssertEqual(Set(heights).count, 1, "\(heights)")
+        for (cell, meta) in zip(posters, expected) {
+            XCTAssertTrue(visibleLabelTexts(in: cell.contentView).contains(meta), "\(visibleLabelTexts(in: cell.contentView))")
+        }
+        let ranked = RankedPosterCardCell()
+        ranked.configure(with: cards[2], rank: 1)
+        _ = fit(ranked, width: 154)
+        XCTAssertTrue(visibleLabelTexts(in: ranked.contentView).contains { $0.hasPrefix("第三季") })
+
+        let compact = cards[1...2].map { card in
+            let cell = HongguoCompactRowCell()
+            cell.configure(with: card)
+            return fit(cell, width: 361).height
+        }
+        XCTAssertEqual(compact[0], 94, accuracy: 0.5)
+        XCTAssertGreaterThan(compact[1], compact[0], "a second title line makes the row taller, not overflow it")
+
+        row.frame.size = row.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        row.layoutIfNeeded()
+        let shot = XCTAttachment(image: UIGraphicsImageRenderer(bounds: row.bounds).image { row.layer.render(in: $0.cgContext) })
+        shot.name = "1753-ios"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     func testDramaEpisodeSheetShowsSeasonBarFromMultiSeasonRoutesAndSwitchesSeasons() throws {
         let client = try makeClient()
         let repo = CoreMediaRepository(client: client)

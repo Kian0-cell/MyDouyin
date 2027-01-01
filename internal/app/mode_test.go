@@ -60,7 +60,7 @@ func (f *fakeHGService) ListEpisodes(context.Context, string) ([]hg.Episode, err
 	return nil, nil
 }
 func (f *fakeHGService) Seasons(context.Context, string) ([]hg.Season, error) { return nil, nil }
-func (f *fakeHGService) ProducerWorks(context.Context, string, string) (hg.Person, hg.Page[hg.Series], error) {
+func (f *fakeHGService) ProducerWorks(context.Context, string, string, string) (hg.Person, hg.Page[hg.Series], error) {
 	return hg.Person{}, hg.Page[hg.Series]{}, nil
 }
 func (f *fakeHGService) SameIP(context.Context, string) ([]string, error) { return nil, nil }
@@ -611,12 +611,11 @@ func TestModeLayoutSettings(t *testing.T) {
 		t.Fatalf("restored order %v shown %v dock off %v", to.modes.ordered(), to.modes.shown(), to.dockOff)
 	}
 
-	a.modes.move(modeYouTube, 1)
-	a.modes.move(modeYouTube, 1)
-	a.modes.move(modeYouTube, 1)
-	a.modes.move(modeYouTube, 1)
+	a.modes.move(modeYouTube, 1) // under B站
+	a.modes.moveGroup("video", 1)
+	a.modes.moveGroup("video", 1)
 	if got := a.modes.ordered(); !slices.Equal(got, modeLayout{}.ordered()) {
-		t.Fatalf("YouTube moved down four: %v", got)
+		t.Fatalf("YouTube under B站, and both under 短视频 and 红果: %v", got)
 	}
 	if order, _ := a.modes.names(); order != nil {
 		t.Fatalf("back in appMode's order the settings keep %q", order)
@@ -819,7 +818,7 @@ func TestModeGroupsBrandMenuTabsAndMemory(t *testing.T) {
 	// Default layout produces the 6 built-in groups with ⌘1..⌘6 (Ctrl+1..Ctrl+6),
 	// and 插件 at ⌘7, which takes every plugin whatever its kind.
 	groups := a.visibleModeGroups()
-	if len(groups) != 7 || groups[6].id != modeGroupPlugin {
+	if len(groups) != 7 || groups[6].key != "plugin" {
 		t.Fatalf("visibleModeGroups() len = %d, want 6 and 插件: %+v", len(groups), groups)
 	}
 	wantSuffix := map[appMode]string{
@@ -972,6 +971,45 @@ func TestModeGroupShortcutRepeatTogglesSiblings(t *testing.T) {
 	}
 }
 
+func TestBrandSwitcherWrapsBelowNarrowBar(t *testing.T) {
+	a, _ := allModesApp(t)
+	modes := a.modes.ordered()
+	for _, m := range modes {
+		a.modes.place(m, "常用")
+	}
+	a.switchMode(pluginMode("dongpian"))
+	tt := newTesterSized(a, 800, 600)
+	tt.Frame()
+	tt.Frame()
+	btn, ok := tt.Find("切换模式")
+	if !ok {
+		t.Fatal("missing switcher")
+	}
+	tt.Move(btn.X+10, btn.Y+10)
+	tt.Frame()
+	rows := map[float32]int{}
+	for _, m := range modes {
+		if m == a.mode {
+			continue
+		}
+		r, ok := tt.Find("切换到 " + a.modeTitle(m))
+		if !ok || r.Y < btn.Y+btn.H || r.X < btn.X || r.X+r.W > 800 {
+			t.Fatalf("%v outside panel below %+v: %+v", m, btn, r)
+		}
+		rows[r.Y]++
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 11 siblings in three rows, got %v", rows)
+	}
+	tt.Move(750, 350)
+	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Frame()
+	if _, found := tt.Find("切换到 MyTikTok"); found {
+		t.Fatal("quick switcher remained after leaving")
+	}
+}
+
 func TestBrandSwitcherHoverSiblingQuickTabAndAlignment(t *testing.T) {
 	a, tt := allModesApp(t)
 
@@ -986,7 +1024,7 @@ func TestBrandSwitcherHoverSiblingQuickTabAndAlignment(t *testing.T) {
 		t.Fatal("sibling quick-tab shown before hovering brand switcher")
 	}
 
-	// Hover brand switcher: sibling pill appears to its right without shifting X or Y.
+	// Quick switches must stay below the bar even when there is space beside the logo.
 	tt.Move(btn.X+btn.W/2, btn.Y+btn.H/2)
 	tt.Frame()
 	btnHover, _ := tt.Find("切换模式")
@@ -994,12 +1032,17 @@ func TestBrandSwitcherHoverSiblingQuickTabAndAlignment(t *testing.T) {
 		t.Fatalf("hovered brand switcher moved to (%v,%v), want (%v,%v)", btnHover.X, btnHover.Y, a.brandMenuLeft(), btn.Y)
 	}
 	sibBtn, ok := tt.Find("切换到 MyTikTok")
-	if !ok || sibBtn.X < btnHover.X+btnHover.W {
+	if !ok || sibBtn.Y < btnHover.Y+btnHover.H || sibBtn.X < btnHover.X {
 		t.Fatalf("sibling quick-tab missing or misplaced: sib=%+v ok=%v brand=%+v", sibBtn, ok, btnHover)
 	}
 
-	// Moving right onto sibling pill keeps it open and clicking switches directly.
+	// Moving across the gap and resting on a pill keeps it open.
+	tt.Move(btn.X+10, btn.Y+btn.H+2)
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
 	tt.Move(sibBtn.X+sibBtn.W/2, sibBtn.Y+sibBtn.H/2)
+	tt.Frame()
+	tt.Advance(time.Second)
 	tt.Frame()
 	if err := tt.Click("切换到 MyTikTok"); err != nil {
 		t.Fatal(err)
@@ -1188,7 +1231,7 @@ func TestPluginGroupCyclingAndHideByStringID(t *testing.T) {
 	// Every plugin goes to 插件, whatever group its manifest names: the built-in
 	// groups keep their own modes alone (#plugin crowding).
 	pg, ok := a.visibleModeGroupOf(novaMode)
-	if !ok || pg.id != modeGroupPlugin || !slices.Equal(pg.modes, []appMode{dpMode, wrMode, novaMode}) {
+	if !ok || pg.key != "plugin" || !slices.Equal(pg.modes, []appMode{dpMode, wrMode, novaMode}) {
 		t.Fatalf("插件 modes = %+v, want [dongpian weread novavod]", pg.modes)
 	}
 	if g, _ := a.visibleModeGroupOf(modeRenren); !slices.Equal(g.modes, []appMode{modeRenren, modeTVBox}) {

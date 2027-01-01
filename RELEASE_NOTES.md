@@ -1,12 +1,11 @@
-## v0.3.65
+## v0.3.66
 
-- **全面上线自研 Rust 内核 `Xo`（桌面端 + iOS 端正式切换接入）**：
-  - 全新构建 7-crate Rust 内核工作区 `xo/`（协议层 `xo-protocol`、AES-256-GCM 加密会话库与原子存储 `xo-storage`、HTTP/2 Range / HLS / SSRF 防护图片回环代理 `xo-media`、全平台深度协议 `xo-providers`、异步 HTTP/WebSocket 引擎 `xo-server`、零开销 C-ABI `xo-ffi` 与自检 CLI `xo-cli`），冷启动仅 ~7 ms；
-  - 补全抖音（Web 搜索 / 评论与楼中楼 / 直播解析 / 纯 Rust Protobuf 直播弹幕）、B站（WBI 签名 / 搜索 / 播放 / XML 弹幕）、YouTube（InnerTube 4K/2K 自适应流与官方字幕）、聚合直播（B站/斗鱼/虎牙/抖音 + B站直播二进制帧）、红果短剧（多清晰度 `video_model`）、番茄小说（目录与段落阅读器）及 TVBox（MacCMS 多线路与片源原子持久化）；
-  - 桌面端零 CGO 动态加载 `xo_core.dll`，iOS 端默认切换 `scripts/build-xo-core.sh` 构建免改签名的 `MyDouyinCore.xcframework`（并彻底修复 `internal/media/eq.go` 在 `GOOS=ios` 下误拉 `mygo`/`purego` 依赖的构建报错）。
-- **纯 Rust 抖音 `a_bogus` 签名 + 30 秒零常驻 WebView2 + 7 天加密验证密库**：
-  - 将国密 SM3 + `a_bogus` + `msToken` 算法完整迁移至 Xo Rust 内核并导出进程内 C-ABI `XoCoreSignDouyin`（< 30 µs，零浏览器纯算）；
-  - 隐藏 WebView2 空闲 30 秒自动销毁进程树、切出抖音模式立即回收（日常从 9 进程降至 1 进程，释放 ~47 MB 内存 / 208 线程 / 4,102 句柄），仅在扫码登录或风控验证时按需唤起；
-  - 统一验证通行期与 Token 留存期为 **7 天**，同步双写 `verify-state.json` 与 Xo AES-256-GCM 加密密库，销毁 WebView2 与重启均无损续期；温和收紧 Go GC 目标至 `65%` 减少主进程闲置堆膨胀。
-- **2K / 4K 高帧率播放与 D3D11 超分稳定性全面优化**：
-  - 移除逐帧 `ctxClearState()` 改为轻量 SRV/RTV 解绑，将 DXGI KeyedMutex 提前至解码/VSR 之前并以 0 ms 快探空闲 3 槽纹理环，消除 4K 重复 GPU 渲染；引入 ≥45fps 三倍轮询、离群点阻尼 PTS 帧率平滑与适配 4 GB 显存的 10-Tap `psFast` 路径，显著改善 2K/4K 掉帧与卡顿。
+- **无损合并上游至 `v0.3.47`（含百余项桌面端/移动端体验与稳定性更新）**：
+  - 抖音纯 Go 上报观看历史与统计（`guard.json`）、纯 Go 优先搜索与评论/楼中楼回复树、轻量级 `readSignPage` 兜底，进一步消除隐藏 WebView 峰值；
+  - 聚合直播升级：虎牙直播官方签名防两分钟花屏、斗鱼弹幕自动换端口、关注独立频道与分平台浏览、多宫格旋转与拖动互换格子、独立窗口任意拖动与最小化后台持续同步、左栏开播时长与直播历史；
+  - 红果桌面版支持发表评论/回复/剧评与观看时长统计，YouTube 评论总数修复与首页原生推荐顺序/语言地区选择，桌面端同组模式多行悬停面板、小窗防误全屏与网盘影视音轨/排序/集号增强；
+  - **100% 完整保留全部自研功能**：Xo Rust 内核与全平台深度协议、30 秒零常驻 WebView2 + 7 天加密验证密库、零液态玻璃胶囊桌面 UI、iOS 26 原生液态玻璃、10/14-Tap 4K 超分与 2K/4K 帧率稳帧、四层跳广告、免 AI 硬字幕 OCR、Smooth SMTC、10 段 EQ、56 MiB 封面缓存与 Cloudflare R2 加速更新。
+- **桌面端热更新自动静默同步 `xo_core.dll`（彻底免手动放 DLL）**：
+  - 热更新替换 `XoDouyin.exe` 时自动从 Cloudflare R2（`xo.976896.xyz`）满速拉取对应版本 `xo_core.dll`，校验精确字节数与 PE `MZ` 头后原子替换（已加载时自动改名 `.old` 或暂存 `.new` 于下次启动映射前晋升），旧版缺 DLL 时亦自动后台补齐。
+- **修复 iOS Xo Rust `libxo_core.a` 符号裁剪导致 `build-xo-core.sh` 退出码 1 的问题**：
+  - `xo/Cargo.toml` 改为 `strip = "debuginfo"`（保留静态库 C-ABI 导出符号供 `nm -gU` 与 Xcode 链接），清除 2 条无效 `workspace.package` 警告，并加固 `scripts/build-xo-core.sh` 符号校验与 `xcodebuild` 诊断输出。

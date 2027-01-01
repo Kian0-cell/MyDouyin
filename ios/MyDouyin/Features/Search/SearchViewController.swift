@@ -1111,6 +1111,12 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
             }
             self.isSearching = false
             self.rebuildSections()
+            // The accounts and live rooms go above the videos, which did not wait for them (#1690).
+            guard let rest = self.results.first(where: { !$0.restCursor.isEmpty })?.restCursor,
+                  let more = try? await self.store.media().search(query: query, mode: mode, cursor: rest).filter({ !$0.items.isEmpty }),
+                  !Task.isCancelled, !more.isEmpty else { return }
+            self.results = more + self.results
+            self.rebuildSections()
         }
         rebuildSections()
     }

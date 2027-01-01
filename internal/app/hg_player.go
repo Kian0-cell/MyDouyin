@@ -20,6 +20,7 @@ import (
 	"douyin/internal/aisub"
 	"douyin/internal/dy"
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 	"douyin/internal/media"
 )
 
@@ -211,6 +212,11 @@ type hgPlayer struct {
 	prefetchAhead *hgAhead // the next episode, opened before this one ends
 	prefetchGen   int
 	frozenAt      time.Time // when an episode was last opened again for a frozen picture
+
+	// Where the picture was, and when, as its watch time was last counted
+	// (#1903); countedAt is zero while it does not play.
+	countedPos time.Duration
+	countedAt  time.Time
 
 	// Danmaku playback state.
 	danmaku   []hg.Danmaku
@@ -1146,7 +1152,7 @@ func (a *app) hgPlayEpisode(idx int) {
 
 	hp.clearDanmaku()
 	hp.dmGen++
-	hp.epComments = newHGCommentFeed(hp.series.ID, ep.ID)
+	hp.showEpisodeComments(ep.ID)
 	if hp.seriesComments == nil || hp.seriesComments.seriesID != hp.series.ID {
 		hp.seriesComments = newHGCommentFeed(hp.series.ID, "")
 	}
@@ -1473,6 +1479,11 @@ func openStreamPlayers(ctx context.Context, rawURL string, opts media.StreamOpti
 		err = ctx.Err()
 	} else if ctx.Err() != nil {
 		err = ctx.Err()
+		// Whether the CDN sent nothing or the system's player made nothing of
+		// what it sent (#1831).
+		if diag, _ := stream.LoopbackStallDiagnostic("not ready in time"); diag != "" && errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("media: %s", diag)
+		}
 	}
 	if err != nil {
 		pl.close()
@@ -1584,7 +1595,7 @@ func (a *app) hgOpener(quality string, preview bool) func(ctx context.Context, e
 	svc := a.hg.svc
 	// A poster is drawn inline, without a native video surface.
 	native := !preview && a.win != nil && media.NativeAvailable
-	readerFirst := a.hgSourceReader
+	readerFirst := a.hgReaderFirst()
 	customOpen := a.openHGStream != nil
 	openFn := a.openHGStream
 	if openFn == nil {
@@ -1786,7 +1797,7 @@ func (a *app) hgShowEpisode(h *hgApp, hp *hgPlayer, ep hg.Episode, o hgOpened, r
 	hp.finished = false
 
 	startPos := resume
-	if hg.PlayedThrough(startPos, hp.duration()) {
+	if hg.StartsOver(startPos, hp.duration()) {
 		startPos = 0
 	}
 	hp.applySpeed(a.rateOf(modeHongguo))
@@ -1817,6 +1828,7 @@ func (a *app) hgShowEpisode(h *hgApp, hp *hgPlayer, ep hg.Episode, o hgOpened, r
 			hp.openedEpIdx = ep.Index
 			hp.openedPos = startPos
 			hp.savedAt = time.Now()
+			a.hubLast = hub.Item{Source: hub.Hongguo, ID: hp.series.ID} // on the timeline already
 		} else {
 			_ = h.hist.RecordProgressAsync(hp.series, ep, startPos)
 			h.hist.SetListedEpisodes(hp.series.ID, hg.EpisodeTotal(hp.episodes)) // the record may be new
@@ -1865,6 +1877,28 @@ func hgSameLocalEpisode(local hg.WatchEntry, ep hg.Episode) bool {
 	return local.EpisodeIndex > 0 && local.EpisodeIndex == ep.Index
 }
 
+// hgCountWatch adds what hp played since it last counted to the watch time
+// 我的追剧 and 最近观看 show (#1903), once a second, or now as playback stops.
+// Only a picture that moves counts, and no more than it moved: not a stall,
+// the computer's sleep or a seek.
+func (a *app) hgCountWatch(hp *hgPlayer, at time.Duration, now time.Time, stop bool) {
+	if !hp.countedAt.IsZero() {
+		wall := now.Sub(hp.countedAt)
+		if !stop && wall >= 0 && wall < time.Second {
+			return
+		}
+		if moved := at - hp.countedPos; moved > 0 && a.hg.hist != nil && !a.incognitoFor(hub.Hongguo) {
+			// The position steps by frames, so it may be a little behind.
+			played := time.Duration(float64(moved)/a.rateOf(modeHongguo)) + 100*time.Millisecond
+			a.hg.hist.AddWatchTime(min(wall, played))
+		}
+	}
+	hp.countedPos, hp.countedAt = at, now
+	if stop {
+		hp.countedAt = time.Time{}
+	}
+}
+
 // hgCheckpoint saves the current episode playback position to HistoryStore.
 func (a *app) hgCheckpoint(force bool) {
 	h := a.hg
@@ -1880,6 +1914,9 @@ func (a *app) hgCheckpoint(force bool) {
 		return
 	}
 	now := time.Now()
+	if force { // paused, left, or on to another episode
+		a.hgCountWatch(hp, hp.currentPos(), now, true)
+	}
 	if !force && !hp.savedAt.IsZero() && now.Sub(hp.savedAt) < hgCheckpointInterval {
 		return
 	}
@@ -2109,6 +2146,12 @@ func (a *app) hgSeek(hp *hgPlayer, target time.Duration) {
 	} else {
 		target = max(0, target)
 	}
+	// Back in the episode the series is at, it goes on from there: the further
+	// place the account or a paired device has is from before (#1705).
+	ep, _ := hp.currentEpisode()
+	if last, _ := hgMergedProgress(a.hg, hp.series.ID); ep.Index == last.EpisodeIndex && target < last.Position {
+		_ = a.hg.hist.Rewind(hp.series, ep, target)
+	}
 	hp.jump(target)
 	hp.dm.seek(target)
 	a.hgCheckpoint(true)
@@ -2138,7 +2181,7 @@ func (a *app) hgPrefetchEpisode(hp *hgPlayer, ep hg.Episode) {
 	pending := make(chan *hg.Playback, 1)
 	hp.prefetchCh = pending
 	gen, epID, svc, quality := hp.prefetchGen, ep.ID, h.svc, hp.quality
-	prewarm := a.win != nil && a.openHGStream == nil && !a.hgSourceReader
+	prewarm := a.win != nil && a.openHGStream == nil && !a.hgReaderFirst()
 	go func() {
 		pb, err := hgResolvePrefetch(svc, epID, pending)
 		a.postTab(h, func() {
@@ -2160,8 +2203,13 @@ func (a *app) hgPrefetchEpisode(hp *hgPlayer, ep hg.Episode) {
 // Media Engines share one D3D11 device, and Source Reader uses none, so it
 // opens ahead on any GPU.
 func (a *app) hgOpensAhead() bool {
-	return a.hgOpenAhead && (!a.oneEngine() || a.hgSourceReader)
+	return a.hgOpenAhead && (!a.oneEngine() || a.hgReaderFirst())
 }
+
+// hgReaderFirst reports whether episodes open with Source Reader, which
+// decodes on the CPU, before Media Engine: this computer needs it, or 设置
+// asks for it (#1869).
+func (a *app) hgReaderFirst() bool { return a.hgSourceReader || a.hgSoftDecode }
 
 // oneEngine reports whether to keep to one Media Engine at a time: as 设置
 // says once the user chose there, else as the GPU's driver needs (#1561).
@@ -2301,6 +2349,7 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 	}
 	if hp.seeking {
 		hp.endStallSince = time.Time{}
+		hp.countedAt = time.Time{}
 		if hp.isSeeking() {
 			return
 		}
@@ -2309,21 +2358,25 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 		return
 	}
 	if hp.settleResume(at, now) {
+		hp.countedAt = time.Time{}
 		return
 	}
 	if hp.paused {
 		hp.endStallSince = time.Time{}
+		a.hgCountWatch(hp, at, now, true)
 		return
 	}
 
 	// EOF / episode completion detection.
 	if hp.endedAt(at, dur, now) {
+		a.hgCountWatch(hp, at, now, true)
 		a.hgFinish(hp, at, dur)
 		return
 	}
 
 	hp.lastAt = at
 	hp.resume = at
+	a.hgCountWatch(hp, at, now, false)
 
 	// Periodic progress checkpointing every 2s.
 	a.hgCheckpoint(false)
@@ -2336,7 +2389,7 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 			if hp.prefetchCh == nil && (at >= dur*3/4 || at >= hgPrefetchAfter && left <= hgPrefetchLeft) {
 				a.hgPrefetchEpisode(hp, nextEp)
 			}
-		} else if a.hgOpensAhead() && hp.prefetchPB != nil && hp.prefetchAhead == nil && left <= onOff(a.hgSourceReader, hgAheadReaderLeft, hgAheadLeft) {
+		} else if a.hgOpensAhead() && hp.prefetchPB != nil && hp.prefetchAhead == nil && left <= onOff(a.hgReaderFirst(), hgAheadReaderLeft, hgAheadLeft) {
 			a.hgOpenEpisodeAhead(hp, nextEp)
 		}
 	}
@@ -2656,7 +2709,8 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 		pinned := hp.paused || hp.dragging ||
 			(len(hp.episodes) == 0 && (hp.series.IsUpcoming() || hp.listLoaded)) ||
 			hp.errInfo.Kind != hg.ErrKindNone || hp.listErr.Kind != hg.ErrKindNone ||
-			hp.qualityOpen || hp.speedOpen || hp.volumeOpen || hp.subtitleOpen || hp.dmSettingsOpen || overBar || overOverlay
+			hp.qualityOpen || hp.speedOpen || hp.volumeOpen || hp.subtitleOpen || hp.dmSettingsOpen ||
+			c.Focused(hp.dmBox) || overBar || overOverlay // hidden, the bar would take the box and its focus away (#1905)
 		epKey := hp.epKey(hp.epIdx)
 		wantControls, hideIn := hp.hud.want(now, px, py, over, pinned)
 		a.clearStage = true

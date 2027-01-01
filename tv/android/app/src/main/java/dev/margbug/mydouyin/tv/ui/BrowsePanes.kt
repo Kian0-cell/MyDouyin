@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -72,7 +73,6 @@ import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.Shelf
-import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.phone.LoadMoreNearEnd
@@ -83,6 +83,10 @@ import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 @OptIn(ExperimentalFoundationApi::class)
 private val ColumnPivot = PivotSpec(0.42f)
+
+/** Under 远距离 a card can be taller than what the filters leave of the page: its title shows then. */
+@OptIn(ExperimentalFoundationApi::class)
+private val FarColumnPivot = PivotSpec(0.42f, showEnd = true)
 
 @OptIn(ExperimentalFoundationApi::class)
 private val RowPivot = PivotSpec(0.2f)
@@ -153,7 +157,7 @@ internal fun ModeSearchBar(vm: AppViewModel, info: ModeInfo, tab: ChannelTab, ch
                     PillButton(
                         channel.title,
                         onClick = {
-                            vm.selectChannel(channel)
+                            vm.pressChannel(channel)
                             vm.intent(UiIntent.EnterContent)
                         },
                         modifier = if (current) Modifier.focusRequester(channelFocus) else Modifier,
@@ -174,7 +178,7 @@ internal fun ModeSearchBar(vm: AppViewModel, info: ModeInfo, tab: ChannelTab, ch
         }
         if (vm.mode == Mode.HONGGUO) HongguoLayoutButton(vm, Modifier.padding(end = 8.dp))
         if (vm.mode == Mode.YOUTUBE) YouTubeLayoutButton(vm, Modifier.padding(end = 8.dp))
-        if (isTv && vm.mode == Mode.FANQIE) {
+        if (isTv && (vm.mode == Mode.FANQIE || vm.mode == Mode.DOUYIN || vm.mode == Mode.LIVE)) {
             PillButton(
                 text = if (vm.browseRefreshing) "刷新中…" else "刷新",
                 onClick = vm::refreshCurrentBrowseList,
@@ -254,7 +258,7 @@ private fun FeedPane(vm: AppViewModel, tab: ChannelTab) {
             ShelvesFeed(vm, key, tab.id, page, state, filtersExpanded, loading = load !is Load.Ready) { filtersExpanded = !filtersExpanded }
         load is Load.Failed -> {
             val prevFilters = state.previous?.filters.orEmpty()
-            if (vm.isComicMode(vm.mode) && prevFilters.isNotEmpty()) {
+            if ((vm.mode == Mode.LIVE || vm.isComicMode(vm.mode)) && prevFilters.isNotEmpty()) {
                 Column(Modifier.fillMaxSize()) {
                     GridFilters(prevFilters, state.filter, filtersExpanded, { filtersExpanded = !filtersExpanded }, onSelect = vm::setFilter)
                     Box(Modifier.weight(1f).fillMaxSize()) { ErrorPane(vm, load.error) { vm.reloadFeed() } }
@@ -283,12 +287,14 @@ fun HeroBackdrop(vm: AppViewModel) {
 
 @Composable
 private fun HeroHeader(card: MediaCard?, compact: Boolean = false) {
-    Column(Modifier.fillMaxWidth().height(if (compact) 136.dp else 176.dp).padding(top = 4.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
+    // Under 远距离 the rows below need the height more.
+    val far = LocalUiSize.current.far
+    Column(Modifier.fillMaxWidth().height(if (compact || far) 136.dp else 176.dp).padding(top = 4.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
         if (card == null) return@Column
         Text(card.title, style = MaterialTheme.typography.headlineMedium, color = TvColors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
         val meta = listOf(card.score.takeIf { it.isNotEmpty() }?.let { "评分 $it" }, card.badge, card.author, card.subtitle)
             .filter { !it.isNullOrEmpty() }.joinToString("  ·  ")
-        if (meta.isNotEmpty()) Text(meta, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, maxLines = 2, modifier = Modifier.padding(top = 6.dp))
+        if (meta.isNotEmpty()) Text(meta, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, maxLines = if (far) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
         if (card.progressSec > 0) {
             val verb = if (card.source == Mode.XIMALAYA) "听到" else "看到"
             Text(
@@ -298,6 +304,29 @@ private fun HeroHeader(card: MediaCard?, compact: Boolean = false) {
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
+    }
+}
+
+/** Each id with how many times it came before, so a list read again in another order still knows its items. */
+internal fun occurrenceKeys(ids: List<String>): List<String> {
+    val seen = HashMap<String, Int>()
+    return ids.map { id ->
+        val n = seen[id] ?: 0
+        seen[id] = n + 1
+        "$id:$n"
+    }
+}
+
+internal fun cardKeys(cards: List<MediaCard>): List<String> = occurrenceKeys(cards.map { "${it.source.id}:${it.id}" })
+
+/** Scrolls to the card a remote stands on when its list, read again, has moved it out of sight (#1836). */
+@Composable
+internal fun FollowFocusedCard(vm: AppViewModel, focusKeys: List<String>, visible: () -> List<Int>, scrollTo: suspend (Int) -> Unit) {
+    if (!LocalIsTv.current) return
+    LaunchedEffect(focusKeys) {
+        val at = focusKeys.indexOf(vm.restoreFocusKey ?: (vm.focusedTarget as? FocusedTarget.Card)?.focusKey)
+        withFrameNanos { } // laid out as it was left first
+        if (at >= 0 && at !in visible()) scrollTo(at)
     }
 }
 
@@ -324,6 +353,8 @@ private fun ShelvesFeed(
         val extraItems = page.items.filterNot { "${it.source.id}:${it.id}" in shelfKeys }
         if (extraItems.isNotEmpty()) add(Shelf("all", "全部", extraItems.first().aspect, extraItems))
     }
+    // 继续观看 joining above keeps the rows below, and the focus in them.
+    val shelfKeys = occurrenceKeys(shelves.map { it.id })
     val compact = LocalCompactTouch.current
     Column(Modifier.fillMaxSize()) {
         if (compact) {
@@ -363,7 +394,7 @@ private fun ShelvesFeed(
         val listState = rememberLazyListState()
         // Keyed by the rows shown, not the cursor: a page that only lengthens a row must not load the next at once.
         if (page.hasMore && page.items.isEmpty()) LoadMoreNearEnd(listState, key, "${page.shelves.size}") { vm.loadMore(vm.mode, channel) }
-        CompositionLocalProvider(LocalBringIntoViewSpec provides ColumnPivot) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides if (LocalUiSize.current.far) FarColumnPivot else ColumnPivot) {
             LazyColumn(
                 Modifier.fillMaxSize().focusRestorer(),
                 state = listState,
@@ -375,7 +406,7 @@ private fun ShelvesFeed(
                 ),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                itemsIndexed(shelves, key = { i, s -> "${s.id}:$i" }) { row, shelf -> ShelfRow(vm, key, channel, shelf, first = row == 0) }
+                itemsIndexed(shelves, key = { i, _ -> shelfKeys[i] }) { row, shelf -> ShelfRow(vm, key, channel, shelf, first = row == 0) }
             }
         }
     }
@@ -387,6 +418,9 @@ private fun ShelfRow(vm: AppViewModel, key: String, channel: String, shelf: Shel
     val aspect = if (vm.modeInfo().isVertical && shelf.aspect == Aspect.LANDSCAPE) Aspect.VERTICAL else shelf.aspect
     val rowState = rememberLazyListState()
     if (shelf.hasMore) LoadMoreNearEnd(rowState, "$key/${shelf.id}", shelf.cursor) { vm.loadMoreShelf(vm.mode, channel, shelf.id) }
+    val cardKeys = remember(shelf.items) { cardKeys(shelf.items) }
+    val focusKeys = remember(cardKeys) { cardKeys.map { "$key/${shelf.id}/$it" } }
+    FollowFocusedCard(vm, focusKeys, { rowState.layoutInfo.visibleItemsInfo.map { it.index } }, { rowState.scrollToItem(it) })
     Column {
         SectionTitle(shelf.title)
         CompositionLocalProvider(LocalBringIntoViewSpec provides RowPivot) {
@@ -396,8 +430,8 @@ private fun ShelfRow(vm: AppViewModel, key: String, channel: String, shelf: Shel
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 contentPadding = PaddingValues(vertical = 10.dp, horizontal = 6.dp),
             ) {
-                itemsIndexed(shelf.items, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, card ->
-                    val focusKey = "$key/${shelf.id}/${card.id}/$i"
+                itemsIndexed(shelf.items, key = { i, _ -> cardKeys[i] }) { i, card ->
+                    val focusKey = focusKeys[i]
                     MediaCardView(
                         card = card,
                         aspect = aspect,
@@ -428,10 +462,10 @@ internal fun gridFeedAspect(
     else -> Aspect.LANDSCAPE
 }
 
-internal fun hongguoColumns(width: Dp, isTv: Boolean, list: Boolean): Int {
+internal fun hongguoColumns(width: Dp, isTv: Boolean, list: Boolean, size: UiSize = UiSize()): Int {
     val minWidth = when {
         list -> if (isTv) 320.dp else 272.dp
-        isTv -> 120.dp
+        isTv -> size.forCard(120.dp)
         else -> 90.dp
     }
     return tabletColumns(width, minWidth, 12.dp)
@@ -444,13 +478,19 @@ internal fun hongguoColumns(width: Dp, isTv: Boolean, list: Boolean): Int {
  */
 internal fun feedGridColumns(
     mode: Mode, width: Dp, inset: Dp, aspect: Aspect, isTv: Boolean, hongguoList: Boolean, youtubeList: Boolean, spacing: Dp,
-    shortCoversLarge: Boolean = false,
+    shortCoversLarge: Boolean = false, size: UiSize = UiSize(),
 ): Int = when {
-    mode == Mode.HONGGUO -> hongguoColumns(width - inset * 2, isTv, hongguoList)
+    mode == Mode.HONGGUO -> hongguoColumns(width - inset * 2, isTv, hongguoList, size)
     mode == Mode.YOUTUBE && youtubeList -> 1
-    isTv -> if (aspect == Aspect.LANDSCAPE) 4 else 6
+    isTv -> tvGridColumns(aspect, size)
     aspect == Aspect.VERTICAL && !shortCoversLarge && width >= DenseShortGridMinWidth && width < CompactTouchWidth -> 3
     else -> touchGridColumns(width, aspect, spacing)
+}
+
+/** Cards per row of a TV's page-wide grid. */
+internal fun tvGridColumns(aspect: Aspect, size: UiSize): Int = when {
+    aspect == Aspect.LANDSCAPE -> if (size.far) 3 else 4
+    else -> if (size.far) 4 else 6
 }
 
 /** Below this a phone keeps two columns of 9:16 covers: three would leave a title too few characters a line. */
@@ -509,7 +549,7 @@ internal fun GridFilters(
         @Composable
         fun FilterRow(group: FilterGroup, showToggle: Boolean = false) {
             Row(Modifier.filterRowFocus(groups.indexOf(group)), verticalAlignment = Alignment.CenterVertically) {
-                Text(group.label, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.width(56.dp))
+                Text(group.label, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.width(LocalUiSize.current.forText(56.dp)))
                 if (showToggle) {
                     val count = activeExtraFilterCount(groups, filter)
                     val label = when {
@@ -575,7 +615,7 @@ private fun GridFeed(
             }
         }
         if (!isTv || state.hongguoThemes == null) {
-            GridFilters(page.filters, state.filter, filtersExpanded, toggleFilters, sideBySide = shortLandscape, onSelect = vm::setFilter)
+            GridFilters(page.filters, state.filter, filtersExpanded, toggleFilters, sideBySide = shortLandscape, allRows = mode == Mode.LIVE, onSelect = vm::setFilter)
         }
         if (mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "reservations" && items.isNotEmpty()) {
             Text(
@@ -613,7 +653,7 @@ private fun GridFeed(
             if (empty.showFanqieLoginActions) {
                 StatusMessage(
                     empty.message,
-                    actionLabel = if (!isTv && WebLoginSite.forMode(Mode.FANQIE) != null) "网页登录" else "登录番茄小说",
+                    actionLabel = if (!isTv && vm.modeInfo(Mode.FANQIE).webLogins.isNotEmpty()) "网页登录" else "登录番茄小说",
                     onAction = { vm.startLogin(Mode.FANQIE, preferWeb = !isTv) },
                     secondLabel = "桌面伴侣同步",
                     onSecond = { vm.showPage(Page.COMPANION) },
@@ -626,10 +666,13 @@ private fun GridFeed(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val inset = if (LocalCompactTouch.current) 0.dp else 6.dp
             val list = hongguo && vm.hongguoList
-            val columns = feedGridColumns(mode, maxWidth, inset, aspect, isTv, vm.hongguoList, vm.youtubeList, if (hongguo) 12.dp else 16.dp, vm.shortCoversLarge)
+            val columns = feedGridColumns(mode, maxWidth, inset, aspect, isTv, vm.hongguoList, vm.youtubeList, if (hongguo) 12.dp else 16.dp, vm.shortCoversLarge, LocalUiSize.current)
             val dense = !isTv && aspect == Aspect.VERTICAL && columns >= 3 && maxWidth < CompactTouchWidth
             val spacing = if (hongguo) 12.dp else if (dense) 8.dp else 16.dp
             val grid = rememberLazyGridState()
+            val cardKeys = remember(items) { cardKeys(items) }
+            val focusKeys = remember(cardKeys) { cardKeys.map { "$key/grid/$it" } }
+            FollowFocusedCard(vm, focusKeys, { grid.layoutInfo.visibleItemsInfo.map { it.index } }, { grid.scrollToItem(it) })
             var handledRefreshGeneration by remember(key) { mutableIntStateOf(vm.browseRefreshGeneration) }
             LaunchedEffect(vm.browseRefreshGeneration, key) {
                 val generation = vm.browseRefreshGeneration
@@ -648,7 +691,7 @@ private fun GridFeed(
                     }
                 }
             }
-            CompositionLocalProvider(LocalBringIntoViewSpec provides ColumnPivot) {
+            CompositionLocalProvider(LocalBringIntoViewSpec provides if (LocalUiSize.current.far) FarColumnPivot else ColumnPivot) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
                     modifier = Modifier.fillMaxSize().focusRestorer(),
@@ -662,8 +705,8 @@ private fun GridFeed(
                     horizontalArrangement = Arrangement.spacedBy(spacing),
                     verticalArrangement = Arrangement.spacedBy(if (hongguo || dense) 12.dp else 18.dp),
                 ) {
-                    itemsIndexed(items, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, card ->
-                        val focusKey = "$key/grid/${card.id}/$i"
+                    itemsIndexed(items, key = { i, _ -> cardKeys[i] }) { i, card ->
+                        val focusKey = focusKeys[i]
                         val cardLongClick: (() -> Unit)? = when {
                             card.cover.isNotBlank() || card.isHongguoReservation -> ({ vm.openCardMenu(card, focusKey, items, key) })
                             mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "recent" -> ({
@@ -676,7 +719,7 @@ private fun GridFeed(
                             else -> null
                         }
                         MediaCardView(
-                            card = card,
+                            card = vm.hongguoReservations.marked(card),
                             aspect = if (youtubeList) Aspect.LANDSCAPE else aspect,
                             width = null,
                             compactRow = list,
@@ -728,7 +771,11 @@ internal fun gridEmptyState(
     }
     if (mode == Mode.LIVE) {
         return GridEmptyState(
-            if (tabId.startsWith("rec_")) "暂时没有热门直播" else "还没有开播的关注主播\n可以去「虎牙热门」「Twitch热门」「Kick热门」「SOOP热门」等频道逛逛，或搜索主播名、直播间链接来关注",
+            when {
+                tabId.startsWith("rec_") -> if (filter["area0"].isNullOrEmpty()) "暂时没有热门直播" else "这个分类暂时没有直播"
+                filter["follow"]?.let { it != "live" } == true -> "这里还没有关注的主播"
+                else -> "还没有开播的关注主播\n可以去虎牙、斗鱼、B站等平台逛逛，或搜索主播名、直播间链接来关注"
+            },
         )
     }
     if (mode == Mode.BILI && tabId == "mine" && filter["tab"] == "collections") {
