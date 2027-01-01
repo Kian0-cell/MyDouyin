@@ -237,6 +237,21 @@ pub extern "C" fn MyDouyinCoreFreeString(ptr: *mut c_char) {
     XoCoreFreeString(ptr)
 }
 
+// Keep all C-ABI entry points anchored so LTO / staticlib dead-code passes never drop them.
+#[repr(transparent)]
+struct ExportPtr(*const ());
+unsafe impl Sync for ExportPtr {}
+
+#[used]
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 6] = [
+    ExportPtr(MyDouyinCoreStart as *const ()),
+    ExportPtr(MyDouyinCoreStop as *const ()),
+    ExportPtr(MyDouyinCoreTrim as *const ()),
+    ExportPtr(MyDouyinCoreSuspend as *const ()),
+    ExportPtr(MyDouyinCoreResume as *const ()),
+    ExportPtr(MyDouyinCoreFreeString as *const ()),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

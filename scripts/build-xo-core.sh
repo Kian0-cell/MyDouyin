@@ -54,22 +54,30 @@ for slice in "${SLICES[@]}"; do
 
   echo "==> Building Xo Rust Core ($slice -> $target)"
   rustup target add "$target" >/dev/null 2>&1 || true
-  cargo build --release -p xo-ffi --target "$target"
+  # Build a pure native Mach-O staticlib with LTO & strip disabled so every
+  # #[unsafe(no_mangle)] C-ABI symbol stays intact in libxo_core.a (Xcode strips
+  # the final app binary at link time).
+  CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none \
+    cargo rustc --release --lib -p xo-ffi --target "$target" --crate-type staticlib
 
   lib="$ROOT/xo/target/$target/release/libxo_core.a"
   [[ -f "$lib" ]] || { echo "missing static library: $lib" >&2; exit 1; }
 
-  # Verify exported C-ABI symbols (keep grep guarded against pipefail if nm format varies).
-  syms="$(nm -gU "$lib" 2>/dev/null | awk '{print $NF}' | grep '^_MyDouyinCore' | sort -u || true)"
+  # Always use Xcode's Apple nm (-gU = global + defined-only), never GNU nm.
+  NM="$(xcrun --find nm 2>/dev/null || command -v nm)"
+  syms="$("$NM" -gU "$lib" 2>/dev/null | awk '{print $NF}' | grep '^_MyDouyinCore' | sort -u || true)"
   want="$(printf '%s\n' "${SYMBOLS[@]}")"
   if [[ "$syms" != "$want" ]]; then
     echo "ERROR: $lib exported MyDouyinCore symbols mismatch:" >&2
+    echo "NM=$NM" >&2
+    ls -lh "$lib" >&2 || true
+    file "$lib" >&2 || true
     echo "--- got ---" >&2
     echo "$syms" >&2
     echo "--- want ---" >&2
     echo "$want" >&2
-    echo "--- sample nm output ---" >&2
-    nm -gU "$lib" 2>/dev/null | grep -iE 'MyDouyinCore|XoCore' | head -n 30 >&2 || true
+    echo "--- nm stderr / sample ---" >&2
+    "$NM" -gU "$lib" 2>&1 | grep -iE 'MyDouyinCore|XoCore|error|warning|no symbols' | head -n 40 >&2 || true
     exit 1
   fi
   echo "    $(du -h "$lib" | cut -f1 | tr -d ' ')  ${lib#$ROOT/}  (${#SYMBOLS[@]} MyDouyinCore + XoCore symbols)"
