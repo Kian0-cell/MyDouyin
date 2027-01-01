@@ -36,13 +36,13 @@ pub fn probe_media_foundation() -> MfProbe {
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     };
     use windows::Win32::Media::MediaFoundation::{
-        MFCreateAttributes, MFCreateDXGIDeviceManager, MFShutdown, MFStartup,
-        MFSTARTUP_LITE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+        MFCreateAttributes, MFCreateDXGIDeviceManager, MFStartup, MFSTARTUP_FULL,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
+    if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
         return MfProbe {
             error: format!("MFStartup failed: {e}"),
             ..Default::default()
@@ -100,8 +100,6 @@ pub fn probe_media_foundation() -> MfProbe {
                 .as_ref()
                 .is_some_and(|a| a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).is_ok())
     };
-
-    let _ = unsafe { MFShutdown() };
 
     MfProbe {
         ready: true,

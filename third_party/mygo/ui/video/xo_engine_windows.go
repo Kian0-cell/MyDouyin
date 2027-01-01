@@ -122,6 +122,11 @@ func (e *xoEngine) wakePump() {
 			if !ok {
 				continue
 			}
+			e.mu.Lock()
+			if !e.closed {
+				e.lastPkt = pkt
+			}
+			e.mu.Unlock()
 			if pkt.FrameSeq != seenSeq || pkt.State != seenState {
 				seenSeq = pkt.FrameSeq
 				seenState = pkt.State

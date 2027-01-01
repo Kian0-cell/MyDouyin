@@ -1413,13 +1413,117 @@ impl XoByteSource for HttpRangeByteSource {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Auto-Resolver: Picks HLS / FLV / Range HTTP / Native File
+// 5b. Non-Seekable HTTP Streaming Byte Source (for chunked loopback fMP4/TS)
+// ---------------------------------------------------------------------------
+
+pub struct HttpStreamingByteSource {
+    pipe: Arc<LiveBytePipe>,
+    mime: String,
+    head_buf: Mutex<Vec<u8>>,
+    stream_pos: Mutex<u64>,
+}
+
+impl HttpStreamingByteSource {
+    pub fn open(url: &str, initial_mime: &str) -> Result<Arc<Self>, String> {
+        let client = build_http_client(is_loopback_url(url));
+        let url_owned = url.to_string();
+        let pipe = LiveBytePipe::new();
+        let mime = if initial_mime.starts_with("video/") || initial_mime.starts_with("audio/") {
+            initial_mime.split(';').next().unwrap_or("video/mp4").trim().to_string()
+        } else {
+            "video/mp4".to_string()
+        };
+        let src = Arc::new(Self {
+            pipe: pipe.clone(),
+            mime,
+            head_buf: Mutex::new(Vec::new()),
+            stream_pos: Mutex::new(0),
+        });
+        let pipe_bg = pipe.clone();
+        io_runtime().spawn(async move {
+            let resp = match client.get(&url_owned).send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    pipe_bg.fail(format!("stream HTTP {} for {url_owned}", r.status()));
+                    return;
+                }
+                Err(e) => {
+                    pipe_bg.fail(format!("stream GET {url_owned}: {e}"));
+                    return;
+                }
+            };
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if pipe_bg.is_closed() {
+                    return;
+                }
+                match chunk {
+                    Ok(bytes) => {
+                        if !bytes.is_empty() && !pipe_bg.push(&bytes) {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        pipe_bg.fail(format!("stream read {url_owned}: {e}"));
+                        return;
+                    }
+                }
+            }
+            pipe_bg.finish();
+        });
+        Ok(src)
+    }
+}
+
+impl XoByteSource for HttpStreamingByteSource {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, String> {
+        let head = self.head_buf.lock();
+        if (offset as usize) < head.len() {
+            let off = offset as usize;
+            let n = dst.len().min(head.len() - off);
+            dst[..n].copy_from_slice(&head[off..off + n]);
+            return Ok(n);
+        }
+        drop(head);
+
+        let n = self.pipe.read_blocking(dst)?;
+        if n > 0 {
+            let mut pos = self.stream_pos.lock();
+            let mut head = self.head_buf.lock();
+            if head.len() < HLS_HEAD_CACHE_MAX && *pos == head.len() as u64 {
+                let keep = n.min(HLS_HEAD_CACHE_MAX - head.len());
+                head.extend_from_slice(&dst[..keep]);
+            }
+            *pos += n as u64;
+        }
+        Ok(n)
+    }
+
+    fn len(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn content_type(&self) -> &str {
+        &self.mime
+    }
+
+    fn close(&self) {
+        self.pipe.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Auto-Resolver: Picks HLS / FLV / Range HTTP / Streaming HTTP / Native File
 // ---------------------------------------------------------------------------
 
 /// Resolves a media URL to a custom Rust `XoByteSource` when needed:
 /// - `.m3u8` / `.m3u` -> `HlsByteSource` (Douyin/Bili/LiveHub/TVBox live & VOD HLS)
 /// - `.flv` -> `FlvLiveByteSource` (Douyin/Bili/Huya/Douyu HTTP-FLV -> live fMP4)
-/// - `http://127.0.0.1` loopback or seekable HTTP -> `HttpRangeByteSource` (bypasses proxy & Win11 26H2)
+/// - `http://127.0.0.1` loopback or seekable HTTP -> `HttpRangeByteSource` / `HttpStreamingByteSource` (bypasses system proxy & Win11 26H2)
 /// - `file://` / local paths -> `None` (opened directly by MF native file reader)
 pub fn resolve_stream_source(raw_url: &str) -> Result<Option<Arc<dyn XoByteSource>>, String> {
     let trimmed = raw_url.trim();
@@ -1449,12 +1553,16 @@ pub fn resolve_stream_source(raw_url: &str) -> Result<Option<Arc<dyn XoByteSourc
         if let Ok(Some(range_src)) = HttpRangeByteSource::try_open(trimmed) {
             return Ok(Some(range_src));
         }
-        // Content-Type sniff fallback for extensionless HLS/FLV URLs (e.g. TVBox / proxy live routes)
+        // Content-Type sniff fallback for extensionless HLS/FLV/live fMP4/TS URLs (e.g. TVBox / proxy live routes)
         if let Ok(kind) = sniff_live_url_kind(trimmed) {
             match kind {
                 SniffedKind::Hls => return Ok(Some(HlsByteSource::open(trimmed)?)),
                 SniffedKind::Flv => return Ok(Some(FlvLiveByteSource::open(trimmed)?)),
-                SniffedKind::Other => {}
+                SniffedKind::Other(mime) => {
+                    if is_loopback_url(trimmed) {
+                        return Ok(Some(HttpStreamingByteSource::open(trimmed, &mime)?));
+                    }
+                }
             }
         }
     }
@@ -1465,7 +1573,7 @@ pub fn resolve_stream_source(raw_url: &str) -> Result<Option<Arc<dyn XoByteSourc
 enum SniffedKind {
     Hls,
     Flv,
-    Other,
+    Other(String),
 }
 
 fn sniff_live_url_kind(url: &str) -> Result<SniffedKind, String> {
@@ -1497,8 +1605,15 @@ fn sniff_live_url_kind(url: &str) -> Result<SniffedKind, String> {
             if first.starts_with(b"FLV\x01") {
                 return Ok(SniffedKind::Flv);
             }
+            if ct.is_empty() || ct.contains("octet-stream") {
+                return Ok(SniffedKind::Other(detect_mime_from_magic(&first).to_string()));
+            }
         }
-        Ok(SniffedKind::Other)
+        Ok(SniffedKind::Other(if ct.is_empty() {
+            "video/mp4".to_string()
+        } else {
+            ct
+        }))
     })
 }
 

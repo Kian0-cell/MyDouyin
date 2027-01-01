@@ -10,23 +10,21 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use windows::core::{implement, Error, Interface, IUnknown, Result, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT, PWSTR};
-use windows_core::AsImpl;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER};
 use windows::Win32::Media::MediaFoundation::{
     IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFAttributes_Impl, IMFByteStream,
     IMFByteStream_Impl, MFCreateAsyncResult, MFCreateAttributes, MFInvokeCallback,
     MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_REMOTE, MFBYTESTREAM_IS_SEEKABLE,
-    MFBYTESTREAM_SEEK_ORIGIN, MF_ATTRIBUTE_TYPE, MF_BYTESTREAM_CONTENT_TYPE, msoBegin, msoCurrent,
+    MFBYTESTREAM_SEEK_ORIGIN, MF_ATTRIBUTE_TYPE, MF_BYTESTREAM_CONTENT_TYPE,
+    MF_BYTESTREAM_ORIGIN_NAME, msoBegin, msoCurrent,
 };
 
 use crate::stream_source::XoByteSource;
 
-/// Lightweight COM wrapper holding a read byte count inside `IMFAsyncResult` state.
-#[implement]
-struct ReadResultState {
-    bytes_read: u32,
-    hr: HRESULT,
-}
+/// Custom attribute GUIDs stored inside a standard MF `IMFAttributes` object attached to
+/// `IMFAsyncResult` (`punkObject`) for 100% safe, zero-UB `BeginRead` -> `EndRead` handoff.
+const ATTR_READ_BYTES: GUID = GUID::from_u128(0x9a41_7c2e_8f01_4d2a_b93c_1f08_7b22_0001);
+const ATTR_READ_HR: GUID = GUID::from_u128(0x9a41_7c2e_8f01_4d2a_b93c_1f08_7b22_0002);
 
 #[implement(IMFByteStream, IMFAttributes)]
 pub struct XoComByteStream {
@@ -40,11 +38,23 @@ pub struct XoComByteStream {
 impl XoComByteStream {
     pub fn create(src: Arc<dyn XoByteSource>) -> Result<IMFByteStream> {
         let mut attrs_opt: Option<IMFAttributes> = None;
-        unsafe { MFCreateAttributes(&mut attrs_opt, 2)? };
+        unsafe { MFCreateAttributes(&mut attrs_opt, 4)? };
         let attrs = attrs_opt.ok_or_else(|| Error::from(E_FAIL))?;
-        let ct = HSTRING::from(src.content_type());
+        let mime = src.content_type();
+        let ct = HSTRING::from(mime);
+        let origin_ext = match mime {
+            "video/mp2t" => "stream.ts",
+            "video/webm" => "stream.webm",
+            "video/quicktime" => "stream.mov",
+            "audio/mpeg" => "stream.mp3",
+            "audio/ogg" => "stream.ogg",
+            "audio/mp4" => "stream.m4a",
+            _ => "stream.mp4",
+        };
+        let origin = HSTRING::from(origin_ext);
         unsafe {
             let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &ct);
+            let _ = attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &origin);
         }
         let obj = Self {
             src,
@@ -107,8 +117,12 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
     }
 
     fn SetCurrentPosition(&self, qwposition: u64) -> Result<()> {
+        if let Some(len) = self.src.len() {
+            if qwposition > len {
+                return Err(Error::from(E_INVALIDARG));
+            }
+        }
         if !self.src.is_seekable() && qwposition != self.pos.load(Ordering::Relaxed) {
-            // Allow rewinding to 0 during MF header probing if cached
             if qwposition != 0 {
                 return Err(Error::from(E_NOTIMPL));
             }
@@ -162,7 +176,14 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
             Ok(n) => (n, HRESULT(0)),
             Err(e) => (0, e.code()),
         };
-        let state_obj: IUnknown = ReadResultState { bytes_read, hr }.into();
+        let mut st_attrs: Option<IMFAttributes> = None;
+        unsafe { MFCreateAttributes(&mut st_attrs, 2)? };
+        let st = st_attrs.ok_or_else(|| Error::from(E_FAIL))?;
+        unsafe {
+            st.SetUINT32(&ATTR_READ_BYTES, bytes_read)?;
+            st.SetUINT32(&ATTR_READ_HR, hr.0 as u32)?;
+        }
+        let state_obj: IUnknown = st.cast()?;
         let async_res: IMFAsyncResult =
             unsafe { MFCreateAsyncResult(Some(&state_obj), cb_iface, punkstate)? };
         unsafe {
@@ -177,11 +198,13 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
             return Err(Error::from(E_INVALIDARG));
         };
         let obj = unsafe { res.GetObject()? };
-        let state: &ReadResultState = unsafe { AsImpl::<ReadResultState>::as_impl(&obj) };
-        if state.hr.is_err() {
-            return Err(Error::from(state.hr));
+        let st: IMFAttributes = obj.cast()?;
+        let hr = HRESULT(unsafe { st.GetUINT32(&ATTR_READ_HR).unwrap_or(0) } as i32);
+        if hr.is_err() {
+            return Err(Error::from(hr));
         }
-        Ok(state.bytes_read)
+        let bytes_read = unsafe { st.GetUINT32(&ATTR_READ_BYTES)? };
+        Ok(bytes_read)
     }
 
     fn Write(&self, _pb: *const u8, _cb: u32) -> Result<u32> {
@@ -242,7 +265,8 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
 // MFCreateSourceReaderFromByteStream can read MF_BYTESTREAM_CONTENT_TYPE.
 impl IMFAttributes_Impl for XoComByteStream_Impl {
     fn GetItem(&self, guidkey: *const GUID, pvalue: *mut PROPVARIANT) -> Result<()> {
-        unsafe { self.attrs.GetItem(guidkey, Some(pvalue)) }
+        let dst = if pvalue.is_null() { None } else { Some(pvalue) };
+        unsafe { self.attrs.GetItem(guidkey, dst) }
     }
     fn GetItemType(&self, guidkey: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> {
         unsafe { self.attrs.GetItemType(guidkey) }
@@ -269,8 +293,13 @@ impl IMFAttributes_Impl for XoComByteStream_Impl {
         unsafe { self.attrs.GetStringLength(guidkey) }
     }
     fn GetString(&self, guidkey: *const GUID, pwszvalue: PWSTR, cchbufsize: u32, pcchlength: *mut u32) -> Result<()> {
-        let slice = unsafe { std::slice::from_raw_parts_mut(pwszvalue.0, cchbufsize as usize) };
-        unsafe { self.attrs.GetString(guidkey, slice, Some(pcchlength)) }
+        let slice = if pwszvalue.is_null() || cchbufsize == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(pwszvalue.0, cchbufsize as usize) }
+        };
+        let len_opt = if pcchlength.is_null() { None } else { Some(pcchlength) };
+        unsafe { self.attrs.GetString(guidkey, slice, len_opt) }
     }
     fn GetAllocatedString(&self, guidkey: *const GUID, ppwszvalue: *mut PWSTR, pcchlength: *mut u32) -> Result<()> {
         unsafe { self.attrs.GetAllocatedString(guidkey, ppwszvalue, pcchlength) }
@@ -279,8 +308,13 @@ impl IMFAttributes_Impl for XoComByteStream_Impl {
         unsafe { self.attrs.GetBlobSize(guidkey) }
     }
     fn GetBlob(&self, guidkey: *const GUID, pbuf: *mut u8, cbbufsize: u32, pcbblobsize: *mut u32) -> Result<()> {
-        let slice = unsafe { std::slice::from_raw_parts_mut(pbuf, cbbufsize as usize) };
-        unsafe { self.attrs.GetBlob(guidkey, slice, Some(pcbblobsize)) }
+        let slice = if pbuf.is_null() || cbbufsize == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(pbuf, cbbufsize as usize) }
+        };
+        let len_opt = if pcbblobsize.is_null() { None } else { Some(pcbblobsize) };
+        unsafe { self.attrs.GetBlob(guidkey, slice, len_opt) }
     }
     fn GetAllocatedBlob(&self, guidkey: *const GUID, ppbuf: *mut *mut u8, pcbsize: *mut u32) -> Result<()> {
         unsafe { self.attrs.GetAllocatedBlob(guidkey, ppbuf, pcbsize) }
@@ -330,7 +364,8 @@ impl IMFAttributes_Impl for XoComByteStream_Impl {
         unsafe { self.attrs.GetCount() }
     }
     fn GetItemByIndex(&self, unindex: u32, pguidkey: *mut GUID, pvalue: *mut PROPVARIANT) -> Result<()> {
-        unsafe { self.attrs.GetItemByIndex(unindex, pguidkey, Some(pvalue)) }
+        let dst = if pvalue.is_null() { None } else { Some(pvalue) };
+        unsafe { self.attrs.GetItemByIndex(unindex, pguidkey, dst) }
     }
     fn CopyAllItems(&self, pdest: Option<&IMFAttributes>) -> Result<()> {
         unsafe { self.attrs.CopyAllItems(pdest) }
@@ -341,12 +376,12 @@ impl IMFAttributes_Impl for XoComByteStream_Impl {
 mod tests {
     use super::*;
     use crate::stream_source::MemoryByteSource;
-    use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
+    use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSION};
 
     #[test]
     fn com_bytestream_read_seek_and_content_type_work() {
         unsafe {
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         }
         let mut payload = vec![0u8; 64];
         payload[4..8].copy_from_slice(b"ftyp");
@@ -374,7 +409,23 @@ mod tests {
                 .expect("GetString MF_BYTESTREAM_CONTENT_TYPE");
             let ct = String::from_utf16_lossy(&ct_buf[..ct_len as usize]);
             assert_eq!(ct, "video/mp4");
-            let _ = MFShutdown();
+
+            // Now test real MFCreateSourceReaderFromByteStream on 1.mp4!
+            let sample_mp4 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../cmd/drama-preview/clips/1.mp4");
+            if sample_mp4.exists() {
+                let bytes = std::fs::read(&sample_mp4).unwrap();
+                let src2: Arc<dyn XoByteSource> = Arc::new(MemoryByteSource::new(bytes));
+                let bs2 = XoComByteStream::create(src2).unwrap();
+                let mut attrs2 = None;
+                windows::Win32::Media::MediaFoundation::MFCreateAttributes(&mut attrs2, 1).unwrap();
+                let r1 = windows::Win32::Media::MediaFoundation::MFCreateSourceReaderFromByteStream(
+                    &bs2,
+                    None,
+                );
+                eprintln!("[test] MFCreateSourceReaderFromByteStream(None) => {:?}", r1.as_ref().map(|_| "OK"));
+                r1.expect("MFCreateSourceReaderFromByteStream(None) failed");
+            }
         }
     }
 }
