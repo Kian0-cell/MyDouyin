@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -4823,8 +4824,44 @@ func (c *Client) Download(u, dst string, progress func(done, total int64)) error
 	return c.DownloadContext(context.Background(), u, dst, progress)
 }
 
+// ExternalDownloader, when non-nil, delegates public HTTP(S) media file
+// downloads to an embedded native HTTP/2 streaming engine (such as Xo Rust Core)
+// with transparent fallback to pure-Go net/http on non-cancellation errors.
+var ExternalDownloader func(ctx context.Context, rawURL, dst string, headers map[string]string, progress func(done, total int64)) error
+
+func isPublicDownloadURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
 // DownloadContext is Download, stopped, its .part removed, once ctx is done.
 func (c *Client) DownloadContext(ctx context.Context, u, dst string, progress func(done, total int64)) error {
+	if ExternalDownloader != nil && isPublicDownloadURL(u) {
+		headers := map[string]string{
+			"User-Agent": ua,
+			"Referer":    "https://www.douyin.com/",
+		}
+		if err := ExternalDownloader(ctx, u, dst, headers, progress); err == nil {
+			return nil
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return err

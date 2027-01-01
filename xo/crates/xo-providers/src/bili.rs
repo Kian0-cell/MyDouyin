@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,81 @@ impl BiliProvider {
         resp.json::<Value>()
             .await
             .map_err(|e| ApiError::upstream(format!("bili json decode failed: {e}")))
+    }
+
+    /// Fetches multi-segment 6-minute protobuf danmaku (`seg.so`, 4-way concurrent)
+    /// deduplicated and sorted by timestamp, falling back cleanly to XML `list.so`.
+    pub async fn danmaku_with_duration(
+        &self,
+        id: &str,
+        duration_sec: u32,
+    ) -> ProviderResult<Vec<DanmakuItem>> {
+        let cid = if id.chars().all(|c| c.is_ascii_digit()) {
+            id.to_string()
+        } else {
+            let det = self.detail(id).await?;
+            det.card.r#ref.to_string()
+        };
+        if cid.is_empty() || cid == "0" {
+            return Ok(Vec::new());
+        }
+        let segs = bili_danmaku_segment_count(duration_sec);
+        let cookie = self.cookie_header();
+        let media = self.media.clone();
+
+        let seg_lists: Vec<Vec<DanmakuItem>> = stream::iter(1..=segs)
+            .map(|idx| {
+                let media = media.clone();
+                let cid = cid.clone();
+                let cookie = cookie.clone();
+                async move {
+                    let seg_url = format!(
+                        "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index={idx}"
+                    );
+                    let mut req = media
+                        .client()
+                        .get(&seg_url)
+                        .header("Referer", "https://www.bilibili.com/");
+                    if let Some(ref ck) = cookie {
+                        req = req.header("Cookie", ck);
+                    }
+                    if let Ok(resp) = req.send().await {
+                        if resp.status().is_success() {
+                            if let Ok(bytes) = resp.bytes().await {
+                                if !bytes.is_empty() && bytes[0] != b'{' && bytes[0] != b'<' {
+                                    return parse_bili_danmaku_seg_proto(&bytes, 2500);
+                                }
+                            }
+                        }
+                    }
+                    Vec::new()
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        let mut merged: Vec<DanmakuItem> = seg_lists.into_iter().flatten().collect();
+        if !merged.is_empty() {
+            dedupe_and_sort_danmaku(&mut merged);
+            return Ok(merged);
+        }
+
+        let url = format!("https://comment.bilibili.com/{cid}.xml");
+        let resp = self
+            .media
+            .client()
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili danmaku failed: {e}")))?;
+        let xml = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili danmaku decode failed: {e}")))?;
+        let mut xml_items = parse_bili_danmaku_xml(&xml);
+        dedupe_and_sort_danmaku(&mut xml_items);
+        Ok(xml_items)
     }
 
     async fn ensure_mixin_key(&self) -> ProviderResult<String> {
@@ -563,10 +639,35 @@ impl ModeProvider for BiliProvider {
 
     async fn feed(
         &self,
-        _channel: &str,
+        channel: &str,
         cursor: &str,
         _filters: &BTreeMap<String, String>,
     ) -> ProviderResult<FeedPage> {
+        if channel == "ranking" {
+            let rid: i64 = cursor.parse().unwrap_or(0).max(0);
+            let url = if let Ok(mixin_key) = self.ensure_mixin_key().await {
+                let wts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut params = BTreeMap::new();
+                params.insert("rid".into(), rid.to_string());
+                params.insert("type".into(), "all".into());
+                let signed = sign_wbi_params(&params, &mixin_key, wts);
+                format!("https://api.bilibili.com/x/web-interface/ranking/v2?{signed}")
+            } else {
+                format!("https://api.bilibili.com/x/web-interface/ranking/v2?rid={rid}&type=all")
+            };
+            let v = self.get_json(&url).await?;
+            let list = v["data"]["list"].as_array().cloned().unwrap_or_default();
+            let items: Vec<MediaCard> = list.iter().map(parse_bili_card).collect();
+            return Ok(FeedPage {
+                items,
+                next_cursor: String::new(),
+                has_more: false,
+                ..Default::default()
+            });
+        }
         let pn: u32 = cursor.parse().unwrap_or(1).max(1);
         let url = format!(
             "https://api.bilibili.com/x/web-interface/popular?ps=20&pn={pn}"
@@ -801,49 +902,7 @@ impl ModeProvider for BiliProvider {
     }
 
     async fn danmaku(&self, id: &str) -> ProviderResult<Vec<DanmakuItem>> {
-        let cid = if id.chars().all(|c| c.is_ascii_digit()) {
-            id.to_string()
-        } else {
-            let det = self.detail(id).await?;
-            det.card.r#ref.to_string()
-        };
-        // Prefer modern protobuf seg.so first, falling back to XML list.
-        let seg_url = format!(
-            "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index=1"
-        );
-        let mut seg_req = self
-            .media
-            .client()
-            .get(&seg_url)
-            .header("Referer", "https://www.bilibili.com/");
-        if let Some(cookie) = self.cookie_header() {
-            seg_req = seg_req.header("Cookie", cookie);
-        }
-        if let Ok(resp) = seg_req.send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if !bytes.is_empty() && bytes[0] != b'{' && bytes[0] != b'<' {
-                        let parsed = parse_bili_danmaku_seg_proto(&bytes, 2000);
-                        if !parsed.is_empty() {
-                            return Ok(parsed);
-                        }
-                    }
-                }
-            }
-        }
-        let url = format!("https://comment.bilibili.com/{cid}.xml");
-        let resp = self
-            .media
-            .client()
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| ApiError::upstream(format!("bili danmaku failed: {e}")))?;
-        let xml = resp
-            .text()
-            .await
-            .map_err(|e| ApiError::upstream(format!("bili danmaku decode failed: {e}")))?;
-        Ok(parse_bili_danmaku_xml(&xml))
+        self.danmaku_with_duration(id, 0).await
     }
 
     async fn comments(&self, id: &str, cursor: &str) -> ProviderResult<CommentsPage> {
@@ -887,10 +946,51 @@ impl ModeProvider for BiliProvider {
     }
 }
 
+fn bili_danmaku_segment_count(duration_sec: u32) -> u32 {
+    if duration_sec == 0 {
+        return 1;
+    }
+    duration_sec.div_ceil(360).clamp(1, 12)
+}
+
+fn dedupe_and_sort_danmaku(items: &mut Vec<DanmakuItem>) {
+    items.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items.retain(|it| {
+        let key = ((it.time_sec * 100.0) as i64, it.mode, it.text.clone());
+        seen.insert(key)
+    });
+}
+
 fn parse_bili_card(raw: &Value) -> MediaCard {
     let mut extra = BTreeMap::new();
     if let Some(aid) = raw["aid"].as_i64() {
         extra.insert("aid".into(), Value::from(aid));
+    }
+    if let Some(v) = raw["stat"]["view"].as_i64() {
+        extra.insert("views".into(), Value::from(v));
+    }
+    if let Some(v) = raw["stat"]["like"].as_i64() {
+        extra.insert("likes".into(), Value::from(v));
+    }
+    if let Some(v) = raw["stat"]["danmaku"].as_i64() {
+        extra.insert("danmaku".into(), Value::from(v));
+    }
+    if let Some(v) = raw["pubdate"].as_i64() {
+        extra.insert("pubdate".into(), Value::from(v));
+    }
+    if let Some(v) = raw["tid"].as_i64() {
+        extra.insert("tid".into(), Value::from(v));
+    }
+    if let Some(s) = raw["desc"].as_str().filter(|s| !s.is_empty()) {
+        extra.insert("desc".into(), Value::from(s));
+    }
+    if let Some(s) = raw["rcmd_reason"]["content"].as_str().filter(|s| !s.is_empty()) {
+        extra.insert("rcmdReason".into(), Value::from(s));
+    }
+    let mut cover = raw["pic"].as_str().unwrap_or("").to_string();
+    if cover.starts_with("//") {
+        cover = format!("https:{cover}");
     }
     MediaCard {
         source: Mode::Bili,
@@ -903,7 +1003,7 @@ fn parse_bili_card(raw: &Value) -> MediaCard {
             .map(|m| m.to_string())
             .unwrap_or_default(),
         author_avatar: raw["owner"]["face"].as_str().map(String::from),
-        cover: raw["pic"].as_str().unwrap_or("").to_string(),
+        cover,
         aspect: "16:9".into(),
         duration_sec: raw["duration"].as_i64().unwrap_or(0) as i32,
         r#ref: raw["cid"].as_i64().unwrap_or(0),
@@ -999,5 +1099,23 @@ mod tests {
         assert_eq!(segs[0].cid, 123);
         assert_eq!(segs[0].category, "sponsor");
         assert_eq!(segs[0].start_sec, 30.5);
+    }
+
+    #[test]
+    fn bili_segment_count_and_dedupe_work() {
+        assert_eq!(bili_danmaku_segment_count(0), 1);
+        assert_eq!(bili_danmaku_segment_count(360), 1);
+        assert_eq!(bili_danmaku_segment_count(361), 2);
+        assert_eq!(bili_danmaku_segment_count(99999), 12);
+
+        let mut list = vec![
+            DanmakuItem { time_sec: 5.0, text: "666".into(), color: 0xFFFFFF, mode: 1, user: String::new() },
+            DanmakuItem { time_sec: 2.0, text: "hi".into(), color: 0xFFFFFF, mode: 1, user: String::new() },
+            DanmakuItem { time_sec: 5.0, text: "666".into(), color: 0xFFFFFF, mode: 1, user: String::new() },
+        ];
+        dedupe_and_sort_danmaku(&mut list);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].text, "hi");
+        assert_eq!(list[1].text, "666");
     }
 }

@@ -395,8 +395,29 @@ impl XoStorage {
 
     // --- Downloads ---
 
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.data_dir.join("downloads")
+    }
+
     pub fn list_downloads(&self) -> Vec<DownloadJob> {
         self.downloads.read().clone()
+    }
+
+    pub fn get_download(&self, id: &str) -> Option<DownloadJob> {
+        self.downloads.read().iter().find(|j| j.id == id).cloned()
+    }
+
+    pub fn update_download_progress(&self, id: &str, bytes_done: u64, bytes_total: u64) {
+        let mut guard = self.downloads.write();
+        if let Some(existing) = guard.iter_mut().find(|j| j.id == id) {
+            existing.bytes_done = bytes_done;
+            if bytes_total > 0 {
+                existing.bytes_total = bytes_total;
+            }
+            if existing.status == "queued" {
+                existing.status = "downloading".into();
+            }
+        }
     }
 
     pub fn upsert_download(&self, job: DownloadJob) -> Result<()> {

@@ -708,8 +708,13 @@ func (a *app) downloadsDialog(c *ui.Context) {
 	}
 	w, h := c.Size()
 	ui.DialogBase(c.Key("dy-downloads"), &a.dl.open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, 0.5))
-		applyLiquidGlassPanel(panel.Width(min(660, w-32)).Height(min(540, h-32)).Radius(18).Padding(20).Gap(10).Clip()).Label(tl("下载列表"))
+		back.Background(ui.RGBA(0, 0, 0, 0.52))
+		panelBg := onOff(pal.dark, ui.Hex("#111520"), ui.Hex("#ffffff"))
+		panelBorder := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.11), ui.RGBA(15, 23, 42, 0.10))
+		panel.Width(min(660, w-32)).Height(min(540, h-32)).Radius(18).Padding(20).Gap(10).Clip().
+			Background(panelBg).Border(1, panelBorder).
+			Shadow(0, 20, 50, -10, ui.RGBA(0, 0, 0, onOff(pal.dark, float32(0.50), 0.18))).
+			Label(tl("下载列表"))
 		ui.Row(c.Key("dy-downloads-head")).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, tl("下载列表")).FontSize(17).FontWeight(boldWeight(700)).TextColor(pal.strong).Grow(1)
 			active := func(j *dyDownloadJob) bool { return j.cancel != nil || j.queued }

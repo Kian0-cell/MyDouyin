@@ -139,6 +139,26 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if h3.VaultSessions >= h2.VaultSessions {
 		t.Fatalf("expected VaultSessions to decrease after LogoutSession(bili): before=%d after=%d", h2.VaultSessions, h3.VaultSessions)
 	}
+
+	// Verify Phase 4 download job lifecycle (POST / GET / DELETE) on Xo Rust Core 0.4.0.
+	dlDst := filepath.Join(dir, "xo_dl_test.mp4")
+	job, err := rt.startDownloadJob(ctx, "douyin", "dl-bridge-1", "Bridge Download Test", "http://127.0.0.1:1/local-skip.mp4", dlDst, map[string]string{
+		"Referer": "https://www.douyin.com/",
+	})
+	if err != nil {
+		t.Fatalf("startDownloadJob failed: %v", err)
+	}
+	if job.ID == "" || job.Status != "queued" || job.FilePath != dlDst {
+		t.Fatalf("unexpected download job: %+v", job)
+	}
+	gotJob, err := rt.getDownloadJob(ctx, job.ID)
+	if err != nil || gotJob.ID != job.ID {
+		t.Fatalf("getDownloadJob failed: err=%v job=%+v", err, gotJob)
+	}
+	rt.cancelDownloadJob(job.ID)
+	if _, err := rt.getDownloadJob(ctx, job.ID); err == nil {
+		t.Fatalf("expected deleted download job to return 404")
+	}
 }
 
 func TestApplyPendingDLLUpdatePromotesValidMZAndCleansOld(t *testing.T) {

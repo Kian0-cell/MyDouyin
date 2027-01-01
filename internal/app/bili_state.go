@@ -797,7 +797,20 @@ func (a *app) biliLoadPopular(reset bool) {
 		)
 		const maxAutoPages = 3
 		for tries := 0; tries < maxAutoPages; tries++ {
-			raw, pageMore, pageErr := svc.Popular(ctx, nextPage)
+			var (
+				raw      []bili.Video
+				pageMore bool
+				pageErr  error
+			)
+			if xo.Default().Active() {
+				if page, xerr := xo.Default().BiliFeed(ctx, "popular", strconv.Itoa(nextPage)); xerr == nil && len(page.Items) > 0 {
+					raw = xoCardsToBiliVideos(page.Items)
+					pageMore = page.HasMore
+				}
+			}
+			if len(raw) == 0 {
+				raw, pageMore, pageErr = svc.Popular(ctx, nextPage)
+			}
 			if pageErr != nil {
 				if len(items) == 0 {
 					err = pageErr
@@ -845,6 +858,70 @@ func (a *app) biliLoadPopular(reset bool) {
 	}()
 }
 
+func xoExtraInt64(extra map[string]any, key string) int64 {
+	if extra == nil {
+		return 0
+	}
+	switch v := extra[key].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n
+	}
+	return 0
+}
+
+func xoExtraString(extra map[string]any, key string) string {
+	if extra == nil {
+		return ""
+	}
+	s, _ := extra[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func xoCardsToBiliVideos(cards []xo.MediaCard) []bili.Video {
+	out := make([]bili.Video, 0, len(cards))
+	for _, c := range cards {
+		if strings.TrimSpace(c.ID) == "" {
+			continue
+		}
+		mid, _ := strconv.ParseInt(strings.TrimSpace(c.AuthorID), 10, 64)
+		var pub time.Time
+		if ts := xoExtraInt64(c.Extra, "pubdate"); ts > 0 {
+			pub = time.Unix(ts, 0)
+		}
+		out = append(out, bili.Video{
+			AID:      xoExtraInt64(c.Extra, "aid"),
+			BVID:     c.ID,
+			CID:      c.Ref,
+			Title:    c.Title,
+			Cover:    c.Cover,
+			Duration: time.Duration(c.DurationSec) * time.Second,
+			PubDate:  pub,
+			Owner: bili.Author{
+				MID:    mid,
+				Name:   c.Author,
+				Avatar: c.AuthorAvatar,
+			},
+			Stat: bili.Stat{
+				View:    xoExtraInt64(c.Extra, "views"),
+				Like:    xoExtraInt64(c.Extra, "likes"),
+				Danmaku: xoExtraInt64(c.Extra, "danmaku"),
+			},
+			Desc:       xoExtraString(c.Extra, "desc"),
+			TID:        int(xoExtraInt64(c.Extra, "tid")),
+			TName:      c.Subtitle,
+			RcmdReason: xoExtraString(c.Extra, "rcmdReason"),
+		})
+	}
+	return out
+}
+
 func (a *app) biliSelectRank(rid int) {
 	b := a.ensureBili()
 	if b == nil {
@@ -874,7 +951,18 @@ func (a *app) biliLoadRank(rid int) {
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		items, err := svc.Ranking(ctx, rid)
+		var (
+			items []bili.Video
+			err   error
+		)
+		if xo.Default().Active() {
+			if page, xerr := xo.Default().BiliFeed(ctx, "ranking", strconv.Itoa(rid)); xerr == nil && len(page.Items) > 0 {
+				items = xoCardsToBiliVideos(page.Items)
+			}
+		}
+		if len(items) == 0 {
+			items, err = svc.Ranking(ctx, rid)
+		}
 		cancel()
 		a.post(func() {
 			if !a.ownsBili(b) || l.gen != gen {

@@ -68,3 +68,29 @@ func TestExternalSponsorFetcherHook(t *testing.T) {
 		t.Fatalf("unexpected segments: %+v", got)
 	}
 }
+
+func TestExternalDanmakuFetcherHookAndGuard(t *testing.T) {
+	orig := ExternalDanmakuFetcher
+	t.Cleanup(func() { ExternalDanmakuFetcher = orig })
+
+	called := false
+	ExternalDanmakuFetcher = func(_ context.Context, cid int64, dur time.Duration) ([]Danmaku, bool) {
+		called = true
+		if cid != 123456 || dur != 5*time.Minute {
+			t.Errorf("unexpected args: cid=%d dur=%v", cid, dur)
+		}
+		return []Danmaku{
+			{ID: 2, At: 20 * time.Second, Mode: 1, Color: 0xFFFFFF, Text: "second"},
+			{ID: 1, At: 5 * time.Second, Mode: 1, Color: 0xFF0000, Text: "first"},
+		}, true
+	}
+
+	c := New(Config{})
+	got, err := c.Danmaku(context.Background(), 123456, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Danmaku via ExternalDanmakuFetcher failed: %v", err)
+	}
+	if !called || len(got) != 2 || got[0].Text != "first" || got[1].Text != "second" {
+		t.Fatalf("unexpected danmaku result: called=%v got=%+v", called, got)
+	}
+}

@@ -7769,7 +7769,35 @@ func Run() error {
 				}
 				return out, true
 			}
-			log.Printf("xo-rust: active engine=%s api=%s dll=%s (a_bogus + WBI + AES-256-GCM vault + HTTP/2 stream relay + SponsorBlock)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			bili.ExternalDanmakuFetcher = func(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, bool) {
+				durSec := int((duration + time.Second - 1) / time.Second)
+				raw, err := xo.Default().BiliDanmaku(ctx, cid, durSec)
+				if err != nil || len(raw) == 0 {
+					return nil, false
+				}
+				out := make([]bili.Danmaku, 0, len(raw))
+				for i, d := range raw {
+					if d.Text == "" {
+						continue
+					}
+					mode := int(d.Mode)
+					if mode == 0 {
+						mode = 1
+					}
+					out = append(out, bili.Danmaku{
+						ID:    int64(i + 1),
+						At:    time.Duration(d.TimeSec * float64(time.Second)),
+						Mode:  mode,
+						Color: d.Color,
+						Text:  d.Text,
+					})
+				}
+				return out, len(out) > 0
+			}
+			dy.ExternalDownloader = func(ctx context.Context, rawURL, dst string, headers map[string]string, progress func(done, total int64)) error {
+				return xo.Default().DownloadToFile(ctx, "douyin", filepath.Base(dst), filepath.Base(dst), rawURL, dst, headers, progress)
+			}
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s (a_bogus + WBI + AES-256-GCM vault + HTTP/2 stream/download + Bili feed/danmaku/SponsorBlock)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
 			defer xo.Default().Stop()
 		} else {
 			log.Printf("xo-rust: standby (%v)", xerr)

@@ -50,9 +50,11 @@ type Health struct {
 	ImageCacheHits    uint64 `json:"imageCacheHits"`
 	StreamsServed     uint64 `json:"streamsServed"`
 	BytesProxied      uint64 `json:"bytesProxied"`
-	SignsServed       uint64 `json:"signsServed"`
-	APICallsServed    uint64 `json:"apiCallsServed"`
-	VaultSessions     int    `json:"vaultSessions"`
+	SignsServed        uint64 `json:"signsServed"`
+	APICallsServed     uint64 `json:"apiCallsServed"`
+	VaultSessions      int    `json:"vaultSessions"`
+	DanmakuServed      uint64 `json:"danmakuServed"`
+	DownloadsCompleted uint64 `json:"downloadsCompleted"`
 }
 
 // ProgressPayload matches xo_protocol::ProgressRequest.
@@ -698,4 +700,273 @@ func (r *Runtime) SyncSession(mode, account, cookieHeader string) {
 			resp.Body.Close()
 		}
 	}()
+}
+
+// MediaCard matches xo_protocol::MediaCard returned by /api/v1/modes/{mode}/feed.
+type MediaCard struct {
+	Source       string         `json:"source"`
+	ID           string         `json:"id"`
+	Title        string         `json:"title"`
+	Subtitle     string         `json:"subtitle"`
+	Author       string         `json:"author"`
+	AuthorID     string         `json:"authorId"`
+	AuthorAvatar string         `json:"authorAvatar"`
+	Cover        string         `json:"cover"`
+	DurationSec  int            `json:"durationSec"`
+	Ref          int64          `json:"ref"`
+	Extra        map[string]any `json:"extra"`
+}
+
+// FeedPage matches xo_protocol::FeedPage.
+type FeedPage struct {
+	Items      []MediaCard `json:"items"`
+	NextCursor string      `json:"nextCursor"`
+	HasMore    bool        `json:"hasMore"`
+}
+
+// DanmakuItem matches xo_protocol::DanmakuItem.
+type DanmakuItem struct {
+	TimeSec float64 `json:"timeSec"`
+	Text    string  `json:"text"`
+	Color   uint32  `json:"color"`
+	Mode    uint8   `json:"mode"`
+	User    string  `json:"user"`
+}
+
+// DownloadJob matches xo_protocol::DownloadJob.
+type DownloadJob struct {
+	ID         string `json:"id"`
+	Source     string `json:"source"`
+	MediaID    string `json:"mediaId"`
+	Title      string `json:"title"`
+	URL        string `json:"url"`
+	Status     string `json:"status"`
+	BytesDone  uint64 `json:"bytesDone"`
+	BytesTotal uint64 `json:"bytesTotal"`
+	FilePath   string `json:"filePath"`
+	Error      string `json:"error"`
+}
+
+// BiliFeed fetches a Bilibili feed channel ("popular", "ranking", "recommend")
+// through Xo Rust Core's pooled HTTP/2 + WBI client.
+func (r *Runtime) BiliFeed(ctx context.Context, channel, cursor string) (FeedPage, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return FeedPage{}, errors.New("xo: core not active")
+	}
+	q := url.Values{}
+	if channel != "" {
+		q.Set("channel", channel)
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/modes/bili/feed?"+q.Encode(), nil)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return FeedPage{}, fmt.Errorf("xo: bili feed HTTP %d", resp.StatusCode)
+	}
+	var page FeedPage
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return FeedPage{}, err
+	}
+	return page, nil
+}
+
+// BiliDanmaku fetches multi-segment 6-minute protobuf danmaku (with XML fallback)
+// decoded and deduplicated inside Xo Rust Core.
+func (r *Runtime) BiliDanmaku(ctx context.Context, cid int64, durationSec int) ([]DanmakuItem, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || cid <= 0 {
+		return nil, errors.New("xo: core not active")
+	}
+	q := url.Values{}
+	q.Set("mode", "bili")
+	q.Set("id", fmt.Sprintf("%d", cid))
+	if durationSec > 0 {
+		q.Set("duration", fmt.Sprintf("%d", durationSec))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/danmaku?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("xo: bili danmaku HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Items []DanmakuItem `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Items, nil
+}
+
+func (r *Runtime) startDownloadJob(ctx context.Context, source, mediaID, title, rawURL, dstPath string, headers map[string]string) (DownloadJob, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return DownloadJob{}, errors.New("xo: core not active")
+	}
+	if source == "" {
+		source = "douyin"
+	}
+	body, err := json.Marshal(struct {
+		Source   string            `json:"source"`
+		MediaID  string            `json:"mediaId"`
+		Title    string            `json:"title"`
+		URL      string            `json:"url"`
+		FilePath string            `json:"filePath,omitempty"`
+		Headers  map[string]string `json:"headers,omitempty"`
+	}{
+		Source:   source,
+		MediaID:  mediaID,
+		Title:    title,
+		URL:      rawURL,
+		FilePath: dstPath,
+		Headers:  headers,
+	})
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/downloads", bytes.NewReader(body))
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return DownloadJob{}, fmt.Errorf("xo: start download HTTP %d", resp.StatusCode)
+	}
+	var job DownloadJob
+	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
+		return DownloadJob{}, err
+	}
+	return job, nil
+}
+
+func (r *Runtime) getDownloadJob(ctx context.Context, jobID string) (DownloadJob, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || jobID == "" {
+		return DownloadJob{}, errors.New("xo: core not active")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/downloads/"+url.PathEscape(jobID), nil)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return DownloadJob{}, fmt.Errorf("xo: get download HTTP %d", resp.StatusCode)
+	}
+	var job DownloadJob
+	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
+		return DownloadJob{}, err
+	}
+	return job, nil
+}
+
+func (r *Runtime) cancelDownloadJob(jobID string) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || jobID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/api/v1/downloads/"+url.PathEscape(jobID), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err == nil && resp != nil {
+		resp.Body.Close()
+	}
+}
+
+// DownloadToFile streams a public HTTP(S) media file directly to dstPath via
+// Xo Rust Core's pooled HTTP/2 download worker with atomic .part rename,
+// progress callbacks, and context cancellation.
+func (r *Runtime) DownloadToFile(ctx context.Context, source, mediaID, title, rawURL, dstPath string, headers map[string]string, progress func(done, total int64)) error {
+	job, err := r.startDownloadJob(ctx, source, mediaID, title, rawURL, dstPath, headers)
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastDone, lastTotal int64 = -1, -1
+	for {
+		select {
+		case <-ctx.Done():
+			r.cancelDownloadJob(job.ID)
+			return ctx.Err()
+		case <-ticker.C:
+			st, gerr := r.getDownloadJob(ctx, job.ID)
+			if gerr != nil {
+				if ctx.Err() != nil {
+					r.cancelDownloadJob(job.ID)
+					return ctx.Err()
+				}
+				return gerr
+			}
+			done := int64(st.BytesDone)
+			total := int64(st.BytesTotal)
+			if total == 0 {
+				total = -1
+			}
+			if progress != nil && (done != lastDone || total != lastTotal) && done > 0 {
+				lastDone, lastTotal = done, total
+				progress(done, total)
+			}
+			switch st.Status {
+			case "done":
+				if progress != nil && done > 0 && (done != lastDone || total != lastTotal) {
+					progress(done, total)
+				}
+				r.cancelDownloadJob(job.ID)
+				return nil
+			case "failed":
+				r.cancelDownloadJob(job.ID)
+				if st.Error != "" {
+					return errors.New("xo download: " + st.Error)
+				}
+				return errors.New("xo download failed")
+			case "canceled":
+				return context.Canceled
+			}
+		}
+	}
 }

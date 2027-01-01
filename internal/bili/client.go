@@ -57,6 +57,11 @@ const mediaHostTimeout = 5 * time.Second
 
 var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
 
+// ExternalDanmakuFetcher, when non-nil, lets an embedded native engine (such as
+// Xo Rust Core) fetch and decode 6-minute protobuf danmaku segments via pooled
+// HTTP/2 before falling back to pure-Go seg.so/list.so requests.
+var ExternalDanmakuFetcher func(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, bool)
+
 // Client calls Bilibili's public and authenticated Web APIs over pure Go net/http.
 type Client struct {
 	cfg         Config
@@ -1756,6 +1761,11 @@ func (pb Playback) WithAudio(wantAudioQN int, maxTier string) Playback {
 func (c *Client) Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, error) {
 	if cid <= 0 {
 		return nil, nil
+	}
+	if ExternalDanmakuFetcher != nil && c.cfg.HTTPClient == nil && c.baseURL == defaultBaseURL {
+		if items, ok := ExternalDanmakuFetcher(ctx, cid, duration); ok && len(items) > 0 {
+			return dedupeAndSortDanmaku(items), nil
+		}
 	}
 	segs := 1
 	if duration > 0 {

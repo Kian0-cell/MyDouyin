@@ -14,6 +14,8 @@ use std::time::Instant;
 
 static GLOBAL_SIGNS_SERVED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_API_CALLS_SERVED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DANMAKU_SERVED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DOWNLOADS_COMPLETED: AtomicU64 = AtomicU64::new(0);
 
 /// Records one native Rust signature computed by either C-ABI (`XoCoreSignDouyin`/`XoCoreSignBiliWbi`) or HTTP `/api/v1/sign/douyin`.
 pub fn record_sign_served() {
@@ -41,6 +43,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
@@ -61,6 +64,7 @@ pub struct AppState {
     pub media: Arc<MediaProxy>,
     pub providers: Arc<ProviderRegistry>,
     pub events: broadcast::Sender<CoreEvent>,
+    pub active_downloads: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
 }
 
 /// Running handle for one Xo Rust core instance.
@@ -110,6 +114,7 @@ impl XoCore {
             media,
             providers,
             events,
+            active_downloads: Mutex::new(BTreeMap::new()),
         });
 
         let router = build_router(state.clone());
@@ -217,7 +222,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/downloads",
             get(handle_list_downloads).post(handle_add_download),
         )
-        .route("/api/v1/downloads/{job_id}", delete(handle_delete_download))
+        .route(
+            "/api/v1/downloads/{job_id}",
+            get(handle_get_download).delete(handle_delete_download),
+        )
         .route(
             "/api/v1/settings",
             get(handle_get_settings).put(handle_put_settings),
@@ -319,6 +327,8 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         signs_served: GLOBAL_SIGNS_SERVED.load(Ordering::Relaxed),
         api_calls_served: GLOBAL_API_CALLS_SERVED.load(Ordering::Relaxed),
         vault_sessions: state.storage.vault.list_signed_in().len(),
+        danmaku_served: GLOBAL_DANMAKU_SERVED.load(Ordering::Relaxed),
+        downloads_completed: GLOBAL_DOWNLOADS_COMPLETED.load(Ordering::Relaxed),
     })
 }
 
@@ -351,6 +361,7 @@ async fn handle_feed(
         .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
     let channel = params.remove("channel").unwrap_or_default();
     let cursor = params.remove("cursor").unwrap_or_default();
+    record_api_call();
     let page = provider
         .feed(&channel, &cursor, &params)
         .await
@@ -662,6 +673,8 @@ struct DanmakuQuery {
     #[serde(default)]
     mode: String,
     id: String,
+    #[serde(default)]
+    duration: u32,
 }
 
 async fn handle_danmaku(
@@ -673,12 +686,22 @@ async fn handle_danmaku(
     } else {
         Mode::parse(&q.mode)
     };
-    let provider = state
-        .providers
-        .get(&mode)
-        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
     record_api_call();
-    let items = provider.danmaku(&q.id).await.map_err(api_err_response)?;
+    let items = if mode == Mode::Bili {
+        state
+            .providers
+            .bili()
+            .danmaku_with_duration(&q.id, q.duration)
+            .await
+            .map_err(api_err_response)?
+    } else {
+        let provider = state
+            .providers
+            .get(&mode)
+            .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+        provider.danmaku(&q.id).await.map_err(api_err_response)?
+    };
+    GLOBAL_DANMAKU_SERVED.fetch_add(1, Ordering::Relaxed);
     Ok(Json(DanmakuResponse { items }))
 }
 
@@ -984,22 +1007,53 @@ struct AddDownloadRequest {
     media_id: String,
     title: String,
     url: String,
+    #[serde(default)]
+    file_path: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => '_',
+            _ => c,
+        })
+        .take(80)
+        .collect();
+    out = out.trim().trim_matches('.').to_string();
+    if out.is_empty() {
+        "video".into()
+    } else {
+        out
+    }
 }
 
 async fn handle_add_download(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddDownloadRequest>,
 ) -> ApiResult<DownloadJob> {
+    let job_id = Uuid::new_v4().simple().to_string();
+    let target_path = if !req.file_path.trim().is_empty() {
+        std::path::PathBuf::from(req.file_path.trim())
+    } else {
+        state
+            .storage
+            .downloads_dir()
+            .join(format!("{}-{}.mp4", sanitize_filename(&req.title), &job_id[..8]))
+    };
+
     let job = DownloadJob {
-        id: Uuid::new_v4().simple().to_string(),
-        source: req.source,
+        id: job_id.clone(),
+        source: req.source.clone(),
         media_id: req.media_id,
         title: req.title,
-        url: req.url,
+        url: req.url.clone(),
         status: "queued".into(),
         bytes_done: 0,
         bytes_total: 0,
-        file_path: String::new(),
+        file_path: target_path.to_string_lossy().into_owned(),
         error: String::new(),
         created_at: Utc::now(),
     };
@@ -1007,13 +1061,147 @@ async fn handle_add_download(
         .storage
         .upsert_download(job.clone())
         .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+
+    // Kick off real async HTTP/2 streaming download when URL is a valid public HTTP(S) target.
+    if xo_media::validate_public_http_url(&req.url).is_ok() {
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        state
+            .active_downloads
+            .lock()
+            .insert(job_id.clone(), cancel_tx);
+        let st = state.clone();
+        let headers = req.headers;
+        let job_clone = job.clone();
+        tokio::spawn(async move {
+            run_download_task(st, job_clone, target_path, headers, cancel_rx).await;
+        });
+    }
+
     Ok(Json(job))
+}
+
+async fn run_download_task(
+    state: Arc<AppState>,
+    mut job: DownloadJob,
+    dst: std::path::PathBuf,
+    headers: BTreeMap<String, String>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let job_id = job.id.clone();
+    let part = dst.with_extension(format!(
+        "{}.part",
+        dst.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
+    ));
+
+    let res: Result<(u64, u64), String> = async {
+        if let Some(parent) = dst.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let mut req = state.media.client().get(&job.url);
+        for (k, v) in &headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = tokio::select! {
+            _ = &mut cancel_rx => return Err("cancelled".into()),
+            r = req.send() => r.map_err(|e| format!("http failed: {e}"))?,
+        };
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let total = resp.content_length().unwrap_or(0);
+        state.storage.update_download_progress(&job_id, 0, total);
+        let mut file = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| format!("create part failed: {e}"))?;
+        let mut stream = resp.bytes_stream();
+        let mut done: u64 = 0;
+        let mut last_report: u64 = 0;
+
+        loop {
+            let chunk_opt = tokio::select! {
+                _ = &mut cancel_rx => return Err("cancelled".into()),
+                next = stream.next() => next,
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| format!("stream read failed: {e}"))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("disk write failed: {e}"))?;
+            done += chunk.len() as u64;
+            if done.saturating_sub(last_report) >= 256 * 1024 {
+                last_report = done;
+                state.storage.update_download_progress(&job_id, done, total);
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("disk flush failed: {e}"))?;
+        drop(file);
+        if dst.exists() {
+            let _ = tokio::fs::remove_file(&dst).await;
+        }
+        tokio::fs::rename(&part, &dst)
+            .await
+            .map_err(|e| format!("rename failed: {e}"))?;
+        Ok((done, total.max(done)))
+    }
+    .await;
+
+    state.active_downloads.lock().remove(&job_id);
+    match res {
+        Ok((done, total)) => {
+            job.status = "done".into();
+            job.bytes_done = done;
+            job.bytes_total = total;
+            job.error.clear();
+            let _ = state.storage.upsert_download(job.clone());
+            GLOBAL_DOWNLOADS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+            let _ = state.events.send(CoreEvent {
+                kind: "download.completed".into(),
+                mode: job.source.as_str().into(),
+                payload: json!({ "jobId": job.id, "filePath": job.file_path, "bytes": done }),
+                timestamp: Utc::now(),
+            });
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            if err != "cancelled" {
+                job.status = "failed".into();
+                job.error = err.clone();
+                let _ = state.storage.upsert_download(job.clone());
+                let _ = state.events.send(CoreEvent {
+                    kind: "download.failed".into(),
+                    mode: job.source.as_str().into(),
+                    payload: json!({ "jobId": job.id, "error": err }),
+                    timestamp: Utc::now(),
+                });
+            }
+        }
+    }
+}
+
+async fn handle_get_download(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> ApiResult<DownloadJob> {
+    state
+        .storage
+        .get_download(&job_id)
+        .map(Json)
+        .ok_or_else(|| api_err_response(ApiError::not_found("download job not found")))
 }
 
 async fn handle_delete_download(
     State(state): State<Arc<AppState>>,
     AxumPath(job_id): AxumPath<String>,
 ) -> ApiResult<Value> {
+    if let Some(cancel) = state.active_downloads.lock().remove(&job_id) {
+        let _ = cancel.send(());
+    }
     state
         .storage
         .delete_download(&job_id)

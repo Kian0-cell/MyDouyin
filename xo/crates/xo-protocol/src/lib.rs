@@ -146,6 +146,10 @@ pub struct HealthResponse {
     pub api_calls_served: u64,
     #[serde(default)]
     pub vault_sessions: usize,
+    #[serde(default)]
+    pub danmaku_served: u64,
+    #[serde(default)]
+    pub downloads_completed: u64,
 }
 
 /// Standard structured API error matching the upstream error envelope.
