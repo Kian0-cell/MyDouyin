@@ -88,7 +88,7 @@ func newEngine(s source) (media.Engine, error) {
 }
 
 func (e *xoEngine) wakePump() {
-	ticker := time.NewTicker(8 * time.Millisecond)
+	ticker := time.NewTicker(4 * time.Millisecond)
 	defer ticker.Stop()
 	var seenSeq uint64
 	var seenState uint32

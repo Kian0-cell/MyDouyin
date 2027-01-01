@@ -1206,11 +1206,11 @@ impl XoByteSource for FlvLiveByteSource {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Seekable HTTP Range Byte Source (512 KiB Read-Ahead + Head/Tail Moov Cache)
+// 5. Seekable HTTP Range Byte Source (2 MiB Double-Buffered Async Prefetch + Head/Tail Moov Cache)
 // ---------------------------------------------------------------------------
 
-const RANGE_CHUNK_SIZE: usize = 512 * 1024;
-const RANGE_HEAD_CACHE_MAX: usize = 256 * 1024;
+const RANGE_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const RANGE_HEAD_CACHE_MAX: usize = 512 * 1024;
 const RANGE_TAIL_CACHE_MAX: usize = 512 * 1024;
 
 struct RangeCacheState {
@@ -1219,6 +1219,9 @@ struct RangeCacheState {
     tail: Vec<u8>,
     win_start: u64,
     win: Vec<u8>,
+    next_start: u64,
+    next_win: Vec<u8>,
+    prefetch_start: Option<u64>,
 }
 
 pub struct HttpRangeByteSource {
@@ -1226,8 +1229,9 @@ pub struct HttpRangeByteSource {
     client: reqwest::Client,
     total_len: u64,
     mime: String,
-    cache: Mutex<RangeCacheState>,
-    closed: AtomicBool,
+    cache: Arc<Mutex<RangeCacheState>>,
+    prefetch_cv: Arc<Condvar>,
+    closed: Arc<AtomicBool>,
 }
 
 impl HttpRangeByteSource {
@@ -1288,74 +1292,131 @@ impl HttpRangeByteSource {
                 "video/mp4".to_string()
             };
 
-            Ok(Some(Arc::new(HttpRangeByteSource {
+            let head_len = head_bytes.len() as u64;
+            let src = Arc::new(HttpRangeByteSource {
                 url: url_owned,
                 client,
                 total_len: total,
                 mime,
-                cache: Mutex::new(RangeCacheState {
+                cache: Arc::new(Mutex::new(RangeCacheState {
                     head: head_bytes,
                     tail_start: total,
                     tail: Vec::new(),
                     win_start: 0,
                     win: Vec::new(),
-                }),
-                closed: AtomicBool::new(false),
-            })))
+                    next_start: 0,
+                    next_win: Vec::new(),
+                    prefetch_start: None,
+                })),
+                prefetch_cv: Arc::new(Condvar::new()),
+                closed: Arc::new(AtomicBool::new(false)),
+            });
+            // Immediately warm the first 2 MiB right after head in the background so 2K/4K playback
+            // never stalls on the first mdat read!
+            if head_len < total {
+                src.maybe_spawn_prefetch(head_len);
+            }
+            Ok(Some(src))
         })
+    }
+
+    fn maybe_spawn_prefetch(&self, start: u64) {
+        if start >= self.total_len || self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut c = self.cache.lock();
+        if c.prefetch_start == Some(start) {
+            return;
+        }
+        if !c.next_win.is_empty() && c.next_start == start {
+            return;
+        }
+        c.prefetch_start = Some(start);
+        drop(c);
+
+        let fetch_len = (RANGE_CHUNK_SIZE as u64).min(self.total_len - start);
+        let end_inc = start + fetch_len - 1;
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let cache = self.cache.clone();
+        let cv = self.prefetch_cv.clone();
+        let closed = self.closed.clone();
+
+        io_runtime().spawn(async move {
+            let res = fetch_range_async(&client, &url, start, end_inc).await;
+            let mut c = cache.lock();
+            if c.prefetch_start == Some(start) {
+                c.prefetch_start = None;
+            }
+            if !closed.load(Ordering::Relaxed) {
+                if let Ok(data) = res {
+                    if !data.is_empty() {
+                        c.next_start = start;
+                        c.next_win = data;
+                    }
+                }
+            }
+            cv.notify_all();
+        });
     }
 
     fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<Vec<u8>, String> {
         let client = self.client.clone();
         let url = self.url.clone();
-        let hdr = format!("bytes={start}-{end_inclusive}");
-        io_runtime().block_on(async move {
-            let mut last_err = String::new();
-            for _attempt in 0..2 {
-                let resp = match client
-                    .get(&url)
-                    .header(reqwest::header::RANGE, &hdr)
-                    .send()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = format!("range GET {url}: {e}");
-                        continue;
-                    }
-                };
-                let status = resp.status();
-                if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                    match resp.bytes().await {
-                        Ok(b) => return Ok(b.to_vec()),
-                        Err(e) => {
-                            last_err = format!("range read {url}: {e}");
-                            continue;
-                        }
-                    }
-                }
-                if status.is_success() {
-                    // Server ignored Range and returned 200 OK full body; slice safely if possible
-                    match resp.bytes().await {
-                        Ok(b) => {
-                            let s = start as usize;
-                            let e = ((end_inclusive as usize) + 1).min(b.len());
-                            if s < b.len() && s < e {
-                                return Ok(b[s..e].to_vec());
-                            }
-                            return Ok(Vec::new());
-                        }
-                        Err(e) => {
-                            last_err = format!("full read {url}: {e}");
-                            continue;
-                        }
-                    }
-                }
-                last_err = format!("range HTTP {status} for {url}");
-            }
-            Err(last_err)
-        })
+        io_runtime().block_on(fetch_range_async(&client, &url, start, end_inclusive))
     }
+}
+
+async fn fetch_range_async(
+    client: &reqwest::Client,
+    url: &str,
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Vec<u8>, String> {
+    let hdr = format!("bytes={start}-{end_inclusive}");
+    let mut last_err = String::new();
+    for _attempt in 0..2 {
+        let resp = match client
+            .get(url)
+            .header(reqwest::header::RANGE, &hdr)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("range GET {url}: {e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => {
+                    last_err = format!("range read {url}: {e}");
+                    continue;
+                }
+            }
+        }
+        if status.is_success() {
+            match resp.bytes().await {
+                Ok(b) => {
+                    let s = start as usize;
+                    let e = ((end_inclusive as usize) + 1).min(b.len());
+                    if s < b.len() && s < e {
+                        return Ok(b[s..e].to_vec());
+                    }
+                    return Ok(Vec::new());
+                }
+                Err(e) => {
+                    last_err = format!("full read {url}: {e}");
+                    continue;
+                }
+            }
+        }
+        last_err = format!("range HTTP {status} for {url}");
+    }
+    Err(last_err)
 }
 
 fn parse_content_range_total(v: &str) -> Option<u64> {
@@ -1371,9 +1432,28 @@ impl XoByteSource for HttpRangeByteSource {
         let max_avail = (self.total_len - offset) as usize;
         let want = dst.len().min(max_avail);
 
-        // 1. Check RAM caches (head, tail, rolling window)
+        // 1. Check RAM caches (head, tail, active 2 MiB window, prefetched next 2 MiB window)
+        let mut prefetch_trigger: Option<u64> = None;
         {
-            let c = self.cache.lock();
+            let mut c = self.cache.lock();
+
+            // Wait briefly if a background prefetch is already fetching the exact range we need!
+            while let Some(pf_start) = c.prefetch_start {
+                if self.closed.load(Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                let pf_end = (pf_start + RANGE_CHUNK_SIZE as u64).min(self.total_len);
+                let in_head = (offset as usize) < c.head.len();
+                let in_win = offset >= c.win_start && (offset - c.win_start) < c.win.len() as u64;
+                let in_next =
+                    offset >= c.next_start && (offset - c.next_start) < c.next_win.len() as u64;
+                if !in_head && !in_win && !in_next && offset >= pf_start && offset < pf_end {
+                    self.prefetch_cv.wait(&mut c);
+                } else {
+                    break;
+                }
+            }
+
             if (offset as usize) < c.head.len() {
                 let off = offset as usize;
                 let n = want.min(c.head.len() - off);
@@ -1390,11 +1470,41 @@ impl XoByteSource for HttpRangeByteSource {
                 let off = (offset - c.win_start) as usize;
                 let n = want.min(c.win.len() - off);
                 dst[..n].copy_from_slice(&c.win[off..off + n]);
+                // Trigger background prefetch of next 2 MiB as soon as we cross 35% of current window!
+                if off + n >= (c.win.len() * 35) / 100 {
+                    let next_off = c.win_start + c.win.len() as u64;
+                    if next_off < self.total_len {
+                        prefetch_trigger = Some(next_off);
+                    }
+                }
+                drop(c);
+                if let Some(p) = prefetch_trigger {
+                    self.maybe_spawn_prefetch(p);
+                }
+                return Ok(n);
+            }
+            // Promote prefetched 2 MiB window -> active window with 0ms wait!
+            if offset >= c.next_start && (offset - c.next_start) < c.next_win.len() as u64 {
+                let promoted_start = c.next_start;
+                let promoted = std::mem::take(&mut c.next_win);
+                c.win_start = promoted_start;
+                c.win = promoted;
+                let off = (offset - c.win_start) as usize;
+                let n = want.min(c.win.len() - off);
+                dst[..n].copy_from_slice(&c.win[off..off + n]);
+                let next_off = c.win_start + c.win.len() as u64;
+                if next_off < self.total_len {
+                    prefetch_trigger = Some(next_off);
+                }
+                drop(c);
+                if let Some(p) = prefetch_trigger {
+                    self.maybe_spawn_prefetch(p);
+                }
                 return Ok(n);
             }
         }
 
-        // 2. Fetch next 512 KiB window via HTTP Range
+        // 2. Cache miss (e.g. seek): fetch 2 MiB window synchronously and immediately prefetch next 2 MiB!
         let fetch_len = want.max(RANGE_CHUNK_SIZE).min(max_avail);
         let end_inc = offset + fetch_len as u64 - 1;
         let data = self.fetch_range(offset, end_inc)?;
@@ -1404,17 +1514,23 @@ impl XoByteSource for HttpRangeByteSource {
         let n = want.min(data.len());
         dst[..n].copy_from_slice(&data[..n]);
 
-        let mut c = self.cache.lock();
-        if offset == c.head.len() as u64 && c.head.len() < RANGE_HEAD_CACHE_MAX {
-            let take = data.len().min(RANGE_HEAD_CACHE_MAX - c.head.len());
-            c.head.extend_from_slice(&data[..take]);
+        let next_off = offset + data.len() as u64;
+        {
+            let mut c = self.cache.lock();
+            if offset == c.head.len() as u64 && c.head.len() < RANGE_HEAD_CACHE_MAX {
+                let take = data.len().min(RANGE_HEAD_CACHE_MAX - c.head.len());
+                c.head.extend_from_slice(&data[..take]);
+            }
+            if next_off >= self.total_len && data.len() <= RANGE_TAIL_CACHE_MAX {
+                c.tail_start = offset;
+                c.tail = data.clone();
+            }
+            c.win_start = offset;
+            c.win = data;
         }
-        if offset + data.len() as u64 >= self.total_len && data.len() <= RANGE_TAIL_CACHE_MAX {
-            c.tail_start = offset;
-            c.tail = data.clone();
+        if next_off < self.total_len {
+            self.maybe_spawn_prefetch(next_off);
         }
-        c.win_start = offset;
-        c.win = data;
         Ok(n)
     }
 
@@ -1432,6 +1548,7 @@ impl XoByteSource for HttpRangeByteSource {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.prefetch_cv.notify_all();
     }
 }
 

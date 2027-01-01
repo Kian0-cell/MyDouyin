@@ -79,7 +79,7 @@ use crate::stream_source::{resolve_stream_source, MemoryByteSource, XoByteSource
 use crate::win_bytestream::XoComByteStream;
 use crate::XoPlayerEngine;
 
-const RING_SLOTS: usize = 3;
+const RING_SLOTS: usize = 4;
 
 const STATE_LOADING: u32 = 0;
 const STATE_READY: u32 = 1;
@@ -219,7 +219,10 @@ struct SharedControl {
     published_native_id: AtomicU64,
     frame_seq: AtomicU64,
 
-    // Latest CPU-accessible RGBA snapshot for readback / OCR / screenshots
+    // On-demand CPU RGBA snapshot (ONLY populated when readback_session is requested by OCR/Screenshot,
+    // NEVER stalling the 2K/4K GPU render pipeline during normal playback!)
+    readback_req: AtomicBool,
+    readback_seq: AtomicU64,
     last_rgba: Mutex<(u32, u32, Vec<u8>)>,
     // Active Rust byte sources (HLS/FLV/Range/Memory) so close_session unblocks live reads instantly
     sources: Mutex<Vec<Arc<dyn XoByteSource>>>,
@@ -229,7 +232,7 @@ struct SharedControl {
 
 impl SharedControl {
     fn new(engine: Arc<XoPlayerEngine>) -> Arc<Self> {
-        let cfg = engine.status().config;
+        let cfg = engine.current_config();
         Arc::new(Self {
             engine,
             closed: AtomicBool::new(false),
@@ -248,6 +251,8 @@ impl SharedControl {
             published_handle: AtomicU64::new(0),
             published_native_id: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
+            readback_req: AtomicBool::new(false),
+            readback_seq: AtomicU64::new(0),
             last_rgba: Mutex::new((0, 0, Vec::new())),
             sources: Mutex::new(Vec::new()),
             last_error: Mutex::new(String::new()),
@@ -482,7 +487,7 @@ impl D3d11SrRenderer {
             nv12_gpu_uv_srv: None,
             nv12_gpu_w: 0,
             nv12_gpu_h: 0,
-            ring: [None, None, None],
+            ring: [None, None, None, None],
             next_slot: 0,
             staging: None,
         })
@@ -2067,6 +2072,16 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         let first_frame_ready =
             ctrl.frame_seq.load(Ordering::Relaxed) > 0 || (!has_video && clock_initialized);
         if !playing && first_frame_ready {
+            // Serve on-demand OCR/Screenshot readback cleanly even while paused!
+            if ctrl.readback_req.swap(false, Ordering::AcqRel) {
+                let last_idx = (renderer.next_slot + RING_SLOTS - 1) % RING_SLOTS;
+                let mut rgba = Vec::new();
+                if let Ok((rw, rh)) = renderer.copy_slot_to_rgba(last_idx, &mut rgba) {
+                    let mut g = ctrl.last_rgba.lock();
+                    *g = (rw, rh, rgba);
+                    ctrl.readback_seq.fetch_add(1, Ordering::Release);
+                }
+            }
             // Re-anchor clock while paused so resuming continues smoothly without jumping
             clock_anchor_pts_us = ctrl.position_us.load(Ordering::Relaxed);
             clock_anchor_wall = Instant::now();
@@ -2076,7 +2091,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
 
         let rate = ctrl.rate();
         let volume = ctrl.volume();
-        let pcfg = ctrl.engine.status().config;
+        let pcfg = ctrl.engine.current_config();
 
         // 2. Keep WASAPI audio buffer topped up (Audio-Master A/V Sync)
         if has_audio && !audio_eos {
@@ -2259,11 +2274,16 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
 
             // Present opening frame immediately (even if paused during preload) so UI exits Loading without delay!
             let is_opening_frame = ctrl.frame_seq.load(Ordering::Relaxed) == 0;
-            if !is_opening_frame && delta_us > 4_000 {
-                // Frame is in the future: put back and sleep briefly (keeping WASAPI fed!)
+            if !is_opening_frame && delta_us > 1_500 {
+                // Frame is in the future: put back and pace tightly (<0.5ms jitter on 2K/4K 60fps!)
                 cached_video = Some((vpts_us, frame));
-                let wait_ms = ((delta_us as f64 / rate) / 1000.0).clamp(1.0, 6.0) as u64;
-                std::thread::sleep(Duration::from_millis(wait_ms));
+                let real_wait_us = ((delta_us as f64) / rate) as i64;
+                if real_wait_us > 4_000 {
+                    let sleep_ms = ((real_wait_us - 2_000) / 1000).clamp(1, 5) as u64;
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
 
@@ -2276,9 +2296,10 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     "eyecare" => 3.0,
                     _ => 0.0,
                 };
-                // Refresh CPU snapshot every 4th frame (or first frame) to keep OCR/Screenshot fresh with minimal overhead
-                let seq_now = ctrl.frame_seq.load(Ordering::Relaxed);
-                let mut cap_guard = if seq_now == 0 || seq_now % 4 == 0 {
+                // ZERO GPU->CPU staging stalls during normal 2K/4K playback!
+                // Only read back RGBA on-demand when Screenshot or WinRT OCR explicitly calls readback_session().
+                let want_readback = ctrl.readback_req.swap(false, Ordering::AcqRel);
+                let mut cap_guard = if want_readback {
                     Some(ctrl.last_rgba.lock())
                 } else {
                     None
@@ -2337,6 +2358,9 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     ),
                 };
                 drop(cap_guard);
+                if want_readback {
+                    ctrl.readback_seq.fetch_add(1, Ordering::Release);
+                }
 
                 if let Ok((nt_handle, native_id, ow, oh)) = res {
                     ctrl.out_w.store(ow, Ordering::Relaxed);
@@ -2501,6 +2525,17 @@ pub fn poll_session(id: u64) -> Option<XoFramePacket> {
 
 pub fn readback_session(id: u64, dst: &mut [u8]) -> Option<(u32, u32, usize)> {
     let sess = sessions().lock().get(&id).cloned()?;
+    // Request a fresh on-demand CPU snapshot from the GPU render thread and wait up to 80ms.
+    let before = sess.ctrl.readback_seq.load(Ordering::Acquire);
+    sess.ctrl.readback_req.store(true, Ordering::Release);
+    for _ in 0..40 {
+        if sess.ctrl.readback_seq.load(Ordering::Acquire) != before
+            || sess.ctrl.closed.load(Ordering::Relaxed)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let guard = sess.ctrl.last_rgba.lock();
     let (w, h, ref bytes) = *guard;
     if w == 0 || h == 0 || bytes.is_empty() || dst.len() < bytes.len() {

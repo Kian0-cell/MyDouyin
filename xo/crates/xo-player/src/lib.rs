@@ -198,6 +198,11 @@ impl XoPlayerEngine {
         }
     }
 
+    /// Lightweight config read for the real-time decode/render loop (avoids cloning capabilities/telemetry).
+    pub fn current_config(&self) -> PlayerConfig {
+        self.config.read().clone()
+    }
+
     pub fn update_config(&self, mut next: PlayerConfig) -> PlayerConfig {
         next.tempo = next.tempo.clamp(0.25, 4.0);
         next.volume = next.volume.clamp(0.0, 4.0);
