@@ -424,13 +424,19 @@ pub extern "C" fn XoPlayerSessionReadBack(
     .unwrap_or(0)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionError(id: u64) -> *mut c_char {
+    let msg = catch_unwind(|| xo_player::session::session_error(id)).unwrap_or_default();
+    to_c_string(msg)
+}
+
 // Keep all C-ABI entry points anchored so LTO / staticlib dead-code passes never drop them.
 #[repr(transparent)]
 struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 23] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 24] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -454,6 +460,7 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 23] = [
     ExportPtr(XoPlayerSessionSetLoop as *const ()),
     ExportPtr(XoPlayerSessionPoll as *const ()),
     ExportPtr(XoPlayerSessionReadBack as *const ()),
+    ExportPtr(XoPlayerSessionError as *const ()),
 ];
 
 #[cfg(test)]

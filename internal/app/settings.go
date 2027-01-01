@@ -5339,6 +5339,9 @@ func (xoVideoBridge) SetLoop(id uint64, loop bool)            { xo.Default().Pla
 func (xoVideoBridge) ReadBack(id uint64, dst []byte) (int, int, int, bool) {
 	return xo.Default().PlayerSessionReadBack(id, dst)
 }
+func (xoVideoBridge) SessionError(id uint64) string {
+	return xo.Default().PlayerSessionError(id)
+}
 func (xoVideoBridge) Poll(id uint64) (uivideo.XoFramePacket, bool) {
 	pkt, ok := xo.Default().PlayerSessionPoll(id)
 	if !ok {

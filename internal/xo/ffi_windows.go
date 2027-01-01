@@ -36,6 +36,7 @@ var (
 	procSessionSetLoop    *syscall.LazyProc
 	procSessionPoll       *syscall.LazyProc
 	procSessionReadBack   *syscall.LazyProc
+	procSessionError      *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -139,6 +140,7 @@ func loadDLL() (string, error) {
 		procSessionSetLoop = d.NewProc("XoPlayerSessionSetLoop")
 		procSessionPoll = d.NewProc("XoPlayerSessionPoll")
 		procSessionReadBack = d.NewProc("XoPlayerSessionReadBack")
+		procSessionError = d.NewProc("XoPlayerSessionError")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -375,4 +377,12 @@ func nativePlayerSessionReadBack(id uint64, dst []byte) (w, h, n int, ok bool) {
 		return 0, 0, 0, false
 	}
 	return int(outW), int(outH), int(got), true
+}
+
+func nativePlayerSessionError(id uint64) string {
+	if procSessionError == nil || procSessionError.Find() != nil {
+		return ""
+	}
+	ptr, _, _ := procSessionError.Call(uintptr(id))
+	return takeRustString(ptr)
 }

@@ -32,8 +32,9 @@ pub struct XoFramePacket {
 #[cfg(target_os = "windows")]
 pub use crate::session_win::{
     active_session_count, close_session, open_dual_session, open_memory_session, open_session,
-    pause_session, play_session, poll_session, readback_session, seek_session, set_session_loop,
-    set_session_muted, set_session_rate, set_session_volume, total_frames_rendered,
+    pause_session, play_session, poll_session, readback_session, seek_session, session_error,
+    set_session_loop, set_session_muted, set_session_rate, set_session_volume,
+    total_frames_rendered,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -71,6 +72,10 @@ pub fn poll_session(_id: u64) -> Option<XoFramePacket> {
 #[cfg(not(target_os = "windows"))]
 pub fn readback_session(_id: u64, _dst: &mut [u8]) -> Option<(u32, u32, usize)> {
     None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn session_error(_id: u64) -> String {
+    String::new()
 }
 #[cfg(not(target_os = "windows"))]
 pub fn active_session_count() -> usize {

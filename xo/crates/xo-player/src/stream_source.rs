@@ -1263,16 +1263,8 @@ impl HttpRangeByteSource {
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range_total)
-            } else if resp
-                .headers()
-                .get(reqwest::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.eq_ignore_ascii_case("bytes"))
-                .unwrap_or(false)
-            {
-                resp.content_length()
             } else {
-                None
+                resp.content_length()
             };
 
             let Some(total) = total_len.filter(|&n| n > 0) else {
@@ -1282,7 +1274,7 @@ impl HttpRangeByteSource {
                 return Ok(None);
             }
 
-            let head_bytes = if status == reqwest::StatusCode::PARTIAL_CONTENT || total <= 65536 {
+            let head_bytes = if status == reqwest::StatusCode::PARTIAL_CONTENT || total <= 256 * 1024 {
                 resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
             } else {
                 Vec::new()

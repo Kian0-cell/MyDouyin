@@ -349,9 +349,14 @@ func (e *xoEngine) Interval() time.Duration {
 	return time.Duration(us) * time.Microsecond
 }
 
+type sessionErrorBridge interface {
+	SessionError(id uint64) string
+}
+
 func (e *xoEngine) State() (media.State, error) {
 	e.mu.Lock()
 	pkt := e.lastPkt
+	id := e.id
 	e.mu.Unlock()
 	switch pkt.State {
 	case 1:
@@ -361,6 +366,13 @@ func (e *xoEngine) State() (media.State, error) {
 	case 3:
 		return media.Ended, nil
 	case 4:
+		if id != 0 {
+			if eb, ok := e.bridge.(sessionErrorBridge); ok {
+				if msg := eb.SessionError(id); msg != "" {
+					return media.Failed, fmt.Errorf("xo-player: %s", msg)
+				}
+			}
+		}
 		return media.Failed, errors.New("xo-player: playback failed")
 	default:
 		return media.Loading, nil

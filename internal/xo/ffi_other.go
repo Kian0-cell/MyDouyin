@@ -35,3 +35,4 @@ func nativePlayerSessionPoll(_ uint64, _ *FramePacket) bool  { return false }
 func nativePlayerSessionReadBack(_ uint64, _ []byte) (int, int, int, bool) {
 	return 0, 0, 0, false
 }
+func nativePlayerSessionError(_ uint64) string { return "" }

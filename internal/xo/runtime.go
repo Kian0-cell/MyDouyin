@@ -1519,3 +1519,6 @@ func (r *Runtime) PlayerSessionPoll(id uint64) (FramePacket, bool) {
 func (r *Runtime) PlayerSessionReadBack(id uint64, dst []byte) (int, int, int, bool) {
 	return nativePlayerSessionReadBack(id, dst)
 }
+func (r *Runtime) PlayerSessionError(id uint64) string {
+	return nativePlayerSessionError(id)
+}
