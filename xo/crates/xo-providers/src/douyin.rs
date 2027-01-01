@@ -205,6 +205,44 @@ impl DouyinProvider {
         })
     }
 
+    /// Fetches live Douyin rooms (following live rooms + popular partition rooms).
+    async fn live_rooms_feed(&self, cursor: &str) -> ProviderResult<FeedPage> {
+        let offset = cursor.parse::<u32>().unwrap_or(0);
+        let mut items = Vec::new();
+        if offset == 0 && self.cookie_header().is_some() {
+            let follow_url = "https://live.douyin.com/webcast/web/feed/follow/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web";
+            if let Ok(v) = self.get_json(follow_url, "https://live.douyin.com/").await {
+                if let Some(arr) = v["data"]["data"].as_array() {
+                    for entry in arr {
+                        if let Some(card) = parse_douyin_live_entry(entry) {
+                            items.push(card);
+                        }
+                    }
+                }
+            }
+        }
+        let part_url = format!(
+            "https://live.douyin.com/webcast/web/partition/detail/room/v2/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&count=24&offset={offset}&partition=720&partition_type=4"
+        );
+        if let Ok(v) = self.get_json(&part_url, "https://live.douyin.com/").await {
+            if let Some(arr) = v["data"]["data"].as_array() {
+                for entry in arr {
+                    if let Some(card) = parse_douyin_live_entry(entry) {
+                        if !items.iter().any(|x| x.id == card.id) {
+                            items.push(card);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(FeedPage {
+            has_more: !items.is_empty(),
+            next_cursor: (offset + 24).to_string(),
+            items,
+            ..Default::default()
+        })
+    }
+
     /// Fetches comment replies for a Douyin root comment.
     pub async fn comment_replies(
         &self,
@@ -279,22 +317,57 @@ impl ModeProvider for DouyinProvider {
         cursor: &str,
         _filters: &BTreeMap<String, String>,
     ) -> ProviderResult<FeedPage> {
-        let mut url = format!(
-            "https://www.douyin.com/aweme/v1/web/tab/feed/?device_platform=webapp&aid=6383&channel=channel_pc_web&count=12&refresh_index={}",
-            cursor.parse::<u32>().unwrap_or(1).max(1)
-        );
-        if channel == "featured" {
-            url = "https://www.douyin.com/aweme/v1/web/channel/feed/?device_platform=webapp&aid=6383&channel=channel_pc_web&tag_id=300201&count=16".into();
+        if channel == "live" {
+            return self.live_rooms_feed(cursor).await;
         }
+        let page = cursor.parse::<u32>().unwrap_or(1).max(1);
+        let url = match channel {
+            "featured" => format!(
+                "https://www.douyin.com/aweme/v1/web/channel/feed/?device_platform=webapp&aid=6383&channel=channel_pc_web&tag_id=300201&count=16&refresh_index={page}"
+            ),
+            "follow" => format!(
+                "https://www.douyin.com/aweme/v1/web/follow/feed/?device_platform=webapp&aid=6383&channel=channel_pc_web&cursor={}&count=16",
+                cursor.parse::<i64>().unwrap_or(0)
+            ),
+            "mine" => format!(
+                "https://www.douyin.com/aweme/v1/web/aweme/favorite/?device_platform=webapp&aid=6383&channel=channel_pc_web&max_cursor={}&count=18",
+                cursor.parse::<i64>().unwrap_or(0)
+            ),
+            _ => format!(
+                "https://www.douyin.com/aweme/v1/web/tab/feed/?device_platform=webapp&aid=6383&channel=channel_pc_web&count=12&refresh_index={page}"
+            ),
+        };
         let v = self.get_json(&url, "https://www.douyin.com/").await?;
-        let items: Vec<MediaCard> = v["aweme_list"]
+        let arr_opt = v["aweme_list"]
             .as_array()
-            .map(|arr| arr.iter().filter_map(parse_douyin_aweme).collect())
+            .or_else(|| v["data"].as_array());
+        let items: Vec<MediaCard> = arr_opt
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        if entry["aweme_id"].is_string() {
+                            parse_douyin_aweme(entry)
+                        } else if entry["aweme"]["aweme_id"].is_string() {
+                            parse_douyin_aweme(&entry["aweme"])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let next = cursor.parse::<u32>().unwrap_or(1) + 1;
+        let next = if channel == "follow" || channel == "mine" {
+            v["max_cursor"]
+                .as_i64()
+                .or_else(|| v["cursor"].as_i64())
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| (page + 1).to_string())
+        } else {
+            (page + 1).to_string()
+        };
         Ok(FeedPage {
             has_more: !items.is_empty(),
-            next_cursor: next.to_string(),
+            next_cursor: next,
             items,
             ..Default::default()
         })
@@ -416,32 +489,116 @@ impl ModeProvider for DouyinProvider {
             .unwrap_or("")
             .to_string();
         let mut fallbacks = Vec::new();
+        let mut qualities: Vec<QualityOption> = Vec::new();
+        let mut chosen_label = "1080P".to_string();
+
         let direct = if let Some(web_rid) = req.id.strip_prefix("live:") {
             let room = self.resolve_live_room(web_rid).await?;
             is_live = room.is_live;
             if title.is_empty() {
                 title = room.title;
             }
-            let mut iter = room.streams.into_iter().map(|(_, u)| u);
-            let first = iter
-                .next()
-                .ok_or_else(|| ApiError::not_found("douyin live room has no active pull stream"))?;
-            fallbacks.extend(iter);
-            first
-        } else if let Some(u) = req.extra.get("playUrl").and_then(|v| v.as_str()) {
-            u.to_string()
-        } else {
-            let det = self.detail(&req.id).await?;
-            if title.is_empty() {
-                title = det.card.title;
+            for (k, _) in &room.streams {
+                let lbl = match k.as_str() {
+                    "FULL_HD1" => "蓝光",
+                    "HD1" => "超清",
+                    "SD1" => "高清",
+                    _ => "标清",
+                };
+                qualities.push(QualityOption {
+                    id: k.clone(),
+                    label: lbl.into(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60.0,
+                    codec: "h264".into(),
+                });
             }
-            det.card
-                .extra
-                .get("playUrl")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ApiError::not_found("douyin video has no playable URL"))?
-                .to_string()
+            let preferred = req.quality.trim();
+            let picked_idx = if !preferred.is_empty() {
+                room.streams
+                    .iter()
+                    .position(|(k, _)| k.eq_ignore_ascii_case(preferred))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(q) = qualities.get(picked_idx) {
+                chosen_label = q.label.clone();
+            }
+            let mut streams = room.streams;
+            if streams.is_empty() {
+                return Err(ApiError::not_found(
+                    "douyin live room has no active pull stream",
+                ));
+            }
+            let first = streams.remove(picked_idx).1;
+            fallbacks.extend(streams.into_iter().map(|(_, u)| u));
+            first
+        } else {
+            // Check multi-quality list from card extra if provided
+            let mut picked_url: Option<String> = None;
+            if let Some(q_arr) = req.extra.get("qualities").and_then(|v| v.as_array()) {
+                for qv in q_arr {
+                    let qid = qv["id"].as_str().unwrap_or("").to_string();
+                    let label = qv["label"].as_str().unwrap_or("1080P").to_string();
+                    let u = qv["url"].as_str().unwrap_or("").to_string();
+                    let w = qv["width"].as_i64().unwrap_or(1080) as i32;
+                    let h = qv["height"].as_i64().unwrap_or(1920) as i32;
+                    let fps = qv["fps"].as_f64().unwrap_or(30.0) as f32;
+                    let codec = qv["codec"].as_str().unwrap_or("h264").to_string();
+                    if !u.is_empty() {
+                        qualities.push(QualityOption {
+                            id: qid.clone(),
+                            label: label.clone(),
+                            width: w,
+                            height: h,
+                            fps,
+                            codec,
+                        });
+                        if !req.quality.trim().is_empty()
+                            && (qid.eq_ignore_ascii_case(req.quality.trim())
+                                || label.eq_ignore_ascii_case(req.quality.trim()))
+                        {
+                            picked_url = Some(u.clone());
+                            chosen_label = label;
+                        } else if picked_url.is_none() {
+                            picked_url = Some(u.clone());
+                            chosen_label = label;
+                        } else {
+                            fallbacks.push(u);
+                        }
+                    }
+                }
+            }
+            if let Some(u) = picked_url {
+                u
+            } else if let Some(u) = req.extra.get("playUrl").and_then(|v| v.as_str()) {
+                u.to_string()
+            } else {
+                let det = self.detail(&req.id).await?;
+                if title.is_empty() {
+                    title = det.card.title;
+                }
+                det.card
+                    .extra
+                    .get("playUrl")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ApiError::not_found("douyin video has no playable URL"))?
+                    .to_string()
+            }
         };
+
+        if qualities.is_empty() {
+            qualities.push(QualityOption {
+                id: "1080p".into(),
+                label: chosen_label.clone(),
+                width: 1080,
+                height: 1920,
+                fps: 30.0,
+                codec: "h264".into(),
+            });
+        }
 
         let mut headers = BTreeMap::new();
         headers.insert(
@@ -473,19 +630,43 @@ impl ModeProvider for DouyinProvider {
             stream_url: format!("{media_base_url}/media/{sid}"),
             format: format.into(),
             is_live,
-            quality: "1080P".into(),
-            qualities: vec![QualityOption {
-                id: "1080p".into(),
-                label: "1080P".into(),
-                width: 1080,
-                height: 1920,
-                fps: 30.0,
-                codec: "h264".into(),
-            }],
+            quality: chosen_label,
+            qualities,
             headers,
             danmaku_supported: true,
             ..Default::default()
         })
+    }
+
+    async fn danmaku(&self, id: &str) -> ProviderResult<Vec<DanmakuItem>> {
+        if id.starts_with("live:") {
+            return Ok(Vec::new());
+        }
+        let end_ms = 120_000u64;
+        let url = format!(
+            "https://www.douyin.com/aweme/v1/web/danmaku/get_v2/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id={id}&duration={end_ms}&start_time=0&end_time={end_ms}"
+        );
+        let Ok(v) = self.get_json(&url, "https://www.douyin.com/").await else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = v["danmaku_list"].as_array() {
+            for d in arr {
+                let text = d["text"].as_str().unwrap_or("").trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let offset_ms = d["offset_time"].as_f64().unwrap_or(0.0);
+                out.push(DanmakuItem {
+                    time_sec: offset_ms / 1000.0,
+                    text: text.to_string(),
+                    color: 0xFFFFFF,
+                    mode: 1,
+                    user: String::new(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn comment_replies(
@@ -635,17 +816,147 @@ impl ModeProvider for DouyinProvider {
     }
 }
 
+fn parse_douyin_live_entry(entry: &Value) -> Option<MediaCard> {
+    let room = if entry["room"].is_object() {
+        &entry["room"]
+    } else {
+        entry
+    };
+    let web_rid = entry["web_rid"]
+        .as_str()
+        .or_else(|| room["owner"]["web_rid"].as_str())
+        .or_else(|| room["id_str"].as_str())?
+        .to_string();
+    if web_rid.is_empty() {
+        return None;
+    }
+    let room_id = room["id_str"].as_str().unwrap_or("").to_string();
+    let title = room["title"].as_str().unwrap_or("抖音直播间").to_string();
+    let author = room["owner"]["nickname"]
+        .as_str()
+        .or_else(|| entry["owner"]["nickname"].as_str())
+        .unwrap_or("主播")
+        .to_string();
+    let avatar = room["owner"]["avatar_thumb"]["url_list"][0]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let cover = room["cover"]["url_list"][0]
+        .as_str()
+        .unwrap_or(&avatar)
+        .to_string();
+    let viewers = room["room_view_stats"]["display_short"]
+        .as_str()
+        .or_else(|| room["user_count_str"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut extra = BTreeMap::new();
+    if !avatar.is_empty() {
+        extra.insert("avatar".into(), Value::from(avatar));
+    }
+    if !room_id.is_empty() {
+        extra.insert("roomId".into(), Value::from(room_id));
+    }
+    if !viewers.is_empty() {
+        extra.insert("viewers".into(), Value::from(viewers));
+    }
+    extra.insert("webRid".into(), Value::from(web_rid.clone()));
+    Some(MediaCard {
+        source: Mode::Douyin,
+        id: format!("live:{web_rid}"),
+        title,
+        author,
+        cover,
+        aspect: "16:9".into(),
+        is_live: true,
+        is_vertical: false,
+        extra,
+        ..Default::default()
+    })
+}
+
 fn parse_douyin_aweme(raw: &Value) -> Option<MediaCard> {
+    // Check if this feed item is actually a live room card
+    if let Some(rawdata) = raw["cell_room"]["rawdata"].as_str() {
+        if let Ok(live_v) = serde_json::from_str::<Value>(rawdata) {
+            if let Some(mut card) = parse_douyin_live_entry(&live_v) {
+                if card.author.is_empty() {
+                    card.author = raw["author"]["nickname"].as_str().unwrap_or("").to_string();
+                }
+                return Some(card);
+            }
+        }
+    }
+
     let id = raw["aweme_id"].as_str()?.to_string();
     let desc = raw["desc"].as_str().unwrap_or("").to_string();
     let author = raw["author"]["nickname"].as_str().unwrap_or("").to_string();
     let author_id = raw["author"]["sec_uid"].as_str().unwrap_or("").to_string();
-    let cover = raw["video"]["cover"]["url_list"][0]
+    let avatar = raw["author"]["avatar_thumb"]["url_list"][0]
         .as_str()
         .unwrap_or("")
         .to_string();
-    let play_url = raw["video"]["play_addr"]["url_list"][0]
+    let cover = raw["video"]["cover"]["url_list"][0]
         .as_str()
+        .or_else(|| raw["video"]["origin_cover"]["url_list"][0].as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Extract multi-quality bit_rate entries sorted highest resolution first (4K -> 2K -> 1080P -> 720P)
+    let mut quals: Vec<Value> = Vec::new();
+    if let Some(rates) = raw["video"]["bit_rate"].as_array() {
+        let mut parsed: Vec<(u32, u32, f64, String, String, String)> = Vec::new();
+        for br in rates {
+            let url = br["play_addr"]["url_list"]
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let bw = br["play_addr"]["width"].as_u64().unwrap_or(0) as u32;
+            let bh = br["play_addr"]["height"].as_u64().unwrap_or(0) as u32;
+            let fps = br["FPS"].as_f64().unwrap_or(30.0);
+            let is_h265 = br["is_h265"].as_i64().unwrap_or(0) == 1;
+            let codec = if is_h265 { "hevc" } else { "h264" }.to_string();
+            let long_e = bw.max(bh);
+            let short_e = bw.min(bh);
+            let label = if long_e >= 3600 || short_e >= 2000 {
+                "4K"
+            } else if long_e >= 2400 || short_e >= 1350 {
+                "2K"
+            } else if long_e >= 1800 || short_e >= 1000 {
+                "1080P"
+            } else if long_e >= 1200 || short_e >= 700 {
+                "720P"
+            } else {
+                "540P"
+            }
+            .to_string();
+            parsed.push((bw.max(bh), br["bit_rate"].as_u64().unwrap_or(0) as u32, fps, label, codec, url));
+        }
+        parsed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut seen_labels = std::collections::HashSet::new();
+        for (idx, (res, _br, fps, label, codec, url)) in parsed.into_iter().enumerate() {
+            if seen_labels.insert(label.clone()) {
+                quals.push(serde_json::json!({
+                    "id": format!("q{idx}_{label}"),
+                    "label": label,
+                    "width": res,
+                    "height": res,
+                    "fps": fps,
+                    "codec": codec,
+                    "url": url,
+                }));
+            }
+        }
+    }
+
+    let play_url = quals
+        .first()
+        .and_then(|q| q["url"].as_str())
+        .or_else(|| raw["video"]["play_addr"]["url_list"][0].as_str())
         .unwrap_or("")
         .to_string();
     let w = raw["video"]["width"].as_i64().unwrap_or(1080);
@@ -654,6 +965,20 @@ fn parse_douyin_aweme(raw: &Value) -> Option<MediaCard> {
     let mut extra = BTreeMap::new();
     if !play_url.is_empty() {
         extra.insert("playUrl".into(), Value::from(play_url));
+    }
+    if !quals.is_empty() {
+        extra.insert("qualities".into(), Value::Array(quals));
+    }
+    if !avatar.is_empty() {
+        extra.insert("avatar".into(), Value::from(avatar));
+    }
+    extra.insert("likeCount".into(), Value::from(raw["statistics"]["digg_count"].as_i64().unwrap_or(0)));
+    extra.insert("commentCount".into(), Value::from(raw["statistics"]["comment_count"].as_i64().unwrap_or(0)));
+    extra.insert("collectCount".into(), Value::from(raw["statistics"]["collect_count"].as_i64().unwrap_or(0)));
+    extra.insert("shareCount".into(), Value::from(raw["statistics"]["share_count"].as_i64().unwrap_or(0)));
+    extra.insert("createTime".into(), Value::from(raw["create_time"].as_i64().unwrap_or(0)));
+    if let Some(mt) = raw["music"]["title"].as_str().filter(|s| !s.is_empty()) {
+        extra.insert("musicTitle".into(), Value::from(mt.to_string()));
     }
     Some(MediaCard {
         source: Mode::Douyin,

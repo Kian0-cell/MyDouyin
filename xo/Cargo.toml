@@ -9,6 +9,7 @@ members = [
     "crates/xo-server",
     "crates/xo-ffi",
     "crates/xo-cli",
+    "crates/xo-desktop",
 ]
 
 [workspace.package]

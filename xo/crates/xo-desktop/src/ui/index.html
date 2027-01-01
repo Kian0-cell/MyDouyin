@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XoDouyin</title>
+  <link rel="stylesheet" href="/ui/app.css" />
+  <script>window.__XO_BOOT__ = __XO_BOOT_JSON__;</script>
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- Top Title & Navigation Bar (44px, 1:1 v0.3.70) -->
+    <header id="topbar" class="topbar">
+      <div class="topbar-left">
+        <div class="brand-wrap">
+          <button id="btn-mode" class="brand-btn" title="切换频道模式">
+            <span class="brand-logo">X</span>
+            <span id="mode-label">XoDouyin</span>
+            <span class="caret">▾</span>
+          </button>
+          <div id="mode-menu" class="popover-menu hidden">
+            <div class="menu-section-title">抖音 · Rust 原生引擎</div>
+            <button class="menu-item active" data-channel="recommend">🎵 抖音 · 推荐短视频</button>
+            <button class="menu-item" data-channel="featured">✨ 抖音 · 精选瀑布流</button>
+            <button class="menu-item" data-channel="follow">❤️ 抖音 · 关注动态</button>
+            <button class="menu-item" data-channel="live">🔴 抖音 · 热门直播间</button>
+            <button class="menu-item" data-channel="mine">⭐ 抖音 · 我的喜欢</button>
+            <div class="menu-divider"></div>
+            <div class="menu-section-title">多平台（Phase 2/3 已接底座）</div>
+            <button class="menu-item" data-mode="live">📺 聚合直播（B站/斗鱼/虎牙）</button>
+            <button class="menu-item" data-mode="bili">🅱️ Bilibili 推荐</button>
+          </div>
+        </div>
+        <button id="btn-refresh" class="icon-btn" title="刷新当前内容 (R)">↻</button>
+        <button id="btn-grid-toggle" class="icon-btn" title="切换卡片网格 / 全屏播放视图">⊞</button>
+      </div>
+
+      <!-- Center Search Capsule (strictly centered) -->
+      <div class="topbar-center">
+        <div class="search-box">
+          <input id="search-input" type="text" placeholder="搜索你感兴趣的内容" autocomplete="off" />
+          <button id="btn-search" class="search-submit">🔍 搜索</button>
+        </div>
+        <div id="search-suggest" class="suggest-panel hidden"></div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-open-local" class="icon-btn" title="打开本地 4K / MP4 / MKV 视频测试">📂</button>
+        <button id="btn-downloads" class="icon-btn" title="下载管理">⬇</button>
+        <button id="btn-theme" class="icon-btn" title="切换浅色 / 深色主题">☾</button>
+        <button id="btn-pin" class="icon-btn" title="窗口置顶">📌</button>
+        <button id="btn-account" class="account-pill" title="点击登录 / 同步抖音账号">
+          <span class="avatar-dot">👤</span>
+          <span id="account-name">登录</span>
+        </button>
+        <button id="btn-eq" class="icon-btn" title="WASAPI 10段均衡器 & 音效">🎛</button>
+        <button id="btn-settings" class="icon-btn" title="Xo Rust 播放器设置">⚙</button>
+        <div class="win-controls">
+          <button id="btn-min" class="win-btn" title="最小化">─</button>
+          <button id="btn-max" class="win-btn" title="最大化 / 还原">□</button>
+          <button id="btn-close" class="win-btn win-close" title="关闭">✕</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Body: Transparent Video Stage + Right Collapsible Drawer -->
+    <main class="workspace">
+      <section id="stage-area" class="stage-area">
+        <!-- Transparent hole revealing zero-copy DirectComposition 4K video -->
+        <div id="video-hole" class="video-hole">
+          <img id="cover-poster" class="cover-poster hidden" alt="" />
+          <div id="danmaku-layer" class="danmaku-layer"></div>
+
+          <!-- Top-right Live Telemetry Badge -->
+          <div id="sr-badge" class="sr-badge hidden">
+            <span class="sr-dot"></span>
+            <span id="sr-badge-text">Xo Rust 超分 4K 60fps</span>
+            <span class="sr-tag">RCAS</span>
+          </div>
+
+          <!-- Center Loading / Error Overlay -->
+          <div id="center-status" class="center-status hidden">
+            <div id="center-spinner" class="spinner hidden"></div>
+            <div id="center-title" class="center-title">正在加载视频…</div>
+            <div id="center-detail" class="center-detail"></div>
+            <button id="btn-retry" class="retry-btn hidden">重新加载</button>
+          </div>
+
+          <!-- Bottom-left Video / Live Metadata Overlay -->
+          <div id="meta-overlay" class="meta-overlay">
+            <div id="meta-music" class="meta-music hidden"></div>
+            <div class="meta-author-row">
+              <span id="meta-author" class="meta-author">@XoDouyin</span>
+              <span id="meta-date" class="meta-date"></span>
+            </div>
+            <div id="meta-title" class="meta-title">正在连接抖音推荐流，也可点击顶部 📂 直接播放本地 4K 视频</div>
+          </div>
+
+          <!-- Right Floating Vertical Action Rail (Douyin VOD 1:1) -->
+          <div id="action-rail" class="action-rail">
+            <div class="rail-avatar-wrap">
+              <img id="rail-avatar" class="rail-avatar" src="" alt="" />
+              <button id="btn-follow" class="rail-follow-plus" title="关注作者">+</button>
+            </div>
+            <button id="btn-like" class="rail-btn" title="点赞">
+              <span class="rail-icon">❤</span>
+              <span id="like-count" class="rail-count">0</span>
+            </button>
+            <button id="btn-comment" class="rail-btn" title="评论区 (C)">
+              <span class="rail-icon">💬</span>
+              <span id="comment-count" class="rail-count">0</span>
+            </button>
+            <button id="btn-collect" class="rail-btn" title="收藏">
+              <span class="rail-icon">★</span>
+              <span id="collect-count" class="rail-count">0</span>
+            </button>
+            <button id="btn-share" class="rail-btn" title="复制链接">
+              <span class="rail-icon">↗</span>
+              <span id="share-count" class="rail-count">分享</span>
+            </button>
+            <button id="btn-prev-vid" class="rail-btn rail-nav" title="上一个视频 (↑)">▲</button>
+            <button id="btn-next-vid" class="rail-btn rail-nav" title="下一个视频 (↓)">▼</button>
+          </div>
+        </div>
+
+        <!-- Bottom Player Control Bar (1:1 v0.3.70 with Floating-Center Danmaku Capsule) -->
+        <footer id="control-bar" class="control-bar">
+          <div id="progress-wrap" class="progress-wrap">
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
+          <div class="controls-row">
+            <div class="ctrl-left">
+              <button id="btn-play" class="ctrl-btn" title="播放 / 暂停 (Space)">⏸</button>
+              <span id="time-display" class="time-display">00:00 / 00:00</span>
+              <span id="live-pill" class="live-pill hidden"><i class="live-dot"></i> 直播中 <span id="live-viewers"></span></span>
+              <button id="btn-danmaku-toggle" class="ctrl-text-btn active" title="开关弹幕 (D)">弹幕</button>
+              <button id="btn-dm-settings" class="ctrl-btn" title="弹幕设置">⚙</button>
+            </div>
+
+            <!-- Strictly Horizontal Floating-Center Danmaku Capsule -->
+            <div id="danmaku-capsule" class="danmaku-capsule">
+              <input id="danmaku-input" type="text" placeholder="发一条友好的弹幕吧" autocomplete="off" />
+              <button id="btn-danmaku-send" class="dm-send-btn">发送</button>
+            </div>
+
+            <!-- Minimalist Right Controls (1:1 v0.3.70) -->
+            <div class="ctrl-right">
+              <label class="toggle-chip" title="自动连播下一个">
+                <input id="chk-autoplay" type="checkbox" checked />
+                <span class="toggle-slider"></span>
+                <span>连播</span>
+              </label>
+              <label class="toggle-chip" title="清屏模式 (S)">
+                <input id="chk-clean" type="checkbox" />
+                <span class="toggle-slider"></span>
+                <span>清屏</span>
+              </label>
+              <div class="ctrl-pop-wrap">
+                <button id="btn-quality" class="ctrl-text-btn">1080P</button>
+                <div id="quality-menu" class="up-popover hidden"></div>
+              </div>
+              <div class="ctrl-pop-wrap">
+                <button id="btn-rate" class="ctrl-text-btn">倍速</button>
+                <div id="rate-menu" class="up-popover hidden">
+                  <button class="pop-opt" data-rate="3.0">3.0x</button>
+                  <button class="pop-opt" data-rate="2.0">2.0x</button>
+                  <button class="pop-opt" data-rate="1.5">1.5x</button>
+                  <button class="pop-opt" data-rate="1.25">1.25x</button>
+                  <button class="pop-opt active" data-rate="1.0">1.0x 正常</button>
+                  <button class="pop-opt" data-rate="0.75">0.75x</button>
+                  <button class="pop-opt" data-rate="0.5">0.5x</button>
+                </div>
+              </div>
+              <div class="ctrl-pop-wrap">
+                <button id="btn-vol" class="ctrl-btn" title="音量 / 静音 (M)">🔊</button>
+                <div id="vol-popover" class="up-popover vol-pop hidden">
+                  <div id="vol-pct" class="vol-pct">100%</div>
+                  <input id="vol-slider" type="range" min="0" max="200" value="100" />
+                </div>
+              </div>
+              <div class="ctrl-pop-wrap">
+                <button id="btn-toolbox" class="ctrl-btn" title="更多播放工具">···</button>
+                <div id="toolbox-menu" class="up-popover toolbox-pop hidden">
+                  <div class="tb-title">Xo Rust 超分引擎</div>
+                  <div class="tb-row">
+                    <button class="tb-chip active" data-srmode="tap14">14-Tap 4K</button>
+                    <button class="tb-chip" data-srmode="tap10">10-Tap 自动</button>
+                    <button class="tb-chip" data-srmode="off">原画直出</button>
+                  </div>
+                  <div class="tb-title">画面色彩预设</div>
+                  <div class="tb-row">
+                    <button class="tb-chip active" data-color="standard">标准原色</button>
+                    <button class="tb-chip" data-color="vivid">鲜艳通透</button>
+                    <button class="tb-chip" data-color="cinema">电影质感</button>
+                    <button class="tb-chip" data-color="eyecare">深夜护眼</button>
+                  </div>
+                  <div class="tb-title">画面与工具</div>
+                  <div class="tb-row">
+                    <button id="tb-fit" class="tb-chip">铺满画面</button>
+                    <button id="tb-rotate" class="tb-chip">旋转 90°</button>
+                    <button id="tb-mirror" class="tb-chip">镜像</button>
+                  </div>
+                  <div class="tb-row">
+                    <button id="tb-screenshot" class="tb-chip">📸 4K 截图</button>
+                    <button id="tb-ocr" class="tb-chip">🔤 OCR 识字</button>
+                    <button id="tb-download" class="tb-chip">⬇ 下载视频</button>
+                  </div>
+                </div>
+              </div>
+              <button id="btn-pip" class="ctrl-btn" title="小窗置顶">⧉</button>
+              <button id="btn-fullscreen" class="ctrl-btn" title="全屏 (F)">⛶</button>
+            </div>
+          </div>
+        </footer>
+
+        <!-- Full-stage Grid View (Search / Featured / Live Directory / Favorites) -->
+        <div id="grid-view" class="grid-view hidden">
+          <div class="grid-header">
+            <div id="grid-title" class="grid-title">精选推荐</div>
+            <button id="btn-grid-close" class="grid-close-btn">返回播放 ✕</button>
+          </div>
+          <div id="grid-cards" class="grid-cards"></div>
+          <div class="grid-footer">
+            <button id="btn-grid-more" class="load-more-btn">加载更多</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Collapsible Drawer (Comments OR Live Chat Interaction, 1:1 v0.3.70) -->
+      <aside id="right-drawer" class="right-drawer hidden">
+        <div class="drawer-header">
+          <div class="drawer-title-wrap">
+            <span id="drawer-dot" class="drawer-live-dot hidden"></span>
+            <span id="drawer-title">评论区</span>
+          </div>
+          <button id="btn-drawer-close" class="icon-btn">✕</button>
+        </div>
+        <div id="live-filter-tabs" class="live-filter-tabs hidden">
+          <button class="filter-pill active" data-filter="all">全部</button>
+          <button class="filter-pill" data-filter="no_gift">屏蔽礼物</button>
+          <button class="filter-pill" data-filter="only_gift">仅礼物</button>
+        </div>
+        <div id="drawer-list" class="drawer-list"></div>
+        <div class="drawer-composer">
+          <input id="drawer-input" type="text" placeholder="说点什么..." autocomplete="off" />
+          <button id="btn-drawer-send" class="drawer-send-btn">发送</button>
+        </div>
+      </aside>
+    </main>
+
+    <!-- EQ / Settings Modal -->
+    <div id="modal-overlay" class="modal-overlay hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <span id="modal-title">WASAPI 10 段均衡器</span>
+          <button id="btn-modal-close" class="icon-btn">✕</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Floating Toast -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+  <script src="/ui/app.js"></script>
+</body>
+</html>
