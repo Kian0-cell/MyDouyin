@@ -46,7 +46,7 @@ func TestDyMusicAddsNoCaptionLine1730(t *testing.T) {
 					without, _ := top(dy.Music{})
 					with, tt := top(dy.Music{ID: "77", Title: "@一位名字特别特别长的短视频作者创作的原声"})
 					shotMusic1481(t, tt, fmt.Sprintf("1730-%s-%d-%v", tc.name, size[0], full))
-					if with.Y != without.Y || with.H != without.H {
+					if with.X != without.X || with.H != without.H {
 						t.Fatalf("author at %+v with the music, %+v without", with, without)
 					}
 					play, ok := tt.Access("听配乐")
@@ -56,7 +56,8 @@ func TestDyMusicAddsNoCaptionLine1730(t *testing.T) {
 						t.Fatalf("music %v, star %v, rail %v: %q", ok, starOK, moreOK, tt.Texts())
 					}
 					p, s := play.Bounds, star.Bounds
-					if p.X < with.X+with.W || p.W < 14 || p.X+p.W > s.X || s.X+s.W > more.Bounds.X {
+					// Music chip sits directly above the @author line on the bottom-left, clear of the right rail.
+					if p.Y+p.H > with.Y+1 || p.X < with.X-4 || p.W < 14 || p.X+p.W > s.X || s.X+s.W > more.Bounds.X {
 						t.Fatalf("author %+v, music %+v, star %+v, rail %+v", with, p, s, more.Bounds)
 					}
 				})

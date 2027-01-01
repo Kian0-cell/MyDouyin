@@ -14,6 +14,7 @@ import (
 	"douyin/internal/hg"
 	"douyin/internal/hub"
 	"douyin/internal/media"
+	"douyin/internal/xo"
 )
 
 // hgRootKind selects which top-level MyHongguo destination is active in the dock.
@@ -370,6 +371,11 @@ func (h *hgApp) initImages(a *app) {
 	h.img = newImages(func(rawURL string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if xo.Default().Active() {
+			if data, _, xerr := xo.Default().FetchImage(ctx, rawURL, "https://hongguoduanju.com/"); xerr == nil && len(data) > 0 {
+				return data, nil
+			}
+		}
 		return svc.Image(ctx, rawURL)
 	}, a.post)
 	h.img.cacheDir = a.coverCacheDir()

@@ -5146,12 +5146,13 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 	}
 	h := xo.Default().LiveHealth(func() { a.post(func() { a.redraw() }) })
 	cacheMB := float64(h.ImageCacheBytes) / (1024 * 1024)
+	proxiedMB := float64(h.BytesProxied) / (1024 * 1024)
 	hitRate := 0.0
 	if h.ImagesServed > 0 {
 		hitRate = float64(h.ImageCacheHits) * 100 / float64(h.ImagesServed)
 	}
-	summary := fmt.Sprintf("%s · %d 平台协议 · Rust 56 MiB 封面缓存 %.1f MB（%d 张，命中 %.0f%%）· 纯 Rust 签名 %d 次 · 活跃流 %d",
-		xo.Default().Version(), h.ModesCount, cacheMB, h.ImageCacheEntries, hitRate, h.SignsServed, h.ActiveSessions)
+	summary := fmt.Sprintf("%s · %d 平台 · Rust 流代理 %.1f MB（%d 路）· 56 MiB 封面 %.1f MB（%d 张，命中 %.0f%%）· 纯 Rust 签名 %d 次",
+		xo.Default().Version(), h.ModesCount, proxiedMB, h.StreamsServed, cacheMB, h.ImageCacheEntries, hitRate, h.SignsServed)
 	row("Xo Rust 内核运行中", summary, func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			if ui.Button(c.Key("xo-refresh"), tl("刷新")).Clicked() {
@@ -5164,7 +5165,7 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	})
-	row("已托管模块", "抖音纯 Rust SM3+a_bogus 签名 · 7 天 AES-256-GCM 密库 · 抖音/B站封面 HTTP/2 LRU · 历史/收藏/搜索原子同步 · 7 平台 Rust 引擎", func() {
+	row("已托管模块", "HTTP/2 Range+HLS 流代理 · 全平台 56 MiB Rust 封面 LRU · 抖音纯 Rust SM3+a_bogus · 7 天 AES-256-GCM 密库 · 历史/收藏/搜索同步", func() {
 		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
 			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()

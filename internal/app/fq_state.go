@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/fq"
+	"douyin/internal/xo"
 )
 
 const (
@@ -963,6 +964,11 @@ func (f *fqApp) initImages(a *app) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if xo.Default().Active() {
+			if data, _, xerr := xo.Default().FetchImage(ctx, u.String(), "https://fanqienovel.com/"); xerr == nil && len(data) > 0 && len(data) <= fqImageMaxBytes {
+				return data, nil
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return nil, err

@@ -12,6 +12,7 @@ import (
 
 	"douyin/internal/hub"
 	"douyin/internal/rr"
+	"douyin/internal/xo"
 )
 
 const (
@@ -353,6 +354,11 @@ func (r *rrApp) initImages(a *app) {
 	im := newImages(func(u string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if xo.Default().Active() {
+			if data, _, xerr := xo.Default().FetchImage(ctx, u, ""); xerr == nil && len(data) > 0 {
+				return data, nil
+			}
+		}
 		return svc.Image(ctx, u)
 	}, a.post)
 	if a.cacheDir != "" {

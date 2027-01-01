@@ -20,6 +20,7 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/xm"
+	"douyin/internal/xo"
 )
 
 const (
@@ -465,6 +466,11 @@ func (x *xmApp) initImages(a *app) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if xo.Default().Active() {
+			if data, _, xerr := xo.Default().FetchImage(ctx, u.String(), "https://www.ximalaya.com/"); xerr == nil && len(data) > 0 && len(data) <= xmImageMaxBytes {
+				return data, nil
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return nil, err

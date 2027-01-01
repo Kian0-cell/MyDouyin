@@ -51,6 +51,97 @@ var ErrNoCompatibleDisplayVideo = errors.New("media: no compatible video for the
 // ErrSourceForbidden lets the feed refresh an expired CDN address after preflight.
 var ErrSourceForbidden = errors.New("media: HTTP 403")
 
+// ExternalStreamRelay, when set by app startup (Route A · Phase 2), registers
+// an upstream HTTP(S) media stream with the embedded Xo Rust Core loopback
+// proxy (pooled HTTP/2 Range + 256 KiB startup head-cache + HLS rewrite).
+// Returning ok=false transparently falls back to Go's built-in loopback proxy.
+var ExternalStreamRelay func(ctx context.Context, rawURL string, fallbacks []string, headers map[string]string) (streamURL string, release func(), ok bool)
+
+var xoLoopbackTransport = &http.Transport{
+	Proxy:                 nil, // loopback never touches system proxy
+	DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       60 * time.Second,
+	ResponseHeaderTimeout: 25 * time.Second,
+	DisableCompression:    true,
+}
+
+type xoRelayRoundTripper struct {
+	matchURL string
+	xoURL    string
+	base     http.RoundTripper
+}
+
+func (rt *xoRelayRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet && req.URL != nil && req.URL.String() == rt.matchURL {
+		relayReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, rt.xoURL, nil)
+		if err == nil {
+			if rng := req.Header.Get("Range"); rng != "" {
+				relayReq.Header.Set("Range", rng)
+			}
+			resp, rerr := xoLoopbackTransport.RoundTrip(relayReq)
+			if rerr == nil && resp != nil && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusGatewayTimeout && resp.StatusCode != http.StatusNotFound {
+				// Preserve the original upstream URL so urlExt, vodHeads,
+				// sourceHost, and MP4/HLS sniffing behave identically.
+				resp.Request = req
+				return resp, nil
+			}
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+		}
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func canDirectXoRelay(source string, opts StreamOptions, vod bool) bool {
+	if !vod && !opts.passthrough {
+		return false
+	}
+	if len(opts.DecryptKey) != 0 || opts.Client != nil || opts.ResponseTransform != nil ||
+		opts.DASH != nil || opts.SABR != nil || opts.FilterAds ||
+		opts.SourceReader || opts.SoftwareDecode || opts.preloadHead ||
+		opts.AudioTrack != 0 || opts.LiveDelay > 0 || opts.RefreshLive != nil ||
+		opts.onSegmentAudio != nil || opts.mfRawMP2 {
+		return false
+	}
+	if splitAudioSupported && (opts.SplitAudio || opts.SplitMP4Audio) {
+		return false
+	}
+	u, err := url.Parse(source)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if isPrivateOrLocalHost(strings.ToLower(u.Hostname())) {
+		return false
+	}
+	if cctvH5ESource(source) || yspCMGSource(source) {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	switch ext {
+	case ".flv", ".mkv", ".ts", ".mpd":
+		return false
+	}
+	return true
+}
+
+func canTransportXoRelay(source string, opts StreamOptions, vod bool, sourcePrivate bool) bool {
+	if !vod || sourcePrivate || opts.Client != nil || opts.DASH != nil || opts.SABR != nil || opts.ResponseTransform != nil {
+		return false
+	}
+	if cctvH5ESource(source) || yspCMGSource(source) {
+		return false
+	}
+	ext := strings.ToLower(urlExt(source, ""))
+	switch ext {
+	case ".m3u8", ".mpd", ".flv", ".mkv", ".ts":
+		return false
+	}
+	return true
+}
+
 // StreamOptions configures custom HTTP headers and optional ISO-BMFF CENC
 // (AES-128-CTR) streaming decryption for a media stream. Client, when set,
 // fetches the stream instead of the loopback proxy's own (which follows the
@@ -2162,6 +2253,16 @@ func (p *streamProxy) register(ctx context.Context, source string, headers map[s
 func (p *streamProxy) registerOptions(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
 	if p == localProxy {
 		SyncLoopbackProxy()
+		if relay := ExternalStreamRelay; relay != nil && canDirectXoRelay(source, opts, vod) {
+			if hdrs, herr := validateHTTPHeaders(opts.Headers); herr == nil {
+				if streamURL, release, ok := relay(ctx, source, opts.FallbackSources, hdrs); ok && streamURL != "" {
+					if release == nil {
+						release = func() {}
+					}
+					return streamURL, release, nil
+				}
+			}
+		}
 	}
 	return p.registerAt(ctx, "", source, opts, vod)
 }
@@ -2214,6 +2315,26 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		client = opts.Client
 	}
 	routeCtx, routeCancel := context.WithCancel(context.Background())
+	if p == localProxy && opts.Client == nil {
+		if relay := ExternalStreamRelay; relay != nil && canTransportXoRelay(source, opts, vod, sourcePrivate) {
+			if xoURL, xoRelease, ok := relay(ctx, source, opts.FallbackSources, hdrs); ok && xoURL != "" {
+				if xoRelease != nil {
+					context.AfterFunc(routeCtx, xoRelease)
+				}
+				baseRT := client.Transport
+				if baseRT == nil {
+					baseRT = http.DefaultTransport
+				}
+				wrapped := *client
+				wrapped.Transport = &xoRelayRoundTripper{
+					matchURL: source,
+					xoURL:    xoURL,
+					base:     baseRT,
+				}
+				client = &wrapped
+			}
+		}
+	}
 	route := &proxyRoute{
 		addr:              addr,
 		originSource:      source,

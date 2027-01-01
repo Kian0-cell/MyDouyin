@@ -30,6 +30,7 @@ import (
 	"douyin/internal/netproxy"
 	"douyin/internal/securestore"
 	"douyin/internal/tiktok"
+	"douyin/internal/xo"
 	"douyin/internal/yt"
 )
 
@@ -762,6 +763,28 @@ func (l *liveApp) initImages(a *app) {
 	im := newImages(func(rawURL string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		var overseas bool
+		var xoRef string
+		if u, perr := url.Parse(rawURL); perr == nil {
+			host := strings.ToLower(u.Hostname())
+			switch {
+			case livepkg.OverseasImageHost(host) || liveOverseasImage(host):
+				overseas = true
+			case strings.Contains(host, "hdslb.com") || strings.Contains(host, "bilibili.com"):
+				xoRef = "https://live.bilibili.com/"
+			case strings.Contains(host, "huya.com") || strings.Contains(host, "msstatic.com"):
+				xoRef = "https://www.huya.com/"
+			case strings.Contains(host, "douyu"):
+				xoRef = "https://www.douyu.com/"
+			case strings.Contains(host, "douyin") || strings.Contains(host, "byteimg"):
+				xoRef = "https://live.douyin.com/"
+			}
+		}
+		if !overseas && xo.Default().Active() {
+			if data, _, xerr := xo.Default().FetchImage(ctx, rawURL, xoRef); xerr == nil && len(data) > 0 {
+				return data, nil
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, err

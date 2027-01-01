@@ -7729,7 +7729,14 @@ func Run() error {
 			dy.OnCookiesSynced = func(cookieHeader string) {
 				xo.Default().SyncSession("douyin", "", cookieHeader)
 			}
-			log.Printf("xo-rust: active engine=%s api=%s dll=%s (native a_bogus + AES-256-GCM verify vault)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			media.ExternalStreamRelay = func(ctx context.Context, rawURL string, fallbacks []string, headers map[string]string) (string, func(), bool) {
+				sid, su, err := xo.Default().ProxyStreamURL(ctx, rawURL, fallbacks, headers)
+				if err != nil || su == "" {
+					return "", nil, false
+				}
+				return su, func() { xo.Default().UnregisterStream(sid) }, true
+			}
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s (native a_bogus + AES-256-GCM vault + HTTP/2 stream relay)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
 			defer xo.Default().Stop()
 		} else {
 			log.Printf("xo-rust: standby (%v)", xerr)

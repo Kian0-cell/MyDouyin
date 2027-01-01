@@ -3397,6 +3397,11 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 		if s.coCreatorsOpen && len(s.v.CoCreators) > 0 {
 			hovered = a.coCreatorList(c, p, s.v) || hovered
 		}
+		if !compact && a.mode == modeDouyin && s.v.Live == nil && s.v.Music.ID != "" && !a.hideMusic {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				a.musicChip(c, s, &hovered)
+			})
+		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			name := tl("@"+s.v.Author) + a.remark(s.v.AuthorID)
 			b := ui.ButtonBase(c.Key("author")).Shrink(1).MinWidth(0).FocusRing(false).Label(rawStr(name))
@@ -3441,10 +3446,6 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 				if b.Clicked() {
 					a.toggleVideoSheet(s, sheetTabMix)
 				}
-			}
-			if !compact && a.mode == modeDouyin && s.v.Live == nil && s.v.Music.ID != "" && !a.hideMusic {
-				ui.Box(c).Grow(1)
-				a.musicChip(c, s, &hovered)
 			}
 		})
 		a.ttEnsureAutoDesc(s)
@@ -3509,7 +3510,6 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 				if m.Episode > 0 && m.Episode < m.Updated && chip("mix-next", "下一集", "下一集", iconNext).Shrink(0).Clicked() {
 					a.playNextEpisode(p, s)
 				}
-				a.musicChip(c, s, &hovered)
 			})
 		}
 	})

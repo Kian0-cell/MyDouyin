@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde::Deserialize;
@@ -38,7 +38,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
-use xo_media::{silent_wav_bytes, MediaProxy};
+use xo_media::{rewrite_hls_playlist, silent_wav_bytes, MediaProxy, HEAD_CACHE_BYTES};
 use xo_protocol::{
     ApiError, AuthStatusResponse, CoreConfig, CoreEvent, CoreInfo, DanmakuResponse, DownloadJob,
     HealthResponse, HubItem, Mode, PlayRequest, ProgressRequest, XO_ENGINE_NAME,
@@ -230,8 +230,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             auth_middleware,
         ));
 
-    // Loopback media proxy stream route (referenced directly by native players like AVPlayer / Media Foundation).
-    let media_routes = Router::new().route("/media/{stream_id}", get(handle_media_stream));
+    // Loopback media proxy stream routes (referenced directly by native players like AVPlayer / Media Foundation).
+    let media_routes = Router::new()
+        .route("/media/{stream_id}", get(handle_media_stream))
+        .route("/media/{stream_id}/seg", get(handle_media_segment));
 
     protected.merge(media_routes).with_state(state)
 }
@@ -306,6 +308,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         images_served: ms.images_served,
         image_cache_hits: ms.image_cache_hits,
         streams_served: ms.streams_served,
+        bytes_proxied: ms.bytes_proxied,
         signs_served: GLOBAL_SIGNS_SERVED.load(Ordering::Relaxed),
     })
 }
@@ -692,12 +695,60 @@ async fn handle_media_stream(
     req_headers: HeaderMap,
 ) -> Response {
     let range = req_headers.get(RANGE).and_then(|v| v.to_str().ok());
+    if let Some((slice, ctype, start, end, total)) = state.media.try_serve_head_range(&stream_id, range) {
+        let mut headers = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&ctype) {
+            headers.insert(CONTENT_TYPE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&slice.len().to_string()) {
+            headers.insert(CONTENT_LENGTH, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            headers.insert(CONTENT_RANGE, v);
+        }
+        headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return (StatusCode::PARTIAL_CONTENT, headers, slice).into_response();
+    }
+
     match state.media.fetch_stream_upstream(&stream_id, range).await {
         Ok(resp) => {
+            let final_url = resp.url().to_string();
+            let ctype = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let is_hls = final_url.contains(".m3u8")
+                || ctype.to_ascii_lowercase().contains("mpegurl");
+            if is_hls {
+                if let Ok(text) = resp.text().await {
+                    let proxy_prefix = format!("{}/media/{}/seg?u=", state.api_base_url, stream_id);
+                    let rewritten = rewrite_hls_playlist(&final_url, &text, &proxy_prefix);
+                    state.media.add_bytes_proxied(rewritten.len() as u64);
+                    return (
+                        StatusCode::OK,
+                        [(
+                            CONTENT_TYPE,
+                            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                        )],
+                        rewritten,
+                    )
+                        .into_response();
+                }
+                return api_err_response(ApiError::upstream("failed reading HLS playlist"));
+            }
+
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
             let mut headers = HeaderMap::new();
-            for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_RANGE] {
+            for name in [
+                CONTENT_TYPE,
+                CONTENT_LENGTH,
+                CONTENT_RANGE,
+                http::header::ETAG,
+                http::header::LAST_MODIFIED,
+            ] {
                 if let Some(val) = resp.headers().get(&name) {
                     headers.insert(name, val.clone());
                 }
@@ -706,12 +757,124 @@ async fn handle_media_stream(
                 http::header::ACCEPT_RANGES,
                 HeaderValue::from_static("bytes"),
             );
-            let body = Body::from_stream(resp.bytes_stream());
+
+            // Small Range starting at byte 0: buffer into 256 KiB startup head-cache for instant replay/probe.
+            if status == StatusCode::PARTIAL_CONTENT {
+                if let Some(cr) = headers
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                {
+                    if let Some((0, end, total)) = parse_content_range(&cr) {
+                        if (end + 1) as usize <= HEAD_CACHE_BYTES {
+                            if let Ok(bytes) = resp.bytes().await {
+                                state.media.add_bytes_proxied(bytes.len() as u64);
+                                state
+                                    .media
+                                    .store_head_cache(&stream_id, bytes.clone(), ctype, total);
+                                return (status, headers, bytes).into_response();
+                            }
+                            return api_err_response(ApiError::upstream("failed reading head range"));
+                        }
+                    }
+                }
+            }
+
+            let media_ref = state.media.clone();
+            let counted = resp.bytes_stream().map(move |chunk| {
+                if let Ok(ref b) = chunk {
+                    media_ref.add_bytes_proxied(b.len() as u64);
+                }
+                chunk
+            });
+            let body = Body::from_stream(counted);
             (status, headers, body).into_response()
         }
         Err(xo_media::MediaError::NotFound(m)) => api_err_response(ApiError::not_found(m)),
         Err(e) => api_err_response(ApiError::upstream(e.to_string())),
     }
+}
+
+#[derive(Deserialize)]
+struct SegmentQuery {
+    u: String,
+}
+
+async fn handle_media_segment(
+    State(state): State<Arc<AppState>>,
+    AxumPath(stream_id): AxumPath<String>,
+    Query(q): Query<SegmentQuery>,
+    req_headers: HeaderMap,
+) -> Response {
+    let range = req_headers.get(RANGE).and_then(|v| v.to_str().ok());
+    match state
+        .media
+        .fetch_stream_segment(&stream_id, &q.u, range)
+        .await
+    {
+        Ok(resp) => {
+            let final_url = resp.url().to_string();
+            let ctype = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if final_url.contains(".m3u8") || ctype.to_ascii_lowercase().contains("mpegurl") {
+                if let Ok(text) = resp.text().await {
+                    let proxy_prefix = format!("{}/media/{}/seg?u=", state.api_base_url, stream_id);
+                    let rewritten = rewrite_hls_playlist(&final_url, &text, &proxy_prefix);
+                    state.media.add_bytes_proxied(rewritten.len() as u64);
+                    return (
+                        StatusCode::OK,
+                        [(
+                            CONTENT_TYPE,
+                            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                        )],
+                        rewritten,
+                    )
+                        .into_response();
+                }
+                return api_err_response(ApiError::upstream("failed reading nested HLS playlist"));
+            }
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut headers = HeaderMap::new();
+            for name in [
+                CONTENT_TYPE,
+                CONTENT_LENGTH,
+                CONTENT_RANGE,
+                http::header::ETAG,
+                http::header::LAST_MODIFIED,
+            ] {
+                if let Some(val) = resp.headers().get(&name) {
+                    headers.insert(name, val.clone());
+                }
+            }
+            headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            let media_ref = state.media.clone();
+            let counted = resp.bytes_stream().map(move |chunk| {
+                if let Ok(ref b) = chunk {
+                    media_ref.add_bytes_proxied(b.len() as u64);
+                }
+                chunk
+            });
+            (status, headers, Body::from_stream(counted)).into_response()
+        }
+        Err(xo_media::MediaError::BlockedUrl(m)) => api_err_response(ApiError::bad_request(m)),
+        Err(xo_media::MediaError::NotFound(m)) => api_err_response(ApiError::not_found(m)),
+        Err(e) => api_err_response(ApiError::upstream(e.to_string())),
+    }
+}
+
+fn parse_content_range(cr: &str) -> Option<(u64, u64, u64)> {
+    let rest = cr.trim().strip_prefix("bytes ")?;
+    let (span, total_s) = rest.split_once('/')?;
+    let (start_s, end_s) = span.split_once('-')?;
+    Some((
+        start_s.trim().parse().ok()?,
+        end_s.trim().parse().ok()?,
+        total_s.trim().parse().ok()?,
+    ))
 }
 
 #[derive(Deserialize)]

@@ -139,6 +139,8 @@ pub struct HealthResponse {
     #[serde(default)]
     pub streams_served: u64,
     #[serde(default)]
+    pub bytes_proxied: u64,
+    #[serde(default)]
     pub signs_served: u64,
 }
 

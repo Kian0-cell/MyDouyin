@@ -49,6 +49,7 @@ type Health struct {
 	ImagesServed      uint64 `json:"imagesServed"`
 	ImageCacheHits    uint64 `json:"imageCacheHits"`
 	StreamsServed     uint64 `json:"streamsServed"`
+	BytesProxied      uint64 `json:"bytesProxied"`
 	SignsServed       uint64 `json:"signsServed"`
 }
 

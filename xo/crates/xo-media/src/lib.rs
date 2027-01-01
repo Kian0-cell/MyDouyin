@@ -119,6 +119,7 @@ pub struct MediaStats {
     pub images_served: u64,
     pub image_cache_hits: u64,
     pub streams_served: u64,
+    pub bytes_proxied: u64,
 }
 
 /// Core async media proxy shared across HTTP handlers.
@@ -129,6 +130,7 @@ pub struct MediaProxy {
     images_served: AtomicU64,
     image_cache_hits: AtomicU64,
     streams_served: AtomicU64,
+    bytes_proxied: AtomicU64,
 }
 
 impl MediaProxy {
@@ -155,6 +157,7 @@ impl MediaProxy {
             images_served: AtomicU64::new(0),
             image_cache_hits: AtomicU64::new(0),
             streams_served: AtomicU64::new(0),
+            bytes_proxied: AtomicU64::new(0),
         })
     }
 
@@ -166,7 +169,12 @@ impl MediaProxy {
             images_served: self.images_served.load(Ordering::Relaxed),
             image_cache_hits: self.image_cache_hits.load(Ordering::Relaxed),
             streams_served: self.streams_served.load(Ordering::Relaxed),
+            bytes_proxied: self.bytes_proxied.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn add_bytes_proxied(&self, n: u64) {
+        self.bytes_proxied.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn client(&self) -> &Client {
@@ -226,6 +234,66 @@ impl MediaProxy {
         if level >= 2 {
             let cutoff = Instant::now() - Duration::from_secs(600);
             self.streams.write().retain(|_, e| e.created_at > cutoff);
+        }
+    }
+
+    /// Fetches an arbitrary HLS segment or key URI using the registered stream's custom headers.
+    pub async fn fetch_stream_segment(
+        &self,
+        id: &str,
+        raw_url: &str,
+        range_header: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        validate_public_http_url(raw_url)?;
+        let entry = self
+            .get_stream(id)
+            .ok_or_else(|| MediaError::NotFound(id.to_string()))?;
+        let hmap = build_header_map(&entry.headers, range_header);
+        let resp = self.client.get(raw_url).headers(hmap).send().await?;
+        if resp.status().is_success() || resp.status().as_u16() == 206 {
+            self.streams_served.fetch_add(1, Ordering::Relaxed);
+            Ok(resp)
+        } else {
+            Err(MediaError::UpstreamStatus(resp.status().as_u16()))
+        }
+    }
+
+    /// Serves a small initial Range request (`bytes=0-end` within `HEAD_CACHE_BYTES`) directly
+    /// from in-memory head cache if already warmed, eliminating duplicate VOD startup RTTs.
+    pub fn try_serve_head_range(
+        &self,
+        id: &str,
+        range_header: Option<&str>,
+    ) -> Option<(Bytes, String, u64, u64, u64)> {
+        let (start, end) = parse_simple_byte_range(range_header?)?;
+        let guard = self.streams.read();
+        let entry = guard.get(id)?;
+        let head = entry.head_cache.as_ref()?;
+        let total = entry.total_len?;
+        let capped_end = end.min(total.saturating_sub(1));
+        if capped_end < start || (capped_end as usize) >= head.len() {
+            return None;
+        }
+        let slice = head.slice(start as usize..=capped_end as usize);
+        let ctype = entry
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".into());
+        self.streams_served.fetch_add(1, Ordering::Relaxed);
+        self.bytes_proxied
+            .fetch_add(slice.len() as u64, Ordering::Relaxed);
+        Some((slice, ctype, start, capped_end, total))
+    }
+
+    /// Stores the initial head bytes (up to `HEAD_CACHE_BYTES`) for a stream entry.
+    pub fn store_head_cache(&self, id: &str, head: Bytes, content_type: String, total_len: u64) {
+        if head.is_empty() || head.len() > HEAD_CACHE_BYTES {
+            return;
+        }
+        if let Some(entry) = self.streams.write().get_mut(id) {
+            entry.head_cache = Some(head);
+            entry.content_type = Some(content_type);
+            entry.total_len = Some(total_len);
         }
     }
 
@@ -295,6 +363,20 @@ impl MediaProxy {
         self.images_served.fetch_add(1, Ordering::Relaxed);
         Ok(item)
     }
+}
+
+fn parse_simple_byte_range(raw: &str) -> Option<(u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes=")?;
+    if rest.contains(',') {
+        return None;
+    }
+    let (s, e) = rest.split_once('-')?;
+    let start: u64 = s.trim().parse().ok()?;
+    let end: u64 = e.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    Some((start, end))
 }
 
 fn build_header_map(custom: &BTreeMap<String, String>, range: Option<&str>) -> HeaderMap {
