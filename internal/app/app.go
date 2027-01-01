@@ -7058,7 +7058,12 @@ func (a *app) suggest() {
 		return
 	}
 	client := a.c
-	a.scheduleSuggestions(0, 20*time.Second, func(_ context.Context, q string) ([]string, error) {
+	a.scheduleSuggestions(0, 20*time.Second, func(ctx context.Context, q string) ([]string, error) {
+		if xo.Default().Active() {
+			if words, xerr := xo.Default().Suggest(ctx, "douyin", q); xerr == nil && len(words) > 0 {
+				return words, nil
+			}
+		}
 		return client.Suggest(q)
 	}, func(q string, words []string) {
 		a.sugs, a.sugFor = words, q
@@ -7736,7 +7741,33 @@ func Run() error {
 				}
 				return su, func() { xo.Default().UnregisterStream(sid) }, true
 			}
-			log.Printf("xo-rust: active engine=%s api=%s dll=%s (native a_bogus + AES-256-GCM vault + HTTP/2 stream relay)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
+			bili.ExternalWBISigner = xo.Default().SignBiliWBI
+			bili.OnSessionSynced = func(account, cookieHeader string) {
+				if cookieHeader == "" {
+					xo.Default().LogoutSession("bili")
+					return
+				}
+				xo.Default().SyncSession("bili", account, cookieHeader)
+			}
+			bili.ExternalSponsorFetcher = func(ctx context.Context, serverBase, bvid string) ([]bili.SponsorSegment, bool) {
+				raw, err := xo.Default().BiliSponsorSegments(ctx, serverBase, bvid)
+				if err != nil {
+					return nil, false
+				}
+				out := make([]bili.SponsorSegment, 0, len(raw))
+				for _, s := range raw {
+					out = append(out, bili.SponsorSegment{
+						UUID:     s.UUID,
+						CID:      s.CID,
+						Category: s.Category,
+						Action:   s.Action,
+						Start:    time.Duration(s.StartSec * float64(time.Second)),
+						End:      time.Duration(s.EndSec * float64(time.Second)),
+					})
+				}
+				return out, true
+			}
+			log.Printf("xo-rust: active engine=%s api=%s dll=%s (a_bogus + WBI + AES-256-GCM vault + HTTP/2 stream relay + SponsorBlock)", xinfo.Engine, xinfo.APIBaseURL, xo.Default().DLLPath())
 			defer xo.Default().Stop()
 		} else {
 			log.Printf("xo-rust: standby (%v)", xerr)

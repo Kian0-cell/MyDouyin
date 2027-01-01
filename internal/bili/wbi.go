@@ -111,13 +111,24 @@ func wbiEscape(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
+// ExternalWBISigner, when installed by app startup (Route A · Phase 3),
+// computes Bilibili's WBI `w_rid` signature in-process via Xo Rust Core C-ABI.
+var ExternalWBISigner func(params map[string]string, mixinKey string, wts int64) (wRid string, ok bool)
+
 // SignWBI returns a signed copy of params containing wts and w_rid.
 func SignWBI(params map[string]string, mixinKey string, now time.Time) map[string]string {
 	out := make(map[string]string, len(params)+2)
 	for k, v := range params {
 		out[k] = v
 	}
-	out["wts"] = strconv.FormatInt(now.Unix(), 10)
+	wts := now.Unix()
+	out["wts"] = strconv.FormatInt(wts, 10)
+	if signer := ExternalWBISigner; signer != nil && mixinKey != "" {
+		if rid, ok := signer(params, mixinKey, wts); ok && len(rid) == 32 {
+			out["w_rid"] = rid
+			return out
+		}
+	}
 	query := wbiEncodeQuery(out)
 	sum := md5.Sum([]byte(query + mixinKey))
 	out["w_rid"] = hex.EncodeToString(sum[:])

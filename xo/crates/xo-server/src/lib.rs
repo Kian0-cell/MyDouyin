@@ -13,10 +13,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 static GLOBAL_SIGNS_SERVED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_API_CALLS_SERVED: AtomicU64 = AtomicU64::new(0);
 
-/// Records one native Rust signature computed by either C-ABI `XoCoreSignDouyin` or HTTP `/api/v1/sign/douyin`.
+/// Records one native Rust signature computed by either C-ABI (`XoCoreSignDouyin`/`XoCoreSignBiliWbi`) or HTTP `/api/v1/sign/douyin`.
 pub fn record_sign_served() {
     GLOBAL_SIGNS_SERVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one provider/data API call served by Xo Rust Core.
+pub fn record_api_call() {
+    GLOBAL_API_CALLS_SERVED.fetch_add(1, Ordering::Relaxed);
 }
 
 use axum::body::Body;
@@ -45,7 +51,7 @@ use xo_protocol::{
     XO_PROTOCOL_VERSION,
 };
 use xo_providers::ProviderRegistry;
-use xo_storage::{ModeSession, XoStorage};
+use xo_storage::XoStorage;
 
 pub struct AppState {
     pub token: String,
@@ -224,6 +230,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_get_verify_state).put(handle_put_verify_state),
         )
         .route("/api/v1/sign/douyin", post(handle_sign_douyin))
+        .route("/api/v1/bili/sponsorblock", get(handle_bili_sponsorblock))
         .route("/api/v1/events", get(handle_events_ws))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -310,6 +317,8 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         streams_served: ms.streams_served,
         bytes_proxied: ms.bytes_proxied,
         signs_served: GLOBAL_SIGNS_SERVED.load(Ordering::Relaxed),
+        api_calls_served: GLOBAL_API_CALLS_SERVED.load(Ordering::Relaxed),
+        vault_sessions: state.storage.vault.list_signed_in().len(),
     })
 }
 
@@ -539,8 +548,29 @@ async fn handle_suggest(
         .providers
         .get(&mode)
         .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+    record_api_call();
     let res = provider.suggest(&q.q).await.map_err(api_err_response)?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct SponsorBlockQuery {
+    server: String,
+    bvid: String,
+}
+
+async fn handle_bili_sponsorblock(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SponsorBlockQuery>,
+) -> ApiResult<Value> {
+    record_api_call();
+    let segs = state
+        .providers
+        .bili()
+        .sponsor_segments(&q.server, &q.bvid)
+        .await
+        .map_err(api_err_response)?;
+    Ok(Json(json!({ "bvid": q.bvid, "segments": segs })))
 }
 
 #[derive(Deserialize)]
@@ -647,6 +677,7 @@ async fn handle_danmaku(
         .providers
         .get(&mode)
         .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+    record_api_call();
     let items = provider.danmaku(&q.id).await.map_err(api_err_response)?;
     Ok(Json(DanmakuResponse { items }))
 }
@@ -1034,21 +1065,17 @@ async fn handle_auth_import(
             "cookieHeader cannot be empty",
         )));
     }
+    let mut session = state.storage.vault.get(&mode).unwrap_or_default();
+    if !req.account.trim().is_empty() {
+        session.account = req.account;
+    } else if session.account.trim().is_empty() {
+        session.account = format!("{}-user", mode.as_str());
+    }
+    session.cookie_header = req.cookie_header;
     state
         .storage
         .vault
-        .set(
-            &mode,
-            ModeSession {
-                account: if req.account.trim().is_empty() {
-                    format!("{}-user", mode.as_str())
-                } else {
-                    req.account
-                },
-                cookie_header: req.cookie_header,
-                ..Default::default()
-            },
-        )
+        .set(&mode, session)
         .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
     Ok(Json(json!({ "ok": true })))
 }

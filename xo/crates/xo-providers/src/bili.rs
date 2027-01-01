@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use xo_media::MediaProxy;
 use xo_protocol::{
     ApiError, ChannelTab, CommentItem, CommentsPage, DanmakuItem, DetailResponse, Episode,
@@ -25,6 +27,28 @@ const MIXIN_KEY_ENC_TAB: [usize; 64] = [
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 
+const SPONSOR_TTL: Duration = Duration::from_secs(10 * 60);
+const SPONSOR_MAX_BUCKETS: usize = 64;
+const SPONSOR_CATEGORIES_JSON: &str = r#"["sponsor","selfpromo","interaction","intro","outro","preview","padding","music_offtopic","poi_highlight","filler","exclusive_access","jumpscare"]"#;
+const SPONSOR_ACTIONS_JSON: &str = r#"["skip","mute","poi","full"]"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorSegment {
+    pub uuid: String,
+    pub cid: i64,
+    pub category: String,
+    pub action: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+#[derive(Clone)]
+struct SponsorBucket {
+    fetched_at: Instant,
+    videos: BTreeMap<String, Vec<SponsorSegment>>,
+}
+
 #[derive(Clone)]
 struct WbiKeys {
     mixin_key: String,
@@ -35,6 +59,7 @@ pub struct BiliProvider {
     media: Arc<MediaProxy>,
     storage: Arc<XoStorage>,
     wbi: RwLock<Option<WbiKeys>>,
+    sponsor_cache: RwLock<BTreeMap<String, SponsorBucket>>,
 }
 
 impl BiliProvider {
@@ -43,7 +68,85 @@ impl BiliProvider {
             media,
             storage,
             wbi: RwLock::new(None),
+            sponsor_cache: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Queries a SponsorBlock-compatible server using the privacy-preserving
+    /// 4-hex SHA-256 prefix protocol, backed by a 10-minute in-memory Rust cache.
+    pub async fn sponsor_segments(
+        &self,
+        server: &str,
+        bvid: &str,
+    ) -> ProviderResult<Vec<SponsorSegment>> {
+        let base = normalize_sponsor_base(server)
+            .ok_or_else(|| ApiError::bad_request("invalid sponsorblock server URL"))?;
+        let bvid = bvid.trim();
+        if bvid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix = sponsor_prefix(bvid);
+        let cache_key = format!("{base}\n{prefix}");
+        if let Some(bucket) = self.sponsor_cache.read().get(&cache_key).cloned() {
+            if bucket.fetched_at.elapsed() < SPONSOR_TTL {
+                return Ok(bucket.videos.get(bvid).cloned().unwrap_or_default());
+            }
+        }
+
+        let url = format!(
+            "{base}/api/skipSegments/{prefix}?categories={}&actionTypes={}",
+            url_encode_rfc3986(SPONSOR_CATEGORIES_JSON),
+            url_encode_rfc3986(SPONSOR_ACTIONS_JSON)
+        );
+        let resp = self
+            .media
+            .client()
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("sponsorblock request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if status == 404 {
+            if ctype.starts_with("text/html") {
+                return Err(ApiError::upstream("sponsorblock endpoint returned HTML 404"));
+            }
+            let empty = BTreeMap::new();
+            self.put_sponsor_bucket(cache_key, empty);
+            return Ok(Vec::new());
+        }
+        if status != 200 {
+            return Err(ApiError::upstream(format!("sponsorblock HTTP {status}")));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::upstream(format!("sponsorblock body failed: {e}")))?;
+        let parsed = parse_sponsor_prefix_json(&body)
+            .ok_or_else(|| ApiError::upstream("sponsorblock invalid JSON"))?;
+        let result = parsed.get(bvid).cloned().unwrap_or_default();
+        self.put_sponsor_bucket(cache_key, parsed);
+        Ok(result)
+    }
+
+    fn put_sponsor_bucket(&self, key: String, videos: BTreeMap<String, Vec<SponsorSegment>>) {
+        let mut cache = self.sponsor_cache.write();
+        if cache.len() >= SPONSOR_MAX_BUCKETS {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            SponsorBucket {
+                fetched_at: Instant::now(),
+                videos,
+            },
+        );
     }
 
     fn cookie_header(&self) -> Option<String> {
@@ -107,6 +210,32 @@ pub fn compute_wbi_mixin_key(img_key: &str, sub_key: &str) -> String {
         .collect()
 }
 
+/// Computes only the 32-char lowercase hex `w_rid` signature for Bilibili WBI.
+pub fn sign_wbi_rid(params: &BTreeMap<String, String>, mixin_key: &str, wts: u64) -> String {
+    let mut all = params.clone();
+    all.insert("wts".into(), wts.to_string());
+    let encoded: String = all
+        .iter()
+        .map(|(k, v)| {
+            let filtered: String = v
+                .chars()
+                .filter(|c| !matches!(c, '!' | '\'' | '(' | ')' | '*'))
+                .collect();
+            format!(
+                "{}={}",
+                url_encode_rfc3986(k),
+                url_encode_rfc3986(&filtered)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let mut hasher = Md5::new();
+    hasher.update(encoded.as_bytes());
+    hasher.update(mixin_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Signs query parameters with Bilibili WBI (`wts` + `w_rid`).
 pub fn sign_wbi_params(params: &BTreeMap<String, String>, mixin_key: &str, wts: u64) -> String {
     let mut all = params.clone();
@@ -132,6 +261,195 @@ pub fn sign_wbi_params(params: &BTreeMap<String, String>, mixin_key: &str, wts: 
     hasher.update(mixin_key.as_bytes());
     let w_rid = hex::encode(hasher.finalize());
     format!("{encoded}&w_rid={w_rid}")
+}
+
+/// First 4 lowercase hex chars of SHA-256(bvid) for privacy-preserving SponsorBlock queries.
+pub fn sponsor_prefix(bvid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bvid.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    digest.chars().take(4).collect()
+}
+
+fn normalize_sponsor_base(server: &str) -> Option<String> {
+    let mut s = server.trim().trim_end_matches('/').to_string();
+    if let Some(stripped) = s.strip_suffix("/api") {
+        s = stripped.trim_end_matches('/').to_string();
+    }
+    let parsed = url::Url::parse(&s).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(s)
+}
+
+pub fn parse_sponsor_prefix_json(raw: &str) -> Option<BTreeMap<String, Vec<SponsorSegment>>> {
+    let arr: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let mut out: BTreeMap<String, Vec<SponsorSegment>> = BTreeMap::new();
+    for v in arr {
+        let vid = v["videoID"].as_str().unwrap_or("").to_string();
+        if vid.is_empty() {
+            continue;
+        }
+        let mut segs = Vec::new();
+        if let Some(list) = v["segments"].as_array() {
+            for s in list {
+                let Some(pair) = s["segment"].as_array() else {
+                    continue;
+                };
+                if pair.len() != 2 {
+                    continue;
+                }
+                let start = pair[0].as_f64().unwrap_or(-1.0);
+                let end = pair[1].as_f64().unwrap_or(-1.0);
+                if start < 0.0 || end < start {
+                    continue;
+                }
+                let cid = s["cid"]
+                    .as_i64()
+                    .or_else(|| s["cid"].as_str().and_then(|x| x.parse::<i64>().ok()))
+                    .unwrap_or(0);
+                let action = s["actionType"]
+                    .as_str()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or("skip")
+                    .to_string();
+                segs.push(SponsorSegment {
+                    uuid: s["UUID"].as_str().unwrap_or("").to_string(),
+                    cid,
+                    category: s["category"].as_str().unwrap_or("").to_string(),
+                    action,
+                    start_sec: start,
+                    end_sec: end,
+                });
+            }
+        }
+        segs.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        out.insert(vid, segs);
+    }
+    Some(out)
+}
+
+/// Zero-dependency pure-Rust protobuf decoder for Bilibili `DmSegMobileReply` (`/x/v2/dm/web/seg.so`).
+pub fn parse_bili_danmaku_seg_proto(data: &[u8], limit: usize) -> Vec<DanmakuItem> {
+    let mut items = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(tag) = read_proto_varint(data, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wire = (tag & 0x7) as u8;
+        if field == 0 || (field == 1 && wire != 2) {
+            break;
+        }
+        if field == 1 {
+            if limit > 0 && items.len() >= limit {
+                break;
+            }
+            let Some(raw) = read_proto_bytes(data, &mut pos) else {
+                break;
+            };
+            if let Some(dm) = parse_danmaku_elem_proto(raw) {
+                items.push(dm);
+            }
+        } else if !skip_proto_field(data, &mut pos, wire) {
+            break;
+        }
+    }
+    items.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    items
+}
+
+fn parse_danmaku_elem_proto(raw: &[u8]) -> Option<DanmakuItem> {
+    let mut pos = 0usize;
+    let mut progress_ms: i64 = 0;
+    let mut mode: u8 = 1;
+    let mut color: u32 = 0xFFFFFF;
+    let mut text = String::new();
+    while pos < raw.len() {
+        let tag = read_proto_varint(raw, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 0x7) as u8;
+        match (field, wire) {
+            (2, 0) => {
+                let v = read_proto_varint(raw, &mut pos)? as i32;
+                progress_ms = v.max(0) as i64;
+            }
+            (3, 0) => {
+                mode = (read_proto_varint(raw, &mut pos)? & 0xFF) as u8;
+            }
+            (5, 0) => {
+                color = (read_proto_varint(raw, &mut pos)? & 0xFFFFFF) as u32;
+            }
+            (7, 2) => {
+                let b = read_proto_bytes(raw, &mut pos)?;
+                text = String::from_utf8_lossy(b).trim().to_string();
+            }
+            _ => {
+                if !skip_proto_field(raw, &mut pos, wire) {
+                    break;
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some(DanmakuItem {
+        time_sec: (progress_ms as f64) / 1000.0,
+        text,
+        color,
+        mode,
+        user: String::new(),
+    })
+}
+
+fn read_proto_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        out |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_proto_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_proto_varint(buf, pos)? as usize;
+    if len > buf.len().saturating_sub(*pos) {
+        return None;
+    }
+    let slice = &buf[*pos..*pos + len];
+    *pos += len;
+    Some(slice)
+}
+
+fn skip_proto_field(buf: &[u8], pos: &mut usize, wire: u8) -> bool {
+    match wire {
+        0 => read_proto_varint(buf, pos).is_some(),
+        1 => {
+            if buf.len().saturating_sub(*pos) < 8 {
+                return false;
+            }
+            *pos += 8;
+            true
+        }
+        2 => read_proto_bytes(buf, pos).is_some(),
+        5 => {
+            if buf.len().saturating_sub(*pos) < 4 {
+                return false;
+            }
+            *pos += 4;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn extract_wbi_stem(raw_url: &str) -> String {
@@ -268,9 +586,54 @@ impl ModeProvider for BiliProvider {
     async fn suggest(&self, query: &str) -> ProviderResult<SuggestResponse> {
         let q = query.trim();
         if q.is_empty() {
+            // Empty query returns Bilibili trending hot-search keywords.
+            let mut words = Vec::new();
+            if let Ok(mixin_key) = self.ensure_mixin_key().await {
+                let wts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut params = BTreeMap::new();
+                params.insert("limit".into(), "10".into());
+                let signed = sign_wbi_params(&params, &mixin_key, wts);
+                let url = format!("https://api.bilibili.com/x/web-interface/wbi/search/square?{signed}");
+                if let Ok(v) = self.get_json(&url).await {
+                    if let Some(arr) = v["data"]["trending"]["list"].as_array() {
+                        for item in arr {
+                            let kw = item["keyword"]
+                                .as_str()
+                                .or_else(|| item["show_name"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !kw.is_empty() {
+                                words.push(kw.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if words.is_empty() {
+                if let Ok(v) = self
+                    .get_json("https://s.search.bilibili.com/main/hotword")
+                    .await
+                {
+                    if let Some(arr) = v["list"].as_array() {
+                        for item in arr {
+                            let kw = item["keyword"]
+                                .as_str()
+                                .or_else(|| item["show_name"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !kw.is_empty() {
+                                words.push(kw.to_string());
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(SuggestResponse {
                 query: String::new(),
-                words: Vec::new(),
+                words,
             });
         }
         let url = format!(
@@ -444,6 +807,30 @@ impl ModeProvider for BiliProvider {
             let det = self.detail(id).await?;
             det.card.r#ref.to_string()
         };
+        // Prefer modern protobuf seg.so first, falling back to XML list.
+        let seg_url = format!(
+            "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index=1"
+        );
+        let mut seg_req = self
+            .media
+            .client()
+            .get(&seg_url)
+            .header("Referer", "https://www.bilibili.com/");
+        if let Some(cookie) = self.cookie_header() {
+            seg_req = seg_req.header("Cookie", cookie);
+        }
+        if let Ok(resp) = seg_req.send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() && bytes[0] != b'{' && bytes[0] != b'<' {
+                        let parsed = parse_bili_danmaku_seg_proto(&bytes, 2000);
+                        if !parsed.is_empty() {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+        }
         let url = format!("https://comment.bilibili.com/{cid}.xml");
         let resp = self
             .media
@@ -557,5 +944,60 @@ mod tests {
         assert_eq!(list[0].text, "第一句");
         assert_eq!(list[0].color, 16711680);
         assert_eq!(list[1].text, "第二句 & 666");
+    }
+
+    #[test]
+    fn wbi_rid_matches_params_signature() {
+        let mixin = "ea1db124af3c7062474693fa704f4ff8";
+        let mut params = BTreeMap::new();
+        params.insert("keyword".into(), "黑神话 悟空!()*'".into());
+        params.insert("page".into(), "1".into());
+        let full = sign_wbi_params(&params, mixin, 1702204169);
+        let rid = sign_wbi_rid(&params, mixin, 1702204169);
+        assert_eq!(full.split("w_rid=").nth(1).unwrap(), rid);
+    }
+
+    #[test]
+    fn parse_danmaku_proto_decodes_and_sorts() {
+        // Elem 1: progress=5000ms (field 2), mode=1 (field 3), color=0xFF0000 (field 5), content="second" (field 7)
+        let mut elem1 = Vec::new();
+        elem1.extend_from_slice(&[0x10, 0x88, 0x27]); // field 2 = 5000
+        elem1.extend_from_slice(&[0x18, 0x01]);       // field 3 = 1
+        elem1.extend_from_slice(&[0x28, 0x80, 0x80, 0xFC, 0x07]); // field 5 = 0xFF0000
+        elem1.extend_from_slice(&[0x3A, 0x06]);
+        elem1.extend_from_slice(b"second");
+
+        // Elem 2: progress=1200ms (field 2), content="first" (field 7)
+        let mut elem2 = Vec::new();
+        elem2.extend_from_slice(&[0x10, 0xB0, 0x09]); // field 2 = 1200
+        elem2.extend_from_slice(&[0x3A, 0x05]);
+        elem2.extend_from_slice(b"first");
+
+        let mut reply = Vec::new();
+        reply.push(0x0A);
+        reply.push(elem1.len() as u8);
+        reply.extend_from_slice(&elem1);
+        reply.push(0x0A);
+        reply.push(elem2.len() as u8);
+        reply.extend_from_slice(&elem2);
+
+        let items = parse_bili_danmaku_seg_proto(&reply, 10);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "first");
+        assert!((items[0].time_sec - 1.2).abs() < 0.001);
+        assert_eq!(items[1].text, "second");
+        assert_eq!(items[1].color, 0xFF0000);
+    }
+
+    #[test]
+    fn sponsor_prefix_and_json_parse_work() {
+        assert_eq!(sponsor_prefix("BV1xx411c7mD").len(), 4);
+        let raw = r#"[{"videoID":"BV1demo","segments":[{"UUID":"u1","cid":"123","category":"sponsor","actionType":"skip","segment":[30.5,75.0]}]}]"#;
+        let parsed = parse_sponsor_prefix_json(raw).unwrap();
+        let segs = parsed.get("BV1demo").unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].cid, 123);
+        assert_eq!(segs[0].category, "sponsor");
+        assert_eq!(segs[0].start_sec, 30.5);
     }
 }

@@ -93,11 +93,23 @@ func CheckSponsorServer(server string) error {
 	return err
 }
 
+// ExternalSponsorFetcher, when installed by app startup (Route A · Phase 3),
+// routes default SponsorBlock prefix queries through Xo Rust Core's pooled HTTP/2
+// client and 10-minute in-memory Rust bucket cache.
+var ExternalSponsorFetcher func(ctx context.Context, serverBase, bvid string) ([]SponsorSegment, bool)
+
 // Segments are bvid's segments on every part, by start.
 func (c *SponsorClient) Segments(ctx context.Context, server, bvid string) ([]SponsorSegment, error) {
 	base, err := sponsorBase(server)
 	if err != nil {
 		return nil, err
+	}
+	if c.HTTP == nil {
+		if ext := ExternalSponsorFetcher; ext != nil {
+			if segs, ok := ext(ctx, base, bvid); ok {
+				return segs, nil
+			}
+		}
 	}
 	prefix := SponsorPrefix(bvid)
 	key := base + "\n" + prefix

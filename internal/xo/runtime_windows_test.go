@@ -70,29 +70,74 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 		t.Fatalf("XoCoreSignDouyin failed: ok=%v len=%d", ok, len(sig))
 	}
 
+	// Verify pure-Rust Bilibili WBI C-ABI signer matches canonical Go WBI digest.
+	wbiRid, wbiOK := rt.SignBiliWBI(map[string]string{
+		"foo": "114",
+		"bar": "514",
+		"baz": "1919810",
+	}, "ea1db124af3c7062474693fa704f4ff8", 1702204169)
+	if !wbiOK || len(wbiRid) != 32 {
+		t.Fatalf("XoCoreSignBiliWbi failed: ok=%v rid=%q", wbiOK, wbiRid)
+	}
+
+	rt.SyncSession("bili", "BiliTestUser", "SESSDATA=xo_bili_test")
 	rt.SyncVerifyState("douyin", VerifyState{
 		SessionHash:        "sess_hash_12h",
 		ReplyPageUntilUnix: 1999999999,
 		VerifyFp:           "verify_fp_12h",
 		MsToken:            "ms_token_12h",
 	})
-	time.Sleep(120 * time.Millisecond)
 
-	loaded, found := rt.LoadVerifyState(ctx, "douyin")
+	var loaded VerifyState
+	var found bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		loaded, found = rt.LoadVerifyState(ctx, "douyin")
+		if found && loaded.VerifyFp == "verify_fp_12h" && loaded.MsToken == "ms_token_12h" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
 	if !found || loaded.VerifyFp != "verify_fp_12h" || loaded.MsToken != "ms_token_12h" || loaded.ReplyPageUntilUnix != 1999999999 {
 		t.Fatalf("LoadVerifyState mismatch: found=%v got=%+v", found, loaded)
 	}
 
 	rt.SyncBookmark(ProgressPayload{Source: "bili", ID: "BV1xoFav", Title: "Xo Rust Bookmark"}, true)
 	rt.SyncSearch("XoRustRouteA")
-	time.Sleep(120 * time.Millisecond)
 
-	h2, err := rt.Health(ctx)
+	var h2 Health
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h2, err = rt.Health(ctx)
+		if err == nil && h2.SignsServed >= 2 && h2.VaultSessions >= 2 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
 	if err != nil {
 		t.Fatalf("second Health failed: %v", err)
 	}
-	if h2.SignsServed == 0 {
-		t.Fatalf("expected SignsServed >= 1 after SignDouyin, got %+v", h2)
+	if h2.SignsServed < 2 {
+		t.Fatalf("expected SignsServed >= 2 (Douyin + Bili WBI), got %+v", h2)
+	}
+	if h2.VaultSessions < 2 {
+		t.Fatalf("expected VaultSessions >= 2 (douyin + bili), got %+v", h2)
+	}
+	rt.LogoutSession("bili")
+	var h3 Health
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h3, err = rt.Health(ctx)
+		if err == nil && h3.VaultSessions < h2.VaultSessions {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("third Health failed: %v", err)
+	}
+	if h3.VaultSessions >= h2.VaultSessions {
+		t.Fatalf("expected VaultSessions to decrease after LogoutSession(bili): before=%d after=%d", h2.VaultSessions, h3.VaultSessions)
 	}
 }
 

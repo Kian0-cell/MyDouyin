@@ -16,7 +16,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +79,7 @@ pub struct EncryptedVault {
     path: PathBuf,
     key: [u8; 32],
     sessions: RwLock<BTreeMap<String, ModeSession>>,
+    flush_mu: Mutex<()>,
 }
 
 impl EncryptedVault {
@@ -99,6 +100,7 @@ impl EncryptedVault {
             path: vault_path,
             key,
             sessions: RwLock::new(sessions),
+            flush_mu: Mutex::new(()),
         })
     }
 
@@ -128,6 +130,7 @@ impl EncryptedVault {
     }
 
     fn flush(&self) -> Result<()> {
+        let _guard = self.flush_mu.lock();
         let snapshot = self.sessions.read().clone();
         let plain = serde_json::to_vec(&snapshot)?;
         let encrypted = encrypt_bytes(&self.key, &plain)?;

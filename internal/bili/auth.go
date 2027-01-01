@@ -95,11 +95,41 @@ func (c *Client) sessionFile() string {
 	return filepath.Join(c.cfg.ProfileDir, "bilibili-session.json")
 }
 
+// OnSessionSynced, when installed by app startup (Route A · Phase 3), mirrors
+// Bilibili's active session into Xo Rust Core's AES-256-GCM vault (or clears it
+// when cookieHeader is empty).
+var OnSessionSynced func(account, cookieHeader string)
+
+func (c *Client) notifySessionSyncedLocked() {
+	cb := OnSessionSynced
+	if cb == nil {
+		return
+	}
+	if !sessionValid(c.session) {
+		go cb("", "")
+		return
+	}
+	acct := strings.TrimSpace(c.session.Account.Name)
+	if acct == "" {
+		acct = sessionMID(c.session)
+	}
+	hdr := buildCookieHeader(c.buvid3, c.buvid4, c.session)
+	if hdr != "" {
+		go cb(acct, hdr)
+	}
+}
+
 func (c *Client) loadSavedSession() {
 	c.loadSavedAccounts()
+	c.mu.RLock()
+	if sessionValid(c.session) {
+		c.notifySessionSyncedLocked()
+	}
+	c.mu.RUnlock()
 }
 
 func (c *Client) saveSessionLocked() {
+	c.notifySessionSyncedLocked()
 	path := c.sessionFile()
 	if path == "" {
 		return

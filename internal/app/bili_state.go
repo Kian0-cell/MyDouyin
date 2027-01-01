@@ -902,7 +902,21 @@ func (a *app) biliLoadHotSearch() {
 	svc := b.svc
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		words, err := svc.HotSearch(ctx)
+		var words []bili.HotWord
+		var err error
+		if xo.Default().Active() {
+			if raw, xerr := xo.Default().Suggest(ctx, "bili", ""); xerr == nil && len(raw) > 0 {
+				words = make([]bili.HotWord, 0, len(raw))
+				for _, w := range raw {
+					if w = strings.TrimSpace(w); w != "" {
+						words = append(words, bili.HotWord{Keyword: w, ShowName: w})
+					}
+				}
+			}
+		}
+		if len(words) == 0 {
+			words, err = svc.HotSearch(ctx)
+		}
 		cancel()
 		a.post(func() {
 			if !a.ownsBili(b) {
@@ -923,7 +937,15 @@ func (a *app) biliSuggest() {
 	if b == nil || b.svc == nil {
 		return
 	}
-	a.scheduleSuggestions(b.suggestDelay, biliRequestTimeout, b.svc.Suggest, func(q string, words []string) {
+	svc := b.svc
+	a.scheduleSuggestions(b.suggestDelay, biliRequestTimeout, func(ctx context.Context, q string) ([]string, error) {
+		if xo.Default().Active() {
+			if words, xerr := xo.Default().Suggest(ctx, "bili", q); xerr == nil && len(words) > 0 {
+				return words, nil
+			}
+		}
+		return svc.Suggest(ctx, q)
+	}, func(q string, words []string) {
 		if a.bili == b {
 			b.sugs, b.sugFor = words, q
 		}

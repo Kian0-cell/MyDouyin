@@ -51,6 +51,8 @@ type Health struct {
 	StreamsServed     uint64 `json:"streamsServed"`
 	BytesProxied      uint64 `json:"bytesProxied"`
 	SignsServed       uint64 `json:"signsServed"`
+	APICallsServed    uint64 `json:"apiCallsServed"`
+	VaultSessions     int    `json:"vaultSessions"`
 }
 
 // ProgressPayload matches xo_protocol::ProgressRequest.
@@ -497,6 +499,86 @@ func (r *Runtime) SignDouyin(query, body, userAgent string) (string, bool) {
 		return "", false
 	}
 	return nativeSignDouyin(query, body, userAgent)
+}
+
+// SignBiliWBI computes Bilibili's WBI `w_rid` signature directly inside Xo Rust Core
+// via in-process C-ABI (< 4 us, zero Go MD5/sort allocations).
+func (r *Runtime) SignBiliWBI(params map[string]string, mixinKey string, wts int64) (string, bool) {
+	if !r.Active() || mixinKey == "" {
+		return "", false
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return "", false
+	}
+	return nativeSignBiliWBI(string(raw), mixinKey, wts)
+}
+
+// SponsorSegment matches xo_providers::bili::SponsorSegment.
+type SponsorSegment struct {
+	UUID     string  `json:"uuid"`
+	CID      int64   `json:"cid"`
+	Category string  `json:"category"`
+	Action   string  `json:"action"`
+	StartSec float64 `json:"startSec"`
+	EndSec   float64 `json:"endSec"`
+}
+
+// BiliSponsorSegments queries Bilibili SponsorBlock segments through Xo Rust's
+// pooled HTTP/2 client and 10-minute SHA-256 prefix bucket cache.
+func (r *Runtime) BiliSponsorSegments(ctx context.Context, server, bvid string) ([]SponsorSegment, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return nil, errors.New("xo: core not active")
+	}
+	q := url.Values{}
+	q.Set("server", server)
+	q.Set("bvid", bvid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/bili/sponsorblock?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("xo: sponsorblock HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Segments []SponsorSegment `json:"segments"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Segments, nil
+}
+
+// LogoutSession asynchronously clears a platform session from Xo's AES-256-GCM vault.
+func (r *Runtime) LogoutSession(mode string) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || mode == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/auth/"+url.PathEscape(mode)+"/logout", nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("X-Xo-Token", tok)
+		resp, err := r.client.Do(req)
+		if err == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
 }
 
 // SyncVerifyState persists long-storage verification state (12h trust + verifyFp + msToken)

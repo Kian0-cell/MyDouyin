@@ -20,6 +20,7 @@ var (
 	procFreeStr    *syscall.LazyProc
 	procVersion    *syscall.LazyProc
 	procSignDouyin *syscall.LazyProc
+	procSignBiliWBI *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -107,6 +108,7 @@ func loadDLL() (string, error) {
 		procFreeStr = d.NewProc("XoCoreFreeString")
 		procVersion = d.NewProc("XoCoreVersion")
 		procSignDouyin = d.NewProc("XoCoreSignDouyin")
+		procSignBiliWBI = d.NewProc("XoCoreSignBiliWbi")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -191,4 +193,22 @@ func nativeSignDouyin(query, body, userAgent string) (string, bool) {
 		return "", false
 	}
 	return sig, true
+}
+
+func nativeSignBiliWBI(paramsJSON, mixinKey string, wts int64) (string, bool) {
+	if procSignBiliWBI == nil || procSignBiliWBI.Find() != nil {
+		return "", false
+	}
+	p := cstr(paramsJSON)
+	m := cstr(mixinKey)
+	ptr, _, _ := procSignBiliWBI.Call(
+		uintptr(unsafe.Pointer(&p[0])),
+		uintptr(unsafe.Pointer(&m[0])),
+		uintptr(wts),
+	)
+	rid := takeRustString(ptr)
+	if len(rid) != 32 {
+		return "", false
+	}
+	return rid, true
 }

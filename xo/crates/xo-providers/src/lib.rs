@@ -162,6 +162,7 @@ impl ModeProvider for GenericModeProvider {
 pub struct ProviderRegistry {
     order: Vec<Mode>,
     providers: BTreeMap<Mode, Arc<dyn ModeProvider>>,
+    bili: Arc<bili::BiliProvider>,
     tvbox: Arc<tvbox::TvBoxProvider>,
 }
 
@@ -174,10 +175,8 @@ impl ProviderRegistry {
             Mode::Douyin,
             Arc::new(douyin::DouyinProvider::new(media.clone(), storage.clone())),
         );
-        providers.insert(
-            Mode::Bili,
-            Arc::new(bili::BiliProvider::new(media.clone(), storage.clone())),
-        );
+        let bili = Arc::new(bili::BiliProvider::new(media.clone(), storage.clone()));
+        providers.insert(Mode::Bili, bili.clone());
         providers.insert(
             Mode::YouTube,
             Arc::new(youtube::YouTubeProvider::new(media.clone(), storage.clone())),
@@ -240,8 +239,13 @@ impl ProviderRegistry {
         Arc::new(Self {
             order,
             providers,
+            bili,
             tvbox,
         })
+    }
+
+    pub fn bili(&self) -> &Arc<bili::BiliProvider> {
+        &self.bili
     }
 
     pub fn tvbox(&self) -> &Arc<tvbox::TvBoxProvider> {

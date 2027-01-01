@@ -13,3 +13,5 @@ func nativeStop() {}
 func nativeTrim(_ int) {}
 
 func nativeSignDouyin(_, _, _ string) (string, bool) { return "", false }
+
+func nativeSignBiliWBI(_, _ string, _ int64) (string, bool) { return "", false }

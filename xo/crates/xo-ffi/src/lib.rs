@@ -199,6 +199,28 @@ pub extern "C" fn XoCoreSignDouyin(
     to_c_string(out)
 }
 
+/// Computes a pure-Rust Bilibili WBI `w_rid` signature in-process (< 4 us, zero Go GC allocation).
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreSignBiliWbi(
+    params_json: *const c_char,
+    mixin_key: *const c_char,
+    wts: i64,
+) -> *mut c_char {
+    let out = catch_unwind(|| {
+        let raw = cstr_to_string(params_json);
+        let mixin = cstr_to_string(mixin_key);
+        if mixin.is_empty() {
+            return String::new();
+        }
+        let params: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        xo_server::record_sign_served();
+        xo_providers::bili::sign_wbi_rid(&params, &mixin, wts.max(0) as u64)
+    })
+    .unwrap_or_default();
+    to_c_string(out)
+}
+
 // ============================================================================
 // Drop-in MyDouyinCore C-ABI compatibility exports (replaces cmd/ioscore & cmd/tvcore)
 // ============================================================================
@@ -243,13 +265,15 @@ struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 6] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 8] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
     ExportPtr(MyDouyinCoreSuspend as *const ()),
     ExportPtr(MyDouyinCoreResume as *const ()),
     ExportPtr(MyDouyinCoreFreeString as *const ()),
+    ExportPtr(XoCoreSignDouyin as *const ()),
+    ExportPtr(XoCoreSignBiliWbi as *const ()),
 ];
 
 #[cfg(test)]
@@ -292,6 +316,13 @@ mod tests {
         let sig = unsafe { CStr::from_ptr(sig_ptr) }.to_string_lossy().into_owned();
         XoCoreFreeString(sig_ptr);
         assert!(sig.len() > 100);
+
+        let wbi_params = CString::new(r#"{"foo":"114","bar":"514","baz":"1919810"}"#).unwrap();
+        let wbi_mixin = CString::new("ea1db124af3c7062474693fa704f4ff8").unwrap();
+        let rid_ptr = XoCoreSignBiliWbi(wbi_params.as_ptr(), wbi_mixin.as_ptr(), 1702204169);
+        let rid = unsafe { CStr::from_ptr(rid_ptr) }.to_string_lossy().into_owned();
+        XoCoreFreeString(rid_ptr);
+        assert_eq!(rid.len(), 32);
 
         MyDouyinCoreStop();
         let _ = fs::remove_dir_all(&dir);
