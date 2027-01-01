@@ -10,13 +10,17 @@ import (
 // numbers and export names change between Douyin builds.
 const imModulesJS = `
 let req;
-if (location.origin === "https://www.douyin.com" && window.webpackChunkdouyin_web) {
-  window.webpackChunkdouyin_web.push([["md_im_" + Date.now()], {}, r => { req = r; }]);
-}
+const ensureReq = () => {
+  if (!req && location.origin === "https://www.douyin.com" && window.webpackChunkdouyin_web) {
+    window.webpackChunkdouyin_web.push([["md_im_" + Date.now()], {}, r => { req = r; }]);
+  }
+  return req;
+};
 const find = (marker, match) => {
-  for (const [id, factory] of Object.entries(req && req.m || {})) {
+  const r = ensureReq();
+  for (const [id, factory] of Object.entries(r && r.m || {})) {
     if (!String(factory).includes(marker)) continue;
-    const value = Object.values(req(id)).find(match);
+    const value = Object.values(r(id)).find(match);
     if (value) return value;
   }
 };
@@ -30,10 +34,19 @@ func imSendScript(req pb, deadline time.Time, refresh bool) string {
 // challenges to us so the hidden page never starts an interactive login.
 const imSendJS = waitForSigningJS + `
 if (!signingReady || Date.now() >= deadline) return {problem: "page"};
+if (!window.__mdPointerSeen && typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof MouseEvent === "function") {
+  window.__mdPointerSeen = true;
+  document.dispatchEvent(new MouseEvent("mousemove", { clientX: Math.round((window.innerWidth || 1280) / 2), clientY: Math.round((window.innerHeight || 800) / 2), bubbles: true }));
+}
 ` + imModulesJS + `
-const identity = find("getIdentitySecurityTokenRequest", v => v && typeof v.instance === "function");
-const proto = find("SendMessageRequestBody=", v => v && v.Request && v.Request.decode);
-if (!identity || !proto) return {problem: "page"};
+let identity, proto;
+for (const modWaitEnd = Math.min(deadline - 5000, Date.now() + 10000); ;) {
+  identity = find("getIdentitySecurityTokenRequest", v => v && typeof v.instance === "function");
+  proto = find("SendMessageRequestBody=", v => v && v.Request && v.Request.decode);
+  if (identity && proto) break;
+  if (Date.now() >= modWaitEnd) return {problem: "page"};
+  await new Promise(r => setTimeout(r, 200));
+}
 const message = proto.Request.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)));
 try {
   const sdk = identity.instance({aid: 6383});

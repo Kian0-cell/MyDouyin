@@ -513,12 +513,20 @@ func (c *Client) sendIM(ch Chat, kind uint64, content []byte, sent Message, clie
 	if c.web == nil {
 		return Message{}, errNoWeb
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	if err := c.web.Load(ctx, LoginURL, false); err != nil {
 		return Message{}, errors.New("抖音私信页面加载失败，请稍后再试")
 	}
 	cs, err := c.web.Cookies()
+	if (err != nil || !LoggedIn(cs) || !ch.sameLogin(loginFromCookies(cs))) && ch.sameLogin(c.cookies()) {
+		if resyncer, ok := c.web.(interface{ ResyncDouyinCookies() error }); ok {
+			if resyncer.ResyncDouyinCookies() == nil {
+				_ = c.web.Load(ctx, LoginURL, false)
+				cs, err = c.web.Cookies()
+			}
+		}
+	}
 	if err != nil || !LoggedIn(cs) {
 		return Message{}, errors.New("无法确认抖音网页登录状态，请重新打开私信")
 	}

@@ -8111,15 +8111,21 @@ func (a *app) dmReplyInput(c *ui.Context, d *dms, open *dy.Chat) {
 		// Only an upload holds the composer: text replies go behind each other (#950).
 		uploading := d.sending && len(d.outgoing) == 0
 		var smile, in ui.Element
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			files := iconButton(c.Key("dm-files"), iconFolder, 17, pal.muted, "图片、视频和文件").Disabled(d.sending || d.preparing || open.ID == "")
+		count := len(d.pending[open.ID])
+		busy := d.sending && (count > 0 || uploading)
+		canSend := !(busy || d.preparing || count == 0 && strings.TrimSpace(d.draft) == "" || open.ShortID == 0)
+		focused := d.input.Focused(c)
+		borderCol := onOff(focused, pal.accent, pal.cardBorder)
+		ui.Row(c.Key("dm-compose-capsule")).Height(40).Gap(4).Padding(4, 5, 4, 8).Radius(20).
+			Background(pal.hover).Border(onOff(focused, float32(1.5), 1), borderCol).AlignItems(ui.Center).Children(func() {
+			files := iconButton(c.Key("dm-files"), iconFolder, 16, pal.muted, "图片、视频和文件").Disabled(d.sending || d.preparing || open.ID == "")
 			if files.Clicked() {
 				d.emojiOpen = false
 				a.prepareDMFiles(d, *open, nil, nil)
 			}
 			in = ui.TextInputBase(c.Key("dm-input"), &d.draft).Bind(&d.input).Grow(1).Shrink(1).MinWidth(0).
-				Height(32).PaddingX(9).Radius(7).Background(pal.hover).FontSize(13).
-				Placeholder(tl("回复私信…")).Label(tl("私信回复内容")).Disabled(uploading).OnPaste(func(text string) bool {
+				Height(30).PaddingX(6).FontSize(13).TextColor(pal.text).PlaceholderColor(pal.faint).
+				Placeholder(tl(onOff(open.ShortID == 0, "当前会话暂不支持回复", "回复私信…"))).Label(tl("私信回复内容")).Disabled(uploading || open.ShortID == 0).OnPaste(func(text string) bool {
 				if text != "" || d.sending || d.preparing {
 					return false
 				}
@@ -8134,23 +8140,29 @@ func (a *app) dmReplyInput(c *ui.Context, d *dms, open *dy.Chat) {
 				in.Focus().SetTextSelection(d.caret-1, d.caret-1)
 				d.caret = 0
 			}
-			smile = iconButton(c.Key("dm-emoji"), iconSmile, 18, onOff(d.emojiOpen, pal.accent, pal.muted), "选择表情").Disabled(uploading || d.preparing)
+			smile = iconButton(c.Key("dm-emoji"), iconSmile, 17, onOff(d.emojiOpen, pal.accent, pal.muted), "选择表情").Disabled(uploading || d.preparing || open.ShortID == 0)
 			if smile.Clicked() {
 				d.emojiOpen = !d.emojiOpen
 				if d.emojiOpen {
 					a.ensureEmojis()
 				}
 			}
-			count := len(d.pending[open.ID])
-			busy := d.sending && (count > 0 || uploading)
 			caption := "发送"
 			if busy {
 				caption = "发送中…"
 			} else if count > 0 && d.sendError != "" {
 				caption = "重试"
 			}
-			button := ui.Button(c.Key("dm-send"), tl(caption)).Label(tl("发送私信")).
-				Disabled(busy || d.preparing || count == 0 && strings.TrimSpace(d.draft) == "" || open.ShortID == 0)
+			button := ui.ButtonBase(c.Key("dm-send")).Height(30).PaddingX(14).Radius(15).Center().FocusRing(false).
+				Label(tl("发送私信")).Disabled(!canSend)
+			if canSend {
+				button.Background(onOff(button.Hovered(), pal.accent.Alpha(0.88), pal.accent))
+			} else {
+				button.Background(pal.cardBorder)
+			}
+			button.Children(func() {
+				ui.Text(c, tl(caption)).FontSize(12).FontWeight(boldWeight(600)).TextColor(onOff(canSend, white, pal.faint)).SingleLine()
+			})
 			if in.Changed() {
 				d.sendError = ""
 			}
@@ -8164,6 +8176,8 @@ func (a *app) dmReplyInput(c *ui.Context, d *dms, open *dy.Chat) {
 		}
 		if d.sendError != "" {
 			ui.Text(c, tl(d.sendError)).FontSize(11).TextColor(commentLinkColor)
+		} else if open.ShortID == 0 {
+			ui.Text(c, tl("该会话缺少会话短 ID，暂不支持在桌面端直接回复")).FontSize(11).TextColor(pal.muted)
 		} else if d.preparing {
 			ui.Spinner(c).TextColor(pal.accent)
 		} else if n := len(d.pending[open.ID]); n > 0 {

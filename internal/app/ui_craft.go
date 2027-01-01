@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"douyin/internal/hub"
+	"douyin/internal/xo"
 	"github.com/egoist/mygo/ui"
 	uivideo "github.com/egoist/mygo/ui/video"
 )
@@ -833,9 +835,24 @@ func (a *app) drawHubBentoDashboard(c *ui.Context, items []hub.Item, filter hub.
 	})
 }
 
-// drawSettingsBentoHero renders a BoardUI live telemetry Bento strip at the
-// top of Settings showing SuperRes, 10-band EQ, Sleep Timer, and Watch stats.
+// drawSettingsBentoHero renders a crisp zero-glass BoardUI live telemetry strip
+// at the top of Settings showing Xo Rust Core, SuperRes, 10-band EQ, Sleep Timer,
+// and Watch stats.
 func (a *app) drawSettingsBentoHero(c *ui.Context) {
+	xoActive := xo.Default().Active()
+	xoVal := "待机中"
+	if xoActive {
+		xoVal = "Rust 运行中"
+		if v := xo.Default().Version(); v != "" {
+			if idx := strings.IndexByte(v, '/'); idx >= 0 {
+				rest := v[idx+1:]
+				if sp := strings.IndexByte(rest, ' '); sp > 0 {
+					rest = rest[:sp]
+				}
+				xoVal = "Xo " + rest
+			}
+		}
+	}
 	srStats := uivideo.ActiveSuperResStats()
 	srActive := uivideo.GetSuperResMode() != uivideo.SuperResOff
 	srVal := "未启用"
@@ -860,14 +877,25 @@ func (a *app) drawSettingsBentoHero(c *ui.Context) {
 		todayVal = fmt.Sprintf("%d 条", st.TodayCount)
 	}
 
-	ui.Row(c.Key("settings-bento-hero")).Padding(10, 22, 4, 22).Gap(8).Wrap().AlignItems(ui.Stretch).Children(func() {
+	ui.Row(c.Key("settings-bento-hero")).Padding(10, 22, 10, 22).Gap(8).AlignItems(ui.Stretch).Children(func() {
 		tile := func(k, title, val string, col ui.Color, active bool, onClick func()) {
-			b := attachTactileSpring(ui.ButtonBase(c.Key("set-hero:"+k)).Height(48).Padding(7, 11).Gap(8).Radius(13).
-				Row().AlignItems(ui.Center).Grow(1).MinWidth(132).FocusRing(false).Label(tl(title+"："+val)), 1.02, 0.97, 1.5)
-			applyLiquidGlassCard(b, col, active)
+			b := ui.ButtonBase(c.Key("set-hero:"+k)).Height(46).Padding(6, 11).Gap(8).Radius(14).
+				Row().AlignItems(ui.Center).Grow(1).Shrink(1).MinWidth(0).FocusRing(false).Label(tl(title + "：" + val))
+			baseBg := onOff(pal.dark, ui.Hex("#171c29"), ui.Hex("#f5f7fc"))
+			bg := baseBg
+			bd := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.08))
+			if active {
+				bg = baseBg.Mix(col, onOff(pal.dark, float32(0.11), 0.06))
+				bd = col.Alpha(onOff(pal.dark, float32(0.36), 0.28))
+			}
+			if b.Hovered() || b.FocusVisible() {
+				bg = bg.Mix(col, onOff(pal.dark, float32(0.08), 0.05))
+				bd = onOff(active, col.Alpha(0.60), pal.focusBorder)
+			}
+			b.Background(bg).Border(1, bd)
 			b.Children(func() {
-				drawAgentOrb(c, "set-hero-orb:"+k, 15, col, active, active)
-				ui.Column(c).Gap(1).Grow(1).MinWidth(0).Children(func() {
+				ui.Box(c).Size(8, 8).Radius(4).Background(onOff(active, col, pal.faint)).Shrink(0)
+				ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 					ui.Text(c, tl(title)).FontSize(10).TextColor(pal.muted).SingleLine()
 					ui.Text(c, tl(val)).FontSize(12).FontWeight(700).TextColor(onOff(active, col, pal.text)).SingleLine()
 				})
@@ -877,8 +905,12 @@ func (a *app) drawSettingsBentoHero(c *ui.Context) {
 			}
 		}
 
+		tile("xo", "Xo 内核", xoVal, ui.Hex("#22c55e"), xoActive, func() {
+			a.settingsPage = settingsAbout
+		})
 		tile("sr", "GPU 超分", srVal, ui.Hex("#38bdf8"), srActive, func() {
-			a.settingsPage = settingsLook
+			a.settingsPage = settingsWatch
+			a.settingsWatchTab = "enhance"
 		})
 		tile("eq", "10 段 EQ", eqVal, pal.accent, a.eq.Enabled, func() {
 			a.settingsOpen = false

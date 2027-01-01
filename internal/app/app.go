@@ -960,6 +960,8 @@ type app struct {
 	settingsOpen             bool            // the settings dialog (settings.go)
 	settingsPage             settingsPage    // the page of it shown
 	settingsModeGroup        modeGroupID     // active group in 各模式专属
+	settingsWatchTab         string          // active sub-category pill in 播放与弹幕 ("", "play", "enhance", "danmaku", "download")
+	settingsLookTab          string          // active sub-category pill in 外观与窗口 ("", "theme", "window", "tabs")
 	settingsCollapsedMode    [modeCount]bool // sibling mode cards collapsed in 各模式专属
 	settingsCollapsedPlugins map[string]bool // plugin cards collapsed in 各模式专属
 	settingsQuery            string          // live global search query in settings nav

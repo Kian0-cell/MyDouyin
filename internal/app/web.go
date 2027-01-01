@@ -180,9 +180,12 @@ func (w *web) expire(gen int) {
 		return
 	}
 	// Only hold WebView2 while actively running a script, showing login/captcha,
-	// or pinned in layout; long-lived 12h verification tokens are persisted in
-	// verify-state.json + Xo AES-256-GCM vault so idle WebView2 tears down after 30s.
-	if w.busy > 0 || w.a.loginOpen || w.layout {
+	// pinned in layout, viewing a DM conversation, or actively composing a comment;
+	// otherwise 7-day verification tokens stay in Xo AES-256-GCM vault and idle
+	// WebView2 tears down after 30s.
+	dmActive := w.a != nil && w.a.dms != nil && w.a.dms.open >= 0
+	commentComposing := w.a != nil && w.a.sheet != nil && (w.a.sheet.draft.sending || strings.TrimSpace(w.a.sheet.draft.buf.String()) != "")
+	if w.busy > 0 || w.a.loginOpen || w.layout || dmActive || commentComposing {
 		w.touch()
 		return
 	}
@@ -612,6 +615,23 @@ func (w *web) Cookies() ([]dy.Cookie, error) {
 		return nil, err
 	}
 	return dyCookies(list), nil
+}
+
+// ResyncDouyinCookies seeds valid persisted Douyin cookies back into WebView2
+// if a cold-recreated hidden WebView2 lost or lagged its cookie jar before a DM
+// or comment reply.
+func (w *web) ResyncDouyinCookies() error {
+	if w == nil || w.a == nil || w.a.c == nil {
+		return nil
+	}
+	cs, err := w.a.c.SavedCookies()
+	if err != nil || !dy.LoggedIn(cs) {
+		cs = w.a.c.CurrentCookies()
+	}
+	if !dy.LoggedIn(cs) {
+		return dy.ErrNeedLogin
+	}
+	return w.a.seedSavedCookiesIntoWebView(cs)
 }
 
 func dyCookies(list []mygo.Cookie) []dy.Cookie {

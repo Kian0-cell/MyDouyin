@@ -308,7 +308,7 @@ return await new Promise((resolve, reject) => {
   const iv = setInterval(() => {
     if (hasCaptcha()) finish({ http: 200, text: "", verify: true });
   }, 200);
-  const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 15000);
+  const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 22000);
   fetch(u, fetchInit).then(async (r) => {
     const text = await r.text();
     let code = null;
@@ -330,7 +330,17 @@ let code = null;
 try { code = JSON.parse(t).status_code; } catch {}
 return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport: r.headers.get("x-tt-verify-passport-decision") || "" };`
 
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	if c.SignedIn() {
+		if cs, cerr := c.web.Cookies(); cerr != nil || !LoggedIn(cs) {
+			if resyncer, ok := c.web.(interface{ ResyncDouyinCookies() error }); ok {
+				_ = resyncer.ResyncDouyinCookies()
+			}
+		}
+		if prep, ok := c.web.(interface{ PrepareDouyinWrite() error }); ok {
+			_ = prep.PrepareDouyinWrite()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	b, err := c.web.Eval(ctx, js)
 	if err != nil {
