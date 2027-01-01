@@ -1,11 +1,12 @@
-## v0.3.66
+## v0.3.67
 
-- **无损合并上游至 `v0.3.47`（含百余项桌面端/移动端体验与稳定性更新）**：
-  - 抖音纯 Go 上报观看历史与统计（`guard.json`）、纯 Go 优先搜索与评论/楼中楼回复树、轻量级 `readSignPage` 兜底，进一步消除隐藏 WebView 峰值；
-  - 聚合直播升级：虎牙直播官方签名防两分钟花屏、斗鱼弹幕自动换端口、关注独立频道与分平台浏览、多宫格旋转与拖动互换格子、独立窗口任意拖动与最小化后台持续同步、左栏开播时长与直播历史；
-  - 红果桌面版支持发表评论/回复/剧评与观看时长统计，YouTube 评论总数修复与首页原生推荐顺序/语言地区选择，桌面端同组模式多行悬停面板、小窗防误全屏与网盘影视音轨/排序/集号增强；
-  - **100% 完整保留全部自研功能**：Xo Rust 内核与全平台深度协议、30 秒零常驻 WebView2 + 7 天加密验证密库、零液态玻璃胶囊桌面 UI、iOS 26 原生液态玻璃、10/14-Tap 4K 超分与 2K/4K 帧率稳帧、四层跳广告、免 AI 硬字幕 OCR、Smooth SMTC、10 段 EQ、56 MiB 封面缓存与 Cloudflare R2 加速更新。
-- **桌面端热更新自动静默同步 `xo_core.dll`（彻底免手动放 DLL）**：
-  - 热更新替换 `XoDouyin.exe` 时自动从 Cloudflare R2（`xo.976896.xyz`）满速拉取对应版本 `xo_core.dll`，校验精确字节数与 PE `MZ` 头后原子替换（已加载时自动改名 `.old` 或暂存 `.new` 于下次启动映射前晋升），旧版缺 DLL 时亦自动后台补齐。
-- **修复 iOS Xo Rust `libxo_core.a` 符号裁剪导致 `build-xo-core.sh` 退出码 1 的问题**：
-  - `xo/Cargo.toml` 改为 `strip = "debuginfo"`（保留静态库 C-ABI 导出符号供 `nm -gU` 与 Xcode 链接），清除 2 条无效 `workspace.package` 警告，并加固 `scripts/build-xo-core.sh` 符号校验与 `xcodebuild` 诊断输出。
+- **自研 Xo Rust 内核升级至 `0.2.0`（Route A Phase 1 + Phase 2 全面落地）**：
+  - **Rust HTTP/2 双路径视频流代理**：新增 256 KiB VOD 首包缓存、HLS 分片重写、`HEAD` 预检与自动 Fallback CDN 切换；纯 VOD / 音频 / 透传流直连 Xo Rust 回环代理，Windows `SplitMP4Audio` 等流媒体通过 `xoRelayRoundTripper` 透明复用 Rust HTTP/2 连接池（完整保留 2x 变速不变调与全部解码兼容），内网流自动跳过、异常零感知回退。
+  - **全平台 56 MiB 零 GC Rust 封面缓存**：抖音、B站、红果短剧、番茄小说、聚合直播（国内 CDN）、人人视频、TVBox、喜马拉雅封面全部优先经 Xo Rust HTTP/2 LRU 缓存拉取，显著降低 Go 堆分配与 GC 抖动。
+  - **桌面端热搜与 Hub 数据同步**：抖音热搜、Hub 收藏书签与历史搜索接入 Xo Rust 内核，设置页实时展示 `xo-rust/0.2.0 (xo-1)` 状态、累计流代理流量（`bytesProxied`）、56 MiB 封面命中率与纯 Rust 签名计数。
+- **播放器交互优化**：
+  - 抖音视频音乐标签上移至左下角作者信息上方，避免遮挡右侧互动栏并消除多余简介行占用。
+- **跨平台修复**：
+  - 本地自研 `third_party/mygo` 补齐 Linux GStreamer `video.SetVolumeBoost` 增益接口，恢复 Linux CI 全量通过，同时 100% 完整保留本地魔改的 4K 超分、2K/4K 稳帧、WASAPI 音频与 Smooth SMTC。
+- **热更新自动同步新版 `xo_core.dll`**：
+  - Windows 老版本热更新至 `v0.3.67` 时自动从 Cloudflare R2（`xo.976896.xyz`）静默下载并原子替换为 `xo-rust/0.2.0` 版 `xo_core.dll`。

@@ -99,7 +99,7 @@ func (r *Runtime) Info() Info {
 	return r.info
 }
 
-// Version returns the loaded Xo Rust Core version banner (e.g. "xo-rust/0.1.0 (xo-1)").
+// Version returns the loaded Xo Rust Core version banner (e.g. "xo-rust/0.2.0 (xo-1)").
 func (r *Runtime) Version() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
