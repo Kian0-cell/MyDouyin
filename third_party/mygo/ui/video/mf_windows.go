@@ -719,6 +719,13 @@ type sharedFrame struct {
 }
 
 func newEngine(s source) (media.Engine, error) {
+	if e, ok := tryNewXoEngine(s); ok {
+		return e, nil
+	}
+	return newMFEngine(s)
+}
+
+func newMFEngine(s source) (media.Engine, error) {
 	if err := loadMediaFoundation(); err != nil {
 		return nil, err
 	}

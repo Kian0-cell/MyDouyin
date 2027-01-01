@@ -28,6 +28,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/ui"
+	uivideo "github.com/egoist/mygo/ui/video"
 
 	"douyin/internal/atomicfile"
 	"douyin/internal/bili"
@@ -7805,6 +7806,7 @@ func Run() error {
 				return xo.Default().DownloadToFile(ctx, "douyin", filepath.Base(dst), filepath.Base(dst), rawURL, dst, headers, progress)
 			}
 			xo.Default().SetPlayerExperimental(true)
+			uivideo.SetXoPlayerBridge(xoVideoBridge{})
 			ocr.ExternalRecognizer = func(ctx context.Context, width, height uint32, rgba []byte) (string, []string, error) {
 				if !xoRustPlayerGlobalOn.Load() || !xo.Default().Active() {
 					return "", nil, errors.New("xo-player standby")

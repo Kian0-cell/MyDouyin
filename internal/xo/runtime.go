@@ -1258,6 +1258,21 @@ type PlayerTelemetry struct {
 	OCRCalls              uint64 `json:"ocrCalls"`
 	DSPFramesProcessed    uint64 `json:"dspFramesProcessed"`
 	RemuxPacketsProcessed uint64 `json:"remuxPacketsProcessed"`
+	ActiveSessions        int    `json:"activeSessions"`
+	FramesRendered        uint64 `json:"framesRendered"`
+}
+
+// FramePacket matches xo_player::session::XoFramePacket (C-ABI flat struct).
+type FramePacket struct {
+	State      uint32
+	Width      uint32
+	Height     uint32
+	DurationUs int64
+	PositionUs int64
+	IntervalUs int64
+	NTHandle   uintptr
+	NativeID   uint64
+	FrameSeq   uint64
 }
 
 // PlayerStatus matches xo_player::PlayerStatus.
@@ -1460,4 +1475,31 @@ func (r *Runtime) RunPlayerOCR(ctx context.Context, width, height uint32, rgba [
 		return "", nil, err
 	}
 	return out.Text, out.Lines, nil
+}
+
+// PlayerSessionOpen opens a live Rust xo-player playback session (MF DXVA + D3D11 10/14-Tap 4K + WASAPI).
+func (r *Runtime) PlayerSessionOpen(url string) uint64 {
+	if !r.Active() {
+		return 0
+	}
+	return nativePlayerSessionOpen(url)
+}
+
+func (r *Runtime) PlayerSessionClose(id uint64)                     { nativePlayerSessionClose(id) }
+func (r *Runtime) PlayerSessionPlay(id uint64)                      { nativePlayerSessionPlay(id) }
+func (r *Runtime) PlayerSessionPause(id uint64)                     { nativePlayerSessionPause(id) }
+func (r *Runtime) PlayerSessionSeek(id uint64, posUs int64)         { nativePlayerSessionSeek(id, posUs) }
+func (r *Runtime) PlayerSessionSetRateMilli(id uint64, rm uint32)   { nativePlayerSessionSetRateMilli(id, rm) }
+func (r *Runtime) PlayerSessionSetVolumeMilli(id uint64, vm uint32) { nativePlayerSessionSetVolumeMilli(id, vm) }
+func (r *Runtime) PlayerSessionSetMuted(id uint64, m bool)          { nativePlayerSessionSetMuted(id, m) }
+func (r *Runtime) PlayerSessionSetLoop(id uint64, l bool)           { nativePlayerSessionSetLoop(id, l) }
+func (r *Runtime) PlayerSessionPoll(id uint64) (FramePacket, bool) {
+	var pkt FramePacket
+	if !nativePlayerSessionPoll(id, &pkt) {
+		return FramePacket{}, false
+	}
+	return pkt, true
+}
+func (r *Runtime) PlayerSessionReadBack(id uint64, dst []byte) (int, int, int, bool) {
+	return nativePlayerSessionReadBack(id, dst)
 }

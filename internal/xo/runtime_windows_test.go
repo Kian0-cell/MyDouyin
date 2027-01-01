@@ -217,6 +217,22 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if err != nil || !h5.PlayerExperimentalEnabled {
 		t.Fatalf("expected Health.PlayerExperimentalEnabled=true, err=%v h=%+v", err, h5)
 	}
+
+	// Verify live xo-player session C-ABI lifecycle (open/rate/volume/seek/poll/close) without panics.
+	psid := rt.PlayerSessionOpen("http://127.0.0.1:1/nonexistent.mp4")
+	if psid == 0 {
+		t.Fatalf("expected non-zero session ID from XoPlayerSessionOpen")
+	}
+	rt.PlayerSessionSetRateMilli(psid, 1500)
+	rt.PlayerSessionSetVolumeMilli(psid, 1800)
+	rt.PlayerSessionSetLoop(psid, true)
+	rt.PlayerSessionSetMuted(psid, false)
+	rt.PlayerSessionSeek(psid, 500_000)
+	if _, ok := rt.PlayerSessionPoll(psid); !ok {
+		t.Fatalf("XoPlayerSessionPoll returned false for live session %d", psid)
+	}
+	rt.PlayerSessionClose(psid)
+
 	rt.SetPlayerExperimental(false)
 }
 

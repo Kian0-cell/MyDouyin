@@ -282,13 +282,120 @@ pub extern "C" fn XoPlayerProbe() -> *mut c_char {
     to_c_string(out)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionOpen(url: *const c_char) -> u64 {
+    catch_unwind(|| {
+        let u = cstr_to_string(url);
+        let engine = RUNNING
+            .lock()
+            .clone()
+            .map(|c| c.state().player.clone())
+            .unwrap_or_else(xo_player::XoPlayerEngine::new);
+        xo_player::session::open_session(engine, &u)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionClose(id: u64) {
+    let _ = catch_unwind(|| xo_player::session::close_session(id));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionPlay(id: u64) {
+    let _ = catch_unwind(|| xo_player::session::play_session(id));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionPause(id: u64) {
+    let _ = catch_unwind(|| xo_player::session::pause_session(id));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionSeek(id: u64, pos_us: i64) {
+    let _ = catch_unwind(|| xo_player::session::seek_session(id, pos_us));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionSetRateMilli(id: u64, rate_milli: u32) {
+    let _ = catch_unwind(|| {
+        let rate = (rate_milli.max(250) as f64) / 1000.0;
+        xo_player::session::set_session_rate(id, rate);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionSetVolumeMilli(id: u64, vol_milli: u32) {
+    let _ = catch_unwind(|| {
+        let vol = (vol_milli as f64) / 1000.0;
+        xo_player::session::set_session_volume(id, vol);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionSetMuted(id: u64, muted: c_int) {
+    let _ = catch_unwind(|| xo_player::session::set_session_muted(id, muted != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionSetLoop(id: u64, loop_on: c_int) {
+    let _ = catch_unwind(|| xo_player::session::set_session_loop(id, loop_on != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionPoll(
+    id: u64,
+    out: *mut xo_player::session::XoFramePacket,
+) -> c_int {
+    if out.is_null() {
+        return 0;
+    }
+    catch_unwind(|| match xo_player::session::poll_session(id) {
+        Some(pkt) => {
+            unsafe { *out = pkt };
+            1
+        }
+        None => 0,
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionReadBack(
+    id: u64,
+    dst: *mut u8,
+    cap: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> usize {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    catch_unwind(|| {
+        let slice = unsafe { std::slice::from_raw_parts_mut(dst, cap) };
+        match xo_player::session::readback_session(id, slice) {
+            Some((w, h, n)) => {
+                if !out_w.is_null() {
+                    unsafe { *out_w = w };
+                }
+                if !out_h.is_null() {
+                    unsafe { *out_h = h };
+                }
+                n
+            }
+            None => 0,
+        }
+    })
+    .unwrap_or(0)
+}
+
 // Keep all C-ABI entry points anchored so LTO / staticlib dead-code passes never drop them.
 #[repr(transparent)]
 struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 10] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 21] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -299,6 +406,17 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 10] = [
     ExportPtr(XoCoreSignBiliWbi as *const ()),
     ExportPtr(XoPlayerSetEnabled as *const ()),
     ExportPtr(XoPlayerProbe as *const ()),
+    ExportPtr(XoPlayerSessionOpen as *const ()),
+    ExportPtr(XoPlayerSessionClose as *const ()),
+    ExportPtr(XoPlayerSessionPlay as *const ()),
+    ExportPtr(XoPlayerSessionPause as *const ()),
+    ExportPtr(XoPlayerSessionSeek as *const ()),
+    ExportPtr(XoPlayerSessionSetRateMilli as *const ()),
+    ExportPtr(XoPlayerSessionSetVolumeMilli as *const ()),
+    ExportPtr(XoPlayerSessionSetMuted as *const ()),
+    ExportPtr(XoPlayerSessionSetLoop as *const ()),
+    ExportPtr(XoPlayerSessionPoll as *const ()),
+    ExportPtr(XoPlayerSessionReadBack as *const ()),
 ];
 
 #[cfg(test)]

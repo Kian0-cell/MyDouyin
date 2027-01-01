@@ -21,8 +21,19 @@ var (
 	procVersion    *syscall.LazyProc
 	procSignDouyin      *syscall.LazyProc
 	procSignBiliWBI     *syscall.LazyProc
-	procPlayerSetEnable *syscall.LazyProc
-	procPlayerProbe     *syscall.LazyProc
+	procPlayerSetEnable   *syscall.LazyProc
+	procPlayerProbe       *syscall.LazyProc
+	procSessionOpen       *syscall.LazyProc
+	procSessionClose      *syscall.LazyProc
+	procSessionPlay       *syscall.LazyProc
+	procSessionPause      *syscall.LazyProc
+	procSessionSeek       *syscall.LazyProc
+	procSessionSetRate    *syscall.LazyProc
+	procSessionSetVol     *syscall.LazyProc
+	procSessionSetMuted   *syscall.LazyProc
+	procSessionSetLoop    *syscall.LazyProc
+	procSessionPoll       *syscall.LazyProc
+	procSessionReadBack   *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -113,6 +124,17 @@ func loadDLL() (string, error) {
 		procSignBiliWBI = d.NewProc("XoCoreSignBiliWbi")
 		procPlayerSetEnable = d.NewProc("XoPlayerSetEnabled")
 		procPlayerProbe = d.NewProc("XoPlayerProbe")
+		procSessionOpen = d.NewProc("XoPlayerSessionOpen")
+		procSessionClose = d.NewProc("XoPlayerSessionClose")
+		procSessionPlay = d.NewProc("XoPlayerSessionPlay")
+		procSessionPause = d.NewProc("XoPlayerSessionPause")
+		procSessionSeek = d.NewProc("XoPlayerSessionSeek")
+		procSessionSetRate = d.NewProc("XoPlayerSessionSetRateMilli")
+		procSessionSetVol = d.NewProc("XoPlayerSessionSetVolumeMilli")
+		procSessionSetMuted = d.NewProc("XoPlayerSessionSetMuted")
+		procSessionSetLoop = d.NewProc("XoPlayerSessionSetLoop")
+		procSessionPoll = d.NewProc("XoPlayerSessionPoll")
+		procSessionReadBack = d.NewProc("XoPlayerSessionReadBack")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -234,4 +256,95 @@ func nativePlayerProbe() string {
 	}
 	ptr, _, _ := procPlayerProbe.Call()
 	return takeRustString(ptr)
+}
+
+func nativePlayerSessionOpen(url string) uint64 {
+	if procSessionOpen == nil || procSessionOpen.Find() != nil {
+		return 0
+	}
+	u := cstr(url)
+	id, _, _ := procSessionOpen.Call(uintptr(unsafe.Pointer(&u[0])))
+	return uint64(id)
+}
+
+func nativePlayerSessionClose(id uint64) {
+	if procSessionClose != nil && procSessionClose.Find() == nil {
+		_, _, _ = procSessionClose.Call(uintptr(id))
+	}
+}
+
+func nativePlayerSessionPlay(id uint64) {
+	if procSessionPlay != nil && procSessionPlay.Find() == nil {
+		_, _, _ = procSessionPlay.Call(uintptr(id))
+	}
+}
+
+func nativePlayerSessionPause(id uint64) {
+	if procSessionPause != nil && procSessionPause.Find() == nil {
+		_, _, _ = procSessionPause.Call(uintptr(id))
+	}
+}
+
+func nativePlayerSessionSeek(id uint64, posUs int64) {
+	if procSessionSeek != nil && procSessionSeek.Find() == nil {
+		_, _, _ = procSessionSeek.Call(uintptr(id), uintptr(posUs))
+	}
+}
+
+func nativePlayerSessionSetRateMilli(id uint64, rateMilli uint32) {
+	if procSessionSetRate != nil && procSessionSetRate.Find() == nil {
+		_, _, _ = procSessionSetRate.Call(uintptr(id), uintptr(rateMilli))
+	}
+}
+
+func nativePlayerSessionSetVolumeMilli(id uint64, volMilli uint32) {
+	if procSessionSetVol != nil && procSessionSetVol.Find() == nil {
+		_, _, _ = procSessionSetVol.Call(uintptr(id), uintptr(volMilli))
+	}
+}
+
+func nativePlayerSessionSetMuted(id uint64, muted bool) {
+	if procSessionSetMuted != nil && procSessionSetMuted.Find() == nil {
+		var m uintptr
+		if muted {
+			m = 1
+		}
+		_, _, _ = procSessionSetMuted.Call(uintptr(id), m)
+	}
+}
+
+func nativePlayerSessionSetLoop(id uint64, loop bool) {
+	if procSessionSetLoop != nil && procSessionSetLoop.Find() == nil {
+		var l uintptr
+		if loop {
+			l = 1
+		}
+		_, _, _ = procSessionSetLoop.Call(uintptr(id), l)
+	}
+}
+
+func nativePlayerSessionPoll(id uint64, out *FramePacket) bool {
+	if out == nil || procSessionPoll == nil || procSessionPoll.Find() != nil {
+		return false
+	}
+	ok, _, _ := procSessionPoll.Call(uintptr(id), uintptr(unsafe.Pointer(out)))
+	return ok != 0
+}
+
+func nativePlayerSessionReadBack(id uint64, dst []byte) (w, h, n int, ok bool) {
+	if len(dst) == 0 || procSessionReadBack == nil || procSessionReadBack.Find() != nil {
+		return 0, 0, 0, false
+	}
+	var outW, outH uint32
+	got, _, _ := procSessionReadBack.Call(
+		uintptr(id),
+		uintptr(unsafe.Pointer(&dst[0])),
+		uintptr(len(dst)),
+		uintptr(unsafe.Pointer(&outW)),
+		uintptr(unsafe.Pointer(&outH)),
+	)
+	if got == 0 {
+		return 0, 0, 0, false
+	}
+	return int(outW), int(outH), int(got), true
 }

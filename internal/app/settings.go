@@ -5316,6 +5316,42 @@ var xoRustPlayerGlobalOn = func() *atomic.Bool {
 	return b
 }()
 
+// xoVideoBridge adapts xo.Default()'s live C-ABI playback loop to mygo/ui/video.XoPlayerBridge.
+type xoVideoBridge struct{}
+
+func (xoVideoBridge) Enabled() bool {
+	return xoRustPlayerGlobalOn.Load() && xo.Default().Active()
+}
+func (xoVideoBridge) Open(url string) uint64                  { return xo.Default().PlayerSessionOpen(url) }
+func (xoVideoBridge) Close(id uint64)                         { xo.Default().PlayerSessionClose(id) }
+func (xoVideoBridge) Play(id uint64)                          { xo.Default().PlayerSessionPlay(id) }
+func (xoVideoBridge) Pause(id uint64)                         { xo.Default().PlayerSessionPause(id) }
+func (xoVideoBridge) Seek(id uint64, posUs int64)             { xo.Default().PlayerSessionSeek(id, posUs) }
+func (xoVideoBridge) SetRateMilli(id uint64, rm uint32)       { xo.Default().PlayerSessionSetRateMilli(id, rm) }
+func (xoVideoBridge) SetVolumeMilli(id uint64, vm uint32)     { xo.Default().PlayerSessionSetVolumeMilli(id, vm) }
+func (xoVideoBridge) SetMuted(id uint64, muted bool)          { xo.Default().PlayerSessionSetMuted(id, muted) }
+func (xoVideoBridge) SetLoop(id uint64, loop bool)            { xo.Default().PlayerSessionSetLoop(id, loop) }
+func (xoVideoBridge) ReadBack(id uint64, dst []byte) (int, int, int, bool) {
+	return xo.Default().PlayerSessionReadBack(id, dst)
+}
+func (xoVideoBridge) Poll(id uint64) (uivideo.XoFramePacket, bool) {
+	pkt, ok := xo.Default().PlayerSessionPoll(id)
+	if !ok {
+		return uivideo.XoFramePacket{}, false
+	}
+	return uivideo.XoFramePacket{
+		State:      pkt.State,
+		Width:      pkt.Width,
+		Height:     pkt.Height,
+		DurationUs: pkt.DurationUs,
+		PositionUs: pkt.PositionUs,
+		IntervalUs: pkt.IntervalUs,
+		NTHandle:   pkt.NTHandle,
+		NativeID:   pkt.NativeID,
+		FrameSeq:   pkt.FrameSeq,
+	}, true
+}
+
 func (a *app) xoRustPlayerEnabled() bool {
 	return !a.xoRustPlayerOff
 }
@@ -5381,10 +5417,12 @@ func (a *app) xoPlayerSettingsRows(
 	desc := "默认全面启用自研 Rust xo-player 播放器内核（windows-rs 直调 Media Foundation 硬件解码 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + CENC/DASH/FLV/TS 转封装 + Smooth SMTC + WinRT OCR）；桌面界面继续使用 Go 稳定外壳"
 	if xo.Default().Active() && st.Capabilities.D3D11SR.AdapterName != "" {
 		desc = fmt.Sprintf(
-			"自研 Rust xo-player 运行中（GPU：%s · MF %s · 10/14-Tap 4K 着色器 %s · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次））；关闭可临时回退传统 Go 播放器",
+			"自研 Rust xo-player 全面接管中（GPU：%s · MF %s · 10/14-Tap 4K 着色器 %s · 已直出 %d 帧/%d 路 · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次））；关闭可随时回退传统 Go 播放器",
 			st.Capabilities.D3D11SR.AdapterName,
 			onOff(st.Capabilities.MF.Ready, "就绪", "待机"),
 			onOff(st.Capabilities.D3D11SR.Shader10TapCompiled && st.Capabilities.D3D11SR.Shader14TapCompiled, "已编译", "待机"),
+			st.Telemetry.FramesRendered,
+			st.Telemetry.ActiveSessions,
 			st.Capabilities.WASAPI.SampleRate,
 			onOff(st.Capabilities.SMTC.SmoothCompatible, "就绪", "待机"),
 			st.Telemetry.SMTCUpdates,

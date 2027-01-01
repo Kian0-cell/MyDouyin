@@ -19,3 +19,17 @@ func nativeSignBiliWBI(_, _ string, _ int64) (string, bool) { return "", false }
 func nativePlayerSetEnabled(_ bool) {}
 
 func nativePlayerProbe() string { return "" }
+
+func nativePlayerSessionOpen(_ string) uint64                { return 0 }
+func nativePlayerSessionClose(_ uint64)                      {}
+func nativePlayerSessionPlay(_ uint64)                       {}
+func nativePlayerSessionPause(_ uint64)                      {}
+func nativePlayerSessionSeek(_ uint64, _ int64)              {}
+func nativePlayerSessionSetRateMilli(_ uint64, _ uint32)     {}
+func nativePlayerSessionSetVolumeMilli(_ uint64, _ uint32)   {}
+func nativePlayerSessionSetMuted(_ uint64, _ bool)           {}
+func nativePlayerSessionSetLoop(_ uint64, _ bool)            {}
+func nativePlayerSessionPoll(_ uint64, _ *FramePacket) bool  { return false }
+func nativePlayerSessionReadBack(_ uint64, _ []byte) (int, int, int, bool) {
+	return 0, 0, 0, false
+}

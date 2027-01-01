@@ -10,6 +10,9 @@
 
 pub mod dsp;
 pub mod remux;
+pub mod session;
+#[cfg(target_os = "windows")]
+pub mod session_win;
 pub mod sr_shader;
 pub mod win_mf;
 pub mod win_ocr;
@@ -89,6 +92,8 @@ pub struct PlayerTelemetry {
     pub ocr_calls: u64,
     pub dsp_frames_processed: u64,
     pub remux_packets_processed: u64,
+    pub active_sessions: usize,
+    pub frames_rendered: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +182,8 @@ impl XoPlayerEngine {
                 ocr_calls: self.ocr_calls.load(Ordering::Relaxed),
                 dsp_frames_processed: self.dsp_frames.load(Ordering::Relaxed),
                 remux_packets_processed: self.remux_packets.load(Ordering::Relaxed),
+                active_sessions: session::active_session_count(),
+                frames_rendered: session::total_frames_rendered(),
             },
         }
     }
