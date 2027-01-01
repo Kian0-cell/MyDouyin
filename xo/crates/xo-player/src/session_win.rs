@@ -191,6 +191,18 @@ fn sessions() -> &'static Mutex<BTreeMap<u64, Arc<PlayerSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+pub fn prewarm() {
+    static WARMED: OnceLock<()> = OnceLock::new();
+    WARMED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("xo-player-prewarm".into())
+            .spawn(|| {
+                let _ = ensure_mf_started();
+                let _ = compiled_sr_shaders();
+            });
+    });
+}
+
 pub fn active_session_count() -> usize {
     sessions().lock().len()
 }
@@ -218,6 +230,9 @@ struct SharedControl {
     interval_us: AtomicI64,
     frame_seq: AtomicU64,
     published: Mutex<(u64, u64, u32, u32, u64)>,
+    /// Smooth wall-clock anchor `(pts_us, instant)` so `snapshot()` interpolates sub-ms
+    /// `position_us` continuously between 24/30fps video frames for 144Hz butter-smooth danmaku!
+    clock_anchor: Mutex<Option<(i64, Instant)>>,
 
     // On-demand CPU RGBA snapshot (ONLY populated when readback_session is requested by OCR/Screenshot,
     // NEVER stalling the 2K/4K GPU render pipeline during normal playback!)
@@ -248,6 +263,7 @@ impl SharedControl {
             interval_us: AtomicI64::new(16_667),
             frame_seq: AtomicU64::new(0),
             published: Mutex::new((0, 0, 0, 0, 0)),
+            clock_anchor: Mutex::new(None),
             readback_req: AtomicBool::new(false),
             readback_seq: AtomicU64::new(0),
             last_rgba: Mutex::new((0, 0, Vec::new())),
@@ -281,14 +297,33 @@ impl SharedControl {
         f64::from_bits(self.vol_bits.load(Ordering::Relaxed)).clamp(0.0, 4.0) as f32
     }
 
+    fn set_clock_anchor(&self, pts_us: i64, now: Instant) {
+        self.position_us.store(pts_us, Ordering::Relaxed);
+        *self.clock_anchor.lock() = Some((pts_us, now));
+    }
+
     fn snapshot(&self) -> XoFramePacket {
         let (nt_handle, native_id, width, height, frame_seq) = *self.published.lock();
+        let state = self.state.load(Ordering::Acquire);
+        let duration_us = self.duration_us.load(Ordering::Relaxed);
+        let mut pos_us = self.position_us.load(Ordering::Relaxed);
+        if state == STATE_READY && self.playing.load(Ordering::Relaxed) {
+            if let Some((anchor_pts, anchor_at)) = *self.clock_anchor.lock() {
+                let elapsed_us = (anchor_at.elapsed().as_micros() as i64).min(250_000);
+                let extrap = anchor_pts + ((elapsed_us as f64) * self.rate()) as i64;
+                pos_us = if duration_us > 0 {
+                    extrap.clamp(0, duration_us)
+                } else {
+                    extrap.max(0)
+                };
+            }
+        }
         XoFramePacket {
-            state: self.state.load(Ordering::Acquire),
+            state,
             width,
             height,
-            duration_us: self.duration_us.load(Ordering::Relaxed),
-            position_us: self.position_us.load(Ordering::Relaxed),
+            duration_us,
+            position_us: pos_us,
             interval_us: self.interval_us.load(Ordering::Relaxed),
             nt_handle: nt_handle as usize,
             native_id,
@@ -332,6 +367,31 @@ impl Drop for SharedRingSlot {
             }
         }
     }
+}
+
+struct CompiledSrShaders {
+    vs: Vec<u8>,
+    ps_pass: Vec<u8>,
+    ps_10tap: Vec<u8>,
+    ps_14tap: Vec<u8>,
+    ps_nv12: Vec<u8>,
+}
+
+/// Compiles all 5 HLSL `vs_5_0`/`ps_5_0` shaders ONCE per process and caches the DXBC
+/// bytecode in RAM (eliminates 100-250ms of redundant `D3DCompile` CPU burn on every
+/// video swipe and live room open!).
+fn compiled_sr_shaders() -> Result<&'static CompiledSrShaders, String> {
+    static CACHE: OnceLock<Result<CompiledSrShaders, String>> = OnceLock::new();
+    let res = CACHE.get_or_init(|| {
+        Ok(CompiledSrShaders {
+            vs: compile_hlsl(HLSL_FULLSCREEN_VS, "VSMain", "vs_5_0")?,
+            ps_pass: compile_hlsl(HLSL_PASSTHROUGH_PS, "PSMain", "ps_5_0")?,
+            ps_10tap: compile_hlsl(HLSL_SR_10TAP_PS, "PSMain", "ps_5_0")?,
+            ps_14tap: compile_hlsl(HLSL_SR_14TAP_PS, "PSMain", "ps_5_0")?,
+            ps_nv12: compile_hlsl(HLSL_NV12_TO_BGRA_PS, "PSMain", "ps_5_0")?,
+        })
+    });
+    res.as_ref().map_err(|e| e.clone())
 }
 
 struct D3d11SrRenderer {
@@ -420,11 +480,7 @@ impl D3d11SrRenderer {
             }
         }
 
-        let vs_blob = compile_hlsl(HLSL_FULLSCREEN_VS, "VSMain", "vs_5_0")?;
-        let ps_pass_blob = compile_hlsl(HLSL_PASSTHROUGH_PS, "PSMain", "ps_5_0")?;
-        let ps_10_blob = compile_hlsl(HLSL_SR_10TAP_PS, "PSMain", "ps_5_0")?;
-        let ps_14_blob = compile_hlsl(HLSL_SR_14TAP_PS, "PSMain", "ps_5_0")?;
-        let ps_nv12_blob = compile_hlsl(HLSL_NV12_TO_BGRA_PS, "PSMain", "ps_5_0")?;
+        let shaders = compiled_sr_shaders()?;
 
         let mut vs = None;
         let mut ps_pass = None;
@@ -433,19 +489,19 @@ impl D3d11SrRenderer {
         let mut ps_nv12 = None;
         unsafe {
             device
-                .CreateVertexShader(&vs_blob, None, Some(&mut vs))
+                .CreateVertexShader(&shaders.vs, None, Some(&mut vs))
                 .map_err(|e| format!("CreateVertexShader: {e}"))?;
             device
-                .CreatePixelShader(&ps_pass_blob, None, Some(&mut ps_pass))
+                .CreatePixelShader(&shaders.ps_pass, None, Some(&mut ps_pass))
                 .map_err(|e| format!("CreatePixelShader pass: {e}"))?;
             device
-                .CreatePixelShader(&ps_10_blob, None, Some(&mut ps_10tap))
+                .CreatePixelShader(&shaders.ps_10tap, None, Some(&mut ps_10tap))
                 .map_err(|e| format!("CreatePixelShader 10tap: {e}"))?;
             device
-                .CreatePixelShader(&ps_14_blob, None, Some(&mut ps_14tap))
+                .CreatePixelShader(&shaders.ps_14tap, None, Some(&mut ps_14tap))
                 .map_err(|e| format!("CreatePixelShader 14tap: {e}"))?;
             device
-                .CreatePixelShader(&ps_nv12_blob, None, Some(&mut ps_nv12))
+                .CreatePixelShader(&shaders.ps_nv12, None, Some(&mut ps_nv12))
                 .map_err(|e| format!("CreatePixelShader nv12: {e}"))?;
         }
 
@@ -1452,10 +1508,10 @@ impl WasapiAudioSink {
             let f = *fmt_ptr;
             (f.nSamplesPerSec, (f.nChannels as usize).clamp(1, 8))
         };
-        // 100ms shared-mode buffer (100ns units = 1_000_000) for jitter-free playback
+        // 200ms shared-mode buffer (100ns units = 2_000_000) prevents audio underruns on live jitter
         let init_ok = unsafe {
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, fmt_ptr, None)
                 .is_ok()
         };
         unsafe { CoTaskMemFree(Some(fmt_ptr as *const _)) };
@@ -1711,6 +1767,10 @@ enum ResolvedInput {
 
 enum EitherSource<'a> {
     Url(&'a str),
+    PreResolved {
+        url: &'a str,
+        resolved: Result<Option<Arc<dyn XoByteSource>>, String>,
+    },
     Memory(Vec<u8>),
 }
 
@@ -1939,6 +1999,27 @@ fn configure_source_reader(
             (ResolvedInput::ByteSource(s), false)
         }
         EitherSource::Url(url) => match resolve_stream_source(url) {
+            Ok(Some(s)) => {
+                let live = !s.is_seekable();
+                resolve_note = format!(
+                    "bs(mime={},len={:?},seek={})",
+                    s.content_type(),
+                    s.len(),
+                    s.is_seekable()
+                );
+                ctrl.sources.lock().push(s.clone());
+                (ResolvedInput::ByteSource(s), live)
+            }
+            Ok(None) => {
+                resolve_note = "direct-url".into();
+                (ResolvedInput::DirectUrl(url.to_string()), false)
+            }
+            Err(e) => {
+                resolve_note = format!("resolve-err({e})");
+                (ResolvedInput::DirectUrl(url.to_string()), false)
+            }
+        },
+        EitherSource::PreResolved { url, resolved } => match resolved {
             Ok(Some(s)) => {
                 let live = !s.is_seekable();
                 resolve_note = format!(
@@ -2304,6 +2385,29 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     }
     let _src_guard = SourceCleanupGuard { ctrl: ctrl.clone() };
 
+    // Parallelize network stream probing/opening WITH D3D11 + WASAPI hardware init!
+    let pre_resolve_single = match &input {
+        SessionInput::SingleUrl(url) => {
+            let u = url.clone();
+            Some(std::thread::spawn(move || resolve_stream_source(&u)))
+        }
+        _ => None,
+    };
+    let pre_resolve_dual = match &input {
+        SessionInput::DualUrl { video, audio } => {
+            let vu = video.clone();
+            let au = audio.clone();
+            let vh = std::thread::spawn(move || resolve_stream_source(&vu));
+            let ah = if !au.trim().is_empty() {
+                Some(std::thread::spawn(move || resolve_stream_source(&au)))
+            } else {
+                None
+            };
+            Some((vh, ah))
+        }
+        _ => None,
+    };
+
     let mut renderer = match D3d11SrRenderer::new() {
         Ok(r) => r,
         Err(e) => {
@@ -2316,19 +2420,22 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
 
     // Open single muxed reader OR synchronized Dual-Track DASH (video_reader + audio_reader)
     let (primary, dual_audio): (OpenedReader, Option<OpenedReader>) = match input {
-        SessionInput::SingleUrl(url) => match configure_source_reader(
-            EitherSource::Url(&url),
-            Some(&renderer.device),
-            true,
-            true,
-            &ctrl,
-        ) {
-            Ok(r) => (r, None),
-            Err(e) => {
-                ctrl.set_failed(format!("open failed: {e}"));
-                return;
+        SessionInput::SingleUrl(url) => {
+            let src_arg = match pre_resolve_single.and_then(|h| h.join().ok()) {
+                Some(res) => EitherSource::PreResolved {
+                    url: &url,
+                    resolved: res,
+                },
+                None => EitherSource::Url(&url),
+            };
+            match configure_source_reader(src_arg, Some(&renderer.device), true, true, &ctrl) {
+                Ok(r) => (r, None),
+                Err(e) => {
+                    ctrl.set_failed(format!("open failed: {e}"));
+                    return;
+                }
             }
-        },
+        }
         SessionInput::Memory(bytes) => match configure_source_reader(
             EitherSource::Memory(bytes),
             Some(&renderer.device),
@@ -2343,8 +2450,19 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             }
         },
         SessionInput::DualUrl { video, audio: aurl } => {
+            let (v_res, a_res) = match pre_resolve_dual {
+                Some((vh, ah)) => (vh.join().ok(), ah.and_then(|h| h.join().ok())),
+                None => (None, None),
+            };
+            let v_arg = match v_res {
+                Some(res) => EitherSource::PreResolved {
+                    url: &video,
+                    resolved: res,
+                },
+                None => EitherSource::Url(&video),
+            };
             let v_opened = match configure_source_reader(
-                EitherSource::Url(&video),
+                v_arg,
                 Some(&renderer.device),
                 true,
                 false,
@@ -2357,7 +2475,14 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 }
             };
             let a_opened = if !aurl.trim().is_empty() {
-                configure_source_reader(EitherSource::Url(&aurl), None, false, true, &ctrl).ok()
+                let a_arg = match a_res {
+                    Some(res) => EitherSource::PreResolved {
+                        url: &aurl,
+                        resolved: res,
+                    },
+                    None => EitherSource::Url(&aurl),
+                };
+                configure_source_reader(a_arg, None, false, true, &ctrl).ok()
             } else {
                 None
             };
@@ -2408,6 +2533,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let mut last_audio_pts_us: i64 = 0;
     let mut last_presented_pts_us: i64 = -1;
     let mut consecutive_render_errs: u32 = 0;
+    let mut consecutive_skips: u32 = 0;
 
     let mut cached_video: Option<(i64, DecodedVideoFrame)> = None;
 
@@ -2437,7 +2563,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             clock_initialized = true;
             last_audio_pts_us = seek_us;
             last_presented_pts_us = -1;
-            ctrl.position_us.store(seek_us, Ordering::Relaxed);
+            consecutive_skips = 0;
+            ctrl.set_clock_anchor(seek_us, clock_anchor_wall);
             if ctrl.state.load(Ordering::Relaxed) == STATE_ENDED {
                 ctrl.state.store(STATE_READY, Ordering::Release);
             }
@@ -2464,6 +2591,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             // Re-anchor clock while paused so resuming continues smoothly without jumping
             clock_anchor_pts_us = ctrl.position_us.load(Ordering::Relaxed);
             clock_anchor_wall = Instant::now();
+            ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
             std::thread::sleep(Duration::from_millis(8));
             continue;
         }
@@ -2472,13 +2600,15 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         let volume = ctrl.volume();
         let pcfg = ctrl.engine.current_config();
 
-        // 2. Keep WASAPI audio buffer topped up (Audio-Master A/V Sync)
+        // 2. Keep WASAPI audio buffer topped up (Audio-Master A/V Sync; deeper 120ms cushion on live!)
         if has_audio && !audio_eos {
             if let Some(a) = audio.as_mut() {
                 a.drain_to_device();
+                let target_audio_us = if is_live { 120_000 } else { 70_000 };
+                let max_pulls = if is_live { 6 } else { 4 };
                 let mut pulls = 0;
-                while a.queued_duration_us() < 65_000
-                    && pulls < 4
+                while a.queued_duration_us() < target_audio_us
+                    && pulls < max_pulls
                     && !ctrl.closed.load(Ordering::Relaxed)
                 {
                     pulls += 1;
@@ -2543,6 +2673,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                             clock_anchor_pts_us = heard_us;
                             clock_anchor_wall = Instant::now();
                             clock_initialized = true;
+                            ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
                         } else {
                             // Gently lock monotonic anchor onto real WASAPI playback clock
                             let wall_est = clock_anchor_pts_us
@@ -2550,11 +2681,12 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                             if (heard_us - wall_est).abs() > 25_000 {
                                 clock_anchor_pts_us = heard_us;
                                 clock_anchor_wall = Instant::now();
+                                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
                             }
                         }
                         // Pure-audio playback (e.g. Bili 听视频 / music mode): mark ready & track position
                         if !has_video {
-                            ctrl.position_us.store(heard_us, Ordering::Relaxed);
+                            ctrl.set_clock_anchor(heard_us, Instant::now());
                             ctrl.state.store(STATE_READY, Ordering::Release);
                         }
                     }
@@ -2672,6 +2804,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 clock_anchor_pts_us = vpts_us;
                 clock_anchor_wall = Instant::now();
                 clock_initialized = true;
+                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
                 if let Some(a) = audio.as_mut() {
                     a.set_playing(playing);
                 }
@@ -2681,11 +2814,16 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
             let mut delta_us = vpts_us - now_pts_us;
 
-            // Live HLS/FLV discontinuity guard: if live PTS jumps > 2s, re-anchor immediately
-            if is_live && delta_us.abs() > 2_000_000 {
+            // Live HLS/FLV smooth jitter absorption: if a fragment arrived late (>150ms) or PTS
+            // jumped (>1.5s), re-anchor cleanly and RENDER the frame instead of dropping bursts of
+            // live frames ("观看直播播放一会卡一会")!
+            if is_live && (delta_us < -150_000 || delta_us > 1_500_000) {
                 clock_anchor_pts_us = vpts_us;
                 clock_anchor_wall = Instant::now();
-                last_presented_pts_us = -1;
+                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                if delta_us.abs() > 1_500_000 {
+                    last_presented_pts_us = -1;
+                }
                 delta_us = 0;
             }
 
@@ -2704,9 +2842,13 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 continue;
             }
 
-            // Skip GPU shader pass only if severely behind (> 80ms) after first frame is already shown
-            let skip_late = delta_us < -80_000 && ctrl.frame_seq.load(Ordering::Relaxed) > 0;
+            // Skip GPU shader pass only if severely behind on VOD (never drop >2 consecutive frames so motion stays smooth)
+            let late_thresh = if is_live { -250_000 } else { -100_000 };
+            let skip_late = delta_us < late_thresh
+                && ctrl.frame_seq.load(Ordering::Relaxed) > 0
+                && consecutive_skips < 2;
             if !skip_late {
+                consecutive_skips = 0;
                 let color_mode = match pcfg.super_res.color_preset.as_str() {
                     "vivid" => 1.0,
                     "cinema" => 2.0,
@@ -2806,10 +2948,14 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     }
                 }
             } else {
+                consecutive_skips += 1;
                 last_presented_pts_us = vpts_us;
             }
-            ctrl.position_us
-                .store(vpts_us.max(last_audio_pts_us.min(vpts_us)), Ordering::Relaxed);
+            let reported_pos = vpts_us.max(last_audio_pts_us.min(vpts_us));
+            ctrl.position_us.store(reported_pos, Ordering::Relaxed);
+            if !has_audio {
+                ctrl.set_clock_anchor(reported_pos, Instant::now());
+            }
         } else if video_eos {
             if !is_live && ctrl.loop_on.load(Ordering::Relaxed) {
                 ctrl.seek_req_us.store(0, Ordering::Release);

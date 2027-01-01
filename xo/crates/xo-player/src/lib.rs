@@ -122,6 +122,8 @@ pub struct XoPlayerEngine {
 
 impl XoPlayerEngine {
     pub fn new() -> Arc<Self> {
+        #[cfg(target_os = "windows")]
+        session_win::prewarm();
         Arc::new(Self {
             enabled: AtomicBool::new(true),
             config: RwLock::new(PlayerConfig::default()),

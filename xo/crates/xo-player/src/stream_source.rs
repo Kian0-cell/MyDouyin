@@ -10,7 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use parking_lot::{Condvar, Mutex};
@@ -23,7 +23,7 @@ fn io_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("xo-stream-io")
             .enable_all()
             .build()
@@ -43,15 +43,30 @@ pub fn is_loopback_url(raw_url: &str) -> bool {
     }
 }
 
+/// Reuses process-wide connection-pooled HTTP clients (separate loopback no-proxy pool
+/// and external HTTP/2 keep-alive pool) so every video swipe and HLS segment skips
+/// repeated TCP + TLS handshakes.
 fn build_http_client(loopback: bool) -> reqwest::Client {
-    let mut b = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-    if loopback {
-        b = b.no_proxy();
-    }
-    b.build().unwrap_or_else(|_| reqwest::Client::new())
+    static LOOPBACK_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static NET_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if loopback {
+        &LOOPBACK_CLIENT
+    } else {
+        &NET_CLIENT
+    };
+    slot.get_or_init(|| {
+        let mut b = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        if loopback {
+            b = b.no_proxy();
+        }
+        b.build().unwrap_or_else(|_| reqwest::Client::new())
+    })
+    .clone()
 }
 
 /// Unified byte source abstraction consumed by Windows COM `IMFByteStream`.
@@ -154,7 +169,7 @@ impl XoByteSource for MemoryByteSource {
 // 2. Bounded Thread-Safe Live Byte Pipe (for HLS & FLV Live Streams)
 // ---------------------------------------------------------------------------
 
-const LIVE_PIPE_CAPACITY: usize = 8 * 1024 * 1024; // 8 MiB max live backpressure
+const LIVE_PIPE_CAPACITY: usize = 16 * 1024 * 1024; // 16 MiB live buffer prevents jitter starvation on 蓝光/4K live streams
 
 struct PipeInner {
     buf: VecDeque<u8>,
@@ -385,7 +400,7 @@ fn resolve_relative_url(base: Option<&Url>, raw: &str) -> String {
 }
 
 const LIVE_HEAD_CACHE_MAX: usize = 512 * 1024;
-const LIVE_RING_WINDOW_MAX: usize = 4 * 1024 * 1024;
+const LIVE_RING_WINDOW_MAX: usize = 16 * 1024 * 1024; // 16 MiB sliding window (>30s of 4 Mbps live lookback so A/V tracks never evict!)
 
 struct LiveWindowInner {
     head: Vec<u8>,
@@ -488,15 +503,23 @@ impl HlsByteSource {
     pub fn open(playlist_url: &str) -> Result<Arc<Self>, String> {
         let client = build_http_client(is_loopback_url(playlist_url));
         let url_owned = playlist_url.to_string();
+        let text = io_runtime().block_on(fetch_text(&client, &url_owned))?;
+        Self::from_initial_text(client, url_owned, text)
+    }
 
-        // Fetch initial playlist synchronously to resolve master->media variant & MIME type
+    /// Constructs `HlsByteSource` directly from an already-fetched playlist body
+    /// (zero extra HTTP GETs during single-pass URL probing!).
+    pub fn from_initial_text(
+        client: reqwest::Client,
+        playlist_url: String,
+        text: String,
+    ) -> Result<Arc<Self>, String> {
         let (media_url, first_pl) = io_runtime().block_on(async {
-            let text = fetch_text(&client, &url_owned).await?;
             if !text.contains("#EXTM3U") {
                 return Err("not a valid #EXTM3U playlist".to_string());
             }
             if text.contains("#EXT-X-STREAM-INF:") {
-                let variants = parse_hls_master(&url_owned, &text);
+                let variants = parse_hls_master(&playlist_url, &text);
                 let best = variants
                     .first()
                     .ok_or_else(|| "HLS master playlist has no variants".to_string())?;
@@ -504,8 +527,8 @@ impl HlsByteSource {
                 let pl = parse_hls_media(&best.url, &sub_text);
                 Ok((best.url.clone(), pl))
             } else {
-                let pl = parse_hls_media(&url_owned, &text);
-                Ok((url_owned.clone(), pl))
+                let pl = parse_hls_media(&playlist_url, &text);
+                Ok((playlist_url.clone(), pl))
             }
         })?;
 
@@ -578,6 +601,18 @@ async fn stream_url_into_pipe(
     Ok(())
 }
 
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<bytes::Bytes, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("segment GET {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("segment HTTP {} for {url}", resp.status()));
+    }
+    resp.bytes().await.map_err(|e| format!("segment read {url}: {e}"))
+}
+
 async fn run_hls_feeder(
     client: reqwest::Client,
     media_url: String,
@@ -592,6 +627,7 @@ async fn run_hls_feeder(
         if pipe.is_closed() {
             break;
         }
+        let cycle_start = Instant::now();
         if let Some(ref init_u) = pl.init_map_url {
             if sent_init.as_deref() != Some(init_u.as_str()) {
                 if let Err(e) = stream_url_into_pipe(&client, init_u, &pipe).await {
@@ -616,28 +652,56 @@ async fn run_hls_feeder(
             0
         };
 
-        let mut pushed_any = false;
+        let mut to_fetch: Vec<String> = Vec::new();
         for (idx, seg_url) in pl.segments.iter().enumerate() {
-            if pipe.is_closed() {
-                return;
-            }
             let key = format!("{}|{}", pl.media_sequence + idx as u64, seg_url);
             if idx < start_idx {
                 seen.insert(key);
                 continue;
             }
-            if !seen.insert(key) {
-                continue;
+            if seen.insert(key) {
+                to_fetch.push(seg_url.clone());
             }
-            if let Err(e) = stream_url_into_pipe(&client, seg_url, &pipe).await {
-                consecutive_errs += 1;
-                if consecutive_errs > 8 {
-                    pipe.fail(e);
-                    return;
+        }
+
+        // Pipelined segment download: while pushing segment i, prefetch segment i+1 concurrently!
+        let mut pushed_any = false;
+        let mut inflight: Option<tokio::task::JoinHandle<Result<bytes::Bytes, String>>> = None;
+        for i in 0..to_fetch.len() {
+            if pipe.is_closed() {
+                return;
+            }
+            let cur_handle = match inflight.take() {
+                Some(h) => h,
+                None => {
+                    let c = client.clone();
+                    let u = to_fetch[i].clone();
+                    tokio::spawn(async move { fetch_bytes(&c, &u).await })
                 }
-            } else {
-                consecutive_errs = 0;
-                pushed_any = true;
+            };
+            if i + 1 < to_fetch.len() {
+                let c = client.clone();
+                let u = to_fetch[i + 1].clone();
+                inflight = Some(tokio::spawn(async move { fetch_bytes(&c, &u).await }));
+            }
+            match cur_handle.await {
+                Ok(Ok(bytes)) => {
+                    consecutive_errs = 0;
+                    if !bytes.is_empty() {
+                        if !pipe.push(&bytes) {
+                            return;
+                        }
+                        pushed_any = true;
+                    }
+                }
+                Ok(Err(e)) => {
+                    consecutive_errs += 1;
+                    if consecutive_errs > 8 {
+                        pipe.fail(e);
+                        return;
+                    }
+                }
+                Err(_) => {}
             }
         }
 
@@ -654,10 +718,14 @@ async fn run_hls_feeder(
             return;
         }
 
+        // Adaptive low-latency poll: subtract elapsed download time so 400ms live fragments
+        // NEVER fall behind and starve the playback pipe ("播放一会卡一会")!
+        let target_ms = (pl.target_duration_sec * 1000.0) as u64;
+        let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
         let wait_ms = if pushed_any {
-            ((pl.target_duration_sec * 350.0) as u64).clamp(200, 1500)
+            (target_ms / 4).saturating_sub(elapsed_ms).clamp(40, 250)
         } else {
-            ((pl.target_duration_sec * 250.0) as u64).clamp(200, 1000)
+            (target_ms / 5).clamp(70, 200)
         };
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
@@ -1690,10 +1758,11 @@ impl XoByteSource for HttpStreamingByteSource {
 // 6. Auto-Resolver: Picks HLS / FLV / Range HTTP / Streaming HTTP / Native File
 // ---------------------------------------------------------------------------
 
-/// Resolves a media URL to a custom Rust `XoByteSource` when needed:
+/// Resolves a media URL to a custom Rust `XoByteSource` in ONE single HTTP request:
 /// - `.m3u8` / `.m3u` -> `HlsByteSource` (Douyin/Bili/LiveHub/TVBox live & VOD HLS)
 /// - `.flv` -> `FlvLiveByteSource` (Douyin/Bili/Huya/Douyu HTTP-FLV -> live fMP4)
-/// - `http://127.0.0.1` loopback or seekable HTTP -> `HttpRangeByteSource` / `HttpStreamingByteSource` (bypasses system proxy & Win11 26H2)
+/// - `http://` / `https://` -> single-pass `probe_and_open_http_source` (eliminates 3x
+///   redundant serial HTTP probes for live proxy URLs and VOD MP4s!)
 /// - `file://` / local paths -> `None` (opened directly by MF native file reader)
 pub fn resolve_stream_source(raw_url: &str) -> Result<Option<Arc<dyn XoByteSource>>, String> {
     let trimmed = raw_url.trim();
@@ -1718,73 +1787,251 @@ pub fn resolve_stream_source(raw_url: &str) -> Result<Option<Arc<dyn XoByteSourc
         return Ok(Some(src));
     }
 
-    // For HTTP/HTTPS URLs, probe Range support (essential for loopback proxy streams on Win11 26H2)
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Ok(Some(range_src)) = HttpRangeByteSource::try_open(trimmed) {
-            return Ok(Some(range_src));
-        }
-        // Content-Type sniff fallback for extensionless HLS/FLV/live fMP4/TS URLs (e.g. TVBox / proxy live routes)
-        if let Ok(kind) = sniff_live_url_kind(trimmed) {
-            match kind {
-                SniffedKind::Hls => return Ok(Some(HlsByteSource::open(trimmed)?)),
-                SniffedKind::Flv => return Ok(Some(FlvLiveByteSource::open(trimmed)?)),
-                SniffedKind::Other(mime) => {
-                    if is_loopback_url(trimmed) {
-                        return Ok(Some(HttpStreamingByteSource::open(trimmed, &mime)?));
-                    }
-                }
-            }
-        }
+        return probe_and_open_http_source(trimmed);
     }
 
     Ok(None)
 }
 
-enum SniffedKind {
-    Hls,
-    Flv,
-    Other(String),
-}
+/// Single-request HTTP stream classifier & opener: sends ONE `Range: bytes=0-262143`
+/// request and directly reuses its headers + open body stream for VOD Range, HLS `.m3u8`,
+/// HTTP-FLV, or chunked live fMP4/TS with ZERO redundant HTTP round-trips!
+fn probe_and_open_http_source(url: &str) -> Result<Option<Arc<dyn XoByteSource>>, String> {
+    let loopback = is_loopback_url(url);
+    let client = build_http_client(loopback);
+    let url_owned = url.to_string();
 
-fn sniff_live_url_kind(url: &str) -> Result<SniffedKind, String> {
-    let client = build_http_client(is_loopback_url(url));
-    let u = url.to_string();
-    io_runtime().block_on(async move {
+    enum ProbeOutcome {
+        Range(Arc<HttpRangeByteSource>),
+        HlsText(String),
+        LiveFlv {
+            first: Vec<u8>,
+            resp: reqwest::Response,
+        },
+        LiveStream {
+            mime: String,
+            first: Vec<u8>,
+            resp: reqwest::Response,
+        },
+        FallbackNone,
+    }
+
+    let outcome = io_runtime().block_on(async {
         let resp = client
-            .get(&u)
+            .get(&url_owned)
+            .header(reqwest::header::RANGE, "bytes=0-262143")
             .send()
             .await
-            .map_err(|e| format!("sniff {u}: {e}"))?;
-        let ct = resp
+            .map_err(|e| format!("probe {url_owned}: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("HTTP {status} for {url_owned}"));
+        }
+
+        let ct_hdr = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_lowercase();
-        if ct.contains("mpegurl") {
-            return Ok(SniffedKind::Hls);
+
+        // 1. Direct HLS playlist detection from Content-Type (reuses THIS response body!)
+        if ct_hdr.contains("mpegurl") {
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("read m3u8 {url_owned}: {e}"))?;
+            return Ok(ProbeOutcome::HlsText(text));
         }
-        if ct.contains("flv") {
-            return Ok(SniffedKind::Flv);
+
+        // 2. Direct FLV detection from Content-Type (reuses THIS open response stream!)
+        if ct_hdr.contains("flv") {
+            return Ok(ProbeOutcome::LiveFlv {
+                first: Vec::new(),
+                resp,
+            });
         }
-        let mut stream = resp.bytes_stream();
-        if let Some(Ok(first)) = stream.next().await {
-            if first.starts_with(b"#EXTM3U") {
-                return Ok(SniffedKind::Hls);
-            }
-            if first.starts_with(b"FLV\x01") {
-                return Ok(SniffedKind::Flv);
-            }
-            if ct.is_empty() || ct.contains("octet-stream") {
-                return Ok(SniffedKind::Other(detect_mime_from_magic(&first).to_string()));
-            }
-        }
-        Ok(SniffedKind::Other(if ct.is_empty() {
-            "video/mp4".to_string()
+
+        // 3. Finite-length VOD with Range support -> HttpRangeByteSource (2 MiB double-buffered prefetch!)
+        let total_len = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
         } else {
-            ct
-        }))
-    })
+            resp.content_length()
+        };
+
+        if let Some(total) = total_len.filter(|&n| n > 0 && !ct_hdr.contains("dash+xml")) {
+            let head_bytes =
+                if status == reqwest::StatusCode::PARTIAL_CONTENT || total <= 256 * 1024 {
+                    resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            // Edge case: some servers serve small `.m3u8` with `text/plain` + Content-Length
+            if head_bytes.starts_with(b"#EXTM3U") {
+                return Ok(ProbeOutcome::HlsText(
+                    String::from_utf8_lossy(&head_bytes).into_owned(),
+                ));
+            }
+            let mime = if ct_hdr.starts_with("video/") || ct_hdr.starts_with("audio/") {
+                ct_hdr.split(';').next().unwrap_or("video/mp4").trim().to_string()
+            } else if !head_bytes.is_empty() {
+                detect_mime_from_magic(&head_bytes).to_string()
+            } else {
+                "video/mp4".to_string()
+            };
+            let head_len = head_bytes.len() as u64;
+            let src = Arc::new(HttpRangeByteSource {
+                url: url_owned.clone(),
+                client: client.clone(),
+                total_len: total,
+                mime,
+                cache: Arc::new(Mutex::new(RangeCacheState {
+                    head: head_bytes,
+                    tail_start: total,
+                    tail: Vec::new(),
+                    win_start: 0,
+                    win: Vec::new(),
+                    next_start: 0,
+                    next_win: Vec::new(),
+                    prefetch_start: None,
+                })),
+                prefetch_cv: Arc::new(Condvar::new()),
+                closed: Arc::new(AtomicBool::new(false)),
+            });
+            if head_len < total {
+                src.maybe_spawn_prefetch(head_len);
+            }
+            return Ok(ProbeOutcome::Range(src));
+        }
+
+        // 4. Chunked / unknown-length live stream: peek first chunk from THIS response without re-requesting!
+        let mut resp = resp;
+        let first_vec = match resp.chunk().await {
+            Ok(Some(b)) => b.to_vec(),
+            _ => Vec::new(),
+        };
+        if first_vec.starts_with(b"#EXTM3U") {
+            let mut full = first_vec;
+            while let Ok(Some(more)) = resp.chunk().await {
+                full.extend_from_slice(&more);
+                if full.len() > 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+            return Ok(ProbeOutcome::HlsText(
+                String::from_utf8_lossy(&full).into_owned(),
+            ));
+        }
+        if first_vec.starts_with(b"FLV\x01") {
+            return Ok(ProbeOutcome::LiveFlv {
+                first: first_vec,
+                resp,
+            });
+        }
+        if loopback || ct_hdr.starts_with("video/") || ct_hdr.starts_with("audio/") {
+            let mime = if ct_hdr.starts_with("video/") || ct_hdr.starts_with("audio/") {
+                ct_hdr.split(';').next().unwrap_or("video/mp4").trim().to_string()
+            } else if !first_vec.is_empty() {
+                detect_mime_from_magic(&first_vec).to_string()
+            } else {
+                "video/mp4".to_string()
+            };
+            return Ok(ProbeOutcome::LiveStream {
+                mime,
+                first: first_vec,
+                resp,
+            });
+        }
+        Ok(ProbeOutcome::FallbackNone)
+    })?;
+
+    match outcome {
+        ProbeOutcome::Range(src) => Ok(Some(src)),
+        ProbeOutcome::HlsText(text) => {
+            let src = HlsByteSource::from_initial_text(client, url_owned, text)?;
+            Ok(Some(src))
+        }
+        ProbeOutcome::LiveFlv { first, resp } => {
+            let pipe = LiveBytePipe::new();
+            let src = Arc::new(FlvLiveByteSource {
+                pipe: pipe.clone(),
+                window: LiveSeekableWindow::new(),
+            });
+            let pipe_bg = pipe.clone();
+            io_runtime().spawn(async move {
+                let mut mux = FlvToFmp4Muxer::default();
+                if !first.is_empty() {
+                    let fmp4 = mux.push(&first);
+                    if !fmp4.is_empty() && !pipe_bg.push(&fmp4) {
+                        return;
+                    }
+                }
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    if pipe_bg.is_closed() {
+                        return;
+                    }
+                    match chunk {
+                        Ok(bytes) => {
+                            let fmp4 = mux.push(&bytes);
+                            if !fmp4.is_empty() && !pipe_bg.push(&fmp4) {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            pipe_bg.fail(format!("FLV stream read error: {e}"));
+                            return;
+                        }
+                    }
+                }
+                let tail = mux.flush();
+                if !tail.is_empty() {
+                    let _ = pipe_bg.push(&tail);
+                }
+                pipe_bg.finish();
+            });
+            Ok(Some(src))
+        }
+        ProbeOutcome::LiveStream { mime, first, resp } => {
+            let pipe = LiveBytePipe::new();
+            let src = Arc::new(HttpStreamingByteSource {
+                pipe: pipe.clone(),
+                mime,
+                window: LiveSeekableWindow::new(),
+            });
+            let pipe_bg = pipe.clone();
+            io_runtime().spawn(async move {
+                if !first.is_empty() && !pipe_bg.push(&first) {
+                    return;
+                }
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    if pipe_bg.is_closed() {
+                        return;
+                    }
+                    match chunk {
+                        Ok(bytes) => {
+                            if !bytes.is_empty() && !pipe_bg.push(&bytes) {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            pipe_bg.fail(format!("stream read error: {e}"));
+                            return;
+                        }
+                    }
+                }
+                pipe_bg.finish();
+            });
+            Ok(Some(src))
+        }
+        ProbeOutcome::FallbackNone => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -1878,5 +2125,74 @@ mod tests {
         let n = src.read_at(4, &mut buf).unwrap();
         assert_eq!(n, 8);
         assert_eq!(&buf, b"ftypisom");
+    }
+
+    #[test]
+    fn single_request_probe_opens_extensionless_live_hls_without_redundant_gets() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let playlist_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = playlist_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let _ = listener.set_nonblocking(true);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let hits = hits_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.contains("/live-route") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let body = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
+                        } else if first.contains("/seg0.m4s") {
+                            let body = b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/live-route", addr.port());
+        let src = resolve_stream_source(&url)
+            .expect("resolve_stream_source failed")
+            .expect("expected Some(HlsByteSource)");
+        assert_eq!(src.content_type(), "video/mp4");
+        assert!(!src.is_seekable());
+        let mut head = [0u8; 8];
+        let n = src.read_at(0, &mut head).expect("read_at failed");
+        assert_eq!(n, 8);
+        assert_eq!(&head[4..8], b"ftyp");
+        src.close();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        assert_eq!(
+            playlist_hits.load(Ordering::SeqCst),
+            1,
+            "extensionless live HLS route must open in 1 HTTP request, not 3!"
+        );
     }
 }

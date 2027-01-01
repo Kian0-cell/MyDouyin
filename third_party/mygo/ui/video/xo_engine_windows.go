@@ -47,10 +47,17 @@ type xoEngine struct {
 	hadFrame    bool
 	lastSeq     uint64
 	lastPkt     XoFramePacket
-	surfaces    map[uint64]*scene.Surface // keyed by NativeID; holds duplicated NT handles owned by Go GC
-	stopTicker  chan struct{}
-	lastFrameAt atomic.Int64
-	unseen      atomic.Bool
+	// High-resolution monotonic interpolated playhead clock so 60/120/144/240Hz
+	// danmaku animation glides smoothly at native monitor refresh rate instead of
+	// stepping in 33ms/41ms video-frame jumps.
+	clockPos       time.Duration
+	clockAt        time.Time
+	clockInit      bool
+	lastReportedUs int64
+	surfaces       map[uint64]*scene.Surface // keyed by NativeID; holds duplicated NT handles owned by Go GC
+	stopTicker     chan struct{}
+	lastFrameAt    atomic.Int64
+	unseen         atomic.Bool
 }
 
 func newEngine(s source) (media.Engine, error) {
@@ -122,9 +129,11 @@ func (e *xoEngine) wakePump() {
 			if !ok {
 				continue
 			}
+			now := time.Now()
 			e.mu.Lock()
 			if !e.closed {
 				e.lastPkt = pkt
+				e.syncClockLocked(pkt, now)
 			}
 			e.mu.Unlock()
 			if pkt.FrameSeq != seenSeq || pkt.State != seenState {
@@ -261,12 +270,14 @@ func (e *xoEngine) Frame(t time.Time) (media.Picture, bool, bool) {
 		return media.Picture{}, false, false
 	}
 
+	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return media.Picture{}, false, false
 	}
 	e.lastPkt = pkt
+	e.syncClockLocked(pkt, now)
 
 	if pkt.NTHandle == 0 || pkt.Width == 0 || pkt.Height == 0 || pkt.NativeID == 0 {
 		return media.Picture{}, false, false
@@ -396,18 +407,101 @@ func (e *xoEngine) Duration() time.Duration {
 	return time.Duration(us) * time.Microsecond
 }
 
-func (e *xoEngine) Position() time.Duration {
-	e.mu.Lock()
-	us := e.lastPkt.PositionUs
-	e.mu.Unlock()
-	if us < 0 {
-		return 0
+func (e *xoEngine) extrapolatedLocked(now time.Time) time.Duration {
+	if !e.clockInit {
+		if e.lastPkt.PositionUs <= 0 {
+			return 0
+		}
+		return time.Duration(e.lastPkt.PositionUs) * time.Microsecond
 	}
-	return time.Duration(us) * time.Microsecond
+	pos := e.clockPos
+	if e.playing && e.lastPkt.State == 1 && !e.clockAt.IsZero() {
+		dt := now.Sub(e.clockAt)
+		if dt > 0 {
+			// Cap unrefreshed extrapolation so a temporary stall doesn't run away far ahead.
+			if dt > 250*time.Millisecond {
+				dt = 250 * time.Millisecond
+			}
+			rate := e.rate
+			if rate <= 0 {
+				rate = 1.0
+			}
+			pos += time.Duration(float64(dt) * rate)
+		}
+	}
+	if e.lastPkt.DurationUs > 0 {
+		dur := time.Duration(e.lastPkt.DurationUs) * time.Microsecond
+		if pos > dur {
+			pos = dur
+		}
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	return pos
+}
+
+func (e *xoEngine) syncClockLocked(pkt XoFramePacket, now time.Time) {
+	if pkt.PositionUs < 0 {
+		return
+	}
+	reported := time.Duration(pkt.PositionUs) * time.Microsecond
+	if !e.clockInit {
+		if pkt.State == 1 || pkt.PositionUs > 0 {
+			e.clockPos = reported
+			e.clockAt = now
+			e.clockInit = true
+			e.lastReportedUs = pkt.PositionUs
+		}
+		return
+	}
+	if pkt.State == 3 {
+		// Ended: freeze cleanly at reported end position
+		e.clockPos = reported
+		e.clockAt = now
+		e.lastReportedUs = pkt.PositionUs
+		return
+	}
+	if pkt.PositionUs == e.lastReportedUs {
+		return
+	}
+	e.lastReportedUs = pkt.PositionUs
+	if !e.playing || pkt.State != 1 {
+		e.clockPos = reported
+		e.clockAt = now
+		return
+	}
+	est := e.extrapolatedLocked(now)
+	diff := reported - est
+	if diff > 120*time.Millisecond || diff < -120*time.Millisecond {
+		// Seek, loop wrap, or live discontinuity: snap cleanly.
+		e.clockPos = reported
+		e.clockAt = now
+		return
+	}
+	// Smooth phase-lock without ever stepping backwards (eliminates danmaku micro-jitter!).
+	next := est + diff/4
+	if next < est {
+		next = est
+	}
+	e.clockPos = next
+	e.clockAt = now
+}
+
+func (e *xoEngine) Position() time.Duration {
+	now := time.Now()
+	e.mu.Lock()
+	pos := e.extrapolatedLocked(now)
+	e.mu.Unlock()
+	return pos
 }
 
 func (e *xoEngine) Play() {
+	now := time.Now()
 	e.mu.Lock()
+	if !e.playing {
+		e.clockAt = now
+	}
 	e.playing = true
 	id := e.id
 	e.mu.Unlock()
@@ -417,7 +511,12 @@ func (e *xoEngine) Play() {
 }
 
 func (e *xoEngine) Pause() {
+	now := time.Now()
 	e.mu.Lock()
+	if e.playing && e.clockInit {
+		e.clockPos = e.extrapolatedLocked(now)
+		e.clockAt = now
+	}
 	e.playing = false
 	id := e.id
 	e.mu.Unlock()
@@ -427,7 +526,15 @@ func (e *xoEngine) Pause() {
 }
 
 func (e *xoEngine) Seek(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	now := time.Now()
 	e.mu.Lock()
+	e.clockPos = d
+	e.clockAt = now
+	e.clockInit = true
+	e.lastReportedUs = d.Microseconds()
 	id := e.id
 	e.mu.Unlock()
 	if id != 0 {
@@ -449,7 +556,12 @@ func (e *xoEngine) SetRate(r float64) {
 	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
 		return
 	}
+	now := time.Now()
 	e.mu.Lock()
+	if e.clockInit {
+		e.clockPos = e.extrapolatedLocked(now)
+		e.clockAt = now
+	}
 	e.rate = r
 	id := e.id
 	e.mu.Unlock()

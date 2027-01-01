@@ -111,3 +111,48 @@ func TestPureRustXoEngineHandlesHLSFLVDualDASHAndMemory(t *testing.T) {
 	vpMem.Close()
 	time.Sleep(15 * time.Millisecond)
 }
+
+func TestXoEnginePositionInterpolatesSmoothlyForHighRefreshDanmaku(t *testing.T) {
+	e := &xoEngine{
+		playing: true,
+		rate:    1.0,
+		lastPkt: XoFramePacket{State: 1, DurationUs: 60_000_000, PositionUs: 1_000_000},
+	}
+	t0 := time.Now()
+	e.syncClockLocked(e.lastPkt, t0)
+
+	// Simulate 144Hz (~7ms) danmaku paint ticks between 30fps (33.3ms) video frames:
+	// Position must advance smoothly every tick without stepping/freezing!
+	prev := e.extrapolatedLocked(t0)
+	for i := 1; i <= 5; i++ {
+		cur := e.extrapolatedLocked(t0.Add(time.Duration(i*7) * time.Millisecond))
+		if cur <= prev {
+			t.Fatalf("tick %d did not advance smoothly: prev=%v cur=%v", i, prev, cur)
+		}
+		prev = cur
+	}
+	// When the next 30fps video packet arrives slightly behind extrapolated clock (-4ms),
+	// phase-lock must remain strictly monotonic (no backwards danmaku jitter).
+	tNext := t0.Add(35 * time.Millisecond)
+	beforeSync := e.extrapolatedLocked(tNext)
+	e.syncClockLocked(XoFramePacket{State: 1, DurationUs: 60_000_000, PositionUs: 1_031_000}, tNext)
+	afterSync := e.extrapolatedLocked(tNext)
+	if afterSync < beforeSync {
+		t.Fatalf("phase-lock stepped backwards: before=%v after=%v", beforeSync, afterSync)
+	}
+
+	// Pause must freeze the clock cleanly.
+	e.clockPos = afterSync
+	e.clockAt = tNext
+	e.playing = false
+	if got := e.extrapolatedLocked(tNext.Add(50 * time.Millisecond)); got != afterSync {
+		t.Fatalf("paused clock drifted: want %v got %v", afterSync, got)
+	}
+
+	// Seek (>120ms jump) must snap immediately.
+	e.playing = true
+	e.syncClockLocked(XoFramePacket{State: 1, DurationUs: 60_000_000, PositionUs: 15_000_000}, tNext.Add(60*time.Millisecond))
+	if got := e.extrapolatedLocked(tNext.Add(60 * time.Millisecond)); got != 15*time.Second {
+		t.Fatalf("seek snap failed: want 15s got %v", got)
+	}
+}
