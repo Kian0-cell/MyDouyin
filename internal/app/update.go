@@ -24,6 +24,7 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
+	"douyin/internal/xo"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -295,7 +296,12 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 	}
 
 	latest := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	tagName := strings.TrimSpace(payload.TagName)
+	xoDLLURL, xoDLLName, xoDLLSize := findXoCoreDLLAsset(payload)
 	if latest == "" || compareSemver(latest, strings.TrimPrefix(strings.TrimSpace(currentVer), "v")) <= 0 {
+		if runtime.GOOS == "windows" && xoDLLURL != "" && !xo.Default().Active() {
+			maybeBackfillXoCoreDLL(client, tagName, xoDLLName, xoDLLURL, xoDLLSize)
+		}
 		return nil, nil
 	}
 	rel := &release{
@@ -339,7 +345,6 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 				return nil, nil
 			}
 		}
-		tagName := strings.TrimSpace(payload.TagName)
 		if exeURL != "" || setupURL != "" {
 			dlClient := &http.Client{Transport: client.Transport}
 			rel.install = func(ctx context.Context, progress func(done, total int64)) error {
@@ -350,8 +355,17 @@ func checkGitHubLatestRelease(ctx context.Context, client *http.Client, apiURL, 
 				if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 					exe = resolved
 				}
-				if exeURL != "" && canWriteDir(filepath.Dir(exe)) {
-					return downloadAndReplaceRelease(ctx, dlClient, tagName, exeName, exeURL, exeSize, exe, progress)
+				exeDir := filepath.Dir(exe)
+				if exeURL != "" && canWriteDir(exeDir) {
+					if err := downloadAndReplaceRelease(ctx, dlClient, tagName, exeName, exeURL, exeSize, exe, progress); err != nil {
+						return err
+					}
+					if xoDLLURL != "" {
+						if derr := syncXoCoreDLL(ctx, dlClient, tagName, xoDLLName, xoDLLURL, xoDLLSize, exeDir); derr != nil {
+							log.Printf("update: xo_core.dll sidecar sync skipped (%v)", derr)
+						}
+					}
+					return nil
 				}
 				if setupURL != "" {
 					return downloadAndRunInstallerRelease(ctx, dlClient, tagName, setupURL, setupName, setupSize, progress)
@@ -372,6 +386,98 @@ func canWriteDir(dir string) bool {
 	_ = f.Close()
 	_ = os.Remove(name)
 	return true
+}
+
+var xoCoreBackfillTried atomic.Bool
+
+func findXoCoreDLLAsset(payload *githubReleasePayload) (dlURL, name string, size int64) {
+	if payload == nil {
+		return "", "", 0
+	}
+	for _, asset := range payload.Assets {
+		if !strings.EqualFold(strings.TrimSpace(asset.Name), "xo_core.dll") {
+			continue
+		}
+		u := strings.TrimSpace(asset.BrowserDownloadURL)
+		if u == "" {
+			u = strings.TrimSpace(asset.R2VersionedURL)
+		}
+		if u == "" {
+			u = strings.TrimSpace(asset.R2URL)
+		}
+		if u != "" {
+			return u, asset.Name, asset.Size
+		}
+	}
+	return "", "", 0
+}
+
+// maybeBackfillXoCoreDLL silently fetches xo_core.dll from Cloudflare R2 once
+// per session when Windows is already on the latest version but xo_core.dll is
+// missing beside XoDouyin.exe, so the next launch activates Xo Rust Core automatically.
+func maybeBackfillXoCoreDLL(client *http.Client, tag, assetName, directURL string, expectedSize int64) {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	exeDir := filepath.Dir(exe)
+	if _, err := os.Stat(filepath.Join(exeDir, "xo_core.dll")); err == nil {
+		return
+	}
+	if !canWriteDir(exeDir) || !xoCoreBackfillTried.CompareAndSwap(false, true) {
+		return
+	}
+	dlClient := &http.Client{Transport: client.Transport}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := syncXoCoreDLL(ctx, dlClient, tag, assetName, directURL, expectedSize, exeDir); err != nil {
+			log.Printf("update: background xo_core.dll backfill skipped (%v)", err)
+		} else {
+			log.Printf("update: synced xo_core.dll (%s) from R2 into %s; Xo Rust Core will activate on next launch", tag, exeDir)
+		}
+	}()
+}
+
+// syncXoCoreDLL downloads xo_core.dll via Cloudflare R2 + multi-origin swarm,
+// verifies exact size & PE MZ header, and atomically swaps it beside XoDouyin.exe
+// (renaming any currently loaded DLL to xo_core.dll.old, or leaving xo_core.dll.new
+// staged for applyPendingDLLUpdate on next startup if locked).
+func syncXoCoreDLL(ctx context.Context, client *http.Client, tag, assetName, directURL string, expectedSize int64, exeDir string) error {
+	if exeDir == "" || directURL == "" {
+		return nil
+	}
+	if assetName == "" {
+		assetName = "xo_core.dll"
+	}
+	stagedPath := filepath.Join(exeDir, "xo_core.dll.new")
+	if err := downloadAssetToPath(ctx, client, tag, assetName, directURL, expectedSize, stagedPath, true, nil); err != nil {
+		_ = os.Remove(stagedPath)
+		return err
+	}
+	installStagedXoCoreDLL(exeDir)
+	return nil
+}
+
+func installStagedXoCoreDLL(exeDir string) {
+	stagedPath := filepath.Join(exeDir, "xo_core.dll.new")
+	livePath := filepath.Join(exeDir, "xo_core.dll")
+	oldPath := filepath.Join(exeDir, "xo_core.dll.old")
+	_ = os.Remove(oldPath)
+	if _, err := os.Stat(livePath); err == nil {
+		if err := os.Rename(livePath, oldPath); err != nil {
+			// Still locked; keep xo_core.dll.new staged so applyPendingDLLUpdate promotes it before LoadLibrary on next launch.
+			return
+		}
+	}
+	if err := os.Rename(stagedPath, livePath); err != nil {
+		_ = os.Rename(oldPath, livePath)
+		return
+	}
+	_ = os.Remove(oldPath)
 }
 
 type releaseDownloadSource struct {

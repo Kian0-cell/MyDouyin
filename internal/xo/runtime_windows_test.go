@@ -83,3 +83,36 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 		t.Fatalf("LoadVerifyState mismatch: found=%v got=%+v", found, loaded)
 	}
 }
+
+func TestApplyPendingDLLUpdatePromotesValidMZAndCleansOld(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "xo_core.dll")
+	staged := filepath.Join(dir, "xo_core.dll.new")
+	old := filepath.Join(dir, "xo_core.dll.old")
+
+	if err := os.WriteFile(live, []byte("MZold-version"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("MZancient"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("MZnew-version-v0366"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	applyPendingDLLUpdate(dir)
+
+	got, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatalf("live xo_core.dll missing after promote: %v", err)
+	}
+	if string(got) != "MZnew-version-v0366" {
+		t.Fatalf("unexpected live dll content: %q", string(got))
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged file removed, err=%v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("expected old file cleaned, err=%v", err)
+	}
+}

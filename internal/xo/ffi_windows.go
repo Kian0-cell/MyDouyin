@@ -44,11 +44,49 @@ func candidateDLLPaths() []string {
 	return paths
 }
 
+// applyPendingDLLUpdate atomically promotes a staged xo_core.dll.new downloaded
+// during hot-update BEFORE loadDLL maps xo_core.dll into memory, and cleans up
+// any xo_core.dll.old left behind by an in-place swap.
+func applyPendingDLLUpdate(dir string) {
+	if dir == "" {
+		return
+	}
+	oldPath := filepath.Join(dir, "xo_core.dll.old")
+	_ = os.Remove(oldPath)
+
+	stagedPath := filepath.Join(dir, "xo_core.dll.new")
+	f, err := os.Open(stagedPath)
+	if err != nil {
+		return
+	}
+	var hdr [2]byte
+	n, rerr := f.Read(hdr[:])
+	_ = f.Close()
+	if rerr != nil || n < 2 || hdr[0] != 'M' || hdr[1] != 'Z' {
+		_ = os.Remove(stagedPath)
+		return
+	}
+	livePath := filepath.Join(dir, "xo_core.dll")
+	if _, err := os.Stat(livePath); err == nil {
+		if err := os.Rename(livePath, oldPath); err != nil {
+			return
+		}
+	}
+	if err := os.Rename(stagedPath, livePath); err != nil {
+		_ = os.Rename(oldPath, livePath)
+		return
+	}
+	_ = os.Remove(oldPath)
+}
+
 func loadDLL() (string, error) {
 	dllMu.Lock()
 	defer dllMu.Unlock()
 	if dllLoaded != nil {
 		return dllLoaded.Name, nil
+	}
+	if exe, err := os.Executable(); err == nil {
+		applyPendingDLLUpdate(filepath.Dir(exe))
 	}
 	for _, p := range candidateDLLPaths() {
 		if st, err := os.Stat(p); err != nil || st.IsDir() {
