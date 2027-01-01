@@ -1,0 +1,380 @@
+//! Windows COM `IMFByteStream` + `IMFAttributes` implementation wrapping any Rust
+//! `XoByteSource` (HLS `.m3u8` live feeder, HTTP-FLV -> fMP4 remuxer, HTTP Range
+//! seekable reader, or in-memory `OpenData` buffer) for `MFCreateSourceReaderFromByteStream`.
+
+#![cfg(target_os = "windows")]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use windows::core::{implement, Error, Interface, IUnknown, Result, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT, PWSTR};
+use windows_core::AsImpl;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER};
+use windows::Win32::Media::MediaFoundation::{
+    IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFAttributes_Impl, IMFByteStream,
+    IMFByteStream_Impl, MFCreateAsyncResult, MFCreateAttributes, MFInvokeCallback,
+    MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_REMOTE, MFBYTESTREAM_IS_SEEKABLE,
+    MFBYTESTREAM_SEEK_ORIGIN, MF_ATTRIBUTE_TYPE, MF_BYTESTREAM_CONTENT_TYPE, msoBegin, msoCurrent,
+};
+
+use crate::stream_source::XoByteSource;
+
+/// Lightweight COM wrapper holding a read byte count inside `IMFAsyncResult` state.
+#[implement]
+struct ReadResultState {
+    bytes_read: u32,
+    hr: HRESULT,
+}
+
+#[implement(IMFByteStream, IMFAttributes)]
+pub struct XoComByteStream {
+    src: Arc<dyn XoByteSource>,
+    attrs: IMFAttributes,
+    pos: AtomicU64,
+    eos: AtomicBool,
+    io_lock: Mutex<()>,
+}
+
+impl XoComByteStream {
+    pub fn create(src: Arc<dyn XoByteSource>) -> Result<IMFByteStream> {
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        unsafe { MFCreateAttributes(&mut attrs_opt, 2)? };
+        let attrs = attrs_opt.ok_or_else(|| Error::from(E_FAIL))?;
+        let ct = HSTRING::from(src.content_type());
+        unsafe {
+            let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &ct);
+        }
+        let obj = Self {
+            src,
+            attrs,
+            pos: AtomicU64::new(0),
+            eos: AtomicBool::new(false),
+            io_lock: Mutex::new(()),
+        };
+        Ok(obj.into())
+    }
+
+    fn read_sync_into(&self, buf: &mut [u8]) -> Result<u32> {
+        let _guard = self.io_lock.lock();
+        let off = self.pos.load(Ordering::Relaxed);
+        match self.src.read_at(off, buf) {
+            Ok(0) => {
+                self.eos.store(true, Ordering::Relaxed);
+                Ok(0)
+            }
+            Ok(n) => {
+                self.pos.fetch_add(n as u64, Ordering::Relaxed);
+                self.eos.store(false, Ordering::Relaxed);
+                Ok(n as u32)
+            }
+            Err(_) => Err(Error::from(E_FAIL)),
+        }
+    }
+}
+
+impl Drop for XoComByteStream {
+    fn drop(&mut self) {
+        self.src.close();
+    }
+}
+
+impl IMFByteStream_Impl for XoComByteStream_Impl {
+    fn GetCapabilities(&self) -> Result<u32> {
+        let mut caps = MFBYTESTREAM_IS_READABLE;
+        if self.src.is_seekable() {
+            caps |= MFBYTESTREAM_IS_SEEKABLE;
+        } else {
+            caps |= MFBYTESTREAM_IS_REMOTE;
+        }
+        Ok(caps)
+    }
+
+    fn GetLength(&self) -> Result<u64> {
+        match self.src.len() {
+            Some(n) => Ok(n),
+            None => Err(Error::from(E_NOTIMPL)),
+        }
+    }
+
+    fn SetLength(&self, _qwlength: u64) -> Result<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn GetCurrentPosition(&self) -> Result<u64> {
+        Ok(self.pos.load(Ordering::Relaxed))
+    }
+
+    fn SetCurrentPosition(&self, qwposition: u64) -> Result<()> {
+        if !self.src.is_seekable() && qwposition != self.pos.load(Ordering::Relaxed) {
+            // Allow rewinding to 0 during MF header probing if cached
+            if qwposition != 0 {
+                return Err(Error::from(E_NOTIMPL));
+            }
+        }
+        self.pos.store(qwposition, Ordering::Relaxed);
+        self.eos.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn IsEndOfStream(&self) -> Result<windows::Win32::Foundation::BOOL> {
+        if self.eos.load(Ordering::Relaxed) {
+            return Ok(true.into());
+        }
+        if let Some(len) = self.src.len() {
+            if self.pos.load(Ordering::Relaxed) >= len {
+                return Ok(true.into());
+            }
+        }
+        Ok(false.into())
+    }
+
+    fn Read(&self, pb: *mut u8, cb: u32, pcbread: *mut u32) -> Result<()> {
+        if pb.is_null() || pcbread.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        if cb == 0 {
+            unsafe { *pcbread = 0 };
+            return Ok(());
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(pb, cb as usize) };
+        let n = self.read_sync_into(slice)?;
+        unsafe { *pcbread = n };
+        Ok(())
+    }
+
+    fn BeginRead(
+        &self,
+        pb: *mut u8,
+        cb: u32,
+        pcallback: Option<&IMFAsyncCallback>,
+        punkstate: Option<&IUnknown>,
+    ) -> Result<()> {
+        if pb.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        let Some(cb_iface) = pcallback else {
+            return Err(Error::from(E_INVALIDARG));
+        };
+        let slice = unsafe { std::slice::from_raw_parts_mut(pb, cb as usize) };
+        let (bytes_read, hr) = match self.read_sync_into(slice) {
+            Ok(n) => (n, HRESULT(0)),
+            Err(e) => (0, e.code()),
+        };
+        let state_obj: IUnknown = ReadResultState { bytes_read, hr }.into();
+        let async_res: IMFAsyncResult =
+            unsafe { MFCreateAsyncResult(Some(&state_obj), cb_iface, punkstate)? };
+        unsafe {
+            let _ = async_res.SetStatus(hr);
+            MFInvokeCallback(&async_res)?;
+        }
+        Ok(())
+    }
+
+    fn EndRead(&self, presult: Option<&IMFAsyncResult>) -> Result<u32> {
+        let Some(res) = presult else {
+            return Err(Error::from(E_INVALIDARG));
+        };
+        let obj = unsafe { res.GetObject()? };
+        let state: &ReadResultState = unsafe { AsImpl::<ReadResultState>::as_impl(&obj) };
+        if state.hr.is_err() {
+            return Err(Error::from(state.hr));
+        }
+        Ok(state.bytes_read)
+    }
+
+    fn Write(&self, _pb: *const u8, _cb: u32) -> Result<u32> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn BeginWrite(
+        &self,
+        _pb: *const u8,
+        _cb: u32,
+        _pcallback: Option<&IMFAsyncCallback>,
+        _punkstate: Option<&IUnknown>,
+    ) -> Result<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn EndWrite(&self, _presult: Option<&IMFAsyncResult>) -> Result<u32> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn Seek(
+        &self,
+        seekorigin: MFBYTESTREAM_SEEK_ORIGIN,
+        llseekoffset: i64,
+        _dwseekflags: u32,
+    ) -> Result<u64> {
+        let cur = self.pos.load(Ordering::Relaxed) as i64;
+        let target = if seekorigin == msoBegin {
+            llseekoffset
+        } else if seekorigin == msoCurrent {
+            cur.saturating_add(llseekoffset)
+        } else {
+            return Err(Error::from(E_INVALIDARG));
+        };
+        if target < 0 {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        let target_u = target as u64;
+        if !self.src.is_seekable() && target_u != self.pos.load(Ordering::Relaxed) && target_u != 0 {
+            return Err(Error::from(E_NOTIMPL));
+        }
+        self.pos.store(target_u, Ordering::Relaxed);
+        self.eos.store(false, Ordering::Relaxed);
+        Ok(target_u)
+    }
+
+    fn Flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn Close(&self) -> Result<()> {
+        self.src.close();
+        Ok(())
+    }
+}
+
+// Forward all IMFAttributes methods to the inner MFCreateAttributes store so
+// MFCreateSourceReaderFromByteStream can read MF_BYTESTREAM_CONTENT_TYPE.
+impl IMFAttributes_Impl for XoComByteStream_Impl {
+    fn GetItem(&self, guidkey: *const GUID, pvalue: *mut PROPVARIANT) -> Result<()> {
+        unsafe { self.attrs.GetItem(guidkey, Some(pvalue)) }
+    }
+    fn GetItemType(&self, guidkey: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> {
+        unsafe { self.attrs.GetItemType(guidkey) }
+    }
+    fn CompareItem(&self, guidkey: *const GUID, value: *const PROPVARIANT) -> Result<windows::Win32::Foundation::BOOL> {
+        unsafe { self.attrs.CompareItem(guidkey, value) }
+    }
+    fn Compare(&self, ptheirs: Option<&IMFAttributes>, matchtype: windows::Win32::Media::MediaFoundation::MF_ATTRIBUTES_MATCH_TYPE) -> Result<windows::Win32::Foundation::BOOL> {
+        unsafe { self.attrs.Compare(ptheirs, matchtype) }
+    }
+    fn GetUINT32(&self, guidkey: *const GUID) -> Result<u32> {
+        unsafe { self.attrs.GetUINT32(guidkey) }
+    }
+    fn GetUINT64(&self, guidkey: *const GUID) -> Result<u64> {
+        unsafe { self.attrs.GetUINT64(guidkey) }
+    }
+    fn GetDouble(&self, guidkey: *const GUID) -> Result<f64> {
+        unsafe { self.attrs.GetDouble(guidkey) }
+    }
+    fn GetGUID(&self, guidkey: *const GUID) -> Result<GUID> {
+        unsafe { self.attrs.GetGUID(guidkey) }
+    }
+    fn GetStringLength(&self, guidkey: *const GUID) -> Result<u32> {
+        unsafe { self.attrs.GetStringLength(guidkey) }
+    }
+    fn GetString(&self, guidkey: *const GUID, pwszvalue: PWSTR, cchbufsize: u32, pcchlength: *mut u32) -> Result<()> {
+        let slice = unsafe { std::slice::from_raw_parts_mut(pwszvalue.0, cchbufsize as usize) };
+        unsafe { self.attrs.GetString(guidkey, slice, Some(pcchlength)) }
+    }
+    fn GetAllocatedString(&self, guidkey: *const GUID, ppwszvalue: *mut PWSTR, pcchlength: *mut u32) -> Result<()> {
+        unsafe { self.attrs.GetAllocatedString(guidkey, ppwszvalue, pcchlength) }
+    }
+    fn GetBlobSize(&self, guidkey: *const GUID) -> Result<u32> {
+        unsafe { self.attrs.GetBlobSize(guidkey) }
+    }
+    fn GetBlob(&self, guidkey: *const GUID, pbuf: *mut u8, cbbufsize: u32, pcbblobsize: *mut u32) -> Result<()> {
+        let slice = unsafe { std::slice::from_raw_parts_mut(pbuf, cbbufsize as usize) };
+        unsafe { self.attrs.GetBlob(guidkey, slice, Some(pcbblobsize)) }
+    }
+    fn GetAllocatedBlob(&self, guidkey: *const GUID, ppbuf: *mut *mut u8, pcbsize: *mut u32) -> Result<()> {
+        unsafe { self.attrs.GetAllocatedBlob(guidkey, ppbuf, pcbsize) }
+    }
+    fn GetUnknown(&self, guidkey: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+        let unk: IUnknown = unsafe { self.attrs.GetUnknown(guidkey)? };
+        unsafe { unk.query(riid, ppv).ok() }
+    }
+    fn SetItem(&self, guidkey: *const GUID, value: *const PROPVARIANT) -> Result<()> {
+        unsafe { self.attrs.SetItem(guidkey, value) }
+    }
+    fn DeleteItem(&self, guidkey: *const GUID) -> Result<()> {
+        unsafe { self.attrs.DeleteItem(guidkey) }
+    }
+    fn DeleteAllItems(&self) -> Result<()> {
+        unsafe { self.attrs.DeleteAllItems() }
+    }
+    fn SetUINT32(&self, guidkey: *const GUID, unvalue: u32) -> Result<()> {
+        unsafe { self.attrs.SetUINT32(guidkey, unvalue) }
+    }
+    fn SetUINT64(&self, guidkey: *const GUID, unvalue: u64) -> Result<()> {
+        unsafe { self.attrs.SetUINT64(guidkey, unvalue) }
+    }
+    fn SetDouble(&self, guidkey: *const GUID, fvalue: f64) -> Result<()> {
+        unsafe { self.attrs.SetDouble(guidkey, fvalue) }
+    }
+    fn SetGUID(&self, guidkey: *const GUID, guidvalue: *const GUID) -> Result<()> {
+        unsafe { self.attrs.SetGUID(guidkey, guidvalue) }
+    }
+    fn SetString(&self, guidkey: *const GUID, wszvalue: &PCWSTR) -> Result<()> {
+        unsafe { self.attrs.SetString(guidkey, *wszvalue) }
+    }
+    fn SetBlob(&self, guidkey: *const GUID, pbuf: *const u8, cbbufsize: u32) -> Result<()> {
+        let slice = unsafe { std::slice::from_raw_parts(pbuf, cbbufsize as usize) };
+        unsafe { self.attrs.SetBlob(guidkey, slice) }
+    }
+    fn SetUnknown(&self, guidkey: *const GUID, punknown: Option<&IUnknown>) -> Result<()> {
+        unsafe { self.attrs.SetUnknown(guidkey, punknown) }
+    }
+    fn LockStore(&self) -> Result<()> {
+        unsafe { self.attrs.LockStore() }
+    }
+    fn UnlockStore(&self) -> Result<()> {
+        unsafe { self.attrs.UnlockStore() }
+    }
+    fn GetCount(&self) -> Result<u32> {
+        unsafe { self.attrs.GetCount() }
+    }
+    fn GetItemByIndex(&self, unindex: u32, pguidkey: *mut GUID, pvalue: *mut PROPVARIANT) -> Result<()> {
+        unsafe { self.attrs.GetItemByIndex(unindex, pguidkey, Some(pvalue)) }
+    }
+    fn CopyAllItems(&self, pdest: Option<&IMFAttributes>) -> Result<()> {
+        unsafe { self.attrs.CopyAllItems(pdest) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream_source::MemoryByteSource;
+    use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
+
+    #[test]
+    fn com_bytestream_read_seek_and_content_type_work() {
+        unsafe {
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        }
+        let mut payload = vec![0u8; 64];
+        payload[4..8].copy_from_slice(b"ftyp");
+        payload[8..12].copy_from_slice(b"isom");
+        let src: Arc<dyn XoByteSource> = Arc::new(MemoryByteSource::new(payload));
+        let bs = XoComByteStream::create(src).expect("XoComByteStream::create failed");
+
+        unsafe {
+            assert_eq!(bs.GetLength().unwrap(), 64);
+            let caps = bs.GetCapabilities().unwrap();
+            assert_ne!(caps & MFBYTESTREAM_IS_READABLE, 0);
+            assert_ne!(caps & MFBYTESTREAM_IS_SEEKABLE, 0);
+            assert_eq!(bs.Seek(msoBegin, 4, 0).unwrap(), 4);
+            let mut out = [0u8; 8];
+            let mut n = 0u32;
+            bs.Read(&mut out, &mut n).unwrap();
+            assert_eq!(n, 8);
+            assert_eq!(&out, b"ftypisom");
+
+            let attrs: IMFAttributes = bs.cast().expect("cast IMFByteStream -> IMFAttributes");
+            let mut ct_buf = [0u16; 32];
+            let mut ct_len = 0u32;
+            attrs
+                .GetString(&MF_BYTESTREAM_CONTENT_TYPE, &mut ct_buf, Some(&mut ct_len))
+                .expect("GetString MF_BYTESTREAM_CONTENT_TYPE");
+            let ct = String::from_utf16_lossy(&ct_buf[..ct_len as usize]);
+            assert_eq!(ct, "video/mp4");
+            let _ = MFShutdown();
+        }
+    }
+}

@@ -1477,12 +1477,28 @@ func (r *Runtime) RunPlayerOCR(ctx context.Context, width, height uint32, rgba [
 	return out.Text, out.Lines, nil
 }
 
-// PlayerSessionOpen opens a live Rust xo-player playback session (MF DXVA + D3D11 10/14-Tap 4K + WASAPI).
+// PlayerSessionOpen opens a live Rust xo-player playback session (MF DXVA + HLS/FLV + D3D11 10/14-Tap 4K + WASAPI).
 func (r *Runtime) PlayerSessionOpen(url string) uint64 {
 	if !r.Active() {
 		return 0
 	}
 	return nativePlayerSessionOpen(url)
+}
+
+// PlayerSessionOpenDual opens a synchronized dual-track DASH session (separate video + audio URLs).
+func (r *Runtime) PlayerSessionOpenDual(videoURL, audioURL string) uint64 {
+	if !r.Active() {
+		return 0
+	}
+	return nativePlayerSessionOpenDual(videoURL, audioURL)
+}
+
+// PlayerSessionOpenMemory opens a playback session from in-memory bytes (video.OpenData).
+func (r *Runtime) PlayerSessionOpenMemory(data []byte) uint64 {
+	if !r.Active() || len(data) == 0 {
+		return 0
+	}
+	return nativePlayerSessionOpenMemory(data)
 }
 
 func (r *Runtime) PlayerSessionClose(id uint64)                     { nativePlayerSessionClose(id) }

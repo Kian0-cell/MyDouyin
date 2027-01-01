@@ -233,6 +233,19 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	}
 	rt.PlayerSessionClose(psid)
 
+	// Verify Dual-Track DASH & Memory session C-ABI entry points.
+	dsid := rt.PlayerSessionOpenDual("http://127.0.0.1:1/video.m4s", "http://127.0.0.1:1/audio.m4s")
+	if dsid == 0 {
+		t.Fatalf("expected non-zero session ID from XoPlayerSessionOpenDual")
+	}
+	rt.PlayerSessionClose(dsid)
+
+	msid := rt.PlayerSessionOpenMemory([]byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0})
+	if msid == 0 {
+		t.Fatalf("expected non-zero session ID from XoPlayerSessionOpenMemory")
+	}
+	rt.PlayerSessionClose(msid)
+
 	rt.SetPlayerExperimental(false)
 }
 

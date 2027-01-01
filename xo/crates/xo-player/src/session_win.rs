@@ -50,12 +50,13 @@ use windows::Win32::Media::Audio::{
     MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFAudioFormat_Float,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_LITE, MFVideoFormat_RGB32,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL,
+    MFShutdown, MFStartup, MFAudioFormat_Float, MFMediaType_Audio, MFMediaType_Video,
+    MFSTARTUP_LITE, MFVideoFormat_RGB32, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM,
@@ -68,6 +69,8 @@ use windows::Win32::System::Com::{
 use crate::dsp::AudioDspChain;
 use crate::session::XoFramePacket;
 use crate::sr_shader::{SrMode, HLSL_SR_10TAP_PS, HLSL_SR_14TAP_PS};
+use crate::stream_source::{resolve_stream_source, MemoryByteSource, XoByteSource};
+use crate::win_bytestream::XoComByteStream;
 use crate::XoPlayerEngine;
 
 const RING_SLOTS: usize = 3;
@@ -169,6 +172,8 @@ struct SharedControl {
 
     // Latest CPU-accessible RGBA snapshot for readback / OCR / screenshots
     last_rgba: Mutex<(u32, u32, Vec<u8>)>,
+    // Active Rust byte sources (HLS/FLV/Range/Memory) so close_session unblocks live reads instantly
+    sources: Mutex<Vec<Arc<dyn XoByteSource>>>,
 }
 
 impl SharedControl {
@@ -193,6 +198,7 @@ impl SharedControl {
             published_native_id: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
             last_rgba: Mutex::new((0, 0, Vec::new())),
+            sources: Mutex::new(Vec::new()),
         })
     }
 
@@ -844,122 +850,217 @@ impl WasapiAudioSink {
     }
 }
 
-fn configure_source_reader(
-    url: &str,
-    device: &ID3D11Device,
-    audio_sr: u32,
-) -> Result<(IMFSourceReader, u32, u32, i64, i64, bool), String> {
-    let mut reset_token = 0u32;
-    let mut mgr = None;
-    unsafe {
-        MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr)
-            .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
-        if let Some(m) = mgr.as_ref() {
-            m.ResetDevice(device, reset_token)
-                .map_err(|e| format!("DXGIDeviceManager::ResetDevice: {e}"))?;
-        }
-    }
+enum SessionInput {
+    SingleUrl(String),
+    DualUrl { video: String, audio: String },
+    Memory(Vec<u8>),
+}
 
+struct OpenedReader {
+    reader: IMFSourceReader,
+    has_video: bool,
+    width: u32,
+    height: u32,
+    duration_us: i64,
+    interval_us: i64,
+    has_audio: bool,
+    is_live: bool,
+}
+
+fn create_mf_reader_for_source(
+    url_or_mem: EitherSource<'_>,
+    device: Option<&ID3D11Device>,
+    ctrl: &Arc<SharedControl>,
+) -> Result<(IMFSourceReader, bool), String> {
     let mut attrs = None;
     unsafe {
         MFCreateAttributes(&mut attrs, 4).map_err(|e| format!("MFCreateAttributes: {e}"))?;
         let a = attrs.as_ref().unwrap();
-        let _ = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-        let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-        if let Some(m) = mgr.as_ref() {
-            let _ = a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m);
+        if let Some(dev) = device {
+            let mut reset_token = 0u32;
+            let mut mgr = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr)
+                .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
+            if let Some(m) = mgr.as_ref() {
+                m.ResetDevice(dev, reset_token)
+                    .map_err(|e| format!("DXGIDeviceManager::ResetDevice: {e}"))?;
+                let _ = a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m);
+            }
+            let _ = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         }
     }
 
-    let reader = unsafe {
-        MFCreateSourceReaderFromURL(&HSTRING::from(url), attrs.as_ref())
-            .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?
-    };
-
-    // Configure decoded video format: MFVideoFormat_RGB32 (BGRA)
-    let vtype: IMFMediaType =
-        unsafe { MFCreateMediaType().map_err(|e| format!("MFCreateMediaType video: {e}"))? };
-    unsafe {
-        vtype
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| format!("SetGUID video major: {e}"))?;
-        vtype
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-            .map_err(|e| format!("SetGUID RGB32: {e}"))?;
-        reader
-            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &vtype)
-            .map_err(|e| format!("SetCurrentMediaType video: {e}"))?;
-    }
-
-    let cur_vtype = unsafe {
-        reader
-            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
-            .map_err(|e| format!("GetCurrentMediaType video: {e}"))?
-    };
-    let size_packed = unsafe { cur_vtype.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
-    let width = (size_packed >> 32) as u32;
-    let height = (size_packed & 0xFFFF_FFFF) as u32;
-    if width == 0 || height == 0 {
-        return Err("video stream reported 0x0 frame size".into());
-    }
-
-    let fps_packed = unsafe { cur_vtype.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0) };
-    let fps_num = (fps_packed >> 32) as i64;
-    let fps_den = (fps_packed & 0xFFFF_FFFF) as i64;
-    let interval_us = if fps_num > 0 && fps_den > 0 {
-        ((1_000_000 * fps_den) / fps_num).clamp(4_000, 100_000)
-    } else {
-        16_667
-    };
-
-    // Configure decoded audio format: stereo IEEE float32 matching WASAPI mix rate
-    let has_audio = unsafe {
-        if let Ok(atype) = MFCreateMediaType() {
-            let sr = audio_sr.max(44_100);
-            let _ = atype.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-            let _ = atype.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
-            let _ = atype.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
-            let _ = atype.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sr);
-            let _ = atype.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-            let _ = atype.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
-            let _ = atype.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sr * 8);
-            reader
-                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &atype)
-                .is_ok()
-        } else {
-            false
+    match url_or_mem {
+        EitherSource::Memory(bytes) => {
+            let src: Arc<dyn XoByteSource> = Arc::new(MemoryByteSource::new(bytes));
+            ctrl.sources.lock().push(src.clone());
+            let bs = XoComByteStream::create(src)
+                .map_err(|e| format!("XoComByteStream::create(mem): {e}"))?;
+            let reader = unsafe {
+                MFCreateSourceReaderFromByteStream(&bs, attrs.as_ref())
+                    .map_err(|e| format!("MFCreateSourceReaderFromByteStream(mem): {e}"))?
+            };
+            Ok((reader, false))
         }
-    };
-
-    // Read media duration (100ns -> microseconds)
-    let duration_us = unsafe {
-        reader
-            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-            .ok()
-            .and_then(|pv| i64::try_from(&pv).ok())
-            .map(|hns| hns / 10)
-            .unwrap_or(0)
-    };
-
-    Ok((reader, width, height, duration_us, interval_us, has_audio))
+        EitherSource::Url(url) => {
+            if let Ok(Some(src)) = resolve_stream_source(url) {
+                let is_live = !src.is_seekable();
+                ctrl.sources.lock().push(src.clone());
+                let bs = XoComByteStream::create(src)
+                    .map_err(|e| format!("XoComByteStream::create({url}): {e}"))?;
+                let reader = unsafe {
+                    MFCreateSourceReaderFromByteStream(&bs, attrs.as_ref())
+                        .map_err(|e| format!("MFCreateSourceReaderFromByteStream: {e}"))?
+                };
+                return Ok((reader, is_live));
+            }
+            let reader = unsafe {
+                MFCreateSourceReaderFromURL(&HSTRING::from(url), attrs.as_ref())
+                    .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?
+            };
+            Ok((reader, false))
+        }
+    }
 }
 
-fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
+enum EitherSource<'a> {
+    Url(&'a str),
+    Memory(Vec<u8>),
+}
+
+fn configure_source_reader(
+    src: EitherSource<'_>,
+    device: Option<&ID3D11Device>,
+    audio_sr: u32,
+    want_video: bool,
+    want_audio: bool,
+    ctrl: &Arc<SharedControl>,
+) -> Result<OpenedReader, String> {
+    let (reader, is_live) = create_mf_reader_for_source(src, device, ctrl)?;
+
+    // Configure decoded video format: MFVideoFormat_RGB32 (BGRA) when present & requested
+    let mut has_video = false;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut interval_us = 16_667i64;
+
+    if want_video {
+        if let Ok(vtype) = unsafe { MFCreateMediaType() } {
+            let ok = unsafe {
+                vtype.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_ok()
+                    && vtype.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).is_ok()
+                    && reader
+                        .SetCurrentMediaType(
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                            None,
+                            &vtype,
+                        )
+                        .is_ok()
+            };
+            if ok {
+                if let Ok(cur_vtype) =
+                    unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
+                {
+                    let size_packed = unsafe { cur_vtype.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
+                    width = (size_packed >> 32) as u32;
+                    height = (size_packed & 0xFFFF_FFFF) as u32;
+                    if width > 0 && height > 0 {
+                        has_video = true;
+                        let fps_packed =
+                            unsafe { cur_vtype.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0) };
+                        let fps_num = (fps_packed >> 32) as i64;
+                        let fps_den = (fps_packed & 0xFFFF_FFFF) as i64;
+                        if fps_num > 0 && fps_den > 0 {
+                            interval_us = ((1_000_000 * fps_den) / fps_num).clamp(4_000, 100_000);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        unsafe {
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, false);
+        }
+    }
+
+    // Configure decoded audio format: stereo IEEE float32 matching WASAPI mix rate
+    let has_audio = if want_audio {
+        unsafe {
+            if let Ok(atype) = MFCreateMediaType() {
+                let sr = audio_sr.max(44_100);
+                let _ = atype.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+                let _ = atype.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sr);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sr * 8);
+                reader
+                    .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &atype)
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+    } else {
+        unsafe {
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, false);
+        }
+        false
+    };
+
+    if !has_video && !has_audio {
+        return Err("stream has neither decodable video nor decodable audio".into());
+    }
+
+    // Read media duration (100ns -> microseconds); live streams report 0
+    let duration_us = if is_live {
+        0
+    } else {
+        unsafe {
+            reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|pv| i64::try_from(&pv).ok())
+                .map(|hns| hns / 10)
+                .unwrap_or(0)
+        }
+    };
+
+    Ok(OpenedReader {
+        reader,
+        has_video,
+        width,
+        height,
+        duration_us,
+        interval_us,
+        has_audio,
+        is_live,
+    })
+}
+
+fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() } {
         ctrl.state.store(STATE_FAILED, Ordering::Release);
         return;
     }
 
-    struct MfGuard;
+    struct MfGuard {
+        ctrl: Arc<SharedControl>,
+    }
     impl Drop for MfGuard {
         fn drop(&mut self) {
+            for s in self.ctrl.sources.lock().drain(..) {
+                s.close();
+            }
             unsafe {
                 let _ = MFShutdown();
             }
         }
     }
-    let _mf_guard = MfGuard;
+    let _mf_guard = MfGuard { ctrl: ctrl.clone() };
 
     let mut renderer = match D3d11SrRenderer::new() {
         Ok(r) => r,
@@ -972,14 +1073,86 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
     let mut audio = WasapiAudioSink::try_open();
     let audio_sr = audio.as_ref().map(|a| a.sample_rate).unwrap_or(48_000);
 
-    let (reader, src_w, src_h, duration_us, interval_us, has_audio) =
-        match configure_source_reader(&url, &renderer.device, audio_sr) {
-            Ok(v) => v,
+    // Open single muxed reader OR synchronized Dual-Track DASH (video_reader + audio_reader)
+    let (primary, dual_audio): (OpenedReader, Option<OpenedReader>) = match input {
+        SessionInput::SingleUrl(url) => match configure_source_reader(
+            EitherSource::Url(&url),
+            Some(&renderer.device),
+            audio_sr,
+            true,
+            true,
+            &ctrl,
+        ) {
+            Ok(r) => (r, None),
             Err(_) => {
                 ctrl.state.store(STATE_FAILED, Ordering::Release);
                 return;
             }
-        };
+        },
+        SessionInput::Memory(bytes) => match configure_source_reader(
+            EitherSource::Memory(bytes),
+            Some(&renderer.device),
+            audio_sr,
+            true,
+            true,
+            &ctrl,
+        ) {
+            Ok(r) => (r, None),
+            Err(_) => {
+                ctrl.state.store(STATE_FAILED, Ordering::Release);
+                return;
+            }
+        },
+        SessionInput::DualUrl { video, audio: aurl } => {
+            let v_opened = match configure_source_reader(
+                EitherSource::Url(&video),
+                Some(&renderer.device),
+                audio_sr,
+                true,
+                false,
+                &ctrl,
+            ) {
+                Ok(r) => r,
+                Err(_) => {
+                    ctrl.state.store(STATE_FAILED, Ordering::Release);
+                    return;
+                }
+            };
+            let a_opened = if !aurl.trim().is_empty() {
+                configure_source_reader(
+                    EitherSource::Url(&aurl),
+                    None,
+                    audio_sr,
+                    false,
+                    true,
+                    &ctrl,
+                )
+                .ok()
+            } else {
+                None
+            };
+            (v_opened, a_opened)
+        }
+    };
+
+    let has_video = primary.has_video;
+    let src_w = primary.width;
+    let src_h = primary.height;
+    let is_live = primary.is_live;
+    let duration_us = primary
+        .duration_us
+        .max(dual_audio.as_ref().map(|a| a.duration_us).unwrap_or(0));
+    let interval_us = primary.interval_us;
+    let has_audio = dual_audio
+        .as_ref()
+        .map(|a| a.has_audio)
+        .unwrap_or(primary.has_audio);
+
+    let video_reader = &primary.reader;
+    let audio_reader = dual_audio
+        .as_ref()
+        .map(|a| &a.reader)
+        .unwrap_or(&primary.reader);
 
     ctrl.duration_us.store(duration_us, Ordering::Relaxed);
     ctrl.interval_us.store(interval_us, Ordering::Relaxed);
@@ -988,27 +1161,32 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
     let mut clock_anchor_wall = Instant::now();
     let mut clock_anchor_pts_us: i64 = 0;
     let mut clock_initialized = false;
-    let mut video_eos = false;
+    let mut video_eos = !has_video;
     let mut audio_eos = !has_audio;
     let mut last_audio_pts_us: i64 = 0;
 
     let mut cached_video: Option<(i64, Vec<u8>)> = None;
 
     while !ctrl.closed.load(Ordering::Relaxed) {
-        // 1. Handle Seek request immediately (< 50ms flush & jump)
+        // 1. Handle Seek request immediately (< 50ms flush & jump across both tracks in Dual-DASH!)
         let seek_us = ctrl.seek_req_us.swap(-1, Ordering::AcqRel);
-        if seek_us >= 0 {
+        if seek_us >= 0 && !is_live {
             let pos_100ns = seek_us.saturating_mul(10);
             let pv = PROPVARIANT::from(pos_100ns);
             unsafe {
-                let _ = reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
-                let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
+                let _ = video_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
+                let _ = video_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
+                if dual_audio.is_some() {
+                    let pv2 = PROPVARIANT::from(pos_100ns);
+                    let _ = audio_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
+                    let _ = audio_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv2);
+                }
             }
             if let Some(a) = audio.as_mut() {
                 a.flush();
             }
             cached_video = None;
-            video_eos = false;
+            video_eos = !has_video;
             audio_eos = !has_audio;
             clock_anchor_pts_us = seek_us;
             clock_anchor_wall = Instant::now();
@@ -1042,13 +1220,16 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
             if let Some(a) = audio.as_mut() {
                 a.drain_to_device();
                 let mut pulls = 0;
-                while a.queued_duration_us() < 65_000 && pulls < 4 && !ctrl.closed.load(Ordering::Relaxed) {
+                while a.queued_duration_us() < 65_000
+                    && pulls < 4
+                    && !ctrl.closed.load(Ordering::Relaxed)
+                {
                     pulls += 1;
                     let mut flags = 0u32;
                     let mut ts_100ns = 0i64;
                     let mut sample = None;
                     let hr = unsafe {
-                        reader.ReadSample(
+                        audio_reader.ReadSample(
                             MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
                             0,
                             None,
@@ -1067,7 +1248,8 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
                             let mut cur_len = 0u32;
                             if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() } {
                                 let count = (cur_len as usize) / 4;
-                                let floats = unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
+                                let floats =
+                                    unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
                                 a.push_stereo_f32(floats, &pcfg.eq, rate, volume);
                                 let _ = unsafe { buf.Unlock() };
                             }
@@ -1088,9 +1270,29 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
                                 clock_anchor_wall = Instant::now();
                             }
                         }
+                        // Pure-audio playback (e.g. Bili 听视频 / music mode): mark ready & track position
+                        if !has_video {
+                            ctrl.position_us.store(heard_us, Ordering::Relaxed);
+                            ctrl.state.store(STATE_READY, Ordering::Release);
+                        }
                     }
                 }
             }
+        }
+
+        // Pure-audio EOS / pacing branch
+        if !has_video {
+            if audio_eos {
+                if !is_live && ctrl.loop_on.load(Ordering::Relaxed) {
+                    ctrl.seek_req_us.store(0, Ordering::Release);
+                } else {
+                    ctrl.state.store(STATE_ENDED, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            continue;
         }
 
         // 3. Decode next video frame if not already buffered
@@ -1099,7 +1301,7 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
             let mut ts_100ns = 0i64;
             let mut sample = None;
             let hr = unsafe {
-                reader.ReadSample(
+                video_reader.ReadSample(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                     0,
                     None,
@@ -1115,7 +1317,9 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
                     let mut ptr = std::ptr::null_mut();
                     let mut cur_len = 0u32;
                     if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() } {
-                        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, cur_len as usize) }.to_vec();
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(ptr as *const u8, cur_len as usize) }
+                                .to_vec();
                         let _ = unsafe { buf.Unlock() };
                         cached_video = Some((ts_100ns / 10, bytes));
                     }
@@ -1136,7 +1340,14 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
 
             let now_pts_us = clock_anchor_pts_us
                 + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
-            let delta_us = vpts_us - now_pts_us;
+            let mut delta_us = vpts_us - now_pts_us;
+
+            // Live HLS/FLV discontinuity guard: if live PTS jumps > 2s, re-anchor immediately
+            if is_live && delta_us.abs() > 2_000_000 {
+                clock_anchor_pts_us = vpts_us;
+                clock_anchor_wall = Instant::now();
+                delta_us = 0;
+            }
 
             if delta_us > 4_000 {
                 // Frame is in the future: put back and sleep briefly (keeping WASAPI fed!)
@@ -1178,16 +1389,18 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
                 if let Ok((nt_handle, native_id, ow, oh)) = res {
                     ctrl.out_w.store(ow, Ordering::Relaxed);
                     ctrl.out_h.store(oh, Ordering::Relaxed);
-                    ctrl.published_handle.store(nt_handle.0 as u64, Ordering::Release);
+                    ctrl.published_handle
+                        .store(nt_handle.0 as u64, Ordering::Release);
                     ctrl.published_native_id.store(native_id, Ordering::Release);
                     ctrl.frame_seq.fetch_add(1, Ordering::Release);
                     TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
                     ctrl.state.store(STATE_READY, Ordering::Release);
                 }
             }
-            ctrl.position_us.store(vpts_us.max(last_audio_pts_us.min(vpts_us)), Ordering::Relaxed);
+            ctrl.position_us
+                .store(vpts_us.max(last_audio_pts_us.min(vpts_us)), Ordering::Relaxed);
         } else if video_eos {
-            if ctrl.loop_on.load(Ordering::Relaxed) {
+            if !is_live && ctrl.loop_on.load(Ordering::Relaxed) {
                 ctrl.seek_req_us.store(0, Ordering::Release);
             } else {
                 ctrl.state.store(STATE_ENDED, Ordering::Release);
@@ -1203,17 +1416,13 @@ fn run_playback_loop(url: String, ctrl: Arc<SharedControl>) {
     }
 }
 
-pub fn open_session(engine: Arc<XoPlayerEngine>, url: &str) -> u64 {
-    if url.trim().is_empty() {
-        return 0;
-    }
+fn spawn_session(engine: Arc<XoPlayerEngine>, input: SessionInput) -> u64 {
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let ctrl = SharedControl::new(engine);
     let ctrl_bg = ctrl.clone();
-    let url_owned = url.to_string();
     let handle = std::thread::Builder::new()
         .name(format!("xo-player-{id}"))
-        .spawn(move || run_playback_loop(url_owned, ctrl_bg))
+        .spawn(move || run_playback_loop(input, ctrl_bg))
         .ok();
     let Some(worker) = handle else {
         return 0;
@@ -1226,9 +1435,59 @@ pub fn open_session(engine: Arc<XoPlayerEngine>, url: &str) -> u64 {
     id
 }
 
+pub fn open_session(engine: Arc<XoPlayerEngine>, url: &str) -> u64 {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    // Support unified single-URI dual-track DASH form: xo-dual://?v=<video_url>&a=<audio_url>
+    if trimmed.starts_with("xo-dual://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            let mut v = String::new();
+            let mut a = String::new();
+            for (k, val) in parsed.query_pairs() {
+                if k == "v" {
+                    v = val.into_owned();
+                } else if k == "a" {
+                    a = val.into_owned();
+                }
+            }
+            if !v.is_empty() {
+                return open_dual_session(engine, &v, &a);
+            }
+        }
+    }
+    spawn_session(engine, SessionInput::SingleUrl(trimmed.to_string()))
+}
+
+pub fn open_dual_session(engine: Arc<XoPlayerEngine>, video_url: &str, audio_url: &str) -> u64 {
+    let v = video_url.trim();
+    if v.is_empty() {
+        return 0;
+    }
+    spawn_session(
+        engine,
+        SessionInput::DualUrl {
+            video: v.to_string(),
+            audio: audio_url.trim().to_string(),
+        },
+    )
+}
+
+pub fn open_memory_session(engine: Arc<XoPlayerEngine>, data: Vec<u8>) -> u64 {
+    if data.is_empty() {
+        return 0;
+    }
+    spawn_session(engine, SessionInput::Memory(data))
+}
+
 pub fn close_session(id: u64) {
     if let Some(sess) = sessions().lock().remove(&id) {
         sess.ctrl.closed.store(true, Ordering::SeqCst);
+        // Immediately wake any blocking live HLS/FLV byte stream reads before joining!
+        for s in sess.ctrl.sources.lock().iter() {
+            s.close();
+        }
         if let Some(h) = sess.worker.lock().take() {
             let _ = h.join();
         }

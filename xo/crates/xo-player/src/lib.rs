@@ -14,6 +14,9 @@ pub mod session;
 #[cfg(target_os = "windows")]
 pub mod session_win;
 pub mod sr_shader;
+pub mod stream_source;
+#[cfg(target_os = "windows")]
+pub mod win_bytestream;
 pub mod win_mf;
 pub mod win_ocr;
 pub mod win_smtc;
@@ -142,7 +145,7 @@ impl XoPlayerEngine {
 
     pub fn backend_label(&self) -> String {
         if self.is_enabled() {
-            "xo-player-rust (MF+D3D11-10/14Tap+WASAPI+SMTC+WinRT-OCR)".into()
+            "xo-player-rust 0.8 (Pure-Rust MF+HLS/FLV+DualDASH+D3D11-10/14Tap+WASAPI+SMTC+OCR)".into()
         } else {
             "standby".into()
         }
@@ -164,7 +167,14 @@ impl XoPlayerEngine {
             wasapi: probe_wasapi_audio(),
             smtc: probe_smtc(),
             ocr: probe_winrt_ocr(),
-            remux_formats: vec!["cenc".into(), "dash-fmp4".into(), "flv".into(), "mpeg-ts".into()],
+            remux_formats: vec![
+                "cenc".into(),
+                "dash-fmp4".into(),
+                "dual-dash".into(),
+                "hls-m3u8".into(),
+                "flv-live".into(),
+                "mpeg-ts".into(),
+            ],
         };
         *self.caps.write() = Some(fresh.clone());
         fresh
@@ -261,7 +271,7 @@ mod tests {
 
         let st = engine.status();
         assert!(st.experimental_enabled);
-        assert_eq!(st.capabilities.remux_formats.len(), 4);
+        assert_eq!(st.capabilities.remux_formats.len(), 6);
         #[cfg(target_os = "windows")]
         {
             assert!(st.capabilities.d3d11_sr.ready, "expected D3D11 10/14-Tap SR ready on Windows");

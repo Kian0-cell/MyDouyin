@@ -231,8 +231,11 @@ func TestBottomBarCenteredDanmakuAndCleanRight(t *testing.T) {
 	if leftGap < 80 || rightGap < 80 {
 		t.Fatalf("danmaku composer is not centered between left and right groups: leftGap=%.1f rightGap=%.1f", leftGap, rightGap)
 	}
-	if diff := leftGap - rightGap; diff < -40 || diff > 40 {
-		t.Fatalf("danmaku composer spacers unbalanced: leftGap=%.1f rightGap=%.1f", leftGap, rightGap)
+	stage := a.pictureBounds
+	composerCenter := (dmInput.X - 12 + (dmSend.X + dmSend.W + 3)) / 2
+	stageCenter := stage.X + stage.W/2
+	if diff := composerCenter - stageCenter; diff < -8 || diff > 8 {
+		t.Fatalf("danmaku composer is not floating-centered on stage: composerCenter=%.1f stageCenter=%.1f (diff=%.1f)", composerCenter, stageCenter, diff)
 	}
 
 	// Secondary tools should stay folded out of the main right bar so it remains minimalist.

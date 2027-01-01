@@ -333,6 +333,41 @@ pub extern "C" fn XoPlayerSessionSetVolumeMilli(id: u64, vol_milli: u32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionOpenDual(
+    video_url: *const c_char,
+    audio_url: *const c_char,
+) -> u64 {
+    catch_unwind(|| {
+        let v = cstr_to_string(video_url);
+        let a = cstr_to_string(audio_url);
+        let engine = RUNNING
+            .lock()
+            .clone()
+            .map(|c| c.state().player.clone())
+            .unwrap_or_else(xo_player::XoPlayerEngine::new);
+        xo_player::session::open_dual_session(engine, &v, &a)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionOpenMemory(data: *const u8, len: usize) -> u64 {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    catch_unwind(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        let engine = RUNNING
+            .lock()
+            .clone()
+            .map(|c| c.state().player.clone())
+            .unwrap_or_else(xo_player::XoPlayerEngine::new);
+        xo_player::session::open_memory_session(engine, bytes)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn XoPlayerSessionSetMuted(id: u64, muted: c_int) {
     let _ = catch_unwind(|| xo_player::session::set_session_muted(id, muted != 0));
 }
@@ -395,7 +430,7 @@ struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 21] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 23] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -407,6 +442,8 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 21] = [
     ExportPtr(XoPlayerSetEnabled as *const ()),
     ExportPtr(XoPlayerProbe as *const ()),
     ExportPtr(XoPlayerSessionOpen as *const ()),
+    ExportPtr(XoPlayerSessionOpenDual as *const ()),
+    ExportPtr(XoPlayerSessionOpenMemory as *const ()),
     ExportPtr(XoPlayerSessionClose as *const ()),
     ExportPtr(XoPlayerSessionPlay as *const ()),
     ExportPtr(XoPlayerSessionPause as *const ()),

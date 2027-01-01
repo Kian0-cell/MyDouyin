@@ -24,6 +24,8 @@ var (
 	procPlayerSetEnable   *syscall.LazyProc
 	procPlayerProbe       *syscall.LazyProc
 	procSessionOpen       *syscall.LazyProc
+	procSessionOpenDual   *syscall.LazyProc
+	procSessionOpenMem    *syscall.LazyProc
 	procSessionClose      *syscall.LazyProc
 	procSessionPlay       *syscall.LazyProc
 	procSessionPause      *syscall.LazyProc
@@ -125,6 +127,8 @@ func loadDLL() (string, error) {
 		procPlayerSetEnable = d.NewProc("XoPlayerSetEnabled")
 		procPlayerProbe = d.NewProc("XoPlayerProbe")
 		procSessionOpen = d.NewProc("XoPlayerSessionOpen")
+		procSessionOpenDual = d.NewProc("XoPlayerSessionOpenDual")
+		procSessionOpenMem = d.NewProc("XoPlayerSessionOpenMemory")
 		procSessionClose = d.NewProc("XoPlayerSessionClose")
 		procSessionPlay = d.NewProc("XoPlayerSessionPlay")
 		procSessionPause = d.NewProc("XoPlayerSessionPause")
@@ -264,6 +268,30 @@ func nativePlayerSessionOpen(url string) uint64 {
 	}
 	u := cstr(url)
 	id, _, _ := procSessionOpen.Call(uintptr(unsafe.Pointer(&u[0])))
+	return uint64(id)
+}
+
+func nativePlayerSessionOpenDual(videoURL, audioURL string) uint64 {
+	if procSessionOpenDual == nil || procSessionOpenDual.Find() != nil {
+		return 0
+	}
+	v := cstr(videoURL)
+	a := cstr(audioURL)
+	id, _, _ := procSessionOpenDual.Call(
+		uintptr(unsafe.Pointer(&v[0])),
+		uintptr(unsafe.Pointer(&a[0])),
+	)
+	return uint64(id)
+}
+
+func nativePlayerSessionOpenMemory(data []byte) uint64 {
+	if len(data) == 0 || procSessionOpenMem == nil || procSessionOpenMem.Find() != nil {
+		return 0
+	}
+	id, _, _ := procSessionOpenMem.Call(
+		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(len(data)),
+	)
 	return uint64(id)
 }
 

@@ -21,6 +21,8 @@ func nativePlayerSetEnabled(_ bool) {}
 func nativePlayerProbe() string { return "" }
 
 func nativePlayerSessionOpen(_ string) uint64                { return 0 }
+func nativePlayerSessionOpenDual(_, _ string) uint64         { return 0 }
+func nativePlayerSessionOpenMemory(_ []byte) uint64          { return 0 }
 func nativePlayerSessionClose(_ uint64)                      {}
 func nativePlayerSessionPlay(_ uint64)                       {}
 func nativePlayerSessionPause(_ uint64)                      {}

@@ -31,13 +31,21 @@ pub struct XoFramePacket {
 
 #[cfg(target_os = "windows")]
 pub use crate::session_win::{
-    close_session, open_session, pause_session, play_session, poll_session, readback_session,
-    seek_session, set_session_loop, set_session_muted, set_session_rate, set_session_volume,
-    active_session_count, total_frames_rendered,
+    active_session_count, close_session, open_dual_session, open_memory_session, open_session,
+    pause_session, play_session, poll_session, readback_session, seek_session, set_session_loop,
+    set_session_muted, set_session_rate, set_session_volume, total_frames_rendered,
 };
 
 #[cfg(not(target_os = "windows"))]
 pub fn open_session(_engine: Arc<XoPlayerEngine>, _url: &str) -> u64 {
+    0
+}
+#[cfg(not(target_os = "windows"))]
+pub fn open_dual_session(_engine: Arc<XoPlayerEngine>, _video_url: &str, _audio_url: &str) -> u64 {
+    0
+}
+#[cfg(not(target_os = "windows"))]
+pub fn open_memory_session(_engine: Arc<XoPlayerEngine>, _data: Vec<u8>) -> u64 {
     0
 }
 #[cfg(not(target_os = "windows"))]

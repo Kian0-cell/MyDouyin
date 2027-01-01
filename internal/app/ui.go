@@ -3686,6 +3686,13 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 		input := reserve(fieldWidth + gap*2)
 		subtitle := reserve(54)
 		toggles := reserve(onOff(ordered, float32(210), 146))
+		leftEdge := padX + widths[0] + gap + widths[1]
+		rightEdge := padX + widths[2] + widths[3] + widths[4] + gap*4 + 24
+		if widths[0] == 0 {
+			leftEdge, rightEdge = 240, 440
+		}
+		centerLeft := (w - fieldWidth) / 2
+		floatCenter := single && input && w > 0 && centerLeft >= leftEdge+10 && centerLeft+fieldWidth <= w-rightEdge-10
 		var overflowPrimary, enhanceTools, utilityTools []func()
 		place := func(direct bool, draw func()) {
 			if single && !direct {
@@ -3806,16 +3813,22 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 				}
 			})
-			// Balanced spacers center the capsule danmaku composer between left
-			// playback controls and right minimalist controls.
+			// True floating-center alignment on wide stages so the capsule sits
+			// pixel-centered at w/2 (aligned with the top search bar); gracefully
+			// falls back to balanced flex spacers on narrower windows to avoid overlap.
 			ui.Box(c.Key("bar-spacer-left")).MinWidth(1).Grow(1)
 			if !live && !local && !a.isTikTok() {
-				place(input, func() {
+				if floatCenter {
 					danmakuField(c, "dm", &a.dmText, &a.dmBox, func() { a.sendBullet(s) }).
-						Width(fieldWidth)
-				})
+						Absolute().Left(centerLeft).Top(7).Width(fieldWidth)
+				} else {
+					place(input, func() {
+						danmakuField(c, "dm", &a.dmText, &a.dmBox, func() { a.sendBullet(s) }).
+							Width(fieldWidth)
+					})
+					ui.Box(c.Key("bar-spacer-right")).MinWidth(1).Grow(1)
+				}
 			}
-			ui.Box(c.Key("bar-spacer-right")).MinWidth(1).Grow(1)
 			groups[2] = group("toggle-group").Children(func() {
 				place(toggles, func() {
 					if !live {

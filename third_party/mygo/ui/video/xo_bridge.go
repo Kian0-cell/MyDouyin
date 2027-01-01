@@ -15,12 +15,16 @@ type XoFramePacket struct {
 	FrameSeq   uint64
 }
 
-// XoPlayerBridge lets an embedded native Rust xo-player DLL take over the
-// real-time Windows video decode, D3D11 10/14-Tap 4K Super-Resolution render,
-// and WASAPI 10-band EQ/WSOLA A/V sync loop with zero-copy NT shared surfaces.
+// XoPlayerBridge lets our embedded native Rust xo-player DLL (xo_core.dll 0.8.0+)
+// power 100% of Windows video/audio playback: Media Foundation DXVA decode,
+// HLS (.m3u8) & HTTP-FLV live streaming via custom Rust IMFByteStream,
+// synchronized Dual-Track DASH, D3D11 10/14-Tap 4K Super-Resolution onto
+// zero-copy NT shared surfaces, and WASAPI 10-band EQ / WSOLA tempo A/V sync.
 type XoPlayerBridge interface {
 	Enabled() bool
 	Open(url string) uint64
+	OpenDual(videoURL, audioURL string) uint64
+	OpenMemory(data []byte) uint64
 	Close(id uint64)
 	Play(id uint64)
 	Pause(id uint64)

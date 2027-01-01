@@ -41,11 +41,12 @@ import (
 // none. An app may show a GIF in its place.
 var ErrUnsupported = errors.New("video: the system has no media framework that plays video")
 
-// source is what a player opens: a URL, or bytes in memory.
+// source is what a player opens: a URL, dual DASH URLs, or bytes in memory.
 type source struct {
-	url  string
-	path string // the file Open opened, which url is the file: URL of
-	data []byte
+	url      string
+	audioURL string
+	path     string // the file Open opened, which url is the file: URL of
+	data     []byte
 }
 
 // Open opens a video file, playing once a Video shows it.
@@ -57,11 +58,16 @@ func Open(path string) (*ui.VideoPlayer, error) {
 	return open(source{url: fileURL(abs), path: abs})
 }
 
-// OpenURL opens a video at a URL: a file:, http: or https: URL, or an HLS
-// playlist (.m3u8) where the system streams them. It plays once a Video
-// shows it.
+// OpenURL opens a video at a URL: a file:, http: or https: URL, an HTTP-FLV
+// live stream, or an HLS playlist (.m3u8). It plays once a Video shows it.
 func OpenURL(url string) (*ui.VideoPlayer, error) {
 	return open(source{url: url})
+}
+
+// OpenDualURL opens a synchronized Dual-Track DASH stream (separate video and
+// audio URLs, as served by Bilibili and YouTube) with Audio-Master A/V sync.
+func OpenDualURL(videoURL, audioURL string) (*ui.VideoPlayer, error) {
+	return open(source{url: videoURL, audioURL: audioURL})
 }
 
 // OpenData opens a video in memory, as one embedded in the app, without

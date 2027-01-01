@@ -5302,7 +5302,7 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	})
-	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · xo-player Rust 播放器（实验） · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
+	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · xo-player 0.8.0 纯 Rust 播放器（HLS/FLV/双轨 DASH） · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
 		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
 			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
@@ -5320,10 +5320,15 @@ var xoRustPlayerGlobalOn = func() *atomic.Bool {
 type xoVideoBridge struct{}
 
 func (xoVideoBridge) Enabled() bool {
+	if runtime.GOOS == "windows" {
+		return xo.Default().Active()
+	}
 	return xoRustPlayerGlobalOn.Load() && xo.Default().Active()
 }
-func (xoVideoBridge) Open(url string) uint64                  { return xo.Default().PlayerSessionOpen(url) }
-func (xoVideoBridge) Close(id uint64)                         { xo.Default().PlayerSessionClose(id) }
+func (xoVideoBridge) Open(url string) uint64                   { return xo.Default().PlayerSessionOpen(url) }
+func (xoVideoBridge) OpenDual(videoURL, audioURL string) uint64 { return xo.Default().PlayerSessionOpenDual(videoURL, audioURL) }
+func (xoVideoBridge) OpenMemory(data []byte) uint64            { return xo.Default().PlayerSessionOpenMemory(data) }
+func (xoVideoBridge) Close(id uint64)                          { xo.Default().PlayerSessionClose(id) }
 func (xoVideoBridge) Play(id uint64)                          { xo.Default().PlayerSessionPlay(id) }
 func (xoVideoBridge) Pause(id uint64)                         { xo.Default().PlayerSessionPause(id) }
 func (xoVideoBridge) Seek(id uint64, posUs int64)             { xo.Default().PlayerSessionSeek(id, posUs) }
@@ -5414,10 +5419,10 @@ func (a *app) xoPlayerSettingsRows(
 ) {
 	on := a.xoRustPlayerEnabled()
 	st := xo.Default().LivePlayerStatus(func() { a.post(func() { a.redraw() }) })
-	desc := "默认全面启用自研 Rust xo-player 播放器内核（windows-rs 直调 Media Foundation 硬件解码 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + CENC/DASH/FLV/TS 转封装 + Smooth SMTC + WinRT OCR）；桌面界面继续使用 Go 稳定外壳"
+	desc := "自研 Rust xo-player 0.8.0 纯 Rust 播放内核已 100% 全面接管（windows-rs 直调 Media Foundation 硬件解码 + 自定义 HLS/FLV 直播 IMFByteStream + 双轨 DASH 精确音画同步 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + Smooth SMTC + WinRT OCR；已彻底移除 Go mfEngine）"
 	if xo.Default().Active() && st.Capabilities.D3D11SR.AdapterName != "" {
 		desc = fmt.Sprintf(
-			"自研 Rust xo-player 全面接管中（GPU：%s · MF %s · 10/14-Tap 4K 着色器 %s · 已直出 %d 帧/%d 路 · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次））；关闭可随时回退传统 Go 播放器",
+			"自研 Rust xo-player 0.8.0 纯 Rust 全面接管中（GPU：%s · MF %s · HLS/FLV/双轨DASH · 10/14-Tap 4K 着色器 %s · 已直出 %d 帧/%d 路 · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次）· 零 Go mfEngine）",
 			st.Capabilities.D3D11SR.AdapterName,
 			onOff(st.Capabilities.MF.Ready, "就绪", "待机"),
 			onOff(st.Capabilities.D3D11SR.Shader10TapCompiled && st.Capabilities.D3D11SR.Shader14TapCompiled, "已编译", "待机"),
@@ -5430,27 +5435,22 @@ func (a *app) xoPlayerSettingsRows(
 			st.Telemetry.OCRCalls,
 		)
 	}
-	row("自研 Xo Rust 播放器引擎", desc, func() {
+	row("自研 Xo Rust 播放器引擎 (0.8.0)", desc, func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if on && xo.Default().Active() {
+			if xo.Default().Active() {
 				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
 					Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
-					ui.Text(c, tl("已全面启用")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
+					ui.Text(c, tl("100% 纯 Rust 接管")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
 				})
-			}
-			if ui.Switch(c.Key("xoRustPlayerExp"), &on).Label(tl("自研 Xo Rust 播放器引擎开关")).Changed() {
-				a.xoRustPlayerOff = !on
-				a.syncXoRustPlayer()
-				a.saveSettings()
-				if on {
-					a.toast = "已启用自研 Xo Rust 播放器引擎"
-				} else {
-					a.toast = "已临时切回传统 Go 播放器"
-				}
+			} else {
+				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
+					Background(ui.Hex("#f59e0b").Alpha(0.16)).Border(1, ui.Hex("#f59e0b").Alpha(0.35)).Children(func() {
+					ui.Text(c, tl("待加载 xo_core.dll")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#f59e0b")).SingleLine()
+				})
 			}
 		})
 	})
-	if on {
+	if on || runtime.GOOS == "windows" {
 		srOpts := []string{"10-Tap 极速 4K", "14-Tap 旗舰 4K", "关闭超分"}
 		curSR := srOpts[0]
 		switch normalizeXoPlayerSRMode(a.xoPlayerSRMode) {

@@ -4,10 +4,10 @@ package video
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,21 +18,22 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// xoEngine implements media.Engine backed directly by our self-developed Rust
-// xo-player playback loop (MF DXVA hardware decode + D3D11 10/14-Tap 4K HLSL
-// super-resolution into a 3-slot NT-handle shared BGRA ring + WASAPI 10-band EQ
-// & WSOLA pitch-preserving tempo + Audio-Master A/V Sync clock).
-//
-// If an exotic container/stream fails to initialize before the first frame, it
-// transparently fails over in-place to the classic Go mfEngine so playback never
-// breaks.
+// Pure-Rust Windows video/audio playback engine (xo-player 0.8.0).
+// Classic Go mfEngine has been completely removed on Windows: 100% of local
+// files, HTTP/HTTPS VOD, loopback proxy streams, HLS (.m3u8) live/VOD, HTTP-FLV
+// live streams, Dual-Track DASH (Bilibili/YouTube), and in-memory OpenData run
+// natively on Rust xo-player (DXVA hardware decode + custom Rust IMFByteStream +
+// D3D11 10/14-Tap 4K Super-Resolution onto zero-copy NT shared surfaces + WASAPI
+// 10-band EQ / WSOLA pitch-preserving tempo + Audio-Master A/V sync).
+
+const unseenIdleThreshold = 2 * time.Second
+
 type xoEngine struct {
 	bridge XoPlayerBridge
 	src    source
 	id     uint64
 
 	mu       sync.Mutex
-	fallback media.Engine // non-nil only if xo-player failed before first frame and fell back
 	wake     func()
 	player   *ui.VideoPlayer
 	onUnseen func()
@@ -43,31 +44,33 @@ type xoEngine struct {
 	rate     float64
 	vol      float64
 
-	hadFrame   bool
-	lastSeq    uint64
-	lastPkt    XoFramePacket
-	surfaces   map[uint64]*scene.Surface // keyed by NativeID; holds duplicated NT handles owned by Go GC
-	stopTicker chan struct{}
-	unseen     atomic.Bool
+	hadFrame    bool
+	lastSeq     uint64
+	lastPkt     XoFramePacket
+	surfaces    map[uint64]*scene.Surface // keyed by NativeID; holds duplicated NT handles owned by Go GC
+	stopTicker  chan struct{}
+	lastFrameAt atomic.Int64
+	unseen      atomic.Bool
 }
 
-func tryNewXoEngine(s source) (media.Engine, bool) {
-	// Only take over URL/file streams when xo-player bridge is active.
-	// Skip HLS (.m3u8) playlists for now so MF/HLS playlists stay on the battle-tested HLS pipeline.
-	if s.url == "" || s.data != nil {
-		return nil, false
-	}
-	lower := strings.ToLower(s.url)
-	if strings.Contains(lower, ".m3u8") {
-		return nil, false
-	}
+func newEngine(s source) (media.Engine, error) {
 	b := activeXoBridge()
 	if b == nil {
-		return nil, false
+		return nil, fmt.Errorf("%w: xo-player Rust engine (xo_core.dll) not loaded", ErrUnsupported)
 	}
-	id := b.Open(s.url)
+	var id uint64
+	switch {
+	case len(s.data) > 0:
+		id = b.OpenMemory(s.data)
+	case s.url != "" && s.audioURL != "":
+		id = b.OpenDual(s.url, s.audioURL)
+	case s.url != "":
+		id = b.Open(s.url)
+	default:
+		return nil, errors.New("video: empty media source")
+	}
 	if id == 0 {
-		return nil, false
+		return nil, errors.New("video: xo-player failed to open media session")
 	}
 	e := &xoEngine{
 		bridge:     b,
@@ -79,8 +82,9 @@ func tryNewXoEngine(s source) (media.Engine, bool) {
 		surfaces:   make(map[uint64]*scene.Surface, 4),
 		stopTicker: make(chan struct{}),
 	}
+	e.lastFrameAt.Store(time.Now().UnixNano())
 	go e.wakePump()
-	return e, true
+	return e, nil
 }
 
 func (e *xoEngine) wakePump() {
@@ -94,13 +98,25 @@ func (e *xoEngine) wakePump() {
 			return
 		case <-ticker.C:
 			e.mu.Lock()
-			if e.closed || e.fallback != nil {
+			if e.closed {
 				e.mu.Unlock()
 				return
 			}
 			id := e.id
 			wake := e.wake
+			playing := e.playing
+			onUnseen := e.onUnseen
 			e.mu.Unlock()
+
+			// Track unseen state when no UI frame has pulled pictures for >2s while playing.
+			if playing {
+				lastNs := e.lastFrameAt.Load()
+				if lastNs > 0 && time.Since(time.Unix(0, lastNs)) > unseenIdleThreshold {
+					if e.unseen.CompareAndSwap(false, true) && onUnseen != nil {
+						go onUnseen()
+					}
+				}
+			}
 
 			pkt, ok := e.bridge.Poll(id)
 			if !ok {
@@ -117,87 +133,26 @@ func (e *xoEngine) wakePump() {
 	}
 }
 
-func (e *xoEngine) activateFallbackLocked() media.Engine {
-	if e.fallback != nil {
-		return e.fallback
-	}
-	if e.id != 0 {
-		e.bridge.Close(e.id)
-		e.id = 0
-	}
-	fb, err := newMFEngine(e.src)
-	if err != nil {
-		return nil
-	}
-	e.fallback = fb
-	if e.wake != nil {
-		fb.SetWake(e.wake)
-	}
-	fb.SetLoop(e.loop)
-	fb.SetRate(e.rate)
-	fb.SetVolume(min(1.0, e.vol))
-	fb.SetMuted(e.muted)
-	if e.playing {
-		fb.Play()
-	} else {
-		fb.Pause()
-	}
-	if t, ok := fb.(unseenTracker); ok && e.player != nil {
-		t.bindPlayer(e.player)
-		if e.onUnseen != nil {
-			t.setOnUnseen(e.onUnseen)
-		}
-	}
-	if e.wake != nil {
-		go e.wake()
-	}
-	return fb
-}
-
 func (e *xoEngine) SetWake(wake func()) {
 	e.mu.Lock()
 	e.wake = wake
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.SetWake(wake)
-	}
 }
 
 func (e *xoEngine) bindPlayer(p *ui.VideoPlayer) {
 	e.mu.Lock()
 	e.player = p
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		if t, ok := fb.(unseenTracker); ok {
-			t.bindPlayer(p)
-		}
-	}
 }
 
 func (e *xoEngine) unseenNow() bool {
-	e.mu.Lock()
-	fb := e.fallback
-	e.mu.Unlock()
-	if fb != nil {
-		if t, ok := fb.(unseenTracker); ok {
-			return t.unseenNow()
-		}
-	}
 	return e.unseen.Load()
 }
 
 func (e *xoEngine) setOnUnseen(fn func()) {
 	e.mu.Lock()
 	e.onUnseen = fn
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		if t, ok := fb.(unseenTracker); ok {
-			t.setOnUnseen(fn)
-		}
-	}
 }
 
 func (e *xoEngine) bindBoostPlayer(_ *ui.VideoPlayer) {}
@@ -210,16 +165,7 @@ func (e *xoEngine) setVolumeBoost(v float64) {
 	e.mu.Lock()
 	e.vol = v
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		if vb, ok := fb.(volumeBooster); ok {
-			vb.setVolumeBoost(v)
-		} else {
-			fb.SetVolume(min(1.0, v))
-		}
-		return
-	}
 	if id != 0 {
 		e.bridge.SetVolumeMilli(id, uint32(math.Round(v*1000)))
 	}
@@ -248,7 +194,6 @@ func (e *xoEngine) dupSurfaceLocked(ntHandle uintptr, nativeID uint64) *scene.Su
 	runtime.AddCleanup(surf, func(h uintptr) {
 		_ = syscall.CloseHandle(syscall.Handle(h))
 	}, uintptr(dup))
-	// Keep ring map bounded to at most 8 cached handles (resizes drop old ones)
 	if len(e.surfaces) > 8 {
 		clear(e.surfaces)
 	}
@@ -256,15 +201,52 @@ func (e *xoEngine) dupSurfaceLocked(ntHandle uintptr, nativeID uint64) *scene.Su
 	return surf
 }
 
+func (e *xoEngine) publishLiveStats(pkt XoFramePacket) {
+	if pkt.IntervalUs > 0 {
+		fps := snapStandardFPS(1_000_000.0 / float64(pkt.IntervalUs))
+		setActiveVideoFPS(fps)
+	}
+	if pkt.Width > 0 && pkt.Height > 0 {
+		mode := GetSuperResMode()
+		strength := GetSuperResStrength()
+		w, h := int(pkt.Width), int(pkt.Height)
+		tag := formatResTag(w, h)
+		if mode != SuperResOff {
+			setActiveSuperResStats(SuperResStats{
+				Active:    true,
+				Mode:      mode,
+				Strength:  strength,
+				InW:       w,
+				InH:       h,
+				OutW:      w,
+				OutH:      h,
+				CASActive: true,
+				Badge:     fmt.Sprintf("Xo Rust 超分 %s", tag),
+				Backend:   fmt.Sprintf("Xo Rust D3D11 10/14-Tap (%s)", strengthLabel(strength)),
+			})
+		} else {
+			setActiveSuperResStats(SuperResStats{
+				Active:   false,
+				Mode:     SuperResOff,
+				Strength: strength,
+				InW:      w,
+				InH:      h,
+				OutW:     w,
+				OutH:     h,
+				Backend:  "Xo Rust 原生直出",
+			})
+		}
+	}
+}
+
 func (e *xoEngine) Frame(t time.Time) (media.Picture, bool, bool) {
+	e.lastFrameAt.Store(time.Now().UnixNano())
+	e.unseen.Store(false)
+
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return media.Picture{}, false, false
-	}
-	if fb := e.fallback; fb != nil {
-		e.mu.Unlock()
-		return fb.Frame(t)
 	}
 	id := e.id
 	e.mu.Unlock()
@@ -281,17 +263,6 @@ func (e *xoEngine) Frame(t time.Time) (media.Picture, bool, bool) {
 	}
 	e.lastPkt = pkt
 
-	// Automatic failover: if Rust IMFSourceReader failed before first frame, seamlessly switch to Go mfEngine!
-	if pkt.State == 4 && !e.hadFrame {
-		if fb := e.activateFallbackLocked(); fb != nil {
-			e.mu.Unlock()
-			pic, ch, ok := fb.Frame(t)
-			e.mu.Lock()
-			return pic, ch, ok
-		}
-		return media.Picture{}, false, false
-	}
-
 	if pkt.NTHandle == 0 || pkt.Width == 0 || pkt.Height == 0 || pkt.NativeID == 0 {
 		return media.Picture{}, false, false
 	}
@@ -302,6 +273,9 @@ func (e *xoEngine) Frame(t time.Time) (media.Picture, bool, bool) {
 	}
 
 	changed := pkt.FrameSeq != e.lastSeq
+	if changed || !e.hadFrame {
+		e.publishLiveStats(pkt)
+	}
 	e.lastSeq = pkt.FrameSeq
 	e.hadFrame = true
 
@@ -339,16 +313,9 @@ func (e *xoEngine) readBackRGBA(dst []byte) []byte {
 
 func (e *xoEngine) snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGBA {
 	e.mu.Lock()
-	fb := e.fallback
 	id := e.id
 	closed := e.closed
 	e.mu.Unlock()
-	if fb != nil {
-		if s, ok := fb.(frameSnapshotter); ok {
-			return s.snapshotBandRGBA(y0Frac, y1Frac, maxW)
-		}
-		return nil
-	}
 	if closed || id == 0 {
 		return nil
 	}
@@ -369,12 +336,8 @@ func (e *xoEngine) snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGB
 
 func (e *xoEngine) Interval() time.Duration {
 	e.mu.Lock()
-	fb := e.fallback
 	us := e.lastPkt.IntervalUs
 	e.mu.Unlock()
-	if fb != nil {
-		return fb.Interval()
-	}
 	if us <= 0 {
 		return 16667 * time.Microsecond
 	}
@@ -383,13 +346,8 @@ func (e *xoEngine) Interval() time.Duration {
 
 func (e *xoEngine) State() (media.State, error) {
 	e.mu.Lock()
-	fb := e.fallback
 	pkt := e.lastPkt
-	had := e.hadFrame
 	e.mu.Unlock()
-	if fb != nil {
-		return fb.State()
-	}
 	switch pkt.State {
 	case 1:
 		return media.Ready, nil
@@ -398,9 +356,6 @@ func (e *xoEngine) State() (media.State, error) {
 	case 3:
 		return media.Ended, nil
 	case 4:
-		if !had {
-			return media.Loading, nil // pending automatic failover in Frame()
-		}
 		return media.Failed, errors.New("xo-player: playback failed")
 	default:
 		return media.Loading, nil
@@ -409,23 +364,15 @@ func (e *xoEngine) State() (media.State, error) {
 
 func (e *xoEngine) Size() (int, int) {
 	e.mu.Lock()
-	fb := e.fallback
 	w, h := int(e.lastPkt.Width), int(e.lastPkt.Height)
 	e.mu.Unlock()
-	if fb != nil {
-		return fb.Size()
-	}
 	return w, h
 }
 
 func (e *xoEngine) Duration() time.Duration {
 	e.mu.Lock()
-	fb := e.fallback
 	us := e.lastPkt.DurationUs
 	e.mu.Unlock()
-	if fb != nil {
-		return fb.Duration()
-	}
 	if us <= 0 {
 		return 0
 	}
@@ -434,12 +381,8 @@ func (e *xoEngine) Duration() time.Duration {
 
 func (e *xoEngine) Position() time.Duration {
 	e.mu.Lock()
-	fb := e.fallback
 	us := e.lastPkt.PositionUs
 	e.mu.Unlock()
-	if fb != nil {
-		return fb.Position()
-	}
 	if us < 0 {
 		return 0
 	}
@@ -450,12 +393,7 @@ func (e *xoEngine) Play() {
 	e.mu.Lock()
 	e.playing = true
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.Play()
-		return
-	}
 	if id != 0 {
 		e.bridge.Play(id)
 	}
@@ -465,12 +403,7 @@ func (e *xoEngine) Pause() {
 	e.mu.Lock()
 	e.playing = false
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.Pause()
-		return
-	}
 	if id != 0 {
 		e.bridge.Pause(id)
 	}
@@ -479,12 +412,7 @@ func (e *xoEngine) Pause() {
 func (e *xoEngine) Seek(d time.Duration) {
 	e.mu.Lock()
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.Seek(d)
-		return
-	}
 	if id != 0 {
 		e.bridge.Seek(id, d.Microseconds())
 	}
@@ -494,12 +422,7 @@ func (e *xoEngine) SetLoop(loop bool) {
 	e.mu.Lock()
 	e.loop = loop
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.SetLoop(loop)
-		return
-	}
 	if id != 0 {
 		e.bridge.SetLoop(id, loop)
 	}
@@ -512,12 +435,7 @@ func (e *xoEngine) SetRate(r float64) {
 	e.mu.Lock()
 	e.rate = r
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.SetRate(r)
-		return
-	}
 	if id != 0 {
 		e.bridge.SetRateMilli(id, uint32(math.Round(r*1000)))
 	}
@@ -531,12 +449,7 @@ func (e *xoEngine) SetVolume(v float64) {
 	e.mu.Lock()
 	e.vol = v
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.SetVolume(min(1.0, v))
-		return
-	}
 	if id != 0 {
 		e.bridge.SetVolumeMilli(id, uint32(math.Round(v*1000)))
 	}
@@ -546,12 +459,7 @@ func (e *xoEngine) SetMuted(m bool) {
 	e.mu.Lock()
 	e.muted = m
 	id := e.id
-	fb := e.fallback
 	e.mu.Unlock()
-	if fb != nil {
-		fb.SetMuted(m)
-		return
-	}
 	if id != 0 {
 		e.bridge.SetMuted(id, m)
 	}
@@ -566,16 +474,11 @@ func (e *xoEngine) Close() error {
 	e.closed = true
 	id := e.id
 	e.id = 0
-	fb := e.fallback
-	e.fallback = nil
 	close(e.stopTicker)
 	e.mu.Unlock()
 
 	if id != 0 {
 		e.bridge.Close(id)
-	}
-	if fb != nil {
-		return fb.Close()
 	}
 	return nil
 }
