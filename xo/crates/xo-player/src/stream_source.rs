@@ -384,15 +384,105 @@ fn resolve_relative_url(base: Option<&Url>, raw: &str) -> String {
     raw.to_string()
 }
 
+const LIVE_HEAD_CACHE_MAX: usize = 512 * 1024;
+const LIVE_RING_WINDOW_MAX: usize = 4 * 1024 * 1024;
+
+struct LiveWindowInner {
+    head: Vec<u8>,
+    win_start: u64,
+    win: VecDeque<u8>,
+    total_fed: u64,
+}
+
+/// Sliding seekable window over a live `LiveBytePipe`.
+/// Preserves the first 512 KiB forever (`ftyp`/`moov`, PAT/PMT, MF startup probes)
+/// plus the latest 4 MiB sliding window so Windows Media Foundation's `mfmp4srcsnk`
+/// and `mfmpeg2srcsnk` can seek back and forth during probing and live playback
+/// without failing with `0xC00D36EE (MF_E_BYTESTREAM_NOT_SEEKABLE)`.
+pub struct LiveSeekableWindow {
+    inner: Mutex<LiveWindowInner>,
+}
+
+impl LiveSeekableWindow {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(LiveWindowInner {
+                head: Vec::with_capacity(64 * 1024),
+                win_start: 0,
+                win: VecDeque::with_capacity(256 * 1024),
+                total_fed: 0,
+            }),
+        }
+    }
+
+    pub fn read_at(&self, pipe: &LiveBytePipe, offset: u64, dst: &mut [u8]) -> Result<usize, String> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            {
+                let g = self.inner.lock();
+                if (offset as usize) < g.head.len() {
+                    let off = offset as usize;
+                    let n = dst.len().min(g.head.len() - off);
+                    dst[..n].copy_from_slice(&g.head[off..off + n]);
+                    return Ok(n);
+                }
+                if offset >= g.win_start && offset < g.total_fed {
+                    let rel = (offset - g.win_start) as usize;
+                    let avail = g.win.len().saturating_sub(rel);
+                    let n = dst.len().min(avail);
+                    if n > 0 {
+                        let (a, b) = g.win.as_slices();
+                        if rel < a.len() {
+                            let n1 = n.min(a.len() - rel);
+                            dst[..n1].copy_from_slice(&a[rel..rel + n1]);
+                            if n > n1 {
+                                dst[n1..n].copy_from_slice(&b[..n - n1]);
+                            }
+                        } else {
+                            let brel = rel - a.len();
+                            dst[..n].copy_from_slice(&b[brel..brel + n]);
+                        }
+                        return Ok(n);
+                    }
+                }
+                if offset < g.win_start {
+                    return Err(format!(
+                        "live stream offset {offset} predates sliding window start {}",
+                        g.win_start
+                    ));
+                }
+            }
+
+            let pull_len = dst.len().clamp(4096, 65536);
+            let mut tmp = vec![0u8; pull_len];
+            let n = pipe.read_blocking(&mut tmp)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let chunk = &tmp[..n];
+            let mut g = self.inner.lock();
+            if g.head.len() < LIVE_HEAD_CACHE_MAX && g.total_fed == g.head.len() as u64 {
+                let keep = n.min(LIVE_HEAD_CACHE_MAX - g.head.len());
+                g.head.extend_from_slice(&chunk[..keep]);
+            }
+            g.win.extend(chunk);
+            g.total_fed += n as u64;
+            if g.win.len() > LIVE_RING_WINDOW_MAX {
+                let excess = g.win.len() - LIVE_RING_WINDOW_MAX;
+                g.win.drain(..excess);
+                g.win_start += excess as u64;
+            }
+        }
+    }
+}
+
 pub struct HlsByteSource {
     pipe: Arc<LiveBytePipe>,
     mime: String,
-    /// Small initial buffer cached for MF probe seeks near offset 0 before streaming linearly.
-    head_buf: Mutex<Vec<u8>>,
-    stream_pos: Mutex<u64>,
+    window: LiveSeekableWindow,
 }
-
-const HLS_HEAD_CACHE_MAX: usize = 512 * 1024;
 
 impl HlsByteSource {
     pub fn open(playlist_url: &str) -> Result<Arc<Self>, String> {
@@ -438,8 +528,7 @@ impl HlsByteSource {
         let src = Arc::new(Self {
             pipe: pipe.clone(),
             mime,
-            head_buf: Mutex::new(Vec::new()),
-            stream_pos: Mutex::new(0),
+            window: LiveSeekableWindow::new(),
         });
 
         let pipe_bg = pipe.clone();
@@ -518,9 +607,11 @@ async fn run_hls_feeder(
             }
         }
 
-        // For live playlists without ENDLIST, start from the last 2 segments on first join to minimize latency
-        let start_idx = if seen.is_empty() && !pl.end_list && pl.segments.len() > 2 {
-            pl.segments.len() - 2
+        // For fMP4 live playlists (e.g. Go proxy's 400ms flv_fmp4.go fragments where segment 0
+        // is already aligned to the newest keyframe!), start from 0 so MF immediately receives
+        // a keyframe. For raw .ts live playlists, start from the last 3 segments to minimize latency.
+        let start_idx = if seen.is_empty() && !pl.end_list && pl.init_map_url.is_none() && pl.segments.len() > 3 {
+            pl.segments.len() - 3
         } else {
             0
         };
@@ -564,9 +655,9 @@ async fn run_hls_feeder(
         }
 
         let wait_ms = if pushed_any {
-            ((pl.target_duration_sec * 500.0) as u64).clamp(400, 2000)
+            ((pl.target_duration_sec * 350.0) as u64).clamp(200, 1500)
         } else {
-            ((pl.target_duration_sec * 400.0) as u64).clamp(350, 1500)
+            ((pl.target_duration_sec * 250.0) as u64).clamp(200, 1000)
         };
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
@@ -588,26 +679,7 @@ async fn run_hls_feeder(
 
 impl XoByteSource for HlsByteSource {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, String> {
-        let head = self.head_buf.lock();
-        if (offset as usize) < head.len() {
-            let off = offset as usize;
-            let n = dst.len().min(head.len() - off);
-            dst[..n].copy_from_slice(&head[off..off + n]);
-            return Ok(n);
-        }
-        drop(head);
-
-        let n = self.pipe.read_blocking(dst)?;
-        if n > 0 {
-            let mut pos = self.stream_pos.lock();
-            let mut head = self.head_buf.lock();
-            if head.len() < HLS_HEAD_CACHE_MAX && *pos == head.len() as u64 {
-                let keep = n.min(HLS_HEAD_CACHE_MAX - head.len());
-                head.extend_from_slice(&dst[..keep]);
-            }
-            *pos += n as u64;
-        }
-        Ok(n)
+        self.window.read_at(&self.pipe, offset, dst)
     }
 
     fn len(&self) -> Option<u64> {
@@ -1106,8 +1178,7 @@ fn build_traf(
 
 pub struct FlvLiveByteSource {
     pipe: Arc<LiveBytePipe>,
-    head_buf: Mutex<Vec<u8>>,
-    stream_pos: Mutex<u64>,
+    window: LiveSeekableWindow,
 }
 
 impl FlvLiveByteSource {
@@ -1117,8 +1188,7 @@ impl FlvLiveByteSource {
         let pipe = LiveBytePipe::new();
         let src = Arc::new(Self {
             pipe: pipe.clone(),
-            head_buf: Mutex::new(Vec::new()),
-            stream_pos: Mutex::new(0),
+            window: LiveSeekableWindow::new(),
         });
 
         let pipe_bg = pipe.clone();
@@ -1166,26 +1236,7 @@ impl FlvLiveByteSource {
 
 impl XoByteSource for FlvLiveByteSource {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, String> {
-        let head = self.head_buf.lock();
-        if (offset as usize) < head.len() {
-            let off = offset as usize;
-            let n = dst.len().min(head.len() - off);
-            dst[..n].copy_from_slice(&head[off..off + n]);
-            return Ok(n);
-        }
-        drop(head);
-
-        let n = self.pipe.read_blocking(dst)?;
-        if n > 0 {
-            let mut pos = self.stream_pos.lock();
-            let mut head = self.head_buf.lock();
-            if head.len() < HLS_HEAD_CACHE_MAX && *pos == head.len() as u64 {
-                let keep = n.min(HLS_HEAD_CACHE_MAX - head.len());
-                head.extend_from_slice(&dst[..keep]);
-            }
-            *pos += n as u64;
-        }
-        Ok(n)
+        self.window.read_at(&self.pipe, offset, dst)
     }
 
     fn len(&self) -> Option<u64> {
@@ -1559,8 +1610,7 @@ impl XoByteSource for HttpRangeByteSource {
 pub struct HttpStreamingByteSource {
     pipe: Arc<LiveBytePipe>,
     mime: String,
-    head_buf: Mutex<Vec<u8>>,
-    stream_pos: Mutex<u64>,
+    window: LiveSeekableWindow,
 }
 
 impl HttpStreamingByteSource {
@@ -1576,8 +1626,7 @@ impl HttpStreamingByteSource {
         let src = Arc::new(Self {
             pipe: pipe.clone(),
             mime,
-            head_buf: Mutex::new(Vec::new()),
-            stream_pos: Mutex::new(0),
+            window: LiveSeekableWindow::new(),
         });
         let pipe_bg = pipe.clone();
         io_runtime().spawn(async move {
@@ -1617,26 +1666,7 @@ impl HttpStreamingByteSource {
 
 impl XoByteSource for HttpStreamingByteSource {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, String> {
-        let head = self.head_buf.lock();
-        if (offset as usize) < head.len() {
-            let off = offset as usize;
-            let n = dst.len().min(head.len() - off);
-            dst[..n].copy_from_slice(&head[off..off + n]);
-            return Ok(n);
-        }
-        drop(head);
-
-        let n = self.pipe.read_blocking(dst)?;
-        if n > 0 {
-            let mut pos = self.stream_pos.lock();
-            let mut head = self.head_buf.lock();
-            if head.len() < HLS_HEAD_CACHE_MAX && *pos == head.len() as u64 {
-                let keep = n.min(HLS_HEAD_CACHE_MAX - head.len());
-                head.extend_from_slice(&dst[..keep]);
-            }
-            *pos += n as u64;
-        }
-        Ok(n)
+        self.window.read_at(&self.pipe, offset, dst)
     }
 
     fn len(&self) -> Option<u64> {

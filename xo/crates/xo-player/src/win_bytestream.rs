@@ -14,9 +14,10 @@ use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER};
 use windows::Win32::Media::MediaFoundation::{
     IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFAttributes_Impl, IMFByteStream,
     IMFByteStream_Impl, MFCreateAsyncResult, MFCreateAttributes, MFInvokeCallback,
-    MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_REMOTE, MFBYTESTREAM_IS_SEEKABLE,
-    MFBYTESTREAM_SEEK_ORIGIN, MF_ATTRIBUTE_TYPE, MF_BYTESTREAM_CONTENT_TYPE,
-    MF_BYTESTREAM_ORIGIN_NAME, msoBegin, msoCurrent,
+    MFBYTESTREAM_HAS_SLOW_SEEK, MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_REMOTE,
+    MFBYTESTREAM_IS_SEEKABLE, MFBYTESTREAM_SEEK_ORIGIN, MF_ATTRIBUTE_TYPE,
+    MF_BYTESTREAM_CONTENT_TYPE, MF_BYTESTREAM_ORIGIN_NAME, MF_E_BYTESTREAM_UNKNOWN_LENGTH,
+    msoBegin, msoCurrent,
 };
 
 use crate::stream_source::XoByteSource;
@@ -94,12 +95,6 @@ impl XoComByteStream {
                     self.pos.fetch_add(n as u64, Ordering::Relaxed);
                     self.eos.store(false, Ordering::Relaxed);
                     total += n;
-                    // For non-seekable live streams, returning once we have at least some
-                    // data avoids stalling playback waiting to fill huge 256 KiB probe buffers,
-                    // while seekable streams MUST fill the entire requested buffer until EOF.
-                    if !self.src.is_seekable() {
-                        break;
-                    }
                 }
                 Err(_) => {
                     if total > 0 {
@@ -120,11 +115,15 @@ impl XoComByteStream {
 
 impl IMFByteStream_Impl for XoComByteStream_Impl {
     fn GetCapabilities(&self) -> Result<u32> {
-        let mut caps = MFBYTESTREAM_IS_READABLE;
-        if self.src.is_seekable() {
-            caps |= MFBYTESTREAM_IS_SEEKABLE;
-        } else {
-            caps |= MFBYTESTREAM_IS_REMOTE;
+        // CRITICAL: Windows Media Foundation's `mfmp4srcsnk.dll` (MP4/fMP4) and
+        // `mfmpeg2srcsnk.dll` (MPEG-TS) BOTH require `MFBYTESTREAM_IS_SEEKABLE`
+        // during probing and reject non-seekable byte streams with
+        // `0xC00D36EE (MF_E_BYTESTREAM_NOT_SEEKABLE)`.
+        // Our `LiveSeekableWindow` keeps the first 512 KiB + latest 4 MiB sliding
+        // window in RAM so live HLS/FLV streams satisfy MF's probe/lookahead seeks.
+        let mut caps = MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE;
+        if !self.src.is_seekable() {
+            caps |= MFBYTESTREAM_IS_REMOTE | MFBYTESTREAM_HAS_SLOW_SEEK;
         }
         Ok(caps)
     }
@@ -132,7 +131,7 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
     fn GetLength(&self) -> Result<u64> {
         match self.src.len() {
             Some(n) => Ok(n),
-            None => Err(Error::from(E_NOTIMPL)),
+            None => Err(Error::from(MF_E_BYTESTREAM_UNKNOWN_LENGTH)),
         }
     }
 
@@ -148,11 +147,6 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
         if let Some(len) = self.src.len() {
             if qwposition > len {
                 return Err(Error::from(E_INVALIDARG));
-            }
-        }
-        if !self.src.is_seekable() && qwposition != self.pos.load(Ordering::Relaxed) {
-            if qwposition != 0 {
-                return Err(Error::from(E_NOTIMPL));
             }
         }
         self.pos.store(qwposition, Ordering::Relaxed);
@@ -271,8 +265,10 @@ impl IMFByteStream_Impl for XoComByteStream_Impl {
             return Err(Error::from(E_INVALIDARG));
         }
         let target_u = target as u64;
-        if !self.src.is_seekable() && target_u != self.pos.load(Ordering::Relaxed) && target_u != 0 {
-            return Err(Error::from(E_NOTIMPL));
+        if let Some(len) = self.src.len() {
+            if target_u > len {
+                return Err(Error::from(E_INVALIDARG));
+            }
         }
         self.pos.store(target_u, Ordering::Relaxed);
         self.eos.store(false, Ordering::Relaxed);
@@ -484,6 +480,47 @@ mod tests {
                     drop(r_chunked);
                     drop(bs_chunked);
                 }
+
+                // Regression test for Douyin/Bili Live (0xC00D36EE MF_E_BYTESTREAM_NOT_SEEKABLE):
+                // feed a live pipe (is_seekable()=false, len()=None) through LiveSeekableWindow
+                // into real MFCreateSourceReaderFromByteStream!
+                let pipe = crate::stream_source::LiveBytePipe::new();
+                let pipe_writer = pipe.clone();
+                let live_bytes = std::fs::read(&sample_mp4).unwrap();
+                let feeder = std::thread::spawn(move || {
+                    for chunk in live_bytes.chunks(8192) {
+                        if !pipe_writer.push(chunk) {
+                            break;
+                        }
+                    }
+                    pipe_writer.finish();
+                });
+                struct LiveWindowSource {
+                    pipe: Arc<crate::stream_source::LiveBytePipe>,
+                    win: crate::stream_source::LiveSeekableWindow,
+                }
+                impl XoByteSource for LiveWindowSource {
+                    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::result::Result<usize, String> {
+                        self.win.read_at(&self.pipe, offset, dst)
+                    }
+                    fn len(&self) -> Option<u64> { None }
+                    fn is_seekable(&self) -> bool { false }
+                    fn content_type(&self) -> &str { "video/mp4" }
+                    fn close(&self) { self.pipe.close(); }
+                }
+                let live_src: Arc<dyn XoByteSource> = Arc::new(LiveWindowSource {
+                    pipe: pipe.clone(),
+                    win: crate::stream_source::LiveSeekableWindow::new(),
+                });
+                let bs_live = XoComByteStream::create(live_src.clone()).unwrap();
+                let r_live = windows::Win32::Media::MediaFoundation::MFCreateSourceReaderFromByteStream(
+                    &bs_live,
+                    None,
+                );
+                eprintln!("[test] LiveWindowSource(len=None, seek=false) => {:?}", r_live.as_ref().map(|_| "OK"));
+                r_live.expect("LiveWindowSource MFCreateSourceReaderFromByteStream failed");
+                live_src.close();
+                let _ = feeder.join();
             }
         }
     }

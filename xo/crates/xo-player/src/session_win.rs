@@ -3338,4 +3338,84 @@ mod tests {
             assert!(ready_hevc, "HEVC std_hevc_720p.mp4 did not decode a frame within 3s");
         }
     }
+
+    #[test]
+    fn live_hls_m3u8_without_endlist_decodes_frames_without_not_seekable_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sample_mp4 = manifest_dir.join("../../../cmd/drama-preview/clips/1.mp4");
+        if !sample_mp4.exists() {
+            return;
+        }
+        let seg_bytes = Arc::new(std::fs::read(&sample_mp4).expect("read 1.mp4"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind live HLS loopback");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let _ = listener.set_nonblocking(true);
+
+        // Serve a TRUE live HLS playlist (NO #EXT-X-ENDLIST!) with .mp4 segment
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let seg = seg_bytes.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.contains("/live.m3u8") {
+                            let body = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg1.mp4\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
+                        } else if first.contains("/seg1.mp4") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                seg.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&seg);
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let engine = XoPlayerEngine::new();
+        let url = format!("http://127.0.0.1:{}/live.m3u8", addr.port());
+        let sid = open_session(engine, &url);
+        assert_ne!(sid, 0);
+        set_session_muted(sid, true);
+        let mut ready = false;
+        let mut last_err = String::new();
+        for _ in 0..300 {
+            if let Some(pkt) = poll_session(sid) {
+                if pkt.state == STATE_FAILED {
+                    last_err = session_error(sid);
+                    break;
+                }
+                if pkt.state == STATE_READY && pkt.frame_seq > 0 && pkt.nt_handle != 0 && pkt.width > 0 {
+                    assert_eq!(pkt.duration_us, 0, "live HLS session must report duration_us == 0");
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        close_session(sid);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        assert!(ready, "live HLS .m3u8 failed to decode frames (err={last_err})");
+    }
 }

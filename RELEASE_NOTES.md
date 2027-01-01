@@ -1,3 +1,12 @@
+## v0.3.70
+
+- **自研 Rust 播放器 `xo-player` 稳定性与 4K / 直播全场景深度修复**：
+  - **彻底修复点击进入抖音/B 站/聚合直播一直停在封面不加载画面的问题（`0xC00D36EE`）**：为 `HlsByteSource` / `FlvLiveByteSource` / `HttpStreamingByteSource` 新增 `LiveSeekableWindow`（常驻首 512 KiB 探针头缓存 + 4 MiB 滑动回溯窗），并向 Windows Media Foundation 暴露 `MFBYTESTREAM_IS_SEEKABLE | MFBYTESTREAM_HAS_SLOW_SEEK` 与 `MF_E_BYTESTREAM_UNKNOWN_LENGTH`，解决 `mfmp4srcsnk` / `mfmpeg2srcsnk` 拒绝直播字节流导致的无法出画；同时优化 fMP4 400ms 分片直播首帧对齐关键帧，实现秒开直播画面。
+  - **彻底修复 2K/4K 播放卡顿与周期性掉帧**：移除正常播放热路径中每 4 帧一次的 4K GPU→CPU 同步回读阻塞（改为截图/OCR 按需触发），将 `HttpRangeByteSource` 升级为 2 MiB 双缓冲异步后台预读，并优化 60fps 亚毫秒级帧节拍与 Go 侧 4ms 唤醒轮询。
+  - **彻底修复播放抽帧回跳（「播放一帧又回去一帧」）**：在 `IMFSample` 仍存活时立即将 DXVA GPU 切片拷贝至私有源纹理并 `Flush()`，防止 B 帧 DPB 解码池复用覆写，同时对 `(nt_handle, native_id, width, height, frame_seq)` 实行原子发布与单调 PTS 防回跳保护。
+  - **彻底修复刷 4K 视频偶发黑屏**：新增原生 10-bit 4K HDR `DXGI_FORMAT_P010`（`R16_UNORM` / `R16G16_UNORM`）GPU 转色与 `MFVideoFormat_P010` 协商、跨格式 `B8G8R8X8_UNORM` / `R8G8B8A8_UNORM` Shader 通道转换、GPU→CPU 自动降级兜底；共享纹理环缩至 3 槽并在切视频关闭会话时立即释放旧 4K 句柄，降低连刷 4K 显存占用。
+  - **彻底修复真实抖音 22–34 MB MP4 报错与硬件解码兼容**：修复 `XoComByteStream::EndRead` 异步字节数读取、`D3D_MANAGER` 互斥属性（`0x80070057`）、进程级单次 `MFStartup(FULL)`、`0xC00D36C4` 跨块短读与三段解码自动降级（DXGI → HW → SW），支持原生 `NV12` GPU HLSL BT.709/BT.601 转色与精确错误信息透传。
+
 ## v0.3.69
 
 - **自研 Rust 播放器内核跃升至 `xo-player 0.8.0`（Windows 端 100% 纯 Rust 播放，彻底移除 Go `mfEngine`）**：
