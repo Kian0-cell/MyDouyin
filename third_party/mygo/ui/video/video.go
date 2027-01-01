@@ -28,6 +28,7 @@ package video
 import (
 	"errors"
 	"image"
+	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -83,10 +84,31 @@ type frameSnapshotter interface {
 	snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGBA
 }
 
+type volumeBooster interface {
+	bindBoostPlayer(p *ui.VideoPlayer)
+	setVolumeBoost(v float64)
+}
+
 var (
 	unseenPlayers    sync.Map // *ui.VideoPlayer -> unseenTracker
+	boostPlayers     sync.Map // *ui.VideoPlayer -> volumeBooster
 	directProxyCalls atomic.Uint64
 )
+
+// SetVolumeBoost applies an amplified volume gain (> 1.0, e.g. up to 3.0) directly
+// on backends whose native audio mixer supports software boost (GStreamer playbin
+// on Linux); on other backends it falls back safely to SetVolume clamped to [0, 1].
+func SetVolumeBoost(p *ui.VideoPlayer, v float64) {
+	if p == nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
+	v = max(0, min(10.0, v))
+	if eng, ok := boostPlayers.Load(p); ok {
+		eng.(volumeBooster).setVolumeBoost(v)
+		return
+	}
+	p.SetVolume(min(1.0, v))
+}
 
 // Snapshot returns a clean, zero-HUD RGBA copy of the video's currently decoded
 // frame directly from the native decoder (downscaled to <=1280px wide to keep
@@ -148,6 +170,10 @@ func open(s source) (*ui.VideoPlayer, error) {
 	if t, ok := e.(unseenTracker); ok {
 		unseenPlayers.Store(vp, t)
 		t.bindPlayer(vp)
+	}
+	if b, ok := e.(volumeBooster); ok {
+		boostPlayers.Store(vp, b)
+		b.bindBoostPlayer(vp)
 	}
 	return vp, nil
 }

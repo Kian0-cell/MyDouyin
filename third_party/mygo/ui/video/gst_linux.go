@@ -17,6 +17,7 @@ import (
 
 	"github.com/egoist/mygo/internal/media"
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/ui"
 )
 
 // On Linux, GStreamer plays the video: a playbin, which demuxes, decodes
@@ -298,6 +299,7 @@ type gstEngine struct {
 	state          media.State
 	err            error
 	wake           func()
+	boostPlayer    *ui.VideoPlayer
 	wantPlay, loop bool
 	// percent is how full a stream's buffer is, below 100 while it
 	// waits for data.
@@ -901,6 +903,23 @@ func (e *gstEngine) SetVolume(v float64) {
 	setProperty(e.pipe, "volume", gTypeDouble, func(g *gValue) { gValueSetDouble(g, v) })
 }
 
+func (e *gstEngine) bindBoostPlayer(p *ui.VideoPlayer) {
+	e.mu.Lock()
+	e.boostPlayer = p
+	e.mu.Unlock()
+}
+
+func (e *gstEngine) setVolumeBoost(v float64) {
+	e.mu.Lock()
+	closed := e.closed
+	pipe := e.pipe
+	e.mu.Unlock()
+	if closed || pipe == 0 {
+		return
+	}
+	setProperty(pipe, "volume", gTypeDouble, func(g *gValue) { gValueSetDouble(g, v) })
+}
+
 func (e *gstEngine) SetMuted(m bool) {
 	setProperty(e.pipe, "mute", gTypeBoolean, func(g *gValue) { gValueSetBoolean(g, m) })
 }
@@ -914,7 +933,12 @@ func (e *gstEngine) Close() error {
 	}
 	e.closed = true
 	e.wake = nil
+	bp := e.boostPlayer
+	e.boostPlayer = nil
 	e.mu.Unlock()
+	if bp != nil {
+		boostPlayers.Delete(bp)
+	}
 	close(e.quit)
 	e.done.Wait()
 	gstElementSetState(e.pipe, gstStateNull)
