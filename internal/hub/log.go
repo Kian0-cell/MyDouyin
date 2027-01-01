@@ -65,6 +65,7 @@ type Log struct {
 	timerGen            uint64
 	now                 func() time.Time
 	writeFn             func(path string, data []byte) error
+	onRecord            func(Item)
 }
 
 // Pause is where 无痕模式 is on: everywhere or nowhere, but for the sources set
@@ -225,21 +226,42 @@ func (l *Log) RecordBatch(items []Item) {
 	l.record(items, true)
 }
 
+// SetOnRecord registers an optional callback notified whenever a local item is recorded.
+// Invoked outside the log lock so downstream mirrors (e.g. Xo Rust Core) cannot deadlock.
+func (l *Log) SetOnRecord(fn func(Item)) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.onRecord = fn
+	l.mu.Unlock()
+}
+
 func (l *Log) record(items []Item, synced bool) {
 	if l == nil || len(items) == 0 {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	changed := false
+	var recorded []Item
+	cb := l.onRecord
 	for _, it := range items {
 		if it.ID != "" && !l.paused.For(it.Source) && l.recordLocked(it, synced) {
 			changed = true
+			if !synced && cb != nil {
+				recorded = append(recorded, l.watched[it.Key()])
+			}
 		}
 	}
 	if changed {
 		l.pruneLocked()
 		l.scheduleLocked()
+	}
+	l.mu.Unlock()
+	if cb != nil {
+		for _, it := range recorded {
+			cb(it)
+		}
 	}
 }
 

@@ -47,5 +47,22 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 		PositionSec: 33,
 		DurationSec: 120,
 	})
+	rt.SyncSession("douyin", "XiaoxiTest", "sessionid=xo_test_cookie")
+
+	sid, surl, err := rt.ProxyStreamURL(ctx, "https://cdn.example.com/demo.mp4", []string{"https://bak.example.com/demo.mp4"}, map[string]string{
+		"Referer": "https://www.bilibili.com/",
+	})
+	if err != nil {
+		t.Fatalf("ProxyStreamURL failed: %v", err)
+	}
+	if sid == "" || surl == "" {
+		t.Fatalf("expected non-empty streamId and streamUrl, got (%q, %q)", sid, surl)
+	}
+	rt.UnregisterStream(sid)
+
+	imgURL := rt.ImageProxyURL("https://p3-pc-sign.douyinpic.com/cover.jpg", "https://www.douyin.com/")
+	if imgURL == "" || imgURL == "https://p3-pc-sign.douyinpic.com/cover.jpg" {
+		t.Fatalf("expected loopback image proxy url, got %q", imgURL)
+	}
 	time.Sleep(120 * time.Millisecond)
 }

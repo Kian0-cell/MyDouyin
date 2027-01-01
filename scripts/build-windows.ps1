@@ -4,6 +4,7 @@ param(
     [ValidateSet('auto', 'amd64', 'arm64', 'all')]
     [string]$Arch = 'auto',
     [switch]$SkipInstaller,
+    [switch]$SkipXoCore,
     [ValidateRange(1, 20)]
     [int]$KeepReleases = 1
 )
@@ -47,6 +48,24 @@ try {
         if ($SkipInstaller) { $buildArgs += '-skip-installer' }
         & go @buildArgs
         if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
+        if (-not $SkipXoCore -and (Test-Path (Join-Path $source 'xo/Cargo.toml')) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Write-Host '==> Building Xo Rust Core (xo_core.dll)...'
+            Push-Location (Join-Path $source 'xo')
+            try {
+                & cargo build --release -j 2 -p xo-ffi
+                if ($LASTEXITCODE -ne 0) { throw 'Xo Rust Core DLL build failed.' }
+            } finally { Pop-Location }
+            $dllPath = Join-Path $source 'xo/target/release/xo_core.dll'
+            if (Test-Path $dllPath) {
+                foreach ($a in $selectedArches) {
+                    $destDir = Join-Path $OutDir "windows-$a"
+                    if (Test-Path $destDir) {
+                        Copy-Item $dllPath (Join-Path $destDir 'xo_core.dll') -Force
+                        Write-Host "    Bundled xo_core.dll -> $destDir"
+                    }
+                }
+            }
+        }
     } finally { Pop-Location }
     $succeeded = $true
     if ($managedOut) {

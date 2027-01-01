@@ -162,6 +162,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/modes/{mode}/feed", get(handle_feed))
         .route("/api/v1/modes/{mode}/detail", get(handle_detail))
         .route("/api/v1/modes/{mode}/comments", get(handle_comments))
+        .route(
+            "/api/v1/modes/{mode}/comments/replies",
+            get(handle_comment_replies),
+        )
+        .route("/api/v1/modes/{mode}/chapter", get(handle_chapter))
+        .route(
+            "/api/v1/tvbox/sources",
+            get(handle_list_tvbox_sources).post(handle_upsert_tvbox_source),
+        )
+        .route(
+            "/api/v1/tvbox/sources/{key}",
+            delete(handle_delete_tvbox_source),
+        )
+        .route("/api/v1/media/register", post(handle_register_media))
         .route("/api/v1/search", get(handle_search))
         .route("/api/v1/search/suggest", get(handle_suggest))
         .route("/api/v1/search/recent", delete(handle_forget_search))
@@ -169,6 +183,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/play/{id}", delete(handle_close_play))
         .route("/api/v1/play/progress", post(handle_progress))
         .route("/api/v1/danmaku", get(handle_danmaku))
+        .route("/api/v1/danmaku/ws", get(handle_danmaku_ws))
         .route("/api/v1/image", get(handle_image))
         .route("/api/v1/silence", get(handle_silence))
         .route(
@@ -344,6 +359,113 @@ async fn handle_comments(
         .await
         .map_err(api_err_response)?;
     Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentRepliesQuery {
+    id: String,
+    comment_id: String,
+    #[serde(default)]
+    cursor: String,
+}
+
+async fn handle_comment_replies(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Query(q): Query<CommentRepliesQuery>,
+) -> ApiResult<xo_protocol::CommentsPage> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let page = provider
+        .comment_replies(&q.id, &q.comment_id, &q.cursor)
+        .await
+        .map_err(api_err_response)?;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChapterQuery {
+    book_id: String,
+    chapter_id: String,
+}
+
+async fn handle_chapter(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Query(q): Query<ChapterQuery>,
+) -> ApiResult<Value> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let ch = provider
+        .chapter(&q.book_id, &q.chapter_id)
+        .await
+        .map_err(api_err_response)?;
+    Ok(Json(ch))
+}
+
+async fn handle_list_tvbox_sources(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "sources": state.providers.tvbox().list_sources() }))
+}
+
+async fn handle_upsert_tvbox_source(
+    State(state): State<Arc<AppState>>,
+    Json(src): Json<xo_providers::tvbox::TvBoxSource>,
+) -> ApiResult<Value> {
+    let list = state
+        .providers
+        .tvbox()
+        .upsert_source(src)
+        .map_err(api_err_response)?;
+    Ok(Json(json!({ "ok": true, "sources": list })))
+}
+
+async fn handle_delete_tvbox_source(
+    State(state): State<Arc<AppState>>,
+    AxumPath(key): AxumPath<String>,
+) -> ApiResult<Value> {
+    let list = state
+        .providers
+        .tvbox()
+        .delete_source(&key)
+        .map_err(api_err_response)?;
+    Ok(Json(json!({ "ok": true, "sources": list })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterMediaRequest {
+    url: String,
+    #[serde(default)]
+    fallback_urls: Vec<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+async fn handle_register_media(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterMediaRequest>,
+) -> ApiResult<Value> {
+    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        return Err(api_err_response(ApiError::bad_request(
+            "media url must start with http:// or https://",
+        )));
+    }
+    let stream_id = state
+        .media
+        .register_stream(req.url, req.fallback_urls, req.headers);
+    let stream_url = format!("{}/media/{}", state.api_base_url, stream_id);
+    Ok(Json(json!({
+        "streamId": stream_id,
+        "streamUrl": stream_url
+    })))
 }
 
 #[derive(Deserialize)]
@@ -750,6 +872,61 @@ async fn handle_events_ws(
     ws.on_upgrade(move |socket| serve_events_ws(socket, rx))
 }
 
+#[derive(Deserialize)]
+struct DanmakuWsQuery {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    room_id: String,
+}
+
+async fn handle_danmaku_ws(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DanmakuWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let rx = state.events.subscribe();
+    let mode = if q.mode.is_empty() {
+        "live".to_string()
+    } else {
+        q.mode
+    };
+    let room_id = q.room_id;
+    ws.on_upgrade(move |socket| serve_danmaku_ws(socket, rx, mode, room_id))
+}
+
+async fn serve_danmaku_ws(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<CoreEvent>,
+    mode: String,
+    room_id: String,
+) {
+    let ready = json!({
+        "type": "ready",
+        "engine": XO_ENGINE_NAME,
+        "mode": mode,
+        "roomId": room_id,
+    });
+    if socket
+        .send(Message::Text(ready.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Ok(ev) = rx.recv().await {
+        if ev.kind == "danmaku" && (ev.mode == mode || mode == "live") {
+            let Ok(txt) = serde_json::to_string(&ev.payload) else {
+                continue;
+            };
+            if socket.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = socket.close().await;
+}
+
 async fn serve_events_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<CoreEvent>) {
     while let Ok(ev) = rx.recv().await {
         let Ok(txt) = serde_json::to_string(&ev) else {
@@ -883,6 +1060,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), 400);
+
+        // 6. Media loopback registration endpoint & TVBox source CRUD.
+        let reg: Value = client
+            .post(format!("{}/api/v1/media/register", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .json(&json!({
+                "url": "https://cdn.example.com/video.mp4",
+                "fallbackUrls": ["https://bak.example.com/video.mp4"],
+                "headers": { "Referer": "https://www.bilibili.com/" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reg["streamUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{}/media/", info.api_base_url)));
+
+        let tv_add: Value = client
+            .post(format!("{}/api/v1/tvbox/sources", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .json(&json!({
+                "key": "xo-demo",
+                "name": "Xo测试源",
+                "api": "https://cms.example/api.php/provide/vod/"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tv_add["ok"], true);
+        assert_eq!(tv_add["sources"][0]["key"], "xo-demo");
+
+        let tv_del: Value = client
+            .delete(format!("{}/api/v1/tvbox/sources/xo-demo", info.api_base_url))
+            .header("X-Xo-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tv_del["sources"].as_array().unwrap().len(), 0);
 
         core.stop();
         let _ = fs::remove_dir_all(&dir);

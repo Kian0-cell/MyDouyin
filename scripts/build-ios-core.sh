@@ -1,24 +1,18 @@
 #!/usr/bin/env bash
-# Build MyDouyinCore.xcframework, the iOS app's Go core (cmd/ioscore), from
-# one libmydouyin_core.a per slice (-buildmode=c-archive) with the header
-# mydouyin_core.h and its module map. Check that the iOS dependency graph has
-# no macOS desktop packages (mygo, purego) and that each archive exports the
-# six MyDouyinCore C functions.
+# Build MyDouyinCore.xcframework for iOS.
+# Defaults to the self-developed Xo Rust Core (scripts/build-xo-core.sh).
+# Pass XO_CORE_ENGINE=go to fall back to the legacy Go core (cmd/ioscore).
 #
 # Usage:
 #   ./scripts/build-ios-core.sh [--out DIR] [--slice device|simulator|maccatalyst]... [--copy-to DIR]
-#
-# device is iphoneos/arm64 (ios-arm64), simulator is iphonesimulator/arm64
-# (ios-arm64-simulator), maccatalyst is the macOS SDK's iOS-on-Mac arm64
-# (ios-arm64-maccatalyst); all three by default. The framework is written to
-# DIR/MyDouyinCore.xcframework (default build.noindex/ios-core); --copy-to
-# also copies it into that directory (e.g. ios/Frameworks).
-#
-# Environment: GO (default: go on PATH, else ~/.local/bin/go).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+if [[ "${XO_CORE_ENGINE:-rust}" != "go" ]]; then
+	exec "$ROOT/scripts/build-xo-core.sh" "$@"
+fi
 
 SLICES=()
 OUT="$ROOT/build.noindex/ios-core"

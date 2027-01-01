@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -196,6 +197,126 @@ func (r *Runtime) ReportProgress(p ProgressPayload) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/play/progress", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Xo-Token", tok)
+		resp, err := r.client.Do(req)
+		if err == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
+}
+
+// ProxyStreamURL registers an upstream media URL (plus fallback CDNs and custom headers)
+// with Xo's pooled HTTP/2 Range loopback proxy and returns the local stream ID and playback URL.
+func (r *Runtime) ProxyStreamURL(ctx context.Context, rawURL string, fallbacks []string, headers map[string]string) (streamID string, streamURL string, err error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return "", "", errors.New("xo: core not active")
+	}
+	payload := struct {
+		URL          string            `json:"url"`
+		FallbackURLs []string          `json:"fallbackUrls,omitempty"`
+		Headers      map[string]string `json:"headers,omitempty"`
+	}{
+		URL:          rawURL,
+		FallbackURLs: fallbacks,
+		Headers:      headers,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/media/register", bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("xo: register media HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		StreamID  string `json:"streamId"`
+		StreamURL string `json:"streamUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", "", err
+	}
+	return out.StreamID, out.StreamURL, nil
+}
+
+// UnregisterStream releases a previously registered loopback stream from Xo's proxy table.
+func (r *Runtime) UnregisterStream(streamID string) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || streamID == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/api/v1/play/"+url.PathEscape(streamID), nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("X-Xo-Token", tok)
+		resp, err := r.client.Do(req)
+		if err == nil && resp != nil {
+			resp.Body.Close()
+		}
+	}()
+}
+
+// ImageProxyURL returns a loopback URL served through Xo's SSRF-guarded bounded LRU image cache.
+func (r *Runtime) ImageProxyURL(rawURL, referer string) string {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || rawURL == "" {
+		return rawURL
+	}
+	q := url.Values{}
+	q.Set("url", rawURL)
+	if referer != "" {
+		q.Set("referer", referer)
+	}
+	q.Set("token", tok)
+	return base + "/api/v1/image?" + q.Encode()
+}
+
+// SyncSession asynchronously mirrors a platform's Cookie header into Xo's AES-256-GCM vault.
+func (r *Runtime) SyncSession(mode, account, cookieHeader string) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || mode == "" || cookieHeader == "" {
+		return
+	}
+	body, err := json.Marshal(struct {
+		Account      string `json:"account,omitempty"`
+		CookieHeader string `json:"cookieHeader"`
+	}{
+		Account:      account,
+		CookieHeader: cookieHeader,
+	})
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/auth/"+url.PathEscape(mode)+"/import", bytes.NewReader(body))
 		if err != nil {
 			return
 		}

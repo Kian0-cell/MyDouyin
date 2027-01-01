@@ -207,17 +207,21 @@ struct CoreStartConfig: Codable, Sendable, Hashable {
     var secretKey: String = ""
 }
 
-/// What `MyDouyinCoreStart` returns: where the API listens and its token.
+/// What `MyDouyinCoreStart` / `XoCoreStart` returns: where the API listens and its token.
 struct CoreEndpoint: Codable, Sendable, Hashable {
     @Lenient var apiBaseUrl: String = ""
     @Lenient var mediaBaseUrl: String = ""
     @Lenient var remoteWebUrl: String = ""
     @Lenient var token: String = ""
     @Lenient var error: String = ""
+    @Lenient var engine: String = ""
+    @Lenient var version: String = ""
 }
 
 struct CoreHealth: Codable, Sendable, Hashable {
     @Lenient var ok: Bool = false
+    @Lenient var engine: String = ""
+    @Lenient var version: String = ""
     @Lenient var version: String = ""
     @Lenient var remoteWebUrl: String = ""
     @Lenient var companionOnline: Bool = false

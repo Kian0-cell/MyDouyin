@@ -23,6 +23,7 @@ import (
 	"douyin/internal/media"
 	"douyin/internal/plugin"
 	"douyin/internal/rr"
+	"douyin/internal/xo"
 	"douyin/internal/yt"
 
 	"github.com/egoist/mygo/ui"
@@ -42,6 +43,21 @@ func (a *app) openHubLog() {
 	}
 	l.SetPause(a.incognitoPause())
 	l.SetSearchRetentionDays(a.effectiveSearchRetentionDays())
+	l.SetOnRecord(func(it hub.Item) {
+		if !xo.Default().Active() || it.ID == "" {
+			return
+		}
+		xo.Default().ReportProgress(xo.ProgressPayload{
+			Source:      string(it.Source),
+			ID:          it.ID,
+			Title:       it.Title,
+			Author:      it.Author,
+			Cover:       it.Cover,
+			PositionSec: int(it.Progress / time.Second),
+			DurationSec: int(it.Duration / time.Second),
+			Episode:     it.Episode,
+		})
+	})
 	a.hub = l
 }
 

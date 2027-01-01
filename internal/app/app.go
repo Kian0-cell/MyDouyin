@@ -7184,6 +7184,16 @@ func restoreDouyinLogin(c *dy.Client, read func() ([]dy.Cookie, error), seed fun
 	}
 	if err := c.SaveCookies(cs); err != nil {
 		log.Printf("dy: startup save failed (%T)", err)
+	} else if xo.Default().Active() && len(cs) > 0 {
+		var parts []string
+		for _, ck := range cs {
+			if ck.Name != "" {
+				parts = append(parts, ck.Name+"="+ck.Value)
+			}
+		}
+		if len(parts) > 0 {
+			xo.Default().SyncSession("douyin", "", strings.Join(parts, "; "))
+		}
 	}
 	return true
 }

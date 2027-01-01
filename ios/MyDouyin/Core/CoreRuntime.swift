@@ -20,9 +20,9 @@ enum CoreRuntimeState: Sendable, Equatable {
     }
 }
 
-/// Starts, trims and stops the in-process Go core through its C ABI
-/// (`MyDouyinCoreStart/Stop/Trim/FreeString`). An external endpoint (a core
-/// started elsewhere, or a test server) skips the C calls.
+/// Starts, trims and stops the in-process Xo Rust core (or legacy Go core) through
+/// its drop-in C ABI (`MyDouyinCoreStart/Stop/Trim/FreeString`). An external endpoint
+/// (a core started elsewhere, or a test server) skips the C calls.
 actor CoreRuntime {
     static let shared = CoreRuntime()
 
@@ -67,6 +67,8 @@ actor CoreRuntime {
             if !endpoint.error.isEmpty {
                 state = .failed(endpoint.error)
             } else {
+                let engineBanner = endpoint.engine.isEmpty ? "go-core" : endpoint.engine
+                NSLog("[CoreRuntime] started engine=%@ version=%@ api=%@", engineBanner, endpoint.version, endpoint.apiBaseUrl)
                 state = .running(endpoint)
                 await ImagePipeline.shared.configure(endpoint: endpoint)
                 observeMemoryWarnings()
