@@ -491,6 +491,7 @@ func (e *xoEngine) Close() error {
 	e.closed = true
 	id := e.id
 	e.id = 0
+	clear(e.surfaces)
 	close(e.stopTicker)
 	e.mu.Unlock()
 

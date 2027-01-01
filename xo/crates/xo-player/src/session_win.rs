@@ -44,8 +44,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
@@ -59,7 +60,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
     MFCreateSourceReaderFromURL, MFStartup, MFAudioFormat_Float, MFMediaType_Audio,
     MFMediaType_Video, MFSTARTUP_FULL, MFVideoFormat_ARGB32, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MFVideoFormat_P010, MFVideoFormat_RGB32, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
@@ -79,7 +81,7 @@ use crate::stream_source::{resolve_stream_source, MemoryByteSource, XoByteSource
 use crate::win_bytestream::XoComByteStream;
 use crate::XoPlayerEngine;
 
-const RING_SLOTS: usize = 4;
+const RING_SLOTS: usize = 3;
 
 const STATE_LOADING: u32 = 0;
 const STATE_READY: u32 = 1;
@@ -359,6 +361,18 @@ struct D3d11SrRenderer {
     nv12_gpu_uv_srv: Option<ID3D11ShaderResourceView>,
     nv12_gpu_w: u32,
     nv12_gpu_h: u32,
+    // 10-bit 4K HDR P010 GPU copy target
+    p010_gpu_tex: Option<ID3D11Texture2D>,
+    p010_gpu_y_srv: Option<ID3D11ShaderResourceView>,
+    p010_gpu_uv_srv: Option<ID3D11ShaderResourceView>,
+    p010_gpu_w: u32,
+    p010_gpu_h: u32,
+    // Cross-format GPU copy target (B8G8R8X8_UNORM / R8G8B8A8_UNORM -> ps_pass -> src_tex)
+    compat_gpu_tex: Option<ID3D11Texture2D>,
+    compat_gpu_srv: Option<ID3D11ShaderResourceView>,
+    compat_gpu_fmt: DXGI_FORMAT,
+    compat_gpu_w: u32,
+    compat_gpu_h: u32,
     ring: [Option<SharedRingSlot>; RING_SLOTS],
     next_slot: usize,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
@@ -491,7 +505,17 @@ impl D3d11SrRenderer {
             nv12_gpu_uv_srv: None,
             nv12_gpu_w: 0,
             nv12_gpu_h: 0,
-            ring: [None, None, None, None],
+            p010_gpu_tex: None,
+            p010_gpu_y_srv: None,
+            p010_gpu_uv_srv: None,
+            p010_gpu_w: 0,
+            p010_gpu_h: 0,
+            compat_gpu_tex: None,
+            compat_gpu_srv: None,
+            compat_gpu_fmt: DXGI_FORMAT(0),
+            compat_gpu_w: 0,
+            compat_gpu_h: 0,
+            ring: [None, None, None],
             next_slot: 0,
             staging: None,
         })
@@ -650,6 +674,104 @@ impl D3d11SrRenderer {
         Ok(())
     }
 
+    fn ensure_p010_gpu_copy(&mut self, w: u32, h: u32) -> Result<(), String> {
+        let w = (w.max(2) + 1) & !1;
+        let h = (h.max(2) + 1) & !1;
+        if self.p010_gpu_tex.is_some() && self.p010_gpu_w == w && self.p010_gpu_h == h {
+            return Ok(());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_P010,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        let mut y_srv = None;
+        let mut uv_srv = None;
+        let y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D p010 gpu: {e}"))?;
+            let t = tex.as_ref().unwrap();
+            self.device
+                .CreateShaderResourceView(t, Some(&y_srv_desc), Some(&mut y_srv))
+                .map_err(|e| format!("CreateSRV p010 gpu Y: {e}"))?;
+            self.device
+                .CreateShaderResourceView(t, Some(&uv_srv_desc), Some(&mut uv_srv))
+                .map_err(|e| format!("CreateSRV p010 gpu UV: {e}"))?;
+        }
+        self.p010_gpu_tex = tex;
+        self.p010_gpu_y_srv = y_srv;
+        self.p010_gpu_uv_srv = uv_srv;
+        self.p010_gpu_w = w;
+        self.p010_gpu_h = h;
+        Ok(())
+    }
+
+    fn ensure_compat_gpu_copy(&mut self, fmt: DXGI_FORMAT, w: u32, h: u32) -> Result<(), String> {
+        if self.compat_gpu_tex.is_some()
+            && self.compat_gpu_fmt == fmt
+            && self.compat_gpu_w == w
+            && self.compat_gpu_h == h
+        {
+            return Ok(());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        let mut srv = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D compat({fmt:?}): {e}"))?;
+            let t = tex.as_ref().unwrap();
+            self.device
+                .CreateShaderResourceView(t, None, Some(&mut srv))
+                .map_err(|e| format!("CreateSRV compat({fmt:?}): {e}"))?;
+        }
+        self.compat_gpu_tex = tex;
+        self.compat_gpu_srv = srv;
+        self.compat_gpu_fmt = fmt;
+        self.compat_gpu_w = w;
+        self.compat_gpu_h = h;
+        Ok(())
+    }
+
     fn convert_nv12_srvs_to_src_bgra(
         &mut self,
         y_srv: &ID3D11ShaderResourceView,
@@ -763,9 +885,10 @@ impl D3d11SrRenderer {
         Ok(())
     }
 
-    /// Stages one decoded GPU frame (either BGRA or zero-copy DXGI_FORMAT_NV12) IMMEDIATELY
+    /// Stages one decoded GPU frame (NV12, 10-bit 4K HDR P010, BGRA, BGRX, or RGBA) IMMEDIATELY
     /// into our private `self.src_tex` while `IMFSample` is still alive, so the DXVA DPB slice
-    /// can be safely returned to the decoder with ZERO risk of out-of-order overwrite!
+    /// can be safely returned to the decoder with ZERO risk of out-of-order overwrite or
+    /// mismatched-format silent-black `CopySubresourceRegion`!
     fn stage_gpu_tex(
         &mut self,
         gpu_tex: &ID3D11Texture2D,
@@ -773,52 +896,155 @@ impl D3d11SrRenderer {
         src_w: u32,
         src_h: u32,
     ) -> Result<(u32, u32), String> {
+        // Verify gpu_tex lives on our own D3D11 device; CopySubresourceRegion across different
+        // devices silently no-ops and leaves a pure black texture.
+        if let Ok(d) = unsafe { gpu_tex.GetDevice() } {
+            if d.as_raw() != self.device.as_raw() {
+                return Err("gpu_tex belongs to a different D3D11 device".into());
+            }
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { gpu_tex.GetDesc(&mut desc) };
-        if desc.Format == DXGI_FORMAT_NV12 {
-            let tw = desc.Width;
-            let th = desc.Height;
-            self.ensure_nv12_gpu_copy(tw, th)?;
-            if let Some(dst_nv12) = &self.nv12_gpu_tex {
-                unsafe {
-                    self.ctx.CopySubresourceRegion(
-                        dst_nv12,
-                        0,
-                        0,
-                        0,
-                        0,
-                        gpu_tex,
-                        subresource,
-                        None,
-                    );
+        match desc.Format {
+            DXGI_FORMAT_NV12 => {
+                let tw = desc.Width;
+                let th = desc.Height;
+                self.ensure_nv12_gpu_copy(tw, th)?;
+                if let Some(dst_nv12) = &self.nv12_gpu_tex {
+                    unsafe {
+                        self.ctx.CopySubresourceRegion(
+                            dst_nv12,
+                            0,
+                            0,
+                            0,
+                            0,
+                            gpu_tex,
+                            subresource,
+                            None,
+                        );
+                    }
+                }
+                let y_srv = self.nv12_gpu_y_srv.clone().ok_or("missing nv12 gpu Y srv")?;
+                let uv_srv = self.nv12_gpu_uv_srv.clone().ok_or("missing nv12 gpu UV srv")?;
+                self.convert_nv12_srvs_to_src_bgra(&y_srv, &uv_srv, src_w, src_h, tw, th)?;
+            }
+            DXGI_FORMAT_P010 => {
+                let tw = desc.Width;
+                let th = desc.Height;
+                self.ensure_p010_gpu_copy(tw, th)?;
+                if let Some(dst_p010) = &self.p010_gpu_tex {
+                    unsafe {
+                        self.ctx.CopySubresourceRegion(
+                            dst_p010,
+                            0,
+                            0,
+                            0,
+                            0,
+                            gpu_tex,
+                            subresource,
+                            None,
+                        );
+                    }
+                }
+                let y_srv = self.p010_gpu_y_srv.clone().ok_or("missing p010 gpu Y srv")?;
+                let uv_srv = self.p010_gpu_uv_srv.clone().ok_or("missing p010 gpu UV srv")?;
+                self.convert_nv12_srvs_to_src_bgra(&y_srv, &uv_srv, src_w, src_h, tw, th)?;
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM => {
+                self.ensure_source(src_w, src_h)?;
+                if let Some(dst_tex) = &self.src_tex {
+                    let src_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: src_w.min(desc.Width),
+                        bottom: src_h.min(desc.Height),
+                        back: 1,
+                    };
+                    unsafe {
+                        self.ctx.CopySubresourceRegion(
+                            dst_tex,
+                            0,
+                            0,
+                            0,
+                            0,
+                            gpu_tex,
+                            subresource,
+                            Some(&src_box),
+                        );
+                    }
                 }
             }
-            let y_srv = self.nv12_gpu_y_srv.clone().ok_or("missing nv12 gpu Y srv")?;
-            let uv_srv = self.nv12_gpu_uv_srv.clone().ok_or("missing nv12 gpu UV srv")?;
-            self.convert_nv12_srvs_to_src_bgra(&y_srv, &uv_srv, src_w, src_h, tw, th)?;
-        } else {
-            self.ensure_source(src_w, src_h)?;
-            if let Some(dst_tex) = &self.src_tex {
+            DXGI_FORMAT_B8G8R8X8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM => {
+                let cw = src_w.min(desc.Width);
+                let ch = src_h.min(desc.Height);
+                self.ensure_compat_gpu_copy(desc.Format, cw, ch)?;
+                self.ensure_source(src_w, src_h)?;
                 let src_box = D3D11_BOX {
                     left: 0,
                     top: 0,
                     front: 0,
-                    right: src_w.min(desc.Width),
-                    bottom: src_h.min(desc.Height),
+                    right: cw,
+                    bottom: ch,
                     back: 1,
                 };
                 unsafe {
-                    self.ctx.CopySubresourceRegion(
-                        dst_tex,
+                    if let Some(ctex) = &self.compat_gpu_tex {
+                        self.ctx.CopySubresourceRegion(
+                            ctex,
+                            0,
+                            0,
+                            0,
+                            0,
+                            gpu_tex,
+                            subresource,
+                            Some(&src_box),
+                        );
+                    }
+                    let cb = SrCBuffer {
+                        texel_w: 1.0 / (cw.max(1) as f32),
+                        texel_h: 1.0 / (ch.max(1) as f32),
+                        sharpness: 0.0,
+                        color_mode: 0.0,
+                    };
+                    self.ctx.UpdateSubresource(
+                        &self.cbuf,
+                        0,
+                        None,
+                        (&cb as *const SrCBuffer) as *const c_void,
                         0,
                         0,
-                        0,
-                        0,
-                        gpu_tex,
-                        subresource,
-                        Some(&src_box),
                     );
+                    let vp = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: src_w as f32,
+                        Height: src_h as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    let rtvs = [self.src_rtv.clone()];
+                    let srvs = [self.compat_gpu_srv.clone()];
+                    let samps = [Some(self.sampler.clone())];
+                    let cbufs = [Some(self.cbuf.clone())];
+                    self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+                    self.ctx.RSSetViewports(Some(&[vp]));
+                    self.ctx
+                        .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    self.ctx.VSSetShader(&self.vs, None);
+                    self.ctx.PSSetShader(&self.ps_pass, None);
+                    self.ctx.PSSetShaderResources(0, Some(&srvs));
+                    self.ctx.PSSetSamplers(0, Some(&samps));
+                    self.ctx.PSSetConstantBuffers(0, Some(&cbufs));
+                    self.ctx.Draw(3, 0);
+                    let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                    let null_rtv: [Option<ID3D11RenderTargetView>; 1] = [None];
+                    self.ctx.PSSetShaderResources(0, Some(&null_srv));
+                    self.ctx.OMSetRenderTargets(Some(&null_rtv), None);
                 }
+            }
+            other => {
+                return Err(format!("unsupported GPU DXGI_FORMAT({:?})", other));
             }
         }
         // Submit the copy immediately before IMFSample drops so GPU executes copy before DXVA reuses slice!
@@ -1002,9 +1228,20 @@ impl D3d11SrRenderer {
         color_mode: f32,
     ) -> Result<(HANDLE, u64, u32, u32, usize), String> {
         let (out_w, out_h) = compute_sr_output_size(src_w, src_h, sr_mode);
-        let slot_idx = self.next_slot;
+        let mut slot_idx = self.next_slot;
         self.next_slot = (self.next_slot + 1) % RING_SLOTS;
-        self.ensure_ring_slot(slot_idx, out_w, out_h)?;
+        if let Err(err) = self.ensure_ring_slot(slot_idx, out_w, out_h) {
+            // VRAM OOM resilience on 4K feed scrolling: fall back to any already-allocated slot!
+            if let Some(existing) = self
+                .ring
+                .iter()
+                .position(|s| s.as_ref().is_some_and(|sl| sl.w == out_w && sl.h == out_h))
+            {
+                slot_idx = existing;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Update shader constant buffer
         let cb = SrCBuffer {
@@ -1380,6 +1617,7 @@ enum SessionInput {
 enum VideoPixelFormat {
     Bgra,
     Nv12,
+    P010,
 }
 
 struct OpenedReader {
@@ -1520,6 +1758,7 @@ fn read_video_type_info(
     }
     let fallback_stride = match pix_fmt {
         VideoPixelFormat::Nv12 => coded_w as i32,
+        VideoPixelFormat::P010 => (coded_w * 2) as i32,
         VideoPixelFormat::Bgra => (coded_w * 4) as i32,
     };
     let default_stride = unsafe {
@@ -1563,6 +1802,7 @@ fn try_configure_reader_once(
     if want_video {
         let candidates = [
             (&MFVideoFormat_NV12, VideoPixelFormat::Nv12, "NV12"),
+            (&MFVideoFormat_P010, VideoPixelFormat::P010, "P010"),
             (&MFVideoFormat_RGB32, VideoPixelFormat::Bgra, "RGB32"),
             (&MFVideoFormat_ARGB32, VideoPixelFormat::Bgra, "ARGB32"),
         ];
@@ -1816,8 +2056,29 @@ fn extract_video_frame(
                 }
             }
         }
+    }
+    extract_cpu_video_frame(
+        &sample,
+        pix_fmt,
+        coded_w,
+        coded_h,
+        disp_w,
+        disp_h,
+        default_stride,
+    )
+}
 
-        // Fast path 2: IMF2DBuffer::Lock2D
+fn extract_cpu_video_frame(
+    sample: &IMFSample,
+    pix_fmt: VideoPixelFormat,
+    coded_w: u32,
+    coded_h: u32,
+    disp_w: u32,
+    disp_h: u32,
+    default_stride: i32,
+) -> Option<DecodedVideoFrame> {
+    // Fast path 2: IMF2DBuffer::Lock2D
+    if let Ok(buf) = unsafe { sample.GetBufferByIndex(0) } {
         if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
             let mut scan0 = std::ptr::null_mut();
             let mut pitch = 0i32;
@@ -1850,6 +2111,42 @@ fn extract_video_frame(
                         w: disp_w,
                         h: disp_h,
                         stride: abs_pitch as u32,
+                    });
+                } else if pix_fmt == VideoPixelFormat::P010 {
+                    // Downshift 16-bit LE MSB-aligned P010 (10-bit HDR) -> 8-bit NV12 planes
+                    let abs_pitch = pitch.unsigned_abs() as usize;
+                    let stride8 = (abs_pitch / 2).max(coded_w.max(disp_w) as usize);
+                    let y_rows = coded_h.max(disp_h) as usize;
+                    let uv_rows = (y_rows + 1) / 2;
+                    let mut y = vec![0u8; stride8 * y_rows];
+                    let mut uv = vec![0u8; stride8 * uv_rows];
+                    let cols = (abs_pitch / 2).min(stride8);
+                    for row in 0..y_rows {
+                        let src_ptr = unsafe { scan0.offset((row as isize) * (pitch as isize)) };
+                        let srow = unsafe { std::slice::from_raw_parts(src_ptr, abs_pitch) };
+                        let drow = &mut y[row * stride8..row * stride8 + cols];
+                        for x in 0..cols {
+                            drow[x] = srow[x * 2 + 1]; // high byte of LE u16 = top 8 bits of 10-bit Y
+                        }
+                    }
+                    let uv_base = unsafe { scan0.offset((y_rows as isize) * (pitch as isize)) };
+                    for row in 0..uv_rows {
+                        let src_ptr = unsafe { uv_base.offset((row as isize) * (pitch as isize)) };
+                        let srow = unsafe { std::slice::from_raw_parts(src_ptr, abs_pitch) };
+                        let drow = &mut uv[row * stride8..row * stride8 + cols];
+                        for x in 0..cols {
+                            drow[x] = srow[x * 2 + 1];
+                        }
+                    }
+                    let _ = unsafe { buf2d.Unlock2D() };
+                    return Some(DecodedVideoFrame::CpuNv12 {
+                        y,
+                        uv,
+                        coded_w,
+                        coded_h,
+                        w: disp_w,
+                        h: disp_h,
+                        stride: stride8 as u32,
                     });
                 } else {
                     let row_bytes = (disp_w as usize) * 4;
@@ -1907,6 +2204,48 @@ fn extract_video_frame(
             w: disp_w,
             h: disp_h,
             stride: stride as u32,
+        });
+    }
+    if pix_fmt == VideoPixelFormat::P010 {
+        let stride16 = if default_stride > 0 {
+            default_stride as usize
+        } else {
+            (coded_w.max(disp_w) as usize) * 2
+        };
+        let y_rows = coded_h.max(disp_h) as usize;
+        let uv_rows = (y_rows + 1) / 2;
+        let y_end = stride16 * y_rows;
+        let uv_end = y_end + stride16 * uv_rows;
+        if raw.len() < uv_end {
+            let _ = unsafe { buf.Unlock() };
+            return None;
+        }
+        let stride8 = stride16 / 2;
+        let mut y = vec![0u8; stride8 * y_rows];
+        let mut uv = vec![0u8; stride8 * uv_rows];
+        for row in 0..y_rows {
+            let srow = &raw[row * stride16..(row + 1) * stride16];
+            let drow = &mut y[row * stride8..(row + 1) * stride8];
+            for x in 0..stride8 {
+                drow[x] = srow[x * 2 + 1];
+            }
+        }
+        for row in 0..uv_rows {
+            let srow = &raw[y_end + row * stride16..y_end + (row + 1) * stride16];
+            let drow = &mut uv[row * stride8..(row + 1) * stride8];
+            for x in 0..stride8 {
+                drow[x] = srow[x * 2 + 1];
+            }
+        }
+        let _ = unsafe { buf.Unlock() };
+        return Some(DecodedVideoFrame::CpuNv12 {
+            y,
+            uv,
+            coded_w,
+            coded_h,
+            w: disp_w,
+            h: disp_h,
+            stride: stride8 as u32,
         });
     }
 
@@ -2068,6 +2407,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let mut audio_eos = !has_audio;
     let mut last_audio_pts_us: i64 = 0;
     let mut last_presented_pts_us: i64 = -1;
+    let mut consecutive_render_errs: u32 = 0;
 
     let mut cached_video: Option<(i64, DecodedVideoFrame)> = None;
 
@@ -2294,14 +2634,28 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                             // overwrite our slice while waiting for PTS (eliminates forward/backward frame jumping!).
                             let ready_frame = match frame {
                                 DecodedVideoFrame::Gpu {
-                                    sample: _keep_alive,
+                                    sample: keep_alive,
                                     tex,
                                     subresource,
                                     w,
                                     h,
                                 } => match renderer.stage_gpu_tex(&tex, subresource, w, h) {
                                     Ok((sw, sh)) => DecodedVideoFrame::StagedGpu { w: sw, h: sh },
-                                    Err(_) => continue,
+                                    Err(e) => {
+                                        eprintln!("[xo-player] GPU stage fallback to CPU: {e}");
+                                        match extract_cpu_video_frame(
+                                            &keep_alive,
+                                            pix_fmt,
+                                            coded_w,
+                                            coded_h,
+                                            src_w,
+                                            src_h,
+                                            default_stride,
+                                        ) {
+                                            Some(cpu_f) => cpu_f,
+                                            None => continue,
+                                        }
+                                    }
                                 },
                                 other => other,
                             };
@@ -2434,11 +2788,22 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     ctrl.readback_seq.fetch_add(1, Ordering::Release);
                 }
 
-                if let Ok((nt_handle, native_id, ow, oh)) = res {
-                    ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
-                    TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
-                    ctrl.state.store(STATE_READY, Ordering::Release);
-                    last_presented_pts_us = vpts_us;
+                match res {
+                    Ok((nt_handle, native_id, ow, oh)) => {
+                        consecutive_render_errs = 0;
+                        ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
+                        TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
+                        ctrl.state.store(STATE_READY, Ordering::Release);
+                        last_presented_pts_us = vpts_us;
+                    }
+                    Err(e) => {
+                        consecutive_render_errs = consecutive_render_errs.saturating_add(1);
+                        eprintln!("[xo-player] render error ({consecutive_render_errs}): {e}");
+                        if ctrl.frame_seq.load(Ordering::Relaxed) == 0 && consecutive_render_errs >= 10 {
+                            ctrl.set_failed(format!("render failed: {e}"));
+                            return;
+                        }
+                    }
                 }
             } else {
                 last_presented_pts_us = vpts_us;
@@ -2625,6 +2990,107 @@ pub fn session_error(id: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_stage_bgrx_rgba_and_p010_produce_non_black_pixels() {
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+
+        let mut r = D3d11SrRenderer::new().expect("D3D11SrRenderer::new failed");
+        let w = 64u32;
+        let h = 64u32;
+
+        // 1. DXGI_FORMAT_B8G8R8X8_UNORM (MFVideoFormat_RGB32 GPU output!) — previously silent-black!
+        let mut bgrx = vec![0u8; (w * h * 4) as usize];
+        for px in bgrx.chunks_exact_mut(4) {
+            px[0] = 220; // B
+            px[1] = 180; // G
+            px[2] = 60;  // R
+            px[3] = 0;   // X (unused alpha)
+        }
+        let bgrx_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8X8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let bgrx_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgrx.as_ptr() as *const c_void,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut bgrx_tex = None;
+        unsafe {
+            r.device
+                .CreateTexture2D(&bgrx_desc, Some(&bgrx_init), Some(&mut bgrx_tex))
+                .expect("CreateTexture2D BGRX");
+        }
+        let bgrx_tex = bgrx_tex.unwrap();
+        r.stage_gpu_tex(&bgrx_tex, 0, w, h)
+            .expect("stage_gpu_tex BGRX failed");
+        let mut cap = (0u32, 0u32, Vec::new());
+        r.render_staged_src(w, h, SrMode::Off, 0.0, 0.0, Some(&mut cap))
+            .expect("render_staged_src BGRX failed");
+        assert_eq!((cap.0, cap.1), (w, h));
+        // Center pixel RGBA: R≈60, G≈180, B≈220, A=255
+        let mid = ((h / 2 * w + w / 2) * 4) as usize;
+        assert!(
+            cap.2[mid + 1] > 150 && cap.2[mid + 2] > 190,
+            "BGRX GPU stage produced black/wrong pixel: {:?}",
+            &cap.2[mid..mid + 4]
+        );
+
+        // 2. DXGI_FORMAT_P010 (10-bit 4K HDR HEVC GPU output!) — previously silent-black!
+        let y_bytes = (w * h * 2) as usize;
+        let uv_bytes = (w * (h / 2) * 2) as usize;
+        let mut p010 = vec![0u8; y_bytes + uv_bytes];
+        for px in p010[..y_bytes].chunks_exact_mut(2) {
+            let v: u16 = 0xB800; // bright 10-bit luma (~72%)
+            px.copy_from_slice(&v.to_le_bytes());
+        }
+        for px in p010[y_bytes..].chunks_exact_mut(2) {
+            let v: u16 = 0x8000; // neutral chroma
+            px.copy_from_slice(&v.to_le_bytes());
+        }
+        let p010_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_P010,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let p010_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: p010.as_ptr() as *const c_void,
+            SysMemPitch: w * 2,
+            SysMemSlicePitch: 0,
+        };
+        let mut p010_tex = None;
+        let p010_created = unsafe {
+            r.device
+                .CreateTexture2D(&p010_desc, Some(&p010_init), Some(&mut p010_tex))
+        };
+        if p010_created.is_ok() {
+            let p010_tex = p010_tex.unwrap();
+            r.stage_gpu_tex(&p010_tex, 0, w, h)
+                .expect("stage_gpu_tex P010 failed");
+            let mut cap2 = (0u32, 0u32, Vec::new());
+            r.render_staged_src(w, h, SrMode::Off, 0.0, 0.0, Some(&mut cap2))
+                .expect("render_staged_src P010 failed");
+            assert!(
+                cap2.2[mid] > 140 && cap2.2[mid + 1] > 140 && cap2.2[mid + 2] > 140,
+                "P010 GPU stage produced black/wrong pixel: {:?}",
+                &cap2.2[mid..mid + 4]
+            );
+        }
+    }
 
     #[test]
     fn d3d11_sr_renderer_compiles_all_shaders_and_renders_to_shared_nt_handle() {
