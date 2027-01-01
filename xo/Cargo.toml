@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xo-protocol",
+    "crates/xo-storage",
+    "crates/xo-media",
+    "crates/xo-providers",
+    "crates/xo-server",
+    "crates/xo-ffi",
+    "crates/xo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["XoDouyin Team"]
+license = "MIT"
+description = "Xo — Self-developed high-performance Rust media core replacing the upstream Go core"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json", "query"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+md-5 = "0.10"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "gzip", "brotli", "deflate", "stream", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+xo-protocol = { path = "crates/xo-protocol" }
+xo-storage = { path = "crates/xo-storage" }
+xo-media = { path = "crates/xo-media" }
+xo-providers = { path = "crates/xo-providers" }
+xo-server = { path = "crates/xo-server" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

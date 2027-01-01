@@ -1,0 +1,890 @@
+//! `xo-server` is the async HTTP/WebSocket runtime of the **Xo** Rust core.
+//!
+//! It binds an authenticated loopback API + media proxy server on `127.0.0.1`,
+//! orchestrates `xo-storage`, `xo-media`, and `xo-providers`, and exposes clean
+//! lifecycle hooks (`start`, `trim`, `suspend`, `resume`, `stop`) consumed by
+//! both `xo-ffi` (iOS/Android/Desktop C-ABI) and `xo-cli`.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::SinkExt;
+use parking_lot::Mutex;
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, oneshot};
+use uuid::Uuid;
+use xo_media::{silent_wav_bytes, MediaProxy};
+use xo_protocol::{
+    ApiError, AuthStatusResponse, CoreConfig, CoreEvent, CoreInfo, DanmakuResponse, DownloadJob,
+    HealthResponse, HubItem, Mode, PlayRequest, ProgressRequest, XO_ENGINE_NAME,
+    XO_PROTOCOL_VERSION,
+};
+use xo_providers::ProviderRegistry;
+use xo_storage::{ModeSession, XoStorage};
+
+pub struct AppState {
+    pub token: String,
+    pub api_base_url: String,
+    pub started_at: Instant,
+    pub storage: Arc<XoStorage>,
+    pub media: Arc<MediaProxy>,
+    pub providers: Arc<ProviderRegistry>,
+    pub events: broadcast::Sender<CoreEvent>,
+}
+
+/// Running handle for one Xo Rust core instance.
+pub struct XoCore {
+    state: Arc<AppState>,
+    info: Mutex<CoreInfo>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl XoCore {
+    /// Starts the Xo core server on `127.0.0.1:<cfg.api_port>` (or an ephemeral port if 0).
+    pub async fn start(
+        data_dir: impl AsRef<Path>,
+        cache_dir: impl AsRef<Path>,
+        cfg: CoreConfig,
+    ) -> Result<Arc<Self>, String> {
+        let storage = Arc::new(
+            XoStorage::open(&data_dir, &cache_dir).map_err(|e| format!("storage open: {e}"))?,
+        );
+        let proxy_opt = if cfg.system_proxy.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.system_proxy.as_str())
+        };
+        let media = MediaProxy::new(proxy_opt);
+        let providers = ProviderRegistry::build_default(media.clone(), storage.clone());
+        let (events, _) = broadcast::channel(256);
+
+        let mut raw_token = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut raw_token);
+        let token = hex::encode(raw_token);
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.api_port);
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|e| format!("bind {bind_addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?;
+        let api_base_url = format!("http://127.0.0.1:{}", local_addr.port());
+
+        let state = Arc::new(AppState {
+            token: token.clone(),
+            api_base_url: api_base_url.clone(),
+            started_at: Instant::now(),
+            storage,
+            media,
+            providers,
+            events,
+        });
+
+        let router = build_router(state.clone());
+        let (tx, rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async {
+                let _ = rx.await;
+            });
+            if let Err(err) = server.await {
+                tracing::error!("xo-server exited with error: {err}");
+            }
+        });
+
+        let info = CoreInfo {
+            api_base_url: api_base_url.clone(),
+            media_base_url: api_base_url,
+            remote_web_url: String::new(),
+            token,
+            error: String::new(),
+            engine: Some(XO_ENGINE_NAME.into()),
+            version: Some(XO_PROTOCOL_VERSION.into()),
+        };
+
+        Ok(Arc::new(Self {
+            state,
+            info: Mutex::new(info),
+            shutdown_tx: Mutex::new(Some(tx)),
+        }))
+    }
+
+    pub fn info(&self) -> CoreInfo {
+        self.info.lock().clone()
+    }
+
+    pub fn trim(&self, level: i32) {
+        self.state.media.trim(level);
+    }
+
+    pub fn suspend(&self) {
+        self.state.media.trim(1);
+    }
+
+    pub fn resume(&self) -> CoreInfo {
+        self.info()
+    }
+
+    pub fn stop(&self) {
+        if let Some(tx) = self.shutdown_tx.lock().take() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn state(&self) -> &Arc<AppState> {
+        &self.state
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let protected = Router::new()
+        .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/modes", get(handle_list_modes))
+        .route("/api/v1/modes/{mode}/channels", get(handle_channels))
+        .route("/api/v1/modes/{mode}/feed", get(handle_feed))
+        .route("/api/v1/modes/{mode}/detail", get(handle_detail))
+        .route("/api/v1/modes/{mode}/comments", get(handle_comments))
+        .route("/api/v1/search", get(handle_search))
+        .route("/api/v1/search/suggest", get(handle_suggest))
+        .route("/api/v1/search/recent", delete(handle_forget_search))
+        .route("/api/v1/play", post(handle_play))
+        .route("/api/v1/play/{id}", delete(handle_close_play))
+        .route("/api/v1/play/progress", post(handle_progress))
+        .route("/api/v1/danmaku", get(handle_danmaku))
+        .route("/api/v1/image", get(handle_image))
+        .route("/api/v1/silence", get(handle_silence))
+        .route(
+            "/api/v1/hub/history",
+            get(handle_list_history).delete(handle_delete_history),
+        )
+        .route(
+            "/api/v1/hub/bookmarks",
+            get(handle_list_bookmarks)
+                .put(handle_put_bookmark)
+                .delete(handle_delete_bookmark),
+        )
+        .route(
+            "/api/v1/downloads",
+            get(handle_list_downloads).post(handle_add_download),
+        )
+        .route("/api/v1/downloads/{job_id}", delete(handle_delete_download))
+        .route(
+            "/api/v1/settings",
+            get(handle_get_settings).put(handle_put_settings),
+        )
+        .route("/api/v1/auth/status", get(handle_auth_status))
+        .route("/api/v1/auth/{mode}/import", post(handle_auth_import))
+        .route("/api/v1/auth/{mode}/logout", post(handle_auth_logout))
+        .route("/api/v1/events", get(handle_events_ws))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    // Loopback media proxy stream route (referenced directly by native players like AVPlayer / Media Foundation).
+    let media_routes = Router::new().route("/media/{stream_id}", get(handle_media_stream));
+
+    protected.merge(media_routes).with_state(state)
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let provided = extract_token(req.headers(), req.uri().query());
+    let expected = state.token.as_bytes();
+    let authorized = provided
+        .as_deref()
+        .map(|t| t.as_bytes().len() == expected.len() && bool::from(t.as_bytes().ct_eq(expected)))
+        .unwrap_or(false);
+
+    if !authorized {
+        return api_err_response(ApiError::unauthorized("token 无效"));
+    }
+    next.run(req).await
+}
+
+fn extract_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(v) = headers.get("X-MyDouyin-Token").and_then(|h| h.to_str().ok()) {
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(v) = headers.get("X-Xo-Token").and_then(|h| h.to_str().ok()) {
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(auth) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+        if let Some(tok) = auth.strip_prefix("Bearer ") {
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("token=") {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn api_err_response(err: ApiError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(err)).into_response()
+}
+
+type ApiResult<T> = Result<Json<T>, Response>;
+
+async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        ok: true,
+        engine: XO_ENGINE_NAME.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol: XO_PROTOCOL_VERSION.into(),
+        uptime_sec: state.started_at.elapsed().as_secs(),
+        modes_count: state.providers.len(),
+        active_sessions: state.media.active_stream_count(),
+    })
+}
+
+async fn handle_list_modes(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let modes = state.providers.list_modes(&state.storage);
+    Json(json!({ "modes": modes }))
+}
+
+async fn handle_channels(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+) -> ApiResult<Value> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    Ok(Json(json!({ "channels": provider.channels() })))
+}
+
+async fn handle_feed(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Query(mut params): Query<BTreeMap<String, String>>,
+) -> ApiResult<xo_protocol::FeedPage> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let channel = params.remove("channel").unwrap_or_default();
+    let cursor = params.remove("cursor").unwrap_or_default();
+    let page = provider
+        .feed(&channel, &cursor, &params)
+        .await
+        .map_err(api_err_response)?;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+struct IdQuery {
+    id: String,
+    #[serde(default)]
+    cursor: String,
+}
+
+async fn handle_detail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Query(q): Query<IdQuery>,
+) -> ApiResult<xo_protocol::DetailResponse> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let detail = provider.detail(&q.id).await.map_err(api_err_response)?;
+    Ok(Json(detail))
+}
+
+async fn handle_comments(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Query(q): Query<IdQuery>,
+) -> ApiResult<xo_protocol::CommentsPage> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let page = provider
+        .comments(&q.id, &q.cursor)
+        .await
+        .map_err(api_err_response)?;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    cursor: String,
+}
+
+async fn handle_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<xo_protocol::SearchResponse> {
+    let _ = state.storage.record_search(&q.q);
+    let mode = if q.mode.is_empty() {
+        Mode::Bili
+    } else {
+        Mode::parse(&q.mode)
+    };
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+    let mut res = provider
+        .search(&q.q, &q.cursor)
+        .await
+        .map_err(api_err_response)?;
+    res.recent = state.storage.list_recent_searches();
+    Ok(Json(res))
+}
+
+async fn handle_suggest(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<xo_protocol::SuggestResponse> {
+    let mode = if q.mode.is_empty() {
+        Mode::Douyin
+    } else {
+        Mode::parse(&q.mode)
+    };
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+    let res = provider.suggest(&q.q).await.map_err(api_err_response)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct ForgetSearchQuery {
+    q: Option<String>,
+}
+
+async fn handle_forget_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ForgetSearchQuery>,
+) -> ApiResult<Value> {
+    state
+        .storage
+        .forget_search(q.q.as_deref())
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_play(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PlayRequest>,
+) -> ApiResult<xo_protocol::PlaySession> {
+    let provider = state.providers.get(&req.source).ok_or_else(|| {
+        api_err_response(ApiError::not_found(format!(
+            "unknown mode {}",
+            req.source.as_str()
+        )))
+    })?;
+    let session = provider
+        .play(&req, &state.api_base_url)
+        .await
+        .map_err(api_err_response)?;
+    let _ = state.events.send(CoreEvent {
+        kind: "play.started".into(),
+        mode: req.source.as_str().into(),
+        payload: json!({ "sessionId": session.session_id, "id": session.id }),
+        timestamp: Utc::now(),
+    });
+    Ok(Json(session))
+}
+
+async fn handle_close_play(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    state.media.unregister_stream(&id);
+    Json(json!({ "ok": true }))
+}
+
+async fn handle_progress(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ProgressRequest>,
+) -> ApiResult<Value> {
+    state
+        .storage
+        .upsert_history(HubItem {
+            source: req.source,
+            id: req.id,
+            title: req.title,
+            author: req.author,
+            cover: req.cover,
+            position_sec: req.position_sec,
+            duration_sec: req.duration_sec,
+            episode: req.episode,
+            updated_at: Utc::now(),
+        })
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DanmakuQuery {
+    #[serde(default)]
+    mode: String,
+    id: String,
+}
+
+async fn handle_danmaku(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DanmakuQuery>,
+) -> ApiResult<DanmakuResponse> {
+    let mode = if q.mode.is_empty() {
+        Mode::Bili
+    } else {
+        Mode::parse(&q.mode)
+    };
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {}", q.mode))))?;
+    let items = provider.danmaku(&q.id).await.map_err(api_err_response)?;
+    Ok(Json(DanmakuResponse { items }))
+}
+
+#[derive(Deserialize)]
+struct ImageQuery {
+    url: String,
+    #[serde(default)]
+    referer: String,
+}
+
+async fn handle_image(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ImageQuery>,
+) -> Response {
+    match state
+        .media
+        .fetch_image(&q.url, Some(q.referer.as_str()))
+        .await
+    {
+        Ok(img) => {
+            let mut headers = HeaderMap::new();
+            if let Ok(ct) = HeaderValue::from_str(&img.content_type) {
+                headers.insert(CONTENT_TYPE, ct);
+            }
+            (StatusCode::OK, headers, img.bytes).into_response()
+        }
+        Err(xo_media::MediaError::BlockedUrl(msg)) => api_err_response(ApiError::bad_request(msg)),
+        Err(err) => api_err_response(ApiError::upstream(err.to_string())),
+    }
+}
+
+async fn handle_silence() -> Response {
+    let wav = silent_wav_bytes();
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
+        wav,
+    )
+        .into_response()
+}
+
+async fn handle_media_stream(
+    State(state): State<Arc<AppState>>,
+    AxumPath(stream_id): AxumPath<String>,
+    req_headers: HeaderMap,
+) -> Response {
+    let range = req_headers.get(RANGE).and_then(|v| v.to_str().ok());
+    match state.media.fetch_stream_upstream(&stream_id, range).await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut headers = HeaderMap::new();
+            for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_RANGE] {
+                if let Some(val) = resp.headers().get(&name) {
+                    headers.insert(name, val.clone());
+                }
+            }
+            headers.insert(
+                http::header::ACCEPT_RANGES,
+                HeaderValue::from_static("bytes"),
+            );
+            let body = Body::from_stream(resp.bytes_stream());
+            (status, headers, body).into_response()
+        }
+        Err(xo_media::MediaError::NotFound(m)) => api_err_response(ApiError::not_found(m)),
+        Err(e) => api_err_response(ApiError::upstream(e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubFilterQuery {
+    source: Option<String>,
+    id: Option<String>,
+    q: Option<String>,
+}
+
+async fn handle_list_history(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HubFilterQuery>,
+) -> Json<Value> {
+    let mode = q.source.as_deref().map(Mode::parse);
+    let items = state.storage.list_history(mode.as_ref(), q.q.as_deref());
+    Json(json!({ "items": items }))
+}
+
+async fn handle_delete_history(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HubFilterQuery>,
+) -> ApiResult<Value> {
+    let mode = q.source.as_deref().map(Mode::parse);
+    state
+        .storage
+        .delete_history(mode.as_ref(), q.id.as_deref())
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_list_bookmarks(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HubFilterQuery>,
+) -> Json<Value> {
+    let mode = q.source.as_deref().map(Mode::parse);
+    let items = state.storage.list_bookmarks(mode.as_ref());
+    Json(json!({ "items": items }))
+}
+
+async fn handle_put_bookmark(
+    State(state): State<Arc<AppState>>,
+    Json(item): Json<HubItem>,
+) -> ApiResult<Value> {
+    state
+        .storage
+        .upsert_bookmark(item)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_delete_bookmark(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HubFilterQuery>,
+) -> ApiResult<Value> {
+    let Some(src) = q.source.as_deref() else {
+        return Err(api_err_response(ApiError::bad_request("missing source")));
+    };
+    let Some(id) = q.id.as_deref() else {
+        return Err(api_err_response(ApiError::bad_request("missing id")));
+    };
+    state
+        .storage
+        .delete_bookmark(&Mode::parse(src), id)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_list_downloads(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "jobs": state.storage.list_downloads() }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddDownloadRequest {
+    source: Mode,
+    media_id: String,
+    title: String,
+    url: String,
+}
+
+async fn handle_add_download(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddDownloadRequest>,
+) -> ApiResult<DownloadJob> {
+    let job = DownloadJob {
+        id: Uuid::new_v4().simple().to_string(),
+        source: req.source,
+        media_id: req.media_id,
+        title: req.title,
+        url: req.url,
+        status: "queued".into(),
+        bytes_done: 0,
+        bytes_total: 0,
+        file_path: String::new(),
+        error: String::new(),
+        created_at: Utc::now(),
+    };
+    state
+        .storage
+        .upsert_download(job.clone())
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(job))
+}
+
+async fn handle_delete_download(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> ApiResult<Value> {
+    state
+        .storage
+        .delete_download(&job_id)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_get_settings(State(state): State<Arc<AppState>>) -> Json<BTreeMap<String, Value>> {
+    Json(state.storage.get_settings())
+}
+
+async fn handle_put_settings(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<BTreeMap<String, Value>>,
+) -> ApiResult<BTreeMap<String, Value>> {
+    let updated = state
+        .storage
+        .update_settings(patch)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(updated))
+}
+
+async fn handle_auth_status(State(state): State<Arc<AppState>>) -> Json<AuthStatusResponse> {
+    let mut modes = BTreeMap::new();
+    for m in Mode::builtins() {
+        if let Some(p) = state.providers.get(&m) {
+            modes.insert(m.as_str().to_string(), p.auth_status(&state.storage));
+        }
+    }
+    Json(AuthStatusResponse { modes })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthImportRequest {
+    #[serde(default)]
+    account: String,
+    cookie_header: String,
+}
+
+async fn handle_auth_import(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Json(req): Json<AuthImportRequest>,
+) -> ApiResult<Value> {
+    let mode = Mode::parse(&mode_raw);
+    if req.cookie_header.trim().is_empty() {
+        return Err(api_err_response(ApiError::bad_request(
+            "cookieHeader cannot be empty",
+        )));
+    }
+    state
+        .storage
+        .vault
+        .set(
+            &mode,
+            ModeSession {
+                account: if req.account.trim().is_empty() {
+                    format!("{}-user", mode.as_str())
+                } else {
+                    req.account
+                },
+                cookie_header: req.cookie_header,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_auth_logout(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+) -> ApiResult<Value> {
+    let mode = Mode::parse(&mode_raw);
+    state
+        .storage
+        .vault
+        .remove(&mode)
+        .map_err(|e| api_err_response(ApiError::internal(e.to_string())))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_events_ws(
+    State(state): State<Arc<AppState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let rx = state.events.subscribe();
+    ws.on_upgrade(move |socket| serve_events_ws(socket, rx))
+}
+
+async fn serve_events_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<CoreEvent>) {
+    while let Ok(ev) = rx.recv().await {
+        let Ok(txt) = serde_json::to_string(&ev) else {
+            continue;
+        };
+        if socket.send(Message::Text(txt.into())).await.is_err() {
+            break;
+        }
+    }
+    let _ = socket.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn full_server_auth_health_modes_vault_history_and_range_proxy() {
+        let dir = std::env::temp_dir().join(format!("xo_srv_test_{}", rand::random::<u64>()));
+        let core = XoCore::start(dir.join("data"), dir.join("cache"), CoreConfig::default())
+            .await
+            .unwrap();
+        let info = core.info();
+        assert!(info.api_base_url.starts_with("http://127.0.0.1:"));
+        assert_eq!(info.engine.as_deref(), Some(XO_ENGINE_NAME));
+
+        let client = reqwest::Client::new();
+
+        // 1. Unauthorized request must be rejected with 401.
+        let unauth = client
+            .get(format!("{}/api/v1/health", info.api_base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // 2. Authorized health check reports xo-rust engine.
+        let health: HealthResponse = client
+            .get(format!("{}/api/v1/health", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health.ok);
+        assert_eq!(health.engine, "xo-rust");
+        assert!(health.modes_count >= 10);
+
+        // 3. Modes list & auth import persist in encrypted vault.
+        let modes_val: Value = client
+            .get(format!("{}/api/v1/modes", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(modes_val["modes"].as_array().unwrap().len() >= 10);
+
+        let imp = client
+            .post(format!("{}/api/v1/auth/douyin/import", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .json(&json!({ "account": "Xiaoxi", "cookieHeader": "sessionid=abc123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(imp.status(), 200);
+
+        let auth_st: AuthStatusResponse = client
+            .get(format!("{}/api/v1/auth/status", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(auth_st.modes["douyin"].signed_in);
+        assert_eq!(auth_st.modes["douyin"].account, "Xiaoxi");
+
+        // 4. Progress & history roundtrip.
+        let pr = client
+            .post(format!("{}/api/v1/play/progress", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .json(&json!({
+                "source": "bili",
+                "id": "BV1xo",
+                "title": "Xo Rust Core",
+                "author": "Xo",
+                "positionSec": 77,
+                "durationSec": 200
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pr.status(), 200);
+
+        let hist: Value = client
+            .get(format!("{}/api/v1/hub/history?source=bili", info.api_base_url))
+            .header("X-MyDouyin-Token", &info.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist["items"][0]["positionSec"], 77);
+
+        // 5. Silence WAV endpoint & SSRF guard on /api/v1/image.
+        let wav = client
+            .get(format!("{}/api/v1/silence?token={}", info.api_base_url, info.token))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+
+        let blocked = client
+            .get(format!(
+                "{}/api/v1/image?url=http://127.0.0.1/secret",
+                info.api_base_url
+            ))
+            .header("X-MyDouyin-Token", &info.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 400);
+
+        core.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

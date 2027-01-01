@@ -1,0 +1,258 @@
+//! `xo-ffi` exposes the C-ABI static/dynamic library interface for the **Xo** Rust core.
+//!
+//! Exports both native **`XoCore*`** symbols and 100% drop-in compatible
+//! **`MyDouyinCore*`** symbols so iOS (`MyDouyinCore.xcframework`), Android TV,
+//! and Desktop hosts can swap out the upstream Go core with zero client code changes.
+
+use std::ffi::{c_char, c_int, CStr, CString};
+use std::panic::catch_unwind;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use tokio::runtime::Runtime;
+use xo_protocol::{CoreConfig, CoreInfo, XO_ENGINE_NAME, XO_PROTOCOL_VERSION};
+use xo_server::XoCore;
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static RUNNING: Mutex<Option<Arc<XoCore>>> = Mutex::new(None);
+
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("xo-core")
+            .enable_all()
+            .build()
+            .expect("failed to build Xo tokio runtime")
+    })
+}
+
+fn cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn to_c_string(s: String) -> *mut c_char {
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new("{}").unwrap())
+        .into_raw()
+}
+
+fn info_json(info: CoreInfo) -> String {
+    serde_json::to_string(&info).unwrap_or_else(|_| r#"{"error":"json marshal failed"}"#.into())
+}
+
+fn start_inner(data_dir: String, cache_dir: String, config_json: String) -> String {
+    let mut guard = RUNNING.lock();
+    if let Some(existing) = guard.as_ref() {
+        return info_json(existing.info());
+    }
+    let cfg: CoreConfig = if config_json.trim().is_empty() {
+        CoreConfig::default()
+    } else {
+        match serde_json::from_str(&config_json) {
+            Ok(c) => c,
+            Err(e) => {
+                return info_json(CoreInfo {
+                    error: format!("configJson: {e}"),
+                    ..Default::default()
+                });
+            }
+        }
+    };
+
+    match runtime().block_on(XoCore::start(data_dir, cache_dir, cfg)) {
+        Ok(core) => {
+            let info = core.info();
+            *guard = Some(core);
+            info_json(info)
+        }
+        Err(err) => info_json(CoreInfo {
+            error: err,
+            ..Default::default()
+        }),
+    }
+}
+
+fn stop_inner() {
+    let mut guard = RUNNING.lock();
+    if let Some(core) = guard.take() {
+        core.stop();
+    }
+}
+
+fn trim_inner(level: c_int) {
+    let core = RUNNING.lock().clone();
+    if let Some(c) = core {
+        c.trim(level as i32);
+    }
+}
+
+fn suspend_inner() {
+    let core = RUNNING.lock().clone();
+    if let Some(c) = core {
+        c.suspend();
+    }
+}
+
+fn resume_inner() -> String {
+    let core = RUNNING.lock().clone();
+    match core {
+        Some(c) => info_json(c.resume()),
+        None => info_json(CoreInfo {
+            error: "core not running".into(),
+            ..Default::default()
+        }),
+    }
+}
+
+// ============================================================================
+// Native Xo C-ABI exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreStart(
+    data_dir: *const c_char,
+    cache_dir: *const c_char,
+    config_json: *const c_char,
+) -> *mut c_char {
+    let out = catch_unwind(|| {
+        start_inner(
+            cstr_to_string(data_dir),
+            cstr_to_string(cache_dir),
+            cstr_to_string(config_json),
+        )
+    })
+    .unwrap_or_else(|_| {
+        info_json(CoreInfo {
+            error: "xo core panic".into(),
+            ..Default::default()
+        })
+    });
+    to_c_string(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreStop() {
+    let _ = catch_unwind(stop_inner);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreTrim(level: c_int) {
+    let _ = catch_unwind(|| trim_inner(level));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreSuspend() {
+    let _ = catch_unwind(suspend_inner);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreResume() -> *mut c_char {
+    let out = catch_unwind(resume_inner).unwrap_or_else(|_| {
+        info_json(CoreInfo {
+            error: "xo core panic".into(),
+            ..Default::default()
+        })
+    });
+    to_c_string(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreFreeString(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoCoreVersion() -> *mut c_char {
+    to_c_string(format!(
+        "{}/{} ({})",
+        XO_ENGINE_NAME,
+        env!("CARGO_PKG_VERSION"),
+        XO_PROTOCOL_VERSION
+    ))
+}
+
+// ============================================================================
+// Drop-in MyDouyinCore C-ABI compatibility exports (replaces cmd/ioscore & cmd/tvcore)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreStart(
+    data_dir: *const c_char,
+    cache_dir: *const c_char,
+    config_json: *const c_char,
+) -> *mut c_char {
+    XoCoreStart(data_dir, cache_dir, config_json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreStop() {
+    XoCoreStop()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreTrim(level: c_int) {
+    XoCoreTrim(level)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreSuspend() {
+    XoCoreSuspend()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreResume() -> *mut c_char {
+    XoCoreResume()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn MyDouyinCoreFreeString(ptr: *mut c_char) {
+    XoCoreFreeString(ptr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn ffi_dropin_lifecycle_works_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("xo_ffi_test_{}", rand::random::<u64>()));
+        let data = CString::new(dir.join("data").to_string_lossy().as_ref()).unwrap();
+        let cache = CString::new(dir.join("cache").to_string_lossy().as_ref()).unwrap();
+        let cfg = CString::new(r#"{"deviceName":"XoFFITest"}"#).unwrap();
+
+        let raw = MyDouyinCoreStart(data.as_ptr(), cache.as_ptr(), cfg.as_ptr());
+        assert!(!raw.is_null());
+        let json_str = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        MyDouyinCoreFreeString(raw);
+
+        let info: CoreInfo = serde_json::from_str(&json_str).unwrap();
+        assert!(info.error.is_empty(), "unexpected error: {}", info.error);
+        assert!(info.api_base_url.starts_with("http://127.0.0.1:"));
+        assert_eq!(info.engine.as_deref(), Some("xo-rust"));
+
+        MyDouyinCoreTrim(1);
+        MyDouyinCoreSuspend();
+
+        let resumed_ptr = MyDouyinCoreResume();
+        let resumed_str = unsafe { CStr::from_ptr(resumed_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        MyDouyinCoreFreeString(resumed_ptr);
+        let resumed: CoreInfo = serde_json::from_str(&resumed_str).unwrap();
+        assert_eq!(resumed.api_base_url, info.api_base_url);
+
+        MyDouyinCoreStop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
