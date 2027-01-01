@@ -1,12 +1,13 @@
-## v0.3.67
+## v0.3.68
 
-- **自研 Xo Rust 内核升级至 `0.2.0`（Route A Phase 1 + Phase 2 全面落地）**：
-  - **Rust HTTP/2 双路径视频流代理**：新增 256 KiB VOD 首包缓存、HLS 分片重写、`HEAD` 预检与自动 Fallback CDN 切换；纯 VOD / 音频 / 透传流直连 Xo Rust 回环代理，Windows `SplitMP4Audio` 等流媒体通过 `xoRelayRoundTripper` 透明复用 Rust HTTP/2 连接池（完整保留 2x 变速不变调与全部解码兼容），内网流自动跳过、异常零感知回退。
-  - **全平台 56 MiB 零 GC Rust 封面缓存**：抖音、B站、红果短剧、番茄小说、聚合直播（国内 CDN）、人人视频、TVBox、喜马拉雅封面全部优先经 Xo Rust HTTP/2 LRU 缓存拉取，显著降低 Go 堆分配与 GC 抖动。
-  - **桌面端热搜与 Hub 数据同步**：抖音热搜、Hub 收藏书签与历史搜索接入 Xo Rust 内核，设置页实时展示 `xo-rust/0.2.0 (xo-1)` 状态、累计流代理流量（`bytesProxied`）、56 MiB 封面命中率与纯 Rust 签名计数。
-- **播放器交互优化**：
-  - 抖音视频音乐标签上移至左下角作者信息上方，避免遮挡右侧互动栏并消除多余简介行占用。
-- **跨平台修复**：
-  - 本地自研 `third_party/mygo` 补齐 Linux GStreamer `video.SetVolumeBoost` 增益接口，恢复 Linux CI 全量通过，同时 100% 完整保留本地魔改的 4K 超分、2K/4K 稳帧、WASAPI 音频与 Smooth SMTC。
-- **热更新自动同步新版 `xo_core.dll`**：
-  - Windows 老版本热更新至 `v0.3.67` 时自动从 Cloudflare R2（`xo.976896.xyz`）静默下载并原子替换为 `xo-rust/0.2.0` 版 `xo_core.dll`。
+- **自研 Xo Rust 内核全面进化至 `0.6.0`（路线 A 阶段 3 / 4 / 5 + 实验性 Rust 播放器 `xo-player` 落地）**：
+  - **新建 `xo-player` Rust 桌面端音视频播放器引擎（灰度实验）**：基于 `windows-rs` 直调 Media Foundation 硬件解码（DXGI Manager + HW Transforms）、D3D11 **10-Tap / 14-Tap 4K 超分 HLSL 着色器**、WASAPI 共享模式低延迟音频 + 纯 Rust **10 段 ISO EQ / WSOLA 变速不变调**、**CENC / DASH fMP4 / FLV / MPEG-TS** 流媒体转封装、**Smooth 兼容 SMTC（高清 PNG Logo）**与零 AI 原生 **WinRT 硬字幕 OCR**。已在「设置 → 播放与弹幕」新增 **Xo Rust 播放器（实验）** 灰度开关（默认关闭，随时无损回切 Go 播放器）。
+  - **Rust 多线程分片 + 断点续传下载引擎**：支持 `HEAD`/`Range` 自动探测、4 线程并发分片写入、`.part.xo.json` 检查点断点续传与原子重命名，桌面端下载已无缝接入。
+  - **四平台直播 WebSocket 弹幕枢纽 (`LiveRoomHub`)**：纯 Rust 实现 B站（16B 大端 + zlib/brotli + 30s 心跳）、斗鱼（STT 帧 + 45s `mrkl` 心跳）、虎牙（Tars + `uri=1400` zlib 解压 + 60s 心跳）、抖音（`PushFrame` + gzip + `WebcastChatMessage` + ACK）长连接与多端共享连接池。
+  - **B 站与抖音高频读/写引擎全面入 Rust**：B 站 WBI C-ABI 签名（< 4 µs）、热门/排行榜流、多分段 6 分钟 Protobuf 弹幕解码、SponsorBlock 10 分钟前缀桶缓存、评论与楼中楼回复、以及抖音/B 站点赞/投币/收藏/关注/发评统一写接口与双平台 AES-256-GCM 密库同步。
+  - **红果短剧 / 番茄小说 / TVBox（JSON + XML）/ 喜马拉雅全栈 Rust 化**：新增喜马拉雅原生 Rust 引擎（专辑/声音流/评论/文稿/搜索），补齐 TVBox 传统 XML 源解析与全平台搜索联想/收藏接口。
+- **设置界面全面重构（零液态玻璃）与私信/评论回复修复**：
+  - 设置页去除液态玻璃，重构为三段式左侧导航（观影与平台 / 界面与效率 / 网络与系统），新增页内胶囊分组筛选、Cloudflare R2 网络归组与实时 Xo Rust 内核遥测。
+  - 修复 WebView2 30 秒冷销毁后抖音私信与评论回复失败问题（异步轮询懒加载 Webpack 模块、对话/草稿保活、自动 Cookie 同步恢复，并升级零液态玻璃胶囊私信输入框）。
+- **热更新自动同步新版 `xo_core.dll`（`0.6.0`）**：
+  - Windows 老版本热更新至 `v0.3.68` 时自动从 Cloudflare R2（`xo.976896.xyz`）静默下载并原子替换为 `xo-rust/0.6.0` 版 `xo_core.dll`。
