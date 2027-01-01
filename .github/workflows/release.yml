@@ -47,7 +47,7 @@ jobs:
         shell: bash
         run: |
           cd xo
-          cargo build --release -p xo-ffi
+          cargo build --release -j 2 -p xo-ffi
           ls -lh target/release/xo_core.dll
 
       - name: Build XoDouyin (${{ matrix.platform }})
