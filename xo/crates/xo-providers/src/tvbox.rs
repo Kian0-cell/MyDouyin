@@ -9,13 +9,15 @@ use std::fs;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use xo_media::MediaProxy;
 use xo_protocol::{
-    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, MediaCard, Mode, ModeInfo,
-    PlayRequest, PlaySession, Route, SearchResponse, SuggestResponse,
+    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, HubItem, InteractRequest,
+    InteractResponse, MediaCard, Mode, ModeInfo, PlayRequest, PlaySession, Route, SearchResponse,
+    SuggestResponse,
 };
 use xo_storage::{write_atomic, XoStorage};
 
@@ -126,6 +128,9 @@ impl TvBoxProvider {
             .text()
             .await
             .map_err(|e| ApiError::upstream(format!("tvbox read failed: {e}")))?;
+        if text.trim_start().starts_with('<') {
+            return Ok(parse_cms_xml_to_json(&text));
+        }
         serde_json::from_str::<Value>(&text)
             .map_err(|e| ApiError::upstream(format!("tvbox json parse failed: {e}")))
     }
@@ -343,6 +348,122 @@ impl ModeProvider for TvBoxProvider {
             danmaku_supported: false,
         })
     }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        let action = req.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "collect" => {
+                self.storage
+                    .upsert_bookmark(HubItem {
+                        source: Mode::TVBox,
+                        id: req.id.clone(),
+                        title: req.target_id.clone(),
+                        updated_at: Utc::now(),
+                        ..Default::default()
+                    })
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已收藏影视".into(),
+                })
+            }
+            "uncollect" => {
+                self.storage
+                    .delete_bookmark(&Mode::TVBox, &req.id)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已取消收藏".into(),
+                })
+            }
+            other => Err(ApiError::bad_request(format!(
+                "unsupported tvbox interact action '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Converts legacy MacCMS XML (`<rss><list pagecount="..."><video>...</video></list></rss>`)
+/// into the same JSON envelope shape expected by `parse_cms_list` / `detail`.
+pub fn parse_cms_xml_to_json(xml: &str) -> Value {
+    let mut list = Vec::new();
+    let mut cursor = xml;
+    while let Some(vstart) = cursor.find("<video>") {
+        let rest = &cursor[vstart + "<video>".len()..];
+        let Some(vend) = rest.find("</video>") else {
+            break;
+        };
+        let block = &rest[..vend];
+        cursor = &rest[vend + "</video>".len()..];
+
+        let id = xml_tag_text(block, "id").unwrap_or_default();
+        let name = xml_tag_text(block, "name").unwrap_or_default();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let mut froms = Vec::new();
+        let mut urls = Vec::new();
+        let mut dcur = block;
+        while let Some(dstart) = dcur.find("<dd") {
+            let drest = &dcur[dstart..];
+            let Some(gt) = drest.find('>') else { break };
+            let head = &drest[..gt];
+            let after = &drest[gt + 1..];
+            let Some(dend) = after.find("</dd>") else {
+                break;
+            };
+            let flag = extract_xml_attr(head, "flag").unwrap_or_else(|| "默认线路".into());
+            let body = strip_cdata(&after[..dend]);
+            if !body.is_empty() {
+                froms.push(flag);
+                urls.push(body);
+            }
+            dcur = &after[dend + "</dd>".len()..];
+        }
+        list.push(json!({
+            "vod_id": id,
+            "vod_name": name,
+            "type_name": xml_tag_text(block, "type").unwrap_or_default(),
+            "vod_pic": xml_tag_text(block, "pic").unwrap_or_default(),
+            "vod_remarks": xml_tag_text(block, "note").unwrap_or_default(),
+            "vod_year": xml_tag_text(block, "year").unwrap_or_default(),
+            "vod_area": xml_tag_text(block, "area").unwrap_or_default(),
+            "vod_actor": xml_tag_text(block, "actor").unwrap_or_default(),
+            "vod_content": xml_tag_text(block, "des").unwrap_or_default(),
+            "vod_play_from": froms.join("$$$"),
+            "vod_play_url": urls.join("$$$"),
+        }));
+    }
+    json!({
+        "pagecount": 1,
+        "list": list,
+    })
+}
+
+fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = block.find(&open)? + open.len();
+    let e = block[s..].find(&close)?;
+    Some(strip_cdata(&block[s..s + e]))
+}
+
+fn extract_xml_attr(head: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let s = head.find(&needle)? + needle.len();
+    let e = head[s..].find('"')?;
+    Some(head[s..s + e].trim().to_string())
+}
+
+fn strip_cdata(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix("<![CDATA[").and_then(|x| x.strip_suffix("]]>")) {
+        inner.trim().to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 fn split_tvbox_id(id: &str) -> (Option<&str>, &str) {
@@ -496,5 +617,25 @@ mod tests {
         assert_eq!(list[0].name, "测试影视源");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_legacy_maccms_xml_sources() {
+        let xml = r#"<rss><list pagecount="1"><video>
+            <id>88</id><name><![CDATA[流浪地球2]]></name><type>科幻</type>
+            <pic>https://img.example/1.jpg</pic><note>4K蓝光</note>
+            <dl><dd flag="极速M3U8"><![CDATA[正片$https://cdn.example/earth2.m3u8]]></dd></dl>
+        </video></list></rss>"#;
+        let v = parse_cms_xml_to_json(xml);
+        let cards = parse_cms_list("xmlsrc", &v);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "xmlsrc::88");
+        assert_eq!(cards[0].title, "流浪地球2");
+        let routes = parse_cms_play_routes(
+            v["list"][0]["vod_play_from"].as_str().unwrap(),
+            v["list"][0]["vod_play_url"].as_str().unwrap(),
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].episodes[0].url, "https://cdn.example/earth2.m3u8");
     }
 }

@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xo_media::MediaProxy;
 use xo_protocol::{
-    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, MediaCard, Mode, ModeInfo, Route,
-    SearchResponse, SuggestResponse,
+    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, HubItem, InteractRequest,
+    InteractResponse, MediaCard, Mode, ModeInfo, Route, SearchResponse, SuggestResponse,
 };
 use xo_storage::XoStorage;
 
@@ -296,10 +297,70 @@ impl ModeProvider for FanqieProvider {
     }
 
     async fn suggest(&self, query: &str) -> ProviderResult<SuggestResponse> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(SuggestResponse::default());
+        }
+        let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let url = format!("{FQ_WEB_BASE}/api/author/search/sug/v0/?query={enc}");
+        let mut words = Vec::new();
+        if let Ok(v) = self.get_json(&url).await {
+            if let Some(arr) = v["data"]["sug_list"]
+                .as_array()
+                .or_else(|| v["data"]["list"].as_array())
+            {
+                for item in arr {
+                    if let Some(w) = item["word"]
+                        .as_str()
+                        .or_else(|| item["book_name"].as_str())
+                        .or_else(|| item.as_str())
+                    {
+                        if !w.trim().is_empty() {
+                            words.push(w.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
         Ok(SuggestResponse {
-            query: query.to_string(),
-            words: Vec::new(),
+            query: q.to_string(),
+            words,
         })
+    }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        let action = req.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "collect" => {
+                self.storage
+                    .upsert_bookmark(HubItem {
+                        source: Mode::Fanqie,
+                        id: req.id.clone(),
+                        title: req.target_id.clone(),
+                        updated_at: Utc::now(),
+                        ..Default::default()
+                    })
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已加入番茄书架".into(),
+                })
+            }
+            "uncollect" => {
+                self.storage
+                    .delete_bookmark(&Mode::Fanqie, &req.id)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已移出番茄书架".into(),
+                })
+            }
+            other => Err(ApiError::bad_request(format!(
+                "unsupported fanqie interact action '{other}'"
+            ))),
+        }
     }
 
     async fn chapter(

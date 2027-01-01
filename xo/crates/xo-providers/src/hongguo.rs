@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::Value;
 use xo_media::MediaProxy;
 use xo_protocol::{
-    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, MediaCard, Mode, ModeInfo,
-    PlayRequest, PlaySession, QualityOption, Route, SearchResponse, SuggestResponse,
+    ApiError, ChannelTab, DetailResponse, Episode, FeedPage, HubItem, InteractRequest,
+    InteractResponse, MediaCard, Mode, ModeInfo, PlayRequest, PlaySession, QualityOption, Route,
+    SearchResponse, SuggestResponse,
 };
 use xo_storage::XoStorage;
 
@@ -248,10 +250,66 @@ impl ModeProvider for HongguoProvider {
     }
 
     async fn suggest(&self, query: &str) -> ProviderResult<SuggestResponse> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(SuggestResponse::default());
+        }
+        let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let url = format!(
+            "{HG_API_ORIGIN}/reading/bookapi/search/sug/v/?aid=1967&tab_type=11&query={enc}"
+        );
+        let mut words = Vec::new();
+        if let Ok(v) = self.get_json(&url).await {
+            if let Some(arr) = v["data"]["sug_list"]
+                .as_array()
+                .or_else(|| v["data"]["list"].as_array())
+            {
+                for item in arr {
+                    if let Some(w) = first_str(item, &["word", "query", "book_name", "title"]) {
+                        words.push(w);
+                    }
+                }
+            }
+        }
         Ok(SuggestResponse {
-            query: query.to_string(),
-            words: Vec::new(),
+            query: q.to_string(),
+            words,
         })
+    }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        let action = req.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "collect" | "follow" => {
+                self.storage
+                    .upsert_bookmark(HubItem {
+                        source: Mode::Hongguo,
+                        id: req.id.clone(),
+                        title: req.target_id.clone(),
+                        updated_at: Utc::now(),
+                        ..Default::default()
+                    })
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已加入红果追剧列表".into(),
+                })
+            }
+            "uncollect" | "unfollow" => {
+                self.storage
+                    .delete_bookmark(&Mode::Hongguo, &req.id)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(InteractResponse {
+                    ok: true,
+                    action,
+                    message: "已移出红果追剧列表".into(),
+                })
+            }
+            other => Err(ApiError::bad_request(format!(
+                "unsupported hongguo interact action '{other}'"
+            ))),
+        }
     }
 
     async fn play(&self, req: &PlayRequest, media_base_url: &str) -> ProviderResult<PlaySession> {

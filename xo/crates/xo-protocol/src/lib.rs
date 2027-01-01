@@ -150,6 +150,12 @@ pub struct HealthResponse {
     pub danmaku_served: u64,
     #[serde(default)]
     pub downloads_completed: u64,
+    #[serde(default)]
+    pub live_ws_active: usize,
+    #[serde(default)]
+    pub live_messages_relayed: u64,
+    #[serde(default)]
+    pub writes_served: u64,
 }
 
 /// Standard structured API error matching the upstream error envelope.
@@ -589,6 +595,66 @@ pub struct CoreEvent {
     pub mode: String,
     pub payload: Value,
     pub timestamp: DateTime<Utc>,
+}
+
+/// Unified write interaction request (like / unlike / collect / uncollect / follow / unfollow / coin).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractRequest {
+    pub id: String,
+    pub action: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractResponse {
+    pub ok: bool,
+    pub action: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Unified post/reply comment request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostCommentRequest {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub parent_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostCommentResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub comment_id: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Real-time live room WebSocket event (danmaku / gift / superchat / popularity / status).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveDanmakuEvent {
+    pub platform: String,
+    pub room_id: String,
+    pub kind: String, // "danmaku" | "gift" | "superchat" | "popularity" | "status"
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default)]
+    pub price: f64,
 }
 
 #[cfg(test)]

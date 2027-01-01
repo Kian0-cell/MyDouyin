@@ -6,6 +6,9 @@
 //! - HLS (`.m3u8`) segment & key URI rewriter through loopback proxy
 //! - Bounded LRU image proxy with strict SSRF / private-network guard
 //! - Silent PCM WAV generator for audio keep-alive endpoints
+//! - Multi-thread HTTP/2 Range resumable file download engine (`downloader`)
+
+pub mod downloader;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;

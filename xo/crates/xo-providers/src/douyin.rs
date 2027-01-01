@@ -13,8 +13,8 @@ use serde_json::Value;
 use xo_media::MediaProxy;
 use xo_protocol::{
     ApiError, ChannelTab, CommentItem, CommentsPage, DanmakuItem, DetailResponse, FeedPage,
-    MediaCard, Mode, ModeInfo, PlayRequest, PlaySession, QualityOption, SearchResponse,
-    SuggestResponse,
+    InteractRequest, InteractResponse, MediaCard, Mode, ModeInfo, PlayRequest, PlaySession,
+    PostCommentRequest, PostCommentResponse, QualityOption, SearchResponse, SuggestResponse,
 };
 use xo_storage::XoStorage;
 
@@ -495,6 +495,143 @@ impl ModeProvider for DouyinProvider {
         cursor: &str,
     ) -> ProviderResult<CommentsPage> {
         DouyinProvider::comment_replies(self, id, comment_id, cursor).await
+    }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        let cookie = self
+            .cookie_header()
+            .ok_or_else(|| ApiError::need_login("请先登录抖音账号后再执行互动操作"))?;
+        let action = req.action.trim().to_ascii_lowercase();
+        let (base_url, body): (String, String) = match action.as_str() {
+            "like" | "unlike" => {
+                let typ = if action == "like" { "1" } else { "0" };
+                (
+                    "https://www.douyin.com/aweme/v1/web/commit/item/digg/?device_platform=webapp&aid=6383&channel=channel_pc_web".into(),
+                    format!("aweme_id={}&item_type=0&type={typ}", req.id.trim()),
+                )
+            }
+            "collect" | "uncollect" => {
+                let act = if action == "collect" { "1" } else { "0" };
+                (
+                    "https://www.douyin.com/aweme/v1/web/aweme/collect/?device_platform=webapp&aid=6383&channel=channel_pc_web".into(),
+                    format!("aweme_id={}&action={act}", req.id.trim()),
+                )
+            }
+            "follow" | "unfollow" => {
+                let target = if !req.target_id.trim().is_empty() {
+                    req.target_id.trim()
+                } else {
+                    req.id.trim()
+                };
+                if target.is_empty() {
+                    return Err(ApiError::bad_request("missing target user_id / sec_user_id"));
+                }
+                let typ = if action == "follow" { "1" } else { "0" };
+                (
+                    "https://www.douyin.com/aweme/v1/web/commit/follow/user/?device_platform=webapp&aid=6383&channel=channel_pc_web".into(),
+                    format!("sec_user_id={target}&type={typ}&from=19"),
+                )
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported douyin interact action '{other}'"
+                )));
+            }
+        };
+
+        let signed = crate::douyin_sign::sign_douyin_url(
+            &base_url,
+            xo_media::DEFAULT_UA,
+            self.cached_ms_token().as_deref(),
+        );
+        let resp = self
+            .media
+            .client()
+            .post(&signed)
+            .header("Referer", "https://www.douyin.com/")
+            .header("Origin", "https://www.douyin.com")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Cookie", cookie)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("douyin interact failed: {e}")))?;
+        self.absorb_set_cookies(resp.headers());
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::upstream(format!("douyin interact decode failed: {e}")))?;
+        let code = v["status_code"].as_i64().unwrap_or(-1);
+        let msg = v["status_msg"].as_str().unwrap_or("").to_string();
+        if code != 0 {
+            if code == 8 {
+                return Err(ApiError::need_login(format!("抖音登录态已失效: {msg}")));
+            }
+            return Err(ApiError::upstream(format!("抖音互动失败 ({code}): {msg}")));
+        }
+        Ok(InteractResponse {
+            ok: true,
+            action,
+            message: msg,
+        })
+    }
+
+    async fn post_comment(&self, req: &PostCommentRequest) -> ProviderResult<PostCommentResponse> {
+        let cookie = self
+            .cookie_header()
+            .ok_or_else(|| ApiError::need_login("请先登录抖音账号后再发评论"))?;
+        let text = req.text.trim();
+        if text.is_empty() {
+            return Err(ApiError::bad_request("comment text is empty"));
+        }
+        let enc_text: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+        let mut body = format!(
+            "aweme_id={}&text={enc_text}&text_extra=[]&is_self_see=0&channel_id=0",
+            req.id.trim()
+        );
+        if !req.parent_id.trim().is_empty() {
+            body.push_str(&format!("&reply_id={}", req.parent_id.trim()));
+        }
+        let base_url = "https://www.douyin.com/aweme/v1/web/comment/publish?device_platform=webapp&aid=6383&channel=channel_pc_web";
+        let signed = crate::douyin_sign::sign_douyin_url(
+            base_url,
+            xo_media::DEFAULT_UA,
+            self.cached_ms_token().as_deref(),
+        );
+        let resp = self
+            .media
+            .client()
+            .post(&signed)
+            .header("Referer", "https://www.douyin.com/")
+            .header("Origin", "https://www.douyin.com")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Cookie", cookie)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("douyin post comment failed: {e}")))?;
+        self.absorb_set_cookies(resp.headers());
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::upstream(format!("douyin post comment decode failed: {e}")))?;
+        let code = v["status_code"].as_i64().unwrap_or(-1);
+        let msg = v["status_msg"].as_str().unwrap_or("").to_string();
+        if code != 0 {
+            if code == 8 {
+                return Err(ApiError::need_login(format!("抖音登录态已失效: {msg}")));
+            }
+            return Err(ApiError::upstream(format!("抖音发评失败 ({code}): {msg}")));
+        }
+        let cid = v["comment"]["cid"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        Ok(PostCommentResponse {
+            ok: true,
+            comment_id: cid,
+            message: msg,
+        })
     }
 }
 

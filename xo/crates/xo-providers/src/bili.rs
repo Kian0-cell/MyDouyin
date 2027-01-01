@@ -15,8 +15,9 @@ use sha2::Sha256;
 use xo_media::MediaProxy;
 use xo_protocol::{
     ApiError, ChannelTab, CommentItem, CommentsPage, DanmakuItem, DetailResponse, Episode,
-    FeedPage, MediaCard, Mode, ModeInfo, PlayRequest, PlaySession, QualityOption, Route,
-    SearchResponse, SuggestResponse,
+    FeedPage, InteractRequest, InteractResponse, MediaCard, Mode, ModeInfo, PlayRequest,
+    PlaySession, PostCommentRequest, PostCommentResponse, QualityOption, Route, SearchResponse,
+    SuggestResponse,
 };
 use xo_storage::XoStorage;
 
@@ -906,13 +907,7 @@ impl ModeProvider for BiliProvider {
     }
 
     async fn comments(&self, id: &str, cursor: &str) -> ProviderResult<CommentsPage> {
-        let det = self.detail(id).await?;
-        let aid = det
-            .card
-            .extra
-            .get("aid")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let aid = self.resolve_aid(id).await?;
         if aid <= 0 {
             return Ok(CommentsPage::default());
         }
@@ -921,22 +916,10 @@ impl ModeProvider for BiliProvider {
             "https://api.bilibili.com/x/v2/reply?type=1&oid={aid}&pn={pn}&ps=20&sort=2"
         );
         let v = self.get_json(&url).await?;
-        let mut items = Vec::new();
-        if let Some(replies) = v["data"]["replies"].as_array() {
-            for r in replies {
-                items.push(CommentItem {
-                    id: r["rpid_str"].as_str().unwrap_or("").to_string(),
-                    author: r["member"]["uname"].as_str().unwrap_or("").to_string(),
-                    author_id: r["member"]["mid"].as_str().unwrap_or("").to_string(),
-                    avatar: r["member"]["avatar"].as_str().unwrap_or("").to_string(),
-                    text: r["content"]["message"].as_str().unwrap_or("").to_string(),
-                    likes: r["like"].as_i64().unwrap_or(0),
-                    replies: r["rcount"].as_i64().unwrap_or(0),
-                    ..Default::default()
-                });
-            }
-        }
-        let total = v["data"]["page"]["count"].as_i64().unwrap_or(items.len() as i64);
+        let items = parse_bili_comment_list(&v["data"]["replies"]);
+        let total = v["data"]["page"]["count"]
+            .as_i64()
+            .unwrap_or(items.len() as i64);
         Ok(CommentsPage {
             total,
             has_more: !items.is_empty(),
@@ -944,6 +927,271 @@ impl ModeProvider for BiliProvider {
             items,
         })
     }
+
+    async fn comment_replies(
+        &self,
+        id: &str,
+        comment_id: &str,
+        cursor: &str,
+    ) -> ProviderResult<CommentsPage> {
+        let aid = self.resolve_aid(id).await?;
+        if aid <= 0 || comment_id.trim().is_empty() {
+            return Ok(CommentsPage::default());
+        }
+        let pn: u32 = cursor.parse().unwrap_or(1).max(1);
+        let url = format!(
+            "https://api.bilibili.com/x/v2/reply/reply?type=1&oid={aid}&root={}&pn={pn}&ps=20",
+            url_encode_rfc3986(comment_id.trim())
+        );
+        let v = self.get_json(&url).await?;
+        let items = parse_bili_comment_list(&v["data"]["replies"]);
+        let total = v["data"]["page"]["count"]
+            .as_i64()
+            .unwrap_or(items.len() as i64);
+        Ok(CommentsPage {
+            total,
+            has_more: !items.is_empty(),
+            next_cursor: (pn + 1).to_string(),
+            items,
+        })
+    }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        let (cookie, csrf) = self.require_write_auth()?;
+        let action = req.action.trim().to_ascii_lowercase();
+        let (url, form): (&str, Vec<(&str, String)>) = match action.as_str() {
+            "like" | "unlike" => {
+                let aid = self.resolve_aid(&req.id).await?;
+                (
+                    "https://api.bilibili.com/x/web-interface/archive/like",
+                    vec![
+                        ("aid", aid.to_string()),
+                        ("like", if action == "like" { "1" } else { "2" }.into()),
+                        ("csrf", csrf),
+                    ],
+                )
+            }
+            "coin" => {
+                let aid = self.resolve_aid(&req.id).await?;
+                let mult = req.value.clamp(1, 2);
+                (
+                    "https://api.bilibili.com/x/web-interface/coin/add",
+                    vec![
+                        ("aid", aid.to_string()),
+                        ("multiply", mult.to_string()),
+                        ("select_like", "1".into()),
+                        ("csrf", csrf),
+                    ],
+                )
+            }
+            "collect" | "uncollect" => {
+                let aid = self.resolve_aid(&req.id).await?;
+                let fid = if !req.target_id.trim().is_empty() {
+                    req.target_id.trim().to_string()
+                } else {
+                    return Err(ApiError::bad_request("missing targetId (favorite folder media_id)"));
+                };
+                let mut f = vec![
+                    ("rid", aid.to_string()),
+                    ("type", "2".into()),
+                    ("csrf", csrf),
+                ];
+                if action == "collect" {
+                    f.push(("add_media_ids", fid));
+                } else {
+                    f.push(("del_media_ids", fid));
+                }
+                ("https://api.bilibili.com/x/v3/fav/resource/deal", f)
+            }
+            "follow" | "unfollow" => {
+                let mid = if !req.target_id.trim().is_empty() {
+                    req.target_id.trim().to_string()
+                } else {
+                    req.id.trim().to_string()
+                };
+                if mid.is_empty() {
+                    return Err(ApiError::bad_request("missing uploader mid"));
+                }
+                (
+                    "https://api.bilibili.com/x/relation/modify",
+                    vec![
+                        ("fid", mid),
+                        ("act", if action == "follow" { "1" } else { "2" }.into()),
+                        ("re_src", "11".into()),
+                        ("csrf", csrf),
+                    ],
+                )
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported bili interact action '{other}'"
+                )));
+            }
+        };
+
+        let resp = self
+            .media
+            .client()
+            .post(url)
+            .header("Referer", "https://www.bilibili.com/")
+            .header("Origin", "https://www.bilibili.com")
+            .header("Cookie", cookie)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili interact failed: {e}")))?;
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili interact decode failed: {e}")))?;
+        let code = v["code"].as_i64().unwrap_or(-1);
+        let msg = v["message"].as_str().unwrap_or("").to_string();
+        if code != 0 {
+            if code == -101 || code == -111 {
+                return Err(ApiError::need_login(format!("B站登录态或 CSRF 失效 ({code}): {msg}")));
+            }
+            return Err(ApiError::upstream(format!("B站交互失败 ({code}): {msg}")));
+        }
+        Ok(InteractResponse {
+            ok: true,
+            action,
+            message: msg,
+        })
+    }
+
+    async fn post_comment(&self, req: &PostCommentRequest) -> ProviderResult<PostCommentResponse> {
+        let (cookie, csrf) = self.require_write_auth()?;
+        let text = req.text.trim();
+        if text.is_empty() {
+            return Err(ApiError::bad_request("comment text is empty"));
+        }
+        let aid = self.resolve_aid(&req.id).await?;
+        let mut form = vec![
+            ("oid", aid.to_string()),
+            ("type", "1".into()),
+            ("message", text.to_string()),
+            ("plat", "1".into()),
+            ("csrf", csrf),
+        ];
+        if !req.parent_id.trim().is_empty() {
+            let pid = req.parent_id.trim().to_string();
+            form.push(("root", pid.clone()));
+            form.push(("parent", pid));
+        }
+        let resp = self
+            .media
+            .client()
+            .post("https://api.bilibili.com/x/v2/reply/add")
+            .header("Referer", "https://www.bilibili.com/")
+            .header("Origin", "https://www.bilibili.com")
+            .header("Cookie", cookie)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili post comment failed: {e}")))?;
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::upstream(format!("bili post comment decode failed: {e}")))?;
+        let code = v["code"].as_i64().unwrap_or(-1);
+        let msg = v["message"].as_str().unwrap_or("").to_string();
+        if code != 0 {
+            if code == -101 || code == -111 {
+                return Err(ApiError::need_login(format!("B站评论需要登录 ({code}): {msg}")));
+            }
+            return Err(ApiError::upstream(format!("B站发评失败 ({code}): {msg}")));
+        }
+        let rpid = v["data"]["rpid_str"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| v["data"]["rpid"].as_i64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        Ok(PostCommentResponse {
+            ok: true,
+            comment_id: rpid,
+            message: msg,
+        })
+    }
+}
+
+impl BiliProvider {
+    async fn resolve_aid(&self, id: &str) -> ProviderResult<i64> {
+        let trimmed = id.trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            if n > 0 {
+                return Ok(n);
+            }
+        }
+        let det = self.detail(trimmed).await?;
+        let aid = det
+            .card
+            .extra
+            .get("aid")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if aid <= 0 {
+            return Err(ApiError::not_found(format!("unable to resolve Bilibili aid for {id}")));
+        }
+        Ok(aid)
+    }
+
+    fn require_write_auth(&self) -> ProviderResult<(String, String)> {
+        let cookie = self
+            .cookie_header()
+            .ok_or_else(|| ApiError::need_login("请先登录 B站 账号后再执行互动操作"))?;
+        let csrf = extract_cookie_value(&cookie, "bili_jct")
+            .ok_or_else(|| ApiError::need_login("B站 Cookie 缺少 bili_jct (CSRF)，请重新登录"))?;
+        Ok((cookie, csrf))
+    }
+}
+
+fn extract_cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_bili_comment_list(arr_val: &Value) -> Vec<CommentItem> {
+    let mut items = Vec::new();
+    let Some(replies) = arr_val.as_array() else {
+        return items;
+    };
+    for r in replies {
+        let ctime = r["ctime"].as_i64().unwrap_or(0);
+        let created_at = chrono::DateTime::<chrono::Utc>::from_timestamp(ctime, 0)
+            .unwrap_or_else(chrono::Utc::now);
+        let place = r["reply_control"]["location"]
+            .as_str()
+            .unwrap_or("")
+            .trim_start_matches("IP属地：")
+            .to_string();
+        let mut avatar = r["member"]["avatar"].as_str().unwrap_or("").to_string();
+        if avatar.starts_with("http://") {
+            avatar = format!("https://{}", &avatar["http://".len()..]);
+        }
+        items.push(CommentItem {
+            id: r["rpid_str"].as_str().unwrap_or("").to_string(),
+            author: r["member"]["uname"].as_str().unwrap_or("").to_string(),
+            author_id: r["member"]["mid"].as_str().unwrap_or("").to_string(),
+            avatar,
+            text: r["content"]["message"].as_str().unwrap_or("").to_string(),
+            place,
+            likes: r["like"].as_i64().unwrap_or(0),
+            replies: r["rcount"].as_i64().unwrap_or(0),
+            liked: r["action"].as_i64().unwrap_or(0) == 1,
+            created_at,
+            reply_to: r["reply_control"]["sub_reply_entry_text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    items
 }
 
 fn bili_danmaku_segment_count(duration_sec: u32) -> u32 {

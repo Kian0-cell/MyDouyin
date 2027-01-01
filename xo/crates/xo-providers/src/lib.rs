@@ -14,7 +14,9 @@ pub mod douyin_sign;
 pub mod fanqie;
 pub mod hongguo;
 pub mod live;
+pub mod live_ws;
 pub mod tvbox;
+pub mod ximalaya;
 pub mod youtube;
 
 use std::collections::BTreeMap;
@@ -24,7 +26,8 @@ use async_trait::async_trait;
 use xo_media::MediaProxy;
 use xo_protocol::{
     ApiError, AuthModeStatus, ChannelTab, CommentsPage, DanmakuItem, DetailResponse, FeedPage,
-    Mode, ModeInfo, PlayRequest, PlaySession, SearchResponse, SuggestResponse,
+    InteractRequest, InteractResponse, Mode, ModeInfo, PlayRequest, PlaySession,
+    PostCommentRequest, PostCommentResponse, SearchResponse, SuggestResponse,
 };
 use xo_storage::XoStorage;
 
@@ -101,6 +104,21 @@ pub trait ModeProvider: Send + Sync {
 
     async fn danmaku(&self, _id: &str) -> ProviderResult<Vec<DanmakuItem>> {
         Ok(Vec::new())
+    }
+
+    async fn interact(&self, req: &InteractRequest) -> ProviderResult<InteractResponse> {
+        Err(ApiError::bad_request(format!(
+            "{} does not support interact action '{}'",
+            self.mode().as_str(),
+            req.action
+        )))
+    }
+
+    async fn post_comment(&self, _req: &PostCommentRequest) -> ProviderResult<PostCommentResponse> {
+        Err(ApiError::bad_request(format!(
+            "{} does not support posting comments",
+            self.mode().as_str()
+        )))
     }
 
     fn auth_status(&self, storage: &XoStorage) -> AuthModeStatus {
@@ -195,6 +213,10 @@ impl ProviderRegistry {
         );
         let tvbox = Arc::new(tvbox::TvBoxProvider::new(media.clone(), storage.clone()));
         providers.insert(Mode::TVBox, tvbox.clone());
+        providers.insert(
+            Mode::Ximalaya,
+            Arc::new(ximalaya::XimalayaProvider::new(media.clone(), storage.clone())),
+        );
 
         let generics = [
             GenericModeProvider {
@@ -218,17 +240,6 @@ impl ProviderRegistry {
                 needs_login: false,
                 needs_proxy: false,
                 tabs: vec![tab("home", "精选剧集", "grid")],
-            },
-            GenericModeProvider {
-                mode: Mode::Ximalaya,
-                name: "喜马拉雅",
-                label: "喜马拉雅",
-                group: "read",
-                accent: "#f86442",
-                is_vertical: false,
-                needs_login: false,
-                needs_proxy: false,
-                tabs: vec![tab("home", "推荐音频", "grid")],
             },
         ];
 

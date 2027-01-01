@@ -16,6 +16,7 @@ static GLOBAL_SIGNS_SERVED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_API_CALLS_SERVED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_DANMAKU_SERVED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_DOWNLOADS_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_WRITES_SERVED: AtomicU64 = AtomicU64::new(0);
 
 /// Records one native Rust signature computed by either C-ABI (`XoCoreSignDouyin`/`XoCoreSignBiliWbi`) or HTTP `/api/v1/sign/douyin`.
 pub fn record_sign_served() {
@@ -43,16 +44,17 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
+use xo_media::downloader::{download_file_resumable, DownloadOptions};
 use xo_media::{rewrite_hls_playlist, silent_wav_bytes, MediaProxy, HEAD_CACHE_BYTES};
 use xo_protocol::{
     ApiError, AuthStatusResponse, CoreConfig, CoreEvent, CoreInfo, DanmakuResponse, DownloadJob,
-    HealthResponse, HubItem, Mode, PlayRequest, ProgressRequest, XO_ENGINE_NAME,
-    XO_PROTOCOL_VERSION,
+    HealthResponse, HubItem, InteractRequest, InteractResponse, Mode, PlayRequest,
+    PostCommentRequest, PostCommentResponse, ProgressRequest, XO_ENGINE_NAME, XO_PROTOCOL_VERSION,
 };
+use xo_providers::live_ws::LiveRoomHub;
 use xo_providers::ProviderRegistry;
 use xo_storage::XoStorage;
 
@@ -63,6 +65,7 @@ pub struct AppState {
     pub storage: Arc<XoStorage>,
     pub media: Arc<MediaProxy>,
     pub providers: Arc<ProviderRegistry>,
+    pub live_hub: Arc<LiveRoomHub>,
     pub events: broadcast::Sender<CoreEvent>,
     pub active_downloads: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
 }
@@ -91,6 +94,7 @@ impl XoCore {
         };
         let media = MediaProxy::new(proxy_opt);
         let providers = ProviderRegistry::build_default(media.clone(), storage.clone());
+        let live_hub = LiveRoomHub::new(media.clone(), storage.clone());
         let (events, _) = broadcast::channel(256);
 
         let mut raw_token = [0u8; 24];
@@ -113,6 +117,7 @@ impl XoCore {
             storage,
             media,
             providers,
+            live_hub,
             events,
             active_downloads: Mutex::new(BTreeMap::new()),
         });
@@ -180,11 +185,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/modes/{mode}/channels", get(handle_channels))
         .route("/api/v1/modes/{mode}/feed", get(handle_feed))
         .route("/api/v1/modes/{mode}/detail", get(handle_detail))
-        .route("/api/v1/modes/{mode}/comments", get(handle_comments))
+        .route(
+            "/api/v1/modes/{mode}/comments",
+            get(handle_comments).post(handle_post_comment),
+        )
         .route(
             "/api/v1/modes/{mode}/comments/replies",
             get(handle_comment_replies),
         )
+        .route("/api/v1/modes/{mode}/interact", post(handle_interact))
         .route("/api/v1/modes/{mode}/chapter", get(handle_chapter))
         .route(
             "/api/v1/tvbox/sources",
@@ -329,6 +338,9 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         vault_sessions: state.storage.vault.list_signed_in().len(),
         danmaku_served: GLOBAL_DANMAKU_SERVED.load(Ordering::Relaxed),
         downloads_completed: GLOBAL_DOWNLOADS_COMPLETED.load(Ordering::Relaxed),
+        live_ws_active: state.live_hub.active_count(),
+        live_messages_relayed: state.live_hub.messages_relayed(),
+        writes_served: GLOBAL_WRITES_SERVED.load(Ordering::Relaxed),
     })
 }
 
@@ -430,7 +442,40 @@ async fn handle_comment_replies(
         .comment_replies(&q.id, &q.comment_id, &q.cursor)
         .await
         .map_err(api_err_response)?;
+    record_api_call();
     Ok(Json(page))
+}
+
+async fn handle_interact(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Json(req): Json<InteractRequest>,
+) -> ApiResult<InteractResponse> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let res = provider.interact(&req).await.map_err(api_err_response)?;
+    GLOBAL_WRITES_SERVED.fetch_add(1, Ordering::Relaxed);
+    record_api_call();
+    Ok(Json(res))
+}
+
+async fn handle_post_comment(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+    Json(req): Json<PostCommentRequest>,
+) -> ApiResult<PostCommentResponse> {
+    let mode = Mode::parse(&mode_raw);
+    let provider = state
+        .providers
+        .get(&mode)
+        .ok_or_else(|| api_err_response(ApiError::not_found(format!("unknown mode {mode_raw}"))))?;
+    let res = provider.post_comment(&req).await.map_err(api_err_response)?;
+    GLOBAL_WRITES_SERVED.fetch_add(1, Ordering::Relaxed);
+    record_api_call();
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]
@@ -1085,70 +1130,25 @@ async fn run_download_task(
     mut job: DownloadJob,
     dst: std::path::PathBuf,
     headers: BTreeMap<String, String>,
-    mut cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: oneshot::Receiver<()>,
 ) {
     let job_id = job.id.clone();
-    let part = dst.with_extension(format!(
-        "{}.part",
-        dst.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
-    ));
+    let storage_for_cb = state.storage.clone();
+    let jid_for_cb = job_id.clone();
 
-    let res: Result<(u64, u64), String> = async {
-        if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("mkdir failed: {e}"))?;
-        }
-        let mut req = state.media.client().get(&job.url);
-        for (k, v) in &headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = tokio::select! {
-            _ = &mut cancel_rx => return Err("cancelled".into()),
-            r = req.send() => r.map_err(|e| format!("http failed: {e}"))?,
-        };
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-        let total = resp.content_length().unwrap_or(0);
-        state.storage.update_download_progress(&job_id, 0, total);
-        let mut file = tokio::fs::File::create(&part)
-            .await
-            .map_err(|e| format!("create part failed: {e}"))?;
-        let mut stream = resp.bytes_stream();
-        let mut done: u64 = 0;
-        let mut last_report: u64 = 0;
-
-        loop {
-            let chunk_opt = tokio::select! {
-                _ = &mut cancel_rx => return Err("cancelled".into()),
-                next = stream.next() => next,
-            };
-            let Some(chunk_res) = chunk_opt else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| format!("stream read failed: {e}"))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("disk write failed: {e}"))?;
-            done += chunk.len() as u64;
-            if done.saturating_sub(last_report) >= 256 * 1024 {
-                last_report = done;
-                state.storage.update_download_progress(&job_id, done, total);
-            }
-        }
-        file.flush()
-            .await
-            .map_err(|e| format!("disk flush failed: {e}"))?;
-        drop(file);
-        if dst.exists() {
-            let _ = tokio::fs::remove_file(&dst).await;
-        }
-        tokio::fs::rename(&part, &dst)
-            .await
-            .map_err(|e| format!("rename failed: {e}"))?;
-        Ok((done, total.max(done)))
-    }
+    let res = download_file_resumable(
+        state.media.client(),
+        &job.url,
+        &dst,
+        DownloadOptions {
+            headers,
+            ..Default::default()
+        },
+        cancel_rx,
+        move |done, total| {
+            storage_for_cb.update_download_progress(&jid_for_cb, done, total);
+        },
+    )
     .await;
 
     state.active_downloads.lock().remove(&job_id);
@@ -1168,7 +1168,6 @@ async fn run_download_task(
             });
         }
         Err(err) => {
-            let _ = tokio::fs::remove_file(&part).await;
             if err != "cancelled" {
                 job.status = "failed".into();
                 job.error = err.clone();
@@ -1400,44 +1399,90 @@ async fn handle_danmaku_ws(
     Query(q): Query<DanmakuWsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let rx = state.events.subscribe();
     let mode = if q.mode.is_empty() {
         "live".to_string()
     } else {
         q.mode
     };
     let room_id = q.room_id;
-    ws.on_upgrade(move |socket| serve_danmaku_ws(socket, rx, mode, room_id))
+    ws.on_upgrade(move |socket| serve_danmaku_ws(socket, state, mode, room_id))
 }
 
 async fn serve_danmaku_ws(
     mut socket: WebSocket,
-    mut rx: broadcast::Receiver<CoreEvent>,
+    state: Arc<AppState>,
     mode: String,
     room_id: String,
 ) {
+    let (platform, normalized_rid, mut live_rx) = if !room_id.trim().is_empty() {
+        let (p, r, rx) = state.live_hub.subscribe(&mode, &room_id);
+        (p, r, Some(rx))
+    } else {
+        (mode.clone(), String::new(), None)
+    };
+    let mut ev_rx = state.events.subscribe();
+
     let ready = json!({
         "type": "ready",
         "engine": XO_ENGINE_NAME,
+        "platform": platform,
         "mode": mode,
-        "roomId": room_id,
+        "roomId": normalized_rid,
     });
     if socket
         .send(Message::Text(ready.to_string().into()))
         .await
         .is_err()
     {
+        drop(live_rx);
+        if !normalized_rid.is_empty() {
+            state.live_hub.maybe_cleanup(&platform, &normalized_rid);
+        }
         return;
     }
-    while let Ok(ev) = rx.recv().await {
-        if ev.kind == "danmaku" && (ev.mode == mode || mode == "live") {
-            let Ok(txt) = serde_json::to_string(&ev.payload) else {
-                continue;
-            };
-            if socket.send(Message::Text(txt.into())).await.is_err() {
-                break;
+
+    loop {
+        tokio::select! {
+            ws_in = socket.recv() => {
+                match ws_in {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+            live_msg = async {
+                match live_rx.as_mut() {
+                    Some(rx) => Some(rx.recv().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(Ok(dm)) = live_msg {
+                    if let Ok(txt) = serde_json::to_string(&dm) {
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            ev = ev_rx.recv() => {
+                if let Ok(ev) = ev {
+                    if ev.kind == "danmaku" && (ev.mode == mode || mode == "live") {
+                        if let Ok(txt) = serde_json::to_string(&ev.payload) {
+                            if socket.send(Message::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    drop(live_rx);
+    if !normalized_rid.is_empty() {
+        state.live_hub.maybe_cleanup(&platform, &normalized_rid);
     }
     let _ = socket.close().await;
 }

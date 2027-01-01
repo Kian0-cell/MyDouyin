@@ -5275,8 +5275,8 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 	if h.ImagesServed > 0 {
 		hitRate = float64(h.ImageCacheHits) * 100 / float64(h.ImagesServed)
 	}
-	summary := fmt.Sprintf("%s · %d 平台 · 流代理 %.1f MB（%d 路）· 56 MiB 封面 %.1f MB（%d 张，命中 %.0f%%）· Rust 签名 %d · API %d · 弹幕 %d · 下载 %d · 密库 %d",
-		xo.Default().Version(), h.ModesCount, proxiedMB, h.StreamsServed, cacheMB, h.ImageCacheEntries, hitRate, h.SignsServed, h.APICallsServed, h.DanmakuServed, h.DownloadsCompleted, h.VaultSessions)
+	summary := fmt.Sprintf("%s · %d 平台 · 流代理 %.1f MB（%d 路）· 56 MiB 封面 %.1f MB（%d 张，命中 %.0f%%）· Rust 签名 %d · API %d · 弹幕 %d · 下载 %d · 直播WS %d（%d 条）· 交互 %d · 密库 %d",
+		xo.Default().Version(), h.ModesCount, proxiedMB, h.StreamsServed, cacheMB, h.ImageCacheEntries, hitRate, h.SignsServed, h.APICallsServed, h.DanmakuServed, h.DownloadsCompleted, h.LiveWsActive, h.LiveMessagesRelayed, h.WritesServed, h.VaultSessions)
 	row("Xo Rust 内核运行中", summary, func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			if ui.Button(c.Key("xo-refresh"), tl("刷新")).Clicked() {
@@ -5289,7 +5289,7 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	})
-	row("已托管模块", "抖音 a_bogus + B站 WBI 纯 Rust 签名 · HTTP/2 流代理与流式下载 · 全平台 56 MiB 封面 LRU · B站热门/排行/Protobuf 弹幕/空降缓存 · 抖音/B站热搜联想 · 双平台 AES-256-GCM 密库", func() {
+	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
 		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
 			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()

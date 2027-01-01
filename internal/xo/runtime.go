@@ -53,8 +53,11 @@ type Health struct {
 	SignsServed        uint64 `json:"signsServed"`
 	APICallsServed     uint64 `json:"apiCallsServed"`
 	VaultSessions      int    `json:"vaultSessions"`
-	DanmakuServed      uint64 `json:"danmakuServed"`
-	DownloadsCompleted uint64 `json:"downloadsCompleted"`
+	DanmakuServed       uint64 `json:"danmakuServed"`
+	DownloadsCompleted  uint64 `json:"downloadsCompleted"`
+	LiveWsActive        int    `json:"liveWsActive"`
+	LiveMessagesRelayed uint64 `json:"liveMessagesRelayed"`
+	WritesServed        uint64 `json:"writesServed"`
 }
 
 // ProgressPayload matches xo_protocol::ProgressRequest.
@@ -969,4 +972,214 @@ func (r *Runtime) DownloadToFile(ctx context.Context, source, mediaID, title, ra
 			}
 		}
 	}
+}
+
+// CommentItem matches xo_protocol::CommentItem.
+type CommentItem struct {
+	ID        string    `json:"id"`
+	Author    string    `json:"author"`
+	AuthorID  string    `json:"authorId"`
+	Avatar    string    `json:"avatar"`
+	Text      string    `json:"text"`
+	Place     string    `json:"place"`
+	Likes     int64     `json:"likes"`
+	Replies   int64     `json:"replies"`
+	Liked     bool      `json:"liked"`
+	CreatedAt time.Time `json:"createdAt"`
+	ReplyTo   string    `json:"replyTo"`
+}
+
+// CommentsPage matches xo_protocol::CommentsPage.
+type CommentsPage struct {
+	Total      int64         `json:"total"`
+	Items      []CommentItem `json:"items"`
+	NextCursor string        `json:"nextCursor"`
+	HasMore    bool          `json:"hasMore"`
+}
+
+// InteractResult matches xo_protocol::InteractResponse.
+type InteractResult struct {
+	OK      bool   `json:"ok"`
+	Action  string `json:"action"`
+	Message string `json:"message"`
+}
+
+// PostCommentResult matches xo_protocol::PostCommentResponse.
+type PostCommentResult struct {
+	OK        bool   `json:"ok"`
+	CommentID string `json:"commentId"`
+	Message   string `json:"message"`
+}
+
+// Comments fetches platform comments via Xo Rust Core (`GET /api/v1/modes/{mode}/comments`).
+func (r *Runtime) Comments(ctx context.Context, mode, id, cursor string) (CommentsPage, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return CommentsPage{}, errors.New("xo: core not active")
+	}
+	q := url.Values{"id": {id}}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/modes/"+url.PathEscape(mode)+"/comments?"+q.Encode(), nil)
+	if err != nil {
+		return CommentsPage{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return CommentsPage{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CommentsPage{}, fmt.Errorf("xo: comments HTTP %d", resp.StatusCode)
+	}
+	var page CommentsPage
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return CommentsPage{}, err
+	}
+	return page, nil
+}
+
+// CommentReplies fetches sub-replies via Xo Rust Core (`GET /api/v1/modes/{mode}/comments/replies`).
+func (r *Runtime) CommentReplies(ctx context.Context, mode, id, commentID, cursor string) (CommentsPage, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return CommentsPage{}, errors.New("xo: core not active")
+	}
+	q := url.Values{"id": {id}, "commentId": {commentID}}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/modes/"+url.PathEscape(mode)+"/comments/replies?"+q.Encode(), nil)
+	if err != nil {
+		return CommentsPage{}, err
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return CommentsPage{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CommentsPage{}, fmt.Errorf("xo: comment replies HTTP %d", resp.StatusCode)
+	}
+	var page CommentsPage
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return CommentsPage{}, err
+	}
+	return page, nil
+}
+
+// Interact performs a write interaction (like/unlike/collect/uncollect/follow/unfollow/coin)
+// through Xo Rust Core (`POST /api/v1/modes/{mode}/interact`).
+func (r *Runtime) Interact(ctx context.Context, mode, id, action, targetID string, value int64) (InteractResult, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return InteractResult{}, errors.New("xo: core not active")
+	}
+	body, err := json.Marshal(struct {
+		ID       string `json:"id"`
+		Action   string `json:"action"`
+		TargetID string `json:"targetId,omitempty"`
+		Value    int64  `json:"value,omitempty"`
+	}{
+		ID:       id,
+		Action:   action,
+		TargetID: targetID,
+		Value:    value,
+	})
+	if err != nil {
+		return InteractResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/modes/"+url.PathEscape(mode)+"/interact", bytes.NewReader(body))
+	if err != nil {
+		return InteractResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return InteractResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return InteractResult{}, fmt.Errorf("xo: interact HTTP %d", resp.StatusCode)
+	}
+	var out InteractResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return InteractResult{}, err
+	}
+	return out, nil
+}
+
+// PostComment submits a new comment or reply via Xo Rust Core (`POST /api/v1/modes/{mode}/comments`).
+func (r *Runtime) PostComment(ctx context.Context, mode, id, text, parentID string) (PostCommentResult, error) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" {
+		return PostCommentResult{}, errors.New("xo: core not active")
+	}
+	body, err := json.Marshal(struct {
+		ID       string `json:"id"`
+		Text     string `json:"text"`
+		ParentID string `json:"parentId,omitempty"`
+	}{
+		ID:       id,
+		Text:     text,
+		ParentID: parentID,
+	})
+	if err != nil {
+		return PostCommentResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/modes/"+url.PathEscape(mode)+"/comments", bytes.NewReader(body))
+	if err != nil {
+		return PostCommentResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return PostCommentResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return PostCommentResult{}, fmt.Errorf("xo: post comment HTTP %d", resp.StatusCode)
+	}
+	var out PostCommentResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return PostCommentResult{}, err
+	}
+	return out, nil
+}
+
+// LiveDanmakuWSURL returns the authenticated loopback WebSocket URL backed by
+// Xo Rust Core's 4-platform (bili/douyin/huya/douyu) shared live danmaku hub.
+func (r *Runtime) LiveDanmakuWSURL(mode, roomID string) string {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || roomID == "" {
+		return ""
+	}
+	wsBase := base
+	if len(wsBase) >= 7 && wsBase[:7] == "http://" {
+		wsBase = "ws://" + wsBase[7:]
+	} else if len(wsBase) >= 8 && wsBase[:8] == "https://" {
+		wsBase = "wss://" + wsBase[8:]
+	}
+	q := url.Values{}
+	if mode != "" {
+		q.Set("mode", mode)
+	}
+	q.Set("roomId", roomID)
+	q.Set("token", tok)
+	return wsBase + "/api/v1/danmaku/ws?" + q.Encode()
 }

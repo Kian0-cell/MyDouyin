@@ -159,6 +159,28 @@ func TestXoRustCoreWindowsDLLBridge(t *testing.T) {
 	if _, err := rt.getDownloadJob(ctx, job.ID); err == nil {
 		t.Fatalf("expected deleted download job to return 404")
 	}
+
+	// Verify Phase 5 write interaction endpoints (Hongguo & Ximalaya native Rust providers) + live WS URL.
+	if res, err := rt.Interact(ctx, "hongguo", "hg-demo-1", "collect", "测试短剧", 0); err != nil || !res.OK {
+		t.Fatalf("Hongguo collect interact failed: err=%v res=%+v", err, res)
+	}
+	if res, err := rt.Interact(ctx, "ximalaya", "xm-4756811", "collect", "凡人修仙传", 0); err != nil || !res.OK {
+		t.Fatalf("Ximalaya collect interact failed: err=%v res=%+v", err, res)
+	}
+	if res, err := rt.Interact(ctx, "ximalaya", "xm-4756811", "uncollect", "", 0); err != nil || !res.OK {
+		t.Fatalf("Ximalaya uncollect interact failed: err=%v res=%+v", err, res)
+	}
+	wsURL := rt.LiveDanmakuWSURL("douyu", "9999")
+	if wsURL == "" || wsURL[:5] != "ws://" {
+		t.Fatalf("unexpected live danmaku WS url: %q", wsURL)
+	}
+	h4, err := rt.Health(ctx)
+	if err != nil {
+		t.Fatalf("fourth Health failed: %v", err)
+	}
+	if h4.WritesServed < 3 {
+		t.Fatalf("expected WritesServed >= 3, got %+v", h4)
+	}
 }
 
 func TestApplyPendingDLLUpdatePromotesValidMZAndCleansOld(t *testing.T) {
