@@ -3,8 +3,6 @@ package media
 import (
 	"math"
 	"sync/atomic"
-
-	"github.com/egoist/mygo/audio"
 )
 
 // EQBandCount is the number of ISO octave equalizer bands.
@@ -435,14 +433,10 @@ func (p *EQProcessor) ProcessInterleaved(samples []float32, sampleRate int) {
 var globalEQ = NewEQProcessor()
 
 // SetGlobalEQ updates the process-wide real-time 10-band equalizer and hooks
-// it into mygo/audio's master output mixer.
+// it into the desktop audio master output mixer (no-op on iOS/Android).
 func SetGlobalEQ(cfg EQConfig) {
 	globalEQ.SetConfig(cfg)
-	if cfg.Enabled {
-		audio.SetMasterDSP(globalEQ.ProcessInterleaved)
-	} else {
-		audio.SetMasterDSP(nil)
-	}
+	setGlobalEQMasterDSP(cfg.Enabled)
 }
 
 // GlobalEQ returns the current process-wide equalizer configuration.
