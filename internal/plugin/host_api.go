@@ -235,9 +235,9 @@ func (g HostGap) err(name string) error {
 	case len(g.Platforms) > 0:
 		return fmt.Errorf("插件「%s」需要能力 %s，当前运行的 MyDouyin 没有启用（支持：%s），请升级 MyDouyin 或换到支持的设备上使用", name, g.Feature, platformLabels(g.Platforms))
 	case g.MinVersion != "":
-		return fmt.Errorf("插件「%s」需要能力 %q，当前版本的 MyDouyin 不支持，请先升级到 v%s 或更高版本", name, g.Feature, g.MinVersion)
+		return fmt.Errorf("插件「%s」需要能力 %q，当前版本的 XoDouyin 不支持，请先升级到 v%s 或更高版本", name, g.Feature, g.MinVersion)
 	}
-	return fmt.Errorf("插件「%s」需要能力 %q，当前版本的 MyDouyin 不支持，请先升级 MyDouyin", name, g.Feature)
+	return fmt.Errorf("插件「%s」需要能力 %q，当前版本的 XoDouyin 不支持，请先升级 XoDouyin", name, g.Feature)
 }
 
 // CheckHost tells why this host cannot run the plugin, in words for its user.
@@ -247,7 +247,7 @@ func (m Manifest) CheckHost() error {
 		name = m.ID
 	}
 	if m.APIVersion > APIVersion {
-		return fmt.Errorf("插件「%s」需要插件接口 v%d，当前版本的 MyDouyin 只支持到 v%d，请先升级 MyDouyin", name, m.APIVersion, APIVersion)
+		return fmt.Errorf("插件「%s」需要插件接口 v%d，当前版本的 XoDouyin 只支持到 v%d，请先升级 XoDouyin", name, m.APIVersion, APIVersion)
 	}
 	if gap, lacks := hostGap(m.Requires, ""); lacks {
 		return gap.err(name)

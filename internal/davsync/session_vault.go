@@ -100,10 +100,10 @@ func SealSessionVault(items []SessionVaultPlatform, password string, now time.Ti
 func OpenSessionVault(raw []byte, password string) (SessionVaultPayload, error) {
 	var env SessionVaultEnvelope
 	if len(raw) == 0 || len(raw) > SessionVaultMaxBytes || json.Unmarshal(raw, &env) != nil || env.Format != SessionVaultFormat || env.Version < 1 {
-		return SessionVaultPayload{}, errors.New("这不是有效的 MyDouyin 加密登录会话文件")
+		return SessionVaultPayload{}, errors.New("这不是有效的 XoDouyin 加密登录会话文件")
 	}
 	if env.Version > SessionVaultVersion || env.KDF != SessionVaultKDF {
-		return SessionVaultPayload{}, errors.New("该加密会话来自更新版本的 MyDouyin，请先更新再导入")
+		return SessionVaultPayload{}, errors.New("该加密会话来自更新版本的 XoDouyin，请先更新再导入")
 	}
 	if password == "" {
 		return SessionVaultPayload{}, errors.New("请输入解密密码")

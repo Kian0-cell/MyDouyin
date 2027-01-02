@@ -396,7 +396,7 @@ func feedbackModeLabel(m appMode) string {
 	}
 	switch m {
 	case modeDouyin:
-		return "抖音（MyDouyin）"
+		return "抖音（XoDouyin）"
 	case modeHongguo:
 		return "红果短剧（MyHongguo）"
 	case modeTikTok:

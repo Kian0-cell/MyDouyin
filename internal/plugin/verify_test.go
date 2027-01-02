@@ -68,7 +68,7 @@ func TestPluginRequiresHostFeature(t *testing.T) {
 	}
 	defer reg.Close()
 	_, err = reg.Install(apiBundle(`,"requires":["player.v2","holograms.v1"]`))
-	if err == nil || !strings.Contains(err.Error(), "holograms.v1") || !strings.Contains(err.Error(), "升级 MyDouyin") {
+	if err == nil || !strings.Contains(err.Error(), "holograms.v1") || !strings.Contains(err.Error(), "升级 XoDouyin") {
 		t.Fatalf("install = %v, want holograms.v1 named and an upgrade asked for", err)
 	}
 	if _, ok := reg.Manifest("site"); ok {

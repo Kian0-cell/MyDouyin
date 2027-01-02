@@ -125,64 +125,64 @@ func CLIUsage() string {
 	for _, t := range plugin.ScaffoldTemplates() {
 		fmt.Fprintf(&templates, "\n                                       %-12s %s", t.Name, t.Title)
 	}
-	return strings.TrimSpace(`MyDouyin 命令行用法
+	return strings.TrimSpace(`XoDouyin 命令行用法
 
 用法:
-  mydouyin [命令] [选项] [关键词...]
+  xodouyin [命令] [选项] [关键词...]
 
 模式与搜索（冷启动或唤起运行中的实例）:
-  mydouyin hg [关键词...]            切到红果短剧；带关键词时自动搜索并直接开播（默认续播/第 1 集）
+  xodouyin hg [关键词...]            切到红果短剧；带关键词时自动搜索并直接开播（默认续播/第 1 集）
     -s, --search                     仅打开红果搜索结果页，不自动开播
     -e, --ep <N>                     指定播放第 N 集（1 起算）
-  mydouyin dy [关键词...]            切到抖音并搜索（支持别名 douyin、/dy）
-  mydouyin tt [关键词...]            切到 TikTok 并搜索（支持别名 tiktok、/tt）
-  mydouyin bili [关键词|BV号|链接]    切到 B 站搜索或直开视频/链接（支持别名 bilibili、/bili）
-  mydouyin yt [关键词|链接|视频ID]    切到 YouTube 搜索或直开视频（支持别名 youtube、/yt）
-  mydouyin rr [关键词...]            切到人人视频并搜索（支持别名 renren、/rr）
-  mydouyin tv [关键词...]            切到 MyTV 并搜索（支持别名 mytv、tvbox、/tv）
-  mydouyin fq [关键词...]            切到番茄小说并搜索（支持别名 fanqie、/fq）
-  mydouyin live [关键词|直播间链接]   切到直播搜索或直开直播间（支持别名 mylive、/live）
-  mydouyin xm [关键词...]            切到喜马拉雅并搜索（支持别名 ximalaya、xmly、/xm）
-  mydouyin dp [关键词...]            切到懂片帝并搜索（支持别名 dongpian、mydongpian、/dp）
-  mydouyin --mode <模式|插件ID> [词]  按模式或插件 ID / 别名打开并搜索
-  mydouyin --new-window [模式] [词]   在独立副屏窗口打开指定模式（别名 --secondary，支持双屏同看）
-  mydouyin search <关键词...>        打开引力场跨平台全局搜索（别名 hub）
+  xodouyin dy [关键词...]            切到抖音并搜索（支持别名 douyin、/dy）
+  xodouyin tt [关键词...]            切到 TikTok 并搜索（支持别名 tiktok、/tt）
+  xodouyin bili [关键词|BV号|链接]    切到 B 站搜索或直开视频/链接（支持别名 bilibili、/bili）
+  xodouyin yt [关键词|链接|视频ID]    切到 YouTube 搜索或直开视频（支持别名 youtube、/yt）
+  xodouyin rr [关键词...]            切到人人视频并搜索（支持别名 renren、/rr）
+  xodouyin tv [关键词...]            切到 MyTV 并搜索（支持别名 mytv、tvbox、/tv）
+  xodouyin fq [关键词...]            切到番茄小说并搜索（支持别名 fanqie、/fq）
+  xodouyin live [关键词|直播间链接]   切到直播搜索或直开直播间（支持别名 mylive、/live）
+  xodouyin xm [关键词...]            切到喜马拉雅并搜索（支持别名 ximalaya、xmly、/xm）
+  xodouyin dp [关键词...]            切到懂片帝并搜索（支持别名 dongpian、mydongpian、/dp）
+  xodouyin --mode <模式|插件ID> [词]  按模式或插件 ID / 别名打开并搜索
+  xodouyin --new-window [模式] [词]   在独立副屏窗口打开指定模式（别名 --secondary，支持双屏同看）
+  xodouyin search <关键词...>        打开引力场跨平台全局搜索（别名 hub）
 
 插件市场与管理:
-  mydouyin plugin market             查看插件市场可用插件列表与安装状态
-  mydouyin plugin list               列出当前已安装的插件
-  mydouyin plugin install <ID|URL|目录> 从插件市场、远程直链/GitHub 或本地路径一键拉取安装
-  mydouyin plugin remove <插件ID>     卸载已安装的插件
-  mydouyin plugin verify [ID|目录|.zip|.mdp]
+  xodouyin plugin market             查看插件市场可用插件列表与安装状态
+  xodouyin plugin list               列出当前已安装的插件
+  xodouyin plugin install <ID|URL|目录> 从插件市场、远程直链/GitHub 或本地路径一键拉取安装
+  xodouyin plugin remove <插件ID>     卸载已安装的插件
+  xodouyin plugin verify [ID|目录|.zip|.mdp]
                                      体检插件：清单字段、能力与脚本、图标、各端差异（可选 --probe 联网检查首页卡片）
-  mydouyin plugin init <插件ID>       生成可以直接运行的插件工程
+  xodouyin plugin init <插件ID>       生成可以直接运行的插件工程
     --template <模板>                默认 `+plugin.DefaultScaffoldTemplate+`，可用的模板：`+templates.String()+`
     --dir <目录>                     输出目录，默认 ./<插件ID>；目录里已有文件时不写入
-  mydouyin --plugin-dev <目录>        挂载本地开发插件并监听文件改动热重载（可重复，或设 MYDOUYIN_PLUGIN_DEV）
+  xodouyin --plugin-dev <目录>        挂载本地开发插件并监听文件改动热重载（可重复，或设 MYDOUYIN_PLUGIN_DEV）
 
 后台播放控制（不抢窗口焦点）:
-  mydouyin toggle                    播放 / 暂停切换
-  mydouyin pause                     暂停当前播放
-  mydouyin next                      下一条视频 / 下一集
-  mydouyin prev                      上一条视频 / 上一集
-  mydouyin mute                      静音 / 取消静音
+  xodouyin toggle                    播放 / 暂停切换
+  xodouyin pause                     暂停当前播放
+  xodouyin next                      下一条视频 / 下一集
+  xodouyin prev                      上一条视频 / 上一集
+  xodouyin mute                      静音 / 取消静音
 
 其他:
-  mydouyin -h, --help, help          显示此帮助信息
-  mydouyin -v, --version, version    显示版本号
+  xodouyin -h, --help, help          显示此帮助信息
+  xodouyin -v, --version, version    显示版本号
 
 常用示例:
-  mydouyin hg 龙王赘婿
-  mydouyin hg --ep 5 龙王赘婿
-  mydouyin hg -s 龙王赘婿
-  mydouyin bili BV1xx411c7mD
-  mydouyin --new-window live
-  mydouyin search 凡人修仙传
-  mydouyin pause
+  xodouyin hg 龙王赘婿
+  xodouyin hg --ep 5 龙王赘婿
+  xodouyin hg -s 龙王赘婿
+  xodouyin bili BV1xx411c7mD
+  xodouyin --new-window live
+  xodouyin search 凡人修仙传
+  xodouyin pause
 
 macOS 终端快捷方式（任选其一）:
-  ln -sf /Applications/MyDouyin.app/Contents/MacOS/MyDouyin /usr/local/bin/mydouyin
-  alias mydouyin='/Applications/MyDouyin.app/Contents/MacOS/MyDouyin'`) + "\n"
+  ln -sf /Applications/XoDouyin.app/Contents/MacOS/XoDouyin /usr/local/bin/xodouyin
+  alias xodouyin='/Applications/XoDouyin.app/Contents/MacOS/XoDouyin'`) + "\n"
 }
 
 // Plugins of the window and of the terminal commands alike learn the app's
@@ -764,7 +764,7 @@ func parseCLIModeWithRegistry(token string, reg *plugin.Registry) (appMode, bool
 	switch key {
 	case "hg", "hongguo", "红果":
 		return modeHongguo, true
-	case "dy", "douyin", "mydouyin", "抖音":
+	case "dy", "douyin", "mydouyin", "xodouyin", "抖音":
 		return modeDouyin, true
 	case "tt", "tiktok":
 		return modeTikTok, true
@@ -976,7 +976,7 @@ func stripSecondInstanceProgramArg(args []string) []string {
 		name = first[idx+1:]
 	}
 	base := strings.ToLower(strings.TrimSuffix(name, ".exe"))
-	if base == "mydouyin" || base == "douyin" {
+	if base == "xodouyin" || base == "mydouyin" || base == "douyin" {
 		return args[1:]
 	}
 	return args

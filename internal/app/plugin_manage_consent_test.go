@@ -228,7 +228,7 @@ func TestPluginMarketSaysWhichVersionAPluginNeeds(t *testing.T) {
 		}
 	}
 	clickScrolled(t, tt, "需升级")
-	if want := "插件「新能力插件」需要能力 \"kit.v99\"，当前版本的 MyDouyin 不支持，请先升级到 v99.0.0 或更高版本"; !tt.HasText(want) || a.pluginInstalling[id] {
+	if want := "插件「新能力插件」需要能力 \"kit.v99\"，当前版本的 XoDouyin 不支持，请先升级到 v99.0.0 或更高版本"; !tt.HasText(want) || a.pluginInstalling[id] {
 		t.Errorf("installing %v, want no download and %q in %q", a.pluginInstalling[id], want, tt.Texts())
 	}
 }

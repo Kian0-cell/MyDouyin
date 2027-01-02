@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -675,6 +676,41 @@ func (r *Runtime) FetchImage(ctx context.Context, rawURL, referer string) ([]byt
 		return nil, "", err
 	}
 	return data, resp.Header.Get("Content-Type"), nil
+}
+
+// LoadSession restores a platform's saved Cookie header from Xo's AES-256-GCM vault.
+func (r *Runtime) LoadSession(ctx context.Context, mode string) (account, cookieHeader string, ok bool) {
+	r.mu.RLock()
+	active, base, tok := r.active, r.info.APIBaseURL, r.info.Token
+	r.mu.RUnlock()
+	if !active || base == "" || mode == "" {
+		return "", "", false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/auth/"+url.PathEscape(mode)+"/session", nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("X-Xo-Token", tok)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+	var payload struct {
+		SignedIn     bool   `json:"signedIn"`
+		Account      string `json:"account"`
+		CookieHeader string `json:"cookieHeader"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", "", false
+	}
+	if !payload.SignedIn || strings.TrimSpace(payload.CookieHeader) == "" {
+		return "", "", false
+	}
+	return payload.Account, payload.CookieHeader, true
 }
 
 // SyncSession asynchronously mirrors a platform's Cookie header into Xo's AES-256-GCM vault.

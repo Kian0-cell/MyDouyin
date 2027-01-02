@@ -219,6 +219,7 @@ type settings struct {
 	LiveRecordFollow      bool               `json:"liveRecordFollow,omitempty"`
 	LiveDanmakuOff        bool          `json:"liveDanmakuOff,omitempty"`        // MyLive's 全部弹幕 off (#1193); absent, as in older files, it is on
 	LiveHideGifts         bool          `json:"liveHideGifts,omitempty"`         // 屏蔽直播礼物消息: live chats leave out gifts (#1137)
+	LiveMinimalBadges     bool          `json:"liveMinimalBadges,omitempty"`     // 直播互动极简模式: hide honor/fan badges in live chat
 	TurnToastsOff         bool          `json:"turnToastsOff,omitempty"`         // 点赞 / 收藏操作提示 off (#976)
 	WorksStepOff          bool          `json:"worksStepOff,omitempty"`          // 打开「TA的作品」时优先切换作者作品 off (#1003)
 	DramaPreviewOff       bool          `json:"dramaPreviewOff,omitempty"`
@@ -622,6 +623,7 @@ func (s settings) equal(other settings) bool {
 		s.LiveRecordFollow == other.LiveRecordFollow &&
 		s.LiveDanmakuOff == other.LiveDanmakuOff &&
 		s.LiveHideGifts == other.LiveHideGifts &&
+		s.LiveMinimalBadges == other.LiveMinimalBadges &&
 		s.TurnToastsOff == other.TurnToastsOff &&
 		s.WorksStepOff == other.WorksStepOff &&
 		s.DramaAutoLineOff == other.DramaAutoLineOff &&
@@ -1310,6 +1312,7 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.liveRecordDir, a.liveRecordFollow = s.LiveRecordDir, s.LiveRecordFollow
 	a.liveDanmakuOff = s.LiveDanmakuOff
 	a.liveHideGifts = s.LiveHideGifts
+	a.liveMinimalBadges = s.LiveMinimalBadges
 	a.turnToastsOff = s.TurnToastsOff
 	a.worksStepOff = s.WorksStepOff
 	a.dramaAutoLineOff = s.DramaAutoLineOff
@@ -1764,6 +1767,7 @@ func (a *app) current() settings {
 		LiveDanmakuOff:        a.liveDanmakuOff,
 		LiveAnonymous:         a.liveAnonymous,
 		LiveHideGifts:         a.liveHideGifts,
+		LiveMinimalBadges:     a.liveMinimalBadges,
 		TurnToastsOff:         a.turnToastsOff,
 		WorksStepOff:          a.worksStepOff,
 		DramaAutoLineOff:      a.dramaAutoLineOff,
@@ -2614,7 +2618,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 							}
 						}
 						starBtn := ui.ButtonBase(c.Key("settings-github-star")).Row().Height(30).PaddingX(11).Gap(5).Radius(15).
-							AlignItems(ui.Center).FocusRing(false).Label(tl("去点 Star")).Tooltip(tl("喜欢 MyDouyin 的话，去 GitHub 点个 Star 支持一下吧"))
+							AlignItems(ui.Center).FocusRing(false).Label(tl("去点 Star")).Tooltip(tl("喜欢 XoDouyin 的话，去 GitHub 点个 Star 支持一下吧"))
 						starBg := starColor.Alpha(onOff(starBtn.Hovered() || starBtn.FocusVisible(), float32(0.24), 0.14))
 						starBtn.Background(starBg).Border(1, starColor.Alpha(0.42))
 						starBtn.Children(func() {
@@ -3209,7 +3213,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 	c := s.c
 	switch m {
 	case modeDouyin:
-		a.settingsModeCard(s, modeDouyin, "抖音（MyDouyin）", isCurrent, collapsible, func() {
+		a.settingsModeCard(s, modeDouyin, "抖音（XoDouyin）", isCurrent, collapsible, func() {
 			a.douyinAccountRow(c, s.row)
 			s.disclosure("pick-tabs", "精选分类管理", "选择精选页顶部显示的分类，至少保留一个", "", false, &a.settingsPickTabsOpen, func() {
 				for _, tab := range dy.Tabs {
@@ -3504,7 +3508,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 						a.settingsSave.biliFocusMainOnReturn = v == "关"
 					})
 				})
-				s.row("切换窗口时暂停", "切到 MyDouyin 的其他窗口时暂停播放，切回来后手动继续", func() {
+				s.row("切换窗口时暂停", "切到 XoDouyin 的其他窗口时暂停播放，切回来后手动继续", func() {
 					ui.Switch(c.Key("biliPauseOnSwitch"), &a.settingsSave.biliPauseOnSwitch).Label(tl("切换窗口时暂停开关"))
 				})
 			}
@@ -4152,6 +4156,9 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 		s.row("屏蔽直播礼物消息", "直播互动栏不再显示「送出礼物」消息，普通弹幕照常显示；与直播间互动栏顶部的「屏蔽礼物」同步", func() {
 			ui.Switch(c.Key("liveHideGifts"), &a.liveHideGifts).Label(tl("屏蔽直播礼物消息开关"))
 		})
+		s.row("直播互动极简模式", "隐藏直播弹幕前的荣誉等级与粉丝团灯牌胶囊，只保留清爽昵称与弹幕内容；与互动栏顶部「极简」同步", func() {
+			ui.Switch(c.Key("liveMinimalBadges"), &a.liveMinimalBadges).Label(tl("直播互动极简模式开关"))
+		})
 		s.row("点赞 / 收藏操作提示", "抖音点赞、收藏及取消时弹出「已点赞」「已收藏」等提示；关闭后图标与数量照常变化，操作失败仍会提示", func() {
 			on := !a.turnToastsOff
 			if ui.Switch(c.Key("turnToasts"), &on).Label(tl("点赞 / 收藏操作提示开关")).Changed() {
@@ -4173,7 +4180,7 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 		s.row("启用鼠标手势", "按住右键拖动后松开：← 返回上一层，→ 前进 / 下一个，↑ 回到顶部 / 上一个，↓ 刷新；浏览器标签页里返回、前进、刷新作用于当前标签页。拖动不足 36 像素仍是普通右键单击，拖回起点或按 Esc 取消", func() {
 			ui.Switch(c.Key("mouseGestures"), &a.mouseGestures).Label(tl("鼠标手势开关"))
 		})
-		s.row("鼠标侧键作为浏览器前进 / 后退", "开启后鼠标后退键和前进键操作当前页面历史，经典单窗口与多标签页都支持；关闭后侧键交给系统或其它快捷键，不再由 MyDouyin 拦截", func() {
+		s.row("鼠标侧键作为浏览器前进 / 后退", "开启后鼠标后退键和前进键操作当前页面历史，经典单窗口与多标签页都支持；关闭后侧键交给系统或其它快捷键，不再由 XoDouyin 拦截", func() {
 			on := a.sideNavigationEnabled()
 			if ui.Switch(c.Key("mouseSideNavigation"), &on).Label(tl("鼠标侧键导航开关")).Changed() {
 				a.mouseSideNavigationConfigured = true
@@ -4856,7 +4863,7 @@ func (a *app) settingsLookBody(s *settingsUI) {
 				a.redraw()
 			}
 		})
-		s.row("启动时恢复上次的标签页", "重新打开 MyDouyin 时恢复上次未关闭的标签页与分组，后台标签将休眠以节省内存", func() {
+		s.row("启动时恢复上次的标签页", "重新打开 XoDouyin 时恢复上次未关闭的标签页与分组，后台标签将休眠以节省内存", func() {
 			on := a.browser.restoreSession
 			if ui.Switch(c.Key("browserRestoreSession"), &on).Label(tl("启动时恢复上次的标签页开关")).Changed() {
 				a.browser.restoreSession = on
@@ -5958,7 +5965,7 @@ func (a *app) updateRows(c *ui.Context, row func(string, string, func())) {
 	}
 	diag := func() {
 		row("重启并接着播放", relaunchNote+"。可在「快捷键」里给它设一个键", func() {
-			if ui.Button(c.Key("relaunch-here"), tl("重启 MyDouyin")).Clicked() {
+			if ui.Button(c.Key("relaunch-here"), tl("重启 XoDouyin")).Clicked() {
 				a.relaunch()
 			}
 		})
@@ -5980,7 +5987,7 @@ func (a *app) updateRows(c *ui.Context, row func(string, string, func())) {
 				}
 			})
 		})
-		row("赞助开发", "MyDouyin 免费开源，喜欢的话可以在爱发电支持开发", func() {
+		row("赞助开发", "XoDouyin 免费开源，喜欢的话可以在爱发电支持开发", func() {
 			b := ui.Button(c.Key("sponsor"), "").Label(tl("爱发电"))
 			b.Children(func() {
 				ui.Image(c, iconAfdian).Size(16, 16)

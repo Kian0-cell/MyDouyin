@@ -71,7 +71,16 @@ func TestLiveUserUsesPublicBadgeOrder(t *testing.T) {
 	if _, badges := liveUser(legacy); !slices.Equal(badges, want[1:2]) {
 		t.Fatalf("legacy badges %v", badges)
 	}
-	if _, badges := liveUser(legacy.bytes(78, nil)); len(badges) != 0 {
-		t.Fatalf("explicitly empty public badges: %v", badges)
+	// Empty field 78 (seen in feed-preview & official rooms) falls back to legacy/v2/structured badges.
+	if _, badges := liveUser(legacy.bytes(78, nil)); !slices.Equal(badges, want[1:2]) {
+		t.Fatalf("empty field 78 fallback badges: %v", badges)
+	}
+	// Structured PayGrade (field 23) + FansClub (field 31) fallback when badge lists are omitted.
+	structured := pb(nil).str(3, "观众乙").
+		bytes(23, pb(nil).uint(6, 22)).
+		bytes(31, pb(nil).bytes(1, pb(nil).str(1, "KPL粉丝").uint(2, 9)))
+	wantStruct := []LiveBadge{{Kind: 1, Label: "荣誉 22"}, {Kind: 7, Label: "KPL粉丝 9"}}
+	if _, badges := liveUser(structured); !slices.Equal(badges, wantStruct) {
+		t.Fatalf("structured pay_grade/fans_club fallback: got %v, want %v", badges, wantStruct)
 	}
 }

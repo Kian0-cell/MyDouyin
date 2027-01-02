@@ -463,6 +463,7 @@ type app struct {
 	liveRecordFollow          bool
 	liveDanmakuOff            bool // MyLive's 全部弹幕 off, as last chosen (#1193)
 	liveHideGifts             bool // 屏蔽礼物: live chats leave out gift messages (#1137)
+	liveMinimalBadges         bool // 极简模式: hide honor/fan badges in live chat streams
 
 	searchBox      ui.Handle
 	searchFieldEl  ui.Element // the field around searchBox this frame, which searchList drops from
@@ -2154,7 +2155,7 @@ func (a *app) recheckLogin(what string) {
 		switch {
 		case st == loginCheckValid && a.c != nil:
 			a.c.SyncCookies()
-			_ = a.web.PrepareDouyinWrite()
+			_ = w.PrepareDouyinWrite()
 			go a.c.RefreshGuard()
 		case st == loginCheckInvalid && a.c != nil:
 			if saved, err := a.c.SavedCookies(); err == nil && dy.LoggedIn(saved) {
@@ -2162,14 +2163,17 @@ func (a *app) recheckLogin(what string) {
 				switch {
 				case checkErr != nil:
 					// Verification challenge or network hiccup: never mistake for logout.
+					log.Printf("dy: recheckLogin HTTP verify inconclusive (%v); keeping local session", checkErr)
 					st = loginCheckUnknown
 				case ok:
 					// Disk session is still alive on Douyin: heal WebView cookie store silently.
 					log.Print("dy: WebView session desynced while cookies.json is valid; self-healing WebView cookies")
-					_ = a.seedSavedCookiesIntoWebView(saved)
-					_ = a.web.PrepareDouyinWrite()
+					_ = w.seedSavedCookies(saved)
+					_ = w.PrepareDouyinWrite()
 					go a.c.RefreshGuard()
 					st = loginCheckValid
+				default:
+					log.Printf("dy: recheckLogin confirmed invalid on both WebView and HTTP (what=%s)", what)
 				}
 			}
 		}
@@ -7462,6 +7466,9 @@ func (a *app) startDouyinServices() {
 				defer cancel()
 				return w.checkSignedIn(ctx)
 			})
+			if signedIn {
+				_ = w.PrepareDouyinWrite()
+			}
 			a.postLogin(gen, func() {
 				defer dmLoginChanged(a)
 				if a.isTikTok() {
@@ -7531,6 +7538,19 @@ func (a *app) shutdown(source string) {
 	a.stopDMWatch()
 	if a.davSync != nil {
 		a.davSync.auto.SetOn(false, 0)
+	}
+	// Before closing live WebViews, give the active signed-in Douyin session a
+	// brief bounded window to sync any renewed WebView cookies to disk & vault.
+	if a.c != nil && a.c.SignedIn() && a.web.v != nil && !a.web.closed {
+		done := make(chan struct{})
+		go func() {
+			a.c.SyncCookies()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(450 * time.Millisecond):
+		}
 	}
 	for _, l := range a.dyLogins {
 		l.page.Load().closed = true
@@ -7747,6 +7767,18 @@ func Run() error {
 			}
 			dy.OnCookiesSynced = func(cookieHeader string) {
 				xo.Default().SyncSession("douyin", "", cookieHeader)
+			}
+			dy.OnCookiesRestore = func() string {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, header, ok := xo.Default().LoadSession(ctx, "douyin")
+				if !ok {
+					return ""
+				}
+				return header
+			}
+			dy.OnSessionCleared = func() {
+				xo.Default().LogoutSession("douyin")
 			}
 			media.ExternalStreamRelay = func(ctx context.Context, rawURL string, fallbacks []string, headers map[string]string) (string, func(), bool) {
 				sid, su, err := xo.Default().ProxyStreamURL(ctx, rawURL, fallbacks, headers)

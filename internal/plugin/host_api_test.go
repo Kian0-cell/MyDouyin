@@ -29,8 +29,8 @@ func TestPluginAPIVersion(t *testing.T) {
 		t.Fatalf("a manifest without apiVersion: %v", err)
 	}
 	for extra, want := range map[string]string{
-		`,"version":"2.0.0","apiVersion":99`:                               "请先升级 MyDouyin",
-		`,"version":"2.0.0","apiVersion":99,"player":{"flow":"spiral"}`:    "请先升级 MyDouyin",
+		`,"version":"2.0.0","apiVersion":99`:                               "请先升级 XoDouyin",
+		`,"version":"2.0.0","apiVersion":99,"player":{"flow":"spiral"}`:    "请先升级 XoDouyin",
 		`,"version":"2.0.0","apiVersion":2,"player":{"fit":"zoom"}`:        "contain、cover",
 		`,"version":"2.0.0","apiVersion":2,"player":{"flow":"horizontal"}`: "player.flow",
 	} {

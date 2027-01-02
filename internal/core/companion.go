@@ -63,7 +63,7 @@ func newCompanionState(c *Core) *companionState {
 	}
 	name := c.cfg.DeviceName
 	if name == "" {
-		name = "MyDouyin TV"
+		name = "XoDouyin TV"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &companionState{
@@ -211,7 +211,7 @@ func (o offloadClient) YTPrepare(ctx context.Context, req YTPrepare) (YTPrepared
 	if err != nil {
 		// The Docker companion has no browser to sign in (#1859).
 		if p, perr := o.c.Ping(ctx); perr == nil && !slices.Contains(p.Capabilities, companion.CapYTSign) {
-			return YTPrepared{}, ErrNeedCompanion("YouTube 播放需要网页签名，已配对的伴侣（Docker 版）不提供：请在电脑上打开 MyDouyin 的「客厅伴侣服务」，再改为配对这台电脑")
+			return YTPrepared{}, ErrNeedCompanion("YouTube 播放需要网页签名，已配对的伴侣（Docker 版）不提供：请在电脑上打开 XoDouyin 的「客厅伴侣服务」，再改为配对这台电脑")
 		}
 		return YTPrepared{}, err
 	}

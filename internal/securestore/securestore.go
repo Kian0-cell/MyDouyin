@@ -81,6 +81,7 @@ func IsLogin(path string) bool {
 	switch name {
 	case "cookies.json", // Douyin's, and TikTok's but on Windows
 		"guard.json",                                      // Douyin's signing keys
+		"verify-state.json",                               // Douyin's long-lived verifyFp / msToken trust
 		"bilibili-accounts.json", "youtube-accounts.json", // every account kept
 		"tvbox-state.json", // the network drives' cookies and passwords
 		"webdav.json",      // the backup folder's password and the accounts' passphrase
@@ -105,7 +106,10 @@ func IsLogin(path string) bool {
 
 // ReadFile is os.ReadFile, decrypting a sealed file. A login file not as the
 // policy has it, as one from before sealing, is rewritten on the way. One
-// that cannot be opened is ErrLocked.
+// that cannot be opened is ErrLocked. For login files, if the primary file
+// exists on disk but was truncated to empty bytes (e.g. power cut / crash),
+// ReadFile automatically recovers from `<path>.bak`. Missing files (`os.ErrNotExist`)
+// are NEVER resurrected from `.bak` so `os.Remove` logouts stay cleanly logged out.
 func ReadFile(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -121,11 +125,39 @@ func ReadFile(path string) ([]byte, error) {
 		if plain, err = s.Unprotect(body); err != nil {
 			return nil, fmt.Errorf("%s: %w: %w", filepath.Base(path), ErrLocked, err)
 		}
+	} else if IsLogin(path) && len(bytes.TrimSpace(raw)) == 0 {
+		if recovered, ok := recoverLoginBackup(path); ok {
+			return recovered, nil
+		}
 	}
 	if s != nil && len(raw) > 0 && sealed != (seals && IsLogin(path)) {
 		convert(path, raw, plain)
 	}
 	return plain, nil
+}
+
+// recoverLoginBackup tries `<path>.bak` when the primary login file is missing
+// or empty, restoring the primary file atomically if the backup opens cleanly.
+func recoverLoginBackup(path string) ([]byte, bool) {
+	bakPath := path + ".bak"
+	raw, err := os.ReadFile(bakPath)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	s, _ := policy()
+	plain := raw
+	if body, sealed := bytes.CutPrefix(raw, []byte(magic)); sealed {
+		if s == nil {
+			return nil, false
+		}
+		plain, err = s.Unprotect(body)
+		if err != nil || len(bytes.TrimSpace(plain)) == 0 {
+			return nil, false
+		}
+	}
+	log.Printf("securestore: recovered %s from backup", filepath.Base(path))
+	_ = atomicfile.Write(path, encode(path, plain), 0o600)
+	return plain, true
 }
 
 // convert rewrites path, read as raw, as the policy has it. It is best
@@ -181,7 +213,7 @@ func writeFile(path string, plain []byte, write func(string, []byte, os.FileMode
 	}
 	files.Lock()
 	defer files.Unlock()
-	if old, err := os.ReadFile(path); err == nil {
+	if old, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(old)) > 0 {
 		if body, sealed := bytes.CutPrefix(old, []byte(magic)); sealed {
 			s, _ := policy()
 			if s == nil {
@@ -191,7 +223,12 @@ func writeFile(path string, plain []byte, write func(string, []byte, os.FileMode
 			}
 			if err != nil {
 				_ = atomicfile.Rename(path, path+".locked")
+			} else {
+				// Preserve last valid encrypted copy in `<path>.bak` before replacing primary.
+				_ = atomicfile.WriteNoSync(path+".bak", old, 0o600)
 			}
+		} else {
+			_ = atomicfile.WriteNoSync(path+".bak", old, 0o600)
 		}
 	}
 	return write(path, encode(path, plain), 0o600)
@@ -239,22 +276,35 @@ func (k keySealer) Unprotect(sealed []byte) ([]byte, error) {
 
 // The key of a machine without a system key store: 32 bytes in hex or
 // base64, in the variable itself or in the file it names, as a Docker secret.
+// Both XODOUYIN_* and legacy MYDOUYIN_* variables are supported.
 const (
-	envKey     = "MYDOUYIN_SECRET_KEY"
-	envKeyFile = "MYDOUYIN_SECRET_KEY_FILE"
+	envKey       = "MYDOUYIN_SECRET_KEY"
+	envKeyFile   = "MYDOUYIN_SECRET_KEY_FILE"
+	envXoKey     = "XODOUYIN_SECRET_KEY"
+	envXoKeyFile = "XODOUYIN_SECRET_KEY_FILE"
 )
 
 // Default is the sealer of this machine: the key the environment sets, else
 // the system's, else nil, as on Linux. A key set but unusable is an error.
 func Default() (Sealer, error) {
-	text, from := os.Getenv(envKey), envKey
-	if file := strings.TrimSpace(os.Getenv(envKeyFile)); file != "" {
+	file := strings.TrimSpace(os.Getenv(envXoKeyFile))
+	from := envXoKeyFile
+	if file == "" {
+		file = strings.TrimSpace(os.Getenv(envKeyFile))
+		from = envKeyFile
+	}
+	var text string
+	if file != "" {
 		b, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", envKeyFile, err)
+			return nil, fmt.Errorf("%s: %w", from, err)
 		}
-		text, from = string(b), envKeyFile
-	} else if strings.TrimSpace(text) == "" {
+		text = string(b)
+	} else if t := strings.TrimSpace(os.Getenv(envXoKey)); t != "" {
+		text, from = t, envXoKey
+	} else if t := strings.TrimSpace(os.Getenv(envKey)); t != "" {
+		text, from = t, envKey
+	} else {
 		return system(), nil
 	}
 	key, err := parseKey(text)

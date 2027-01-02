@@ -101,7 +101,7 @@ func TestIndicatorTrayMenu(t *testing.T) {
 	if item("暂停") == nil || item("取消静音") == nil {
 		t.Fatal("hidden tray actions left stale labels")
 	}
-	item("打开 MyDouyin").Click(nil, nil)
+	item("打开 XoDouyin").Click(nil, nil)
 	if item("隐藏到托盘") == nil {
 		t.Fatal("show did not restore the hide action")
 	}
@@ -275,7 +275,7 @@ func TestTrayMenuActionsVisibleAndHidden(t *testing.T) {
 
 	// Visible window: menu offers play/pause, mute, show, hide to tray, and quit.
 	labels := menuLabels()
-	for _, want := range []string{tl("暂停"), tl("静音"), tl("打开 MyDouyin"), tl("隐藏到托盘"), tl("退出")} {
+	for _, want := range []string{tl("暂停"), tl("静音"), tl("打开 XoDouyin"), tl("隐藏到托盘"), tl("退出")} {
 		if !slices.Contains(labels, want) {
 			t.Fatalf("visible trayMenuItems() = %v, missing %q", labels, want)
 		}
@@ -317,7 +317,7 @@ func TestTrayMenuActionsVisibleAndHidden(t *testing.T) {
 	}
 
 	// Show restores window and keeps resident tray icon.
-	findItem(tl("打开 MyDouyin")).Click(nil, nil)
+	findItem(tl("打开 XoDouyin")).Click(nil, nil)
 	if a.inTray || a.tray == nil || (*created)[0].destroyed {
 		t.Fatalf("打开 MyDouyin failed: inTray=%v tray=%v destroyed=%v", a.inTray, a.tray, (*created)[0].destroyed)
 	}

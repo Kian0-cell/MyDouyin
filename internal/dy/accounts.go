@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"douyin/internal/securestore"
 )
 
 // Account is a Douyin login the app keeps beside others (#167). Its page
@@ -123,7 +125,7 @@ func (c *Client) Accounts() Accounts {
 		return Accounts{}
 	}
 	var s Accounts
-	if b, err := os.ReadFile(file); err != nil || json.Unmarshal(b, &s) != nil {
+	if b, err := securestore.ReadFile(file); err != nil || json.Unmarshal(b, &s) != nil {
 		return Accounts{}
 	}
 	return s.valid()

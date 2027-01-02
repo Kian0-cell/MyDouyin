@@ -228,7 +228,7 @@ func (d Client) Put(ctx context.Context, u *url.URL, data []byte) error {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		return nil
 	case http.StatusNotFound: // the folder is there: it is one that takes no file
-		return errors.New("WebDAV 这个文件夹放不进文件，请填它下面的子文件夹，如 …/MyDouyin/")
+		return errors.New("WebDAV 这个文件夹放不进文件，请填它下面的子文件夹，如 …/XoDouyin/")
 	}
 	return statusError("上传", resp.StatusCode)
 }

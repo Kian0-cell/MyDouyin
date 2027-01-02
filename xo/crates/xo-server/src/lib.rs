@@ -246,6 +246,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_get_settings).put(handle_put_settings),
         )
         .route("/api/v1/auth/status", get(handle_auth_status))
+        .route("/api/v1/auth/{mode}/session", get(handle_auth_session))
         .route("/api/v1/auth/{mode}/import", post(handle_auth_import))
         .route("/api/v1/auth/{mode}/logout", post(handle_auth_logout))
         .route(
@@ -1294,6 +1295,28 @@ struct AuthImportRequest {
     #[serde(default)]
     account: String,
     cookie_header: String,
+}
+
+async fn handle_auth_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(mode_raw): AxumPath<String>,
+) -> Json<Value> {
+    let mode = Mode::parse(&mode_raw);
+    if let Some(sess) = state.storage.vault.get(&mode) {
+        Json(json!({
+            "signedIn": !sess.cookie_header.trim().is_empty(),
+            "account": sess.account,
+            "cookieHeader": sess.cookie_header,
+            "updatedAtUnix": sess.updated_at_unix
+        }))
+    } else {
+        Json(json!({
+            "signedIn": false,
+            "account": "",
+            "cookieHeader": "",
+            "updatedAtUnix": 0
+        }))
+    }
 }
 
 async fn handle_auth_import(

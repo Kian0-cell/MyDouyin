@@ -83,7 +83,7 @@ type Client struct {
 }
 
 const (
-	replyPageCooldown     = 7 * 24 * time.Hour // 7-day persistent verification trust mirrored to Xo AES-256-GCM vault
+	replyPageCooldown     = 30 * 24 * time.Hour // 30-day persistent verification trust mirrored to Xo AES-256-GCM vault
 	generalVerifyCooldown = 10 * time.Minute
 )
 
@@ -931,17 +931,48 @@ func (c *Client) SignedIn() bool {
 
 // SavedCookies returns the unexpired cookies of the active profile. Keep the
 // domain, path and security flags for restoring the same WebView session.
+// If the primary cookies.json is missing or corrupt, automatically recovers
+// from cookies.json.bak or Xo Rust Core's AES-256-GCM vault when available.
 func (c *Client) SavedCookies() ([]Cookie, error) {
 	path, err := c.cookieFilePath()
 	if err != nil {
 		return nil, err
 	}
-	raw, err := securestore.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
 	var cookies []Cookie
-	if err := json.Unmarshal(raw, &cookies); err != nil {
+	readValid := func(p string) ([]Cookie, error) {
+		raw, rerr := securestore.ReadFile(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		var out []Cookie
+		if uerr := json.Unmarshal(raw, &out); uerr != nil {
+			return nil, uerr
+		}
+		return out, nil
+	}
+	cookies, err = readValid(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Primary file exists on disk but is corrupt/unreadable: recover from backup or Xo vault.
+		// Never resurrect on os.ErrNotExist so explicit Logout() remains cleanly signed out.
+		if bakCookies, berr := readValid(path + ".bak"); berr == nil && LoggedIn(bakCookies) {
+			log.Printf("dy: recovered cookies.json from backup (%d cookies)", len(bakCookies))
+			cookies, err = bakCookies, nil
+			if b, merr := json.Marshal(cookies); merr == nil {
+				_ = writePrivate(path, b)
+			}
+		} else if fn := OnCookiesRestore; fn != nil && c.configDir == "" {
+			if header := strings.TrimSpace(fn()); header != "" {
+				if restored := parseCookieHeaderToCookies(header); LoggedIn(restored) {
+					log.Printf("dy: recovered cookies.json from Xo encrypted vault (%d cookies)", len(restored))
+					cookies, err = restored, nil
+					if b, merr := json.Marshal(cookies); merr == nil {
+						_ = writePrivate(path, b)
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	count, hadSession := len(cookies), LoggedIn(cookies)

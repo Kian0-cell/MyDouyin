@@ -857,7 +857,7 @@ func (a *app) setAlwaysShowTray(on bool) {
 	a.alwaysShowTray = on
 	a.syncTray()
 	if on && a.tray != nil && !a.trayReachable() {
-		a.toast = "菜单栏未显示托盘图标，请在系统设置 → 菜单栏允许 MyDouyin 或清理刘海区图标"
+		a.toast = "菜单栏未显示托盘图标，请在系统设置 → 菜单栏允许 XoDouyin 或清理刘海区图标"
 	}
 }
 
@@ -1187,7 +1187,7 @@ func (s trayMenuState) items(a *app) []*mygo.MenuItem {
 		muteLabel = "取消静音"
 	}
 	openLabel := tl("打开 " + a.displayBrandName())
-	if s.tipBase != "" && s.tipBase != "MyDouyin" && s.tipBase != a.displayBrandName() {
+	if s.tipBase != "" && s.tipBase != "XoDouyin" && s.tipBase != "MyDouyin" && s.tipBase != a.displayBrandName() {
 		openLabel = tl("打开") + " " + s.tipBase
 	}
 	items = append(items,

@@ -67,6 +67,20 @@ func (l *dyLogin) Cookies() ([]dy.Cookie, error) { return l.page.Load().Cookies(
 
 func (l *dyLogin) PrepareDouyinWrite() error { return l.page.Load().PrepareDouyinWrite() }
 
+func (l *dyLogin) ResyncDouyinCookies() error {
+	if l == nil || l.c == nil {
+		return nil
+	}
+	cs, err := l.c.SavedCookies()
+	if err != nil || !dy.LoggedIn(cs) {
+		cs = l.c.CurrentCookies()
+	}
+	if !dy.LoggedIn(cs) {
+		return dy.ErrNeedLogin
+	}
+	return l.page.Load().seedSavedCookies(cs)
+}
+
 // dyAccountState is what a window holds of an account while it shows another.
 type dyAccountState struct {
 	gen      int  // acctGen

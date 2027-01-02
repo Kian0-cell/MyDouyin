@@ -105,6 +105,9 @@ func (c *Client) saveCookiesLocked(cs []Cookie) error {
 	c.login.Store(&l)
 	c.needAnon.Store(false)
 	c.generalVerifyUntil.Store(0)
+	if !c.ephemeral && c.configDir == "" {
+		notifyCookiesSynced(cs)
+	}
 	return nil
 }
 
@@ -122,9 +125,15 @@ func (c *Client) Logout() error {
 	}
 	for _, f := range []func() (string, error){c.cookieFilePath, c.guardFilePath} {
 		if p, err := f(); err == nil {
+			_ = os.Remove(p + ".bak")
 			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
+		}
+	}
+	if !c.ephemeral && c.configDir == "" {
+		if fn := OnSessionCleared; fn != nil {
+			fn()
 		}
 	}
 	c.login.Store(nil)
@@ -364,9 +373,31 @@ func (c *Client) sendResult(endpoint, query, body, typ string, tries int, intera
 	if c.web == nil {
 		return nil, errNoWeb
 	}
+	resynced := false
+	tryResyncWrite := func() bool {
+		if resynced || !c.SignedIn() {
+			return false
+		}
+		resyncer, ok := c.web.(interface{ ResyncDouyinCookies() error })
+		if !ok {
+			return false
+		}
+		resynced = true
+		if err := resyncer.ResyncDouyinCookies(); err != nil {
+			return false
+		}
+		if w, ok := c.web.(interface{ PrepareDouyinWrite() error }); ok && strings.HasPrefix(endpoint, writeHost+"/") {
+			if err := w.PrepareDouyinWrite(); err != nil {
+				return false
+			}
+		}
+		return true
+	}
 	if w, ok := c.web.(interface{ PrepareDouyinWrite() error }); ok && c.SignedIn() && strings.HasPrefix(endpoint, writeHost+"/") {
 		if err := w.PrepareDouyinWrite(); err != nil {
-			return nil, err
+			if !errors.Is(err, ErrNeedLogin) || !tryResyncWrite() {
+				return nil, err
+			}
 		}
 	}
 	params, err := url.ParseQuery(query)
@@ -421,6 +452,8 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 		case pe != nil:
 			pe.c, pe.js = c, js
 			return nil, pe
+		case errors.Is(out, ErrNeedLogin) && tryResyncWrite():
+			continue
 		case out != errRetry:
 			return nil, out
 		}

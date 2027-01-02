@@ -2,13 +2,13 @@ package app
 
 // enTextSessionVault: English strings for password-encrypted login session export/import (#1257).
 var enTextSessionVault = map[string]string{
-	"MyDouyin 加密登录会话":                    "MyDouyin Encrypted Login Sessions",
-	"MyDouyin-加密会话-%s.mydouyin-sessions": "MyDouyin-sessions-%s.mydouyin-sessions",
+	"XoDouyin 加密登录会话":                    "XoDouyin Encrypted Login Sessions",
+	"XoDouyin-加密会话-%s.mydouyin-sessions": "XoDouyin-sessions-%s.mydouyin-sessions",
 	"人人影视":                                    "Renren TV",
 	"加密密码至少需要 %d 位字符":                         "Encryption password must be at least %d characters",
 	"请至少选择一个平台":                               "Please select at least one platform",
-	"这不是有效的 MyDouyin 加密登录会话文件":                "This is not a valid MyDouyin encrypted login session file",
-	"该加密会话来自更新版本的 MyDouyin，请先更新再导入":           "This encrypted session file is from a newer version of MyDouyin; please update first",
+	"这不是有效的 XoDouyin 加密登录会话文件":                "This is not a valid XoDouyin encrypted login session file",
+	"该加密会话来自更新版本的 XoDouyin，请先更新再导入":           "This encrypted session file is from a newer version of XoDouyin; please update first",
 	"加密会话文件已损坏，未修改本地登录状态":                     "The encrypted session file is corrupted; local sign-in state was not modified",
 	"请输入解密密码":                                 "Please enter the decryption password",
 	"密码错误或备份文件已损坏，未修改本地登录状态":                  "Incorrect password or corrupted backup file; local sign-in state was not modified",

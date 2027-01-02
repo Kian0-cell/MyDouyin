@@ -942,11 +942,11 @@ impl FlvToFmp4Muxer {
     }
 
     fn should_flush_fragment(&self) -> bool {
-        if self.pending_video.len() >= 8 {
+        if self.pending_video.len() >= 12 {
             return true;
         }
         if let (Some(first), Some(last)) = (self.pending_video.first(), self.pending_video.last()) {
-            if last.dts_ms.saturating_sub(first.dts_ms) >= 200 {
+            if last.dts_ms.saturating_sub(first.dts_ms) >= 240 {
                 return true;
             }
         }
@@ -1045,7 +1045,20 @@ impl FlvToFmp4Muxer {
 
         if !v_samples.is_empty() && self.video_config.is_some() {
             let base_dts = (v_samples[0].dts_ms as u64).saturating_sub(base_origin);
-            moof_body.extend_from_slice(&build_traf(1, base_dts, v_samples, v_data_off, 33, true));
+            // Derive actual frame interval (e.g. 16ms for 60fps gaming streams vs 33ms for 30fps)
+            // instead of hardcoding 33ms on every fragment boundary!
+            let v_def_dur = if v_samples.len() >= 2 {
+                let span = v_samples
+                    .last()
+                    .unwrap()
+                    .dts_ms
+                    .saturating_sub(v_samples[0].dts_ms);
+                let avg = span / ((v_samples.len() - 1) as u32);
+                avg.clamp(8, 100)
+            } else {
+                17
+            };
+            moof_body.extend_from_slice(&build_traf(1, base_dts, v_samples, v_data_off, v_def_dur, true));
         }
         if !a_samples.is_empty() && self.audio_config.is_some() {
             let base_dts = (a_samples[0].dts_ms as u64).saturating_sub(base_origin);

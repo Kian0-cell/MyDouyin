@@ -113,49 +113,96 @@ func liveUser(data []byte) (string, []LiveBadge) {
 	user, _ := fields(data)
 	name := string(protoField(user, 3).raw)
 	var badges []LiveBadge
+	hasKind := func(k uint64) bool {
+		for _, b := range badges {
+			if b.Kind == k {
+				return true
+			}
+		}
+		return false
+	}
 	add := func(badge LiveBadge) {
 		if badge.Label != "" && len(badges) < 4 && !slices.Contains(badges, badge) {
 			badges = append(badges, badge)
 		}
 	}
-	if public := protoField(user, 78); public.n != 0 {
+	if public := protoField(user, 78); public.n != 0 && len(public.raw) > 0 {
 		// The public comment area sends a map and a separate, packed display order.
-		fs, err := fields(public.raw)
-		if err != nil {
-			return name, nil
-		}
-		byID := make(map[uint64]LiveBadge)
-		var order []uint64
-		for _, f := range fs {
-			switch f.n {
-			case 1:
-				entry, err := fields(f.raw)
-				if err == nil {
-					byID[protoField(entry, 1).v] = decodeLiveBadge(protoField(entry, 2).raw)
-				}
-			case 2:
-				if f.raw == nil {
-					order = append(order, f.v)
-					continue
-				}
-				for data := f.raw; len(data) > 0; {
-					id, n := binary.Uvarint(data)
-					if n <= 0 {
-						break
+		if fs, err := fields(public.raw); err == nil {
+			byID := make(map[uint64]LiveBadge)
+			var ids []uint64
+			var order []uint64
+			for _, f := range fs {
+				switch f.n {
+				case 1:
+					entry, err := fields(f.raw)
+					if err == nil {
+						id := protoField(entry, 1).v
+						if b := decodeLiveBadge(protoField(entry, 2).raw); b.Label != "" {
+							byID[id] = b
+							ids = append(ids, id)
+						}
 					}
-					order = append(order, id)
-					data = data[n:]
+				case 2:
+					if f.raw == nil {
+						order = append(order, f.v)
+						continue
+					}
+					for d := f.raw; len(d) > 0; {
+						id, n := binary.Uvarint(d)
+						if n <= 0 {
+							break
+						}
+						order = append(order, id)
+						d = d[n:]
+					}
+				}
+			}
+			for _, id := range order {
+				add(byID[id])
+			}
+			if len(badges) == 0 && len(ids) > 0 {
+				slices.Sort(ids)
+				for _, id := range ids {
+					add(byID[id])
 				}
 			}
 		}
-		for _, id := range order {
-			add(byID[id])
-		}
-		return name, badges
 	}
-	for _, f := range user {
-		if f.n == 21 {
-			add(decodeLiveBadge(f.raw))
+	// Fallback 1: V2 & legacy badge_image_list (fields 64 and 21) when field 78 is
+	// absent, empty (common in feed-preview & official rooms), or lacks honor/fans badges.
+	if len(badges) == 0 {
+		for _, f := range user {
+			if f.n == 64 || f.n == 21 {
+				add(decodeLiveBadge(f.raw))
+			}
+		}
+	}
+	// Fallback 2: structured PayGrade (field 23 -> level field 6) & FansClub (field 31 -> data field 1).
+	if !hasKind(1) {
+		if pgRaw := protoField(user, 23).raw; len(pgRaw) > 0 {
+			if pg, err := fields(pgRaw); err == nil {
+				if lvl := protoField(pg, 6).v; lvl > 0 && lvl < 200 {
+					add(LiveBadge{Kind: 1, Label: fmt.Sprintf("荣誉 %d", lvl)})
+				}
+			}
+		}
+	}
+	if !hasKind(7) {
+		if fcRaw := protoField(user, 31).raw; len(fcRaw) > 0 {
+			if fc, err := fields(fcRaw); err == nil {
+				if dataRaw := protoField(fc, 1).raw; len(dataRaw) > 0 {
+					if fcData, err := fields(dataRaw); err == nil {
+						if lvl := protoField(fcData, 2).v; lvl > 0 && lvl < 200 {
+							club := strings.TrimSpace(string(protoField(fcData, 1).raw))
+							if club == "" || !utf8.ValidString(club) || strings.ContainsAny(club, "\r\n\t") {
+								club = "粉丝团"
+							}
+							add(LiveBadge{Kind: 7, Label: fmt.Sprintf("%s %d", club, lvl)})
+						}
+					}
+				}
+			}
 		}
 	}
 	return name, badges
@@ -171,11 +218,12 @@ func decodeLiveBadge(data []byte) LiveBadge {
 	level := protoField(content, 3).v
 	label := strings.TrimSpace(string(protoField(content, 4).raw))
 	switch kind {
-	case 1:
+	case 1, 30: // 荣誉等级 (v1 & v2)
+		kind = 1
 		if level > 0 {
 			label = fmt.Sprintf("荣誉 %d", level)
 		}
-	case 7, 51:
+	case 7, 37, 51: // 粉丝团灯牌 (v1, v2 & public)
 		kind = 7
 		if level > 0 {
 			name := strings.TrimSpace(string(protoField(content, 1).raw))
@@ -183,6 +231,16 @@ func decodeLiveBadge(data []byte) LiveBadge {
 				name = "粉丝团"
 			}
 			label = fmt.Sprintf("%s %d", name, level)
+		}
+	default:
+		if label == "" {
+			if name := strings.TrimSpace(string(protoField(content, 1).raw)); name != "" && utf8.ValidString(name) {
+				if level > 0 {
+					label = fmt.Sprintf("%s %d", name, level)
+				} else {
+					label = name
+				}
+			}
 		}
 	}
 	if label == "" || !utf8.ValidString(label) || strings.ContainsAny(label, "\r\n\t") {

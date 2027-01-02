@@ -41,7 +41,7 @@ func TestDMReadOnPhoneClearsDesktopRedDot(t *testing.T) {
 		dy.Message{Index: 300, Text: "看下这个", Time: now.Add(time.Second)},
 	)
 	pollTestDMs(t, a, chat)
-	if a.dmUnread() != 2 || len(*notices) != 1 || tr.tip != "MyDouyin (2 条未读私信)" {
+	if a.dmUnread() != 2 || len(*notices) != 1 || tr.tip != "XoDouyin (2 条未读私信)" {
 		t.Fatalf("after incoming: unread=%d notices=%d tip=%q", a.dmUnread(), len(*notices), tr.tip)
 	}
 
@@ -49,7 +49,7 @@ func TestDMReadOnPhoneClearsDesktopRedDot(t *testing.T) {
 	// server advances ReadIndex to 300.
 	chat.ReadIndex = 300
 	pollTestDMs(t, a, chat)
-	if a.dmUnread() != 0 || !bytes.Equal(tr.icon, trayPNG) || tr.tip != "MyDouyin" {
+	if a.dmUnread() != 0 || !bytes.Equal(tr.icon, trayPNG) || tr.tip != "XoDouyin" {
 		t.Fatalf("after phone read: unread=%d tip=%q iconEqual=%v", a.dmUnread(), tr.tip, bytes.Equal(tr.icon, trayPNG))
 	}
 

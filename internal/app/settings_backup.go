@@ -143,10 +143,10 @@ func (a *app) settingsBackupJSON(now time.Time) ([]byte, error) {
 func parseSettingsBackup(b []byte) (backupFile, settings, error) {
 	var bk backupFile
 	if err := json.Unmarshal(b, &bk); err != nil || bk.Format != settingsBackupFormat || bk.Version < 1 {
-		return bk, settings{}, errors.New("这不是 MyDouyin 的设置备份")
+		return bk, settings{}, errors.New("这不是 XoDouyin 的设置备份")
 	}
 	if bk.Version > settingsBackupVersion {
-		return bk, settings{}, errors.New("备份来自更新版本的 MyDouyin，请先更新再恢复")
+		return bk, settings{}, errors.New("备份来自更新版本的 XoDouyin，请先更新再恢复")
 	}
 	s := defaultSettings
 	if len(bk.Settings) == 0 || string(bk.Settings) == "null" || json.Unmarshal(bk.Settings, &s) != nil {
@@ -1015,7 +1015,7 @@ func restoredNote(bk backupFile) string {
 	return fmt.Sprintf("（备份于 %s，来自 %s）", bk.ExportedAt.Local().Format("2006-01-02 15:04"), bk.Platform)
 }
 
-var backupFilters = []mygo.FileFilter{{Name: "MyDouyin 设置备份", Extensions: []string{"json"}}}
+var backupFilters = []mygo.FileFilter{{Name: "XoDouyin 设置备份", Extensions: []string{"json"}}}
 
 func (a *app) exportSettings() {
 	now := time.Now()
@@ -1029,7 +1029,7 @@ func (a *app) exportSettings() {
 		dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       tl("导出设置"),
-			DefaultPath: "MyDouyin-设置备份-" + now.Format("20060102-1504") + ".json",
+			DefaultPath: "XoDouyin-设置备份-" + now.Format("20060102-1504") + ".json",
 			Filters:     backupFilters,
 		})
 		if err == nil && dest != "" {
@@ -1224,7 +1224,7 @@ func (a *app) backupInlineRows(c *ui.Context, row func(string, string, func()), 
 	davPill := onOff(davReady, "已配置", "未配置")
 	disclosure("webdav", "WebDAV 云同步", "通过坚果云等网盘在电脑、手机和电视间同步设置与登录账号", davPill, davReady, &a.settingsDAVOpen, func() {
 		a.webdavPresetRow(c, row)
-		row("地址", "网盘里的文件夹，如坚果云 https://dav.jianguoyun.com/dav/MyDouyin/", func() {
+		row("地址", "网盘里的文件夹，如坚果云 https://dav.jianguoyun.com/dav/XoDouyin/", func() {
 			input("davURL", &b.urlBox, &b.dav.URL, "https://...", "WebDAV 地址", false)
 		})
 		row("目录", "地址下的子文件夹，如 home、mydouyin/office；自动同步的设备要填同一个，留空就存在地址里", func() {

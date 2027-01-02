@@ -89,6 +89,7 @@ type liveCapsuleComposerSpec struct {
 	OnChanged    func()
 	OnSend       func()
 	OnQuickSend  func(phrase string)
+	OnGift       func()
 	OnLogin      func()
 	LoginHint    string
 	LoginLabel   string
@@ -250,57 +251,73 @@ func (a *app) liveCapsuleComposer(c *ui.Context, spec liveCapsuleComposerSpec) {
 			borderColor = pal.accent
 		}
 
-		ui.Row(c.Key(key+"-pill")).Height(40).Padding(4, 5, 4, 6).Gap(6).Radius(20).Clip().
-			Background(pillBg).Border(onOff(focused || overLimit, float32(1.5), 1), borderColor).AlignItems(ui.Center).Children(func() {
-			// Left: Quick-phrase & emoji circular toggle button
-			qBtn := ui.ButtonBase(c.Key(key+"-quick-toggle")).Size(30, 30).Radius(15).Center().FocusRing(false).
-				Label(tl("快捷弹幕与表情")).Tooltip(tl("快捷弹幕与常用表情"))
-			qActive := *quickPtr
-			if qActive {
-				qBtn.Background(pal.accent.Alpha(0.16))
-			} else if qBtn.Hovered() {
-				qBtn.Background(surfaceBg)
-			}
-			qBtn.Children(func() {
-				ui.Icon(c, iconSmile).Size(16, 16).TextColor(onOff(qActive, pal.accent, mutedCol))
+		ui.Row(c.Key(key+"-bar")).Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(key+"-pill")).Grow(1).Shrink(1).MinWidth(0).Height(40).Padding(4, 5, 4, 6).Gap(6).Radius(20).Clip().
+				Background(pillBg).Border(onOff(focused || overLimit, float32(1.5), 1), borderColor).AlignItems(ui.Center).Children(func() {
+				// Left: Quick-phrase & emoji circular toggle button
+				qBtn := ui.ButtonBase(c.Key(key+"-quick-toggle")).Size(30, 30).Radius(15).Center().FocusRing(false).
+					Label(tl("快捷弹幕与表情")).Tooltip(tl("快捷弹幕与常用表情"))
+				qActive := *quickPtr
+				if qActive {
+					qBtn.Background(pal.accent.Alpha(0.16))
+				} else if qBtn.Hovered() {
+					qBtn.Background(surfaceBg)
+				}
+				qBtn.Children(func() {
+					ui.Icon(c, iconSmile).Size(16, 16).TextColor(onOff(qActive, pal.accent, mutedCol))
+				})
+				if qBtn.Clicked() {
+					*quickPtr = !*quickPtr
+				}
+
+				// Center: Borderless text input inside the capsule
+				in := ui.TextInputBase(c.Key(key+"-input"), spec.Draft).Grow(1).Shrink(1).MinWidth(0).
+					Height(30).PaddingX(2).FontSize(13).TextColor(textCol).Placeholder(tl(placeholder)).
+					PlaceholderColor(faintCol).Label(tl(inputLabel))
+				if spec.Input != nil {
+					in.Bind(spec.Input)
+				}
+				if in.Changed() && spec.OnChanged != nil {
+					spec.OnChanged()
+				}
+
+				// Subtle rune counter when user is near/over limit
+				if spec.MaxRunes > 0 && n >= spec.MaxRunes*3/4 {
+					ui.Text(c, fmt.Sprintf("%d/%d", n, spec.MaxRunes)).FontSize(10.5).
+						TextColor(onOff(overLimit, commentLinkColor, faintCol)).SingleLine()
+				}
+
+				// Right: Embedded solid pill Send button
+				sendBtn := ui.ButtonBase(c.Key(key+"-send")).Height(30).PaddingX(13).Radius(15).Center().
+					FocusRing(false).Disabled(disabled).Label(tl(sendLabel))
+				if disabled {
+					sendBtn.Background(onOff(spec.DarkSurface, ui.RGBA(255, 255, 255, 0.12), pal.cardBorder))
+				} else {
+					sendBtn.Background(onOff(sendBtn.Hovered(), pal.accent.Alpha(0.88), pal.accent))
+				}
+				sendBtn.Children(func() {
+					sendTxtCol := onOff(disabled, faintCol, white)
+					ui.Text(c, tl(onOff(spec.Sending, "发送中…", "发送"))).FontSize(12).FontWeight(boldWeight(600)).
+						TextColor(sendTxtCol).SingleLine()
+				})
+				if ((in.Submitted() && !in.Composing()) || sendBtn.Clicked()) && !disabled && spec.OnSend != nil {
+					*quickPtr = false
+					spec.OnSend()
+				}
 			})
-			if qBtn.Clicked() {
-				*quickPtr = !*quickPtr
-			}
-
-			// Center: Borderless text input inside the capsule
-			in := ui.TextInputBase(c.Key(key+"-input"), spec.Draft).Grow(1).Shrink(1).MinWidth(0).
-				Height(30).PaddingX(2).FontSize(13).TextColor(textCol).Placeholder(tl(placeholder)).
-				PlaceholderColor(faintCol).Label(tl(inputLabel))
-			if spec.Input != nil {
-				in.Bind(spec.Input)
-			}
-			if in.Changed() && spec.OnChanged != nil {
-				spec.OnChanged()
-			}
-
-			// Subtle rune counter when user is near/over limit
-			if spec.MaxRunes > 0 && n >= spec.MaxRunes*3/4 {
-				ui.Text(c, fmt.Sprintf("%d/%d", n, spec.MaxRunes)).FontSize(10.5).
-					TextColor(onOff(overLimit, commentLinkColor, faintCol)).SingleLine()
-			}
-
-			// Right: Embedded solid pill Send button
-			sendBtn := ui.ButtonBase(c.Key(key+"-send")).Height(30).PaddingX(13).Radius(15).Center().
-				FocusRing(false).Disabled(disabled).Label(tl(sendLabel))
-			if disabled {
-				sendBtn.Background(onOff(spec.DarkSurface, ui.RGBA(255, 255, 255, 0.12), pal.cardBorder))
-			} else {
-				sendBtn.Background(onOff(sendBtn.Hovered(), pal.accent.Alpha(0.88), pal.accent))
-			}
-			sendBtn.Children(func() {
-				sendTxtCol := onOff(disabled, faintCol, white)
-				ui.Text(c, tl(onOff(spec.Sending, "发送中…", "发送"))).FontSize(12).FontWeight(boldWeight(600)).
-					TextColor(sendTxtCol).SingleLine()
-			})
-			if ((in.Submitted() && !in.Composing()) || sendBtn.Clicked()) && !disabled && spec.OnSend != nil {
-				*quickPtr = false
-				spec.OnSend()
+			if spec.OnGift != nil && !spec.DarkSurface {
+				gBtn := ui.ButtonBase(c.Key(key+"-gift-shortcut")).Size(38, 38).Radius(19).Center().FocusRing(false).
+					Background(pal.accent.Alpha(0.13)).Border(1, pal.accent.Alpha(0.28)).
+					Label(tl("快捷送礼")).Tooltip(tl("送出礼物"))
+				if gBtn.Hovered() {
+					gBtn.Background(pal.accent.Alpha(0.22))
+				}
+				gBtn.Children(func() {
+					ui.Icon(c, iconGiftBox).Size(17, 17).TextColor(pal.accent)
+				})
+				if gBtn.Clicked() {
+					spec.OnGift()
+				}
 			}
 		})
 
@@ -434,6 +451,10 @@ func (a *app) liveChatDrawer(c *ui.Context, spec liveChatDrawerSpec) {
 				} else {
 					st.filter = liveFilterVIPOnly
 				}
+			})
+			pill("minimal", "极简", a.liveMinimalBadges, func() {
+				a.liveMinimalBadges = !a.liveMinimalBadges
+				a.saveSettings()
 			})
 			if len(st.mutedUsers) > 0 {
 				ui.Spacer(c)
@@ -618,27 +639,24 @@ func (a *app) liveChatRow(c *ui.Context, m liveChatItem, canSend bool, draft *st
 			row.Children(func() {
 				textColor := normalizeDanmakuColor(m.Color)
 				userColor := normalizeDanmakuColor(m.UserColor)
-				if m.Badge == "" && userColor == 0 && textColor == 0 {
-					line := body
-					if m.User != "" {
-						line = m.User + "：" + body
-					}
-					ui.Text(c, tl(line)).FontSize(12.5).TextColor(pal.text).MaxLines(4).Grow(1).Shrink(1).MinWidth(0)
+				showBadge := m.Badge != "" && !a.liveMinimalBadges
+				if !showBadge && userColor == 0 && textColor == 0 && m.User == "" {
+					ui.Text(c, tl(body)).FontSize(12.5).TextColor(pal.text).MaxLines(4).Grow(1).Shrink(1).MinWidth(0)
 				} else {
 					spans := make([]ui.Span, 0, 4)
 					var label strings.Builder
-					if m.Badge != "" {
+					if showBadge {
 						bc := liveChatRGB(m.BadgeColor, pal.accent)
 						badgeTxt := tl(m.Badge)
 						spans = append(spans,
 							ui.Span{
 								Text:       badgeTxt,
-								Size:       10.5,
+								Size:       9.5,
 								Weight:     boldWeight(600),
 								Color:      bc,
-								Background: bc.Alpha(0.14),
-								Radius:     5,
-								PaddingX:   5,
+								Background: bc.Alpha(0.13),
+								Radius:     4,
+								PaddingX:   4,
 								PaddingY:   1,
 							},
 							ui.Span{Text: " "},
@@ -648,10 +666,11 @@ func (a *app) liveChatRow(c *ui.Context, m liveChatItem, canSend bool, draft *st
 					}
 					if m.User != "" {
 						userTxt := tl(m.User + "：")
+						defaultUserInk := onOff(pal.dark, ui.Hex("#94a3b8"), ui.Hex("#64748b"))
 						spans = append(spans, ui.Span{
 							Text:   userTxt,
-							Weight: boldWeight(onOff(userColor != 0, 600, 500)),
-							Color:  liveChatRGB(userColor, pal.muted),
+							Weight: boldWeight(600),
+							Color:  liveChatRGB(userColor, defaultUserInk),
 						})
 						label.WriteString(userTxt)
 					}
@@ -665,14 +684,17 @@ func (a *app) liveChatRow(c *ui.Context, m liveChatItem, canSend bool, draft *st
 						Grow(1).Shrink(1).MinWidth(0).Label(tl(label.String()))
 				}
 
-				// Hover micro-actions: @TA, 复制, 屏蔽
+				// Zero-reflow floating hover micro-actions: @TA, 复制, 屏蔽
 				if hovered && st != nil {
-					ui.Row(c.Key("acts")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Row(c.Key("acts")).Absolute().Right(6).Top(3).Padding(2, 4).Gap(3).Radius(12).
+						Background(pal.raised).Border(1, pal.cardBorder).Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.12)).
+						AlignItems(ui.Center).Children(func() {
 						microBtn := func(k, txt, tip string, danger bool, fn func()) {
 							mb := ui.ButtonBase(c.Key(k)).Height(20).PaddingX(6).Radius(10).Center().FocusRing(false).
-								Background(pal.raised).Border(1, pal.cardBorder).Tooltip(tl(tip))
+								Tooltip(tl(tip))
 							col := onOff(danger, commentLinkColor, pal.muted)
 							if mb.Hovered() {
+								mb.Background(pal.hover)
 								col = onOff(danger, commentLinkColor, pal.accent)
 							}
 							mb.Children(func() {

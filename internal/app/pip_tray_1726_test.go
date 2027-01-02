@@ -38,7 +38,7 @@ func TestCloseMainKeepsPip1726(t *testing.T) {
 		back func(a *app)
 		pip  bool // open after coming back
 	}{
-		"tray":                    {func(a *app) { trayItem(t, a, "打开 MyDouyin").Click(nil, nil) }, true},
+		"tray":                    {func(a *app) { trayItem(t, a, "打开 XoDouyin").Click(nil, nil) }, true},
 		"回到主窗口":                   {(*app).leavePip, false},
 		"小窗 closed by the system": {func(a *app) { a.pipWins[0].Close() }, false},
 	} {
@@ -73,7 +73,7 @@ func TestPipClosedOverTray1726(t *testing.T) {
 	if !a.inTray || a.tray == nil || len(o.live()) != 0 || !a.pauseOnOpen()() {
 		t.Fatalf("小窗 closed: in the tray %v, %d windows", a.inTray, len(o.live()))
 	}
-	trayItem(t, a, "打开 MyDouyin").Click(nil, nil)
+	trayItem(t, a, "打开 XoDouyin").Click(nil, nil)
 	if a.inTray {
 		t.Fatal("the tray did not bring the window back")
 	}

@@ -68,7 +68,7 @@ func (d taskMgrDisguise) trayName() string {
 	if d.BranchName != "" {
 		return d.BranchName
 	}
-	return "MyDouyin"
+	return "XoDouyin"
 }
 
 func isWindowsReservedDeviceName(stem string) bool {
@@ -184,7 +184,7 @@ func (a *app) syncAllWindows() {
 				SetTitle(string)
 				SetIcon([]byte) error
 			}); ok {
-				st.SetTitle(w.osWindowTitle(tl("MyDouyin 小窗")))
+				st.SetTitle(w.osWindowTitle(tl("XoDouyin 小窗")))
 				setIcon(st)
 			}
 		}
@@ -272,7 +272,7 @@ func (a *app) taskMgrSettingsSection(s *settingsUI) {
 
 		procNote := "显示在任务管理器进程列表主行及托盘提示，修改后需重启生效"
 		if draftProc != "" {
-			procNote = fmt.Sprintf(tl("应用后将自动重启；进程文件名将显示为 %s"), taskMgrDisguise{ProcessName: draftProc}.exeFilename("MyDouyin.exe"))
+			procNote = fmt.Sprintf(tl("应用后将自动重启；进程文件名将显示为 %s"), taskMgrDisguise{ProcessName: draftProc}.exeFilename("XoDouyin.exe"))
 		}
 		s.row("任务管理器名称", procNote, func() {
 			in := ui.TextInput(c.Key("taskMgrName"), &a.taskMgrNameDraft).Bind(&a.taskMgrNameBox).Width(200).Height(28).

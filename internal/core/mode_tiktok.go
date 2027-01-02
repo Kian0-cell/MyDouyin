@@ -113,7 +113,7 @@ func (m *ttMode) err(err error) error {
 	case errors.Is(err, tiktok.ErrEmptyReply):
 		return ErrUpstream(errors.New("TikTok 没有返回内容，请稍后重试。一直这样的话，换一个海外节点或登录 TikTok 再试"))
 	case errors.Is(err, tiktok.ErrVerify):
-		return ErrNeedCompanion("TikTok 要求人机验证：请在配对的电脑上打开 MyDouyin 刷一下 TikTok，过了验证再试")
+		return ErrNeedCompanion("TikTok 要求人机验证：请在配对的电脑上打开 XoDouyin 刷一下 TikTok，过了验证再试")
 	}
 	return overseasErr(m.e, "TikTok", err)
 }
@@ -522,7 +522,7 @@ func (m *ttMode) Auth(context.Context) AuthState {
 }
 
 func (m *ttMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported("TikTok 登录要在网页里完成，电视上做不到：请在电脑版 MyDouyin 登录后用「客厅伴侣」同步，或在手机遥控页导入 Cookie")
+	return QRStart{}, ErrUnsupported("TikTok 登录要在网页里完成，电视上做不到：请在电脑版 XoDouyin 登录后用「客厅伴侣」同步，或在手机遥控页导入 Cookie")
 }
 
 // ImportAuth takes TikTok's cookies as a browser exports them (JSON array,

@@ -514,8 +514,13 @@ var readDouyinWebCookies = func(session *mygo.Session) ([]mygo.Cookie, error) {
 }
 
 // PrepareDouyinWrite makes a www-only login available to the site's write
-// host. Use only this WebView's current cookies, never an earlier disk login.
+// host. If a cold or idle-recreated WebView2 lost its cookies while the local
+// profile is still signed in, self-heal from cookies.json once before failing.
 func (w *web) PrepareDouyinWrite() error {
+	return w.prepareDouyinWrite(true)
+}
+
+func (w *web) prepareDouyinWrite(allowResync bool) error {
 	session := w.session.Load()
 	list, err := readDouyinWebCookies(session)
 	if err != nil {
@@ -542,6 +547,12 @@ func (w *web) PrepareDouyinWrite() error {
 	}
 	login := firstNonEmptyStr(shared["sessionid"], www["sessionid"].Value)
 	if login == "" {
+		if allowResync && w.a != nil && w.a.c != nil && w.a.c.SignedIn() {
+			if err := w.ResyncDouyinCookies(); err == nil {
+				log.Print("dy: PrepareDouyinWrite self-healed cold WebView2 cookies from local profile")
+				return w.prepareDouyinWrite(false)
+			}
+		}
 		return dy.ErrNeedLogin
 	}
 	// Never mix credentials from two accounts or overwrite a renewed login.
@@ -579,12 +590,19 @@ func douyinWriteCookie(name string) bool {
 	return false
 }
 
-// seedSavedCookiesIntoWebView restores unexpired douyin.com cookies from
-// cookies.json back into the active WebView2 session when WebView2 lost or
-// desynced its cookie jar while the disk session is still live.
-func (a *app) seedSavedCookiesIntoWebView(saved []dy.Cookie) error {
+// seedSavedCookies restores unexpired douyin.com cookies from cookies.json
+// back into this WebView2 session when WebView2 lost or desynced its cookie
+// jar while the disk session is still live.
+func (w *web) seedSavedCookies(saved []dy.Cookie) error {
+	if w == nil {
+		return nil
+	}
 	var site []mygo.Cookie
+	now := time.Now().Unix()
 	for _, ck := range saved {
+		if ck.Expires > 0 && ck.Expires <= now {
+			continue
+		}
 		host := strings.TrimPrefix(strings.ToLower(ck.Domain), ".")
 		if host != "douyin.com" && !strings.HasSuffix(host, ".douyin.com") {
 			continue
@@ -606,7 +624,11 @@ func (a *app) seedSavedCookiesIntoWebView(saved []dy.Cookie) error {
 	if len(site) == 0 {
 		return nil
 	}
-	return writeWebCookies(a.web.session.Load(), site)
+	return writeWebCookies(w.session.Load(), site)
+}
+
+func (a *app) seedSavedCookiesIntoWebView(saved []dy.Cookie) error {
+	return a.dyWeb().seedSavedCookies(saved)
 }
 
 func (w *web) Cookies() ([]dy.Cookie, error) {
@@ -618,8 +640,8 @@ func (w *web) Cookies() ([]dy.Cookie, error) {
 }
 
 // ResyncDouyinCookies seeds valid persisted Douyin cookies back into WebView2
-// if a cold-recreated hidden WebView2 lost or lagged its cookie jar before a DM
-// or comment reply.
+// if a cold-recreated hidden WebView2 lost or lagged its cookie jar before a
+// write, DM, or comment reply.
 func (w *web) ResyncDouyinCookies() error {
 	if w == nil || w.a == nil || w.a.c == nil {
 		return nil
@@ -631,7 +653,7 @@ func (w *web) ResyncDouyinCookies() error {
 	if !dy.LoggedIn(cs) {
 		return dy.ErrNeedLogin
 	}
-	return w.a.seedSavedCookiesIntoWebView(cs)
+	return w.seedSavedCookies(cs)
 }
 
 func dyCookies(list []mygo.Cookie) []dy.Cookie {

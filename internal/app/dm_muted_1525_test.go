@@ -43,7 +43,7 @@ func TestDMMutedChatStaysOutOfBadge1525(t *testing.T) {
 	friend.Msgs = []dy.Message{{Text: "在吗", Time: now.Add(2 * time.Second)}}
 	group.Msgs = append(group.Msgs, dy.Message{Text: "三", Time: now.Add(3 * time.Second)})
 	pollTestDMs(t, a, group, friend)
-	if a.dmUnread() != 1 || len(*notices) != 1 || string((*notices)[0].Title) != string(rawStr("小明")) || tr.tip != "MyDouyin (1 条未读私信)" {
+	if a.dmUnread() != 1 || len(*notices) != 1 || string((*notices)[0].Title) != string(rawStr("小明")) || tr.tip != "XoDouyin (1 条未读私信)" {
 		t.Fatalf("both: unread %d, notices %v, tip %q", a.dmUnread(), *notices, tr.tip)
 	}
 

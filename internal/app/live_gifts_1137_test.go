@@ -140,3 +140,38 @@ func TestLiveCapsuleComposerQuickPhraseAndFilters(t *testing.T) {
 		t.Fatalf("expected quick phrase 666 to send, got %q", sent)
 	}
 }
+
+func TestLiveMinimalBadgesToggleAndPersist(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := &app{}
+	a.loadSettings(file)
+	chat := &liveRoomView{room: &dy.Live{WebRID: "77"}, signedIn: true, started: time.Now()}
+	a.addLiveMessages(chat, &slot{}, []dy.LiveMessage{
+		{
+			ID:     1,
+			User:   "阿文",
+			Text:   "这波稳了",
+			Badges: []dy.LiveBadge{{Kind: 1, Label: "荣誉 18"}, {Kind: 7, Label: "粉丝团 5"}},
+		},
+	}, time.Now())
+
+	tt := ui.NewTester(func(c *ui.Context) { a.liveMessagePanel(c, chat) }, 360, 640)
+	tt.Frame()
+	if !tt.HasText("荣誉 18 粉丝团 5 阿文：这波稳了") {
+		t.Fatalf("default mode should show badges: %q", tt.Texts())
+	}
+
+	if err := tt.Click(tl("极简模式")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.liveMinimalBadges || tt.HasText("荣誉 18") || !tt.HasText("阿文：这波稳了") {
+		t.Fatalf("minimal mode should hide badges and keep clean username+message: on=%v texts=%q", a.liveMinimalBadges, tt.Texts())
+	}
+	flushTestSettings(t, a)
+	next := &app{}
+	next.loadSettings(file)
+	if !next.liveMinimalBadges {
+		t.Fatal("极简模式 not persisted across restart")
+	}
+}

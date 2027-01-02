@@ -141,7 +141,7 @@ func TestPluginsAmongModes1737(t *testing.T) {
 	tt.Frame()
 	tt.Frame()
 	shotTo(t, tt, "order-menu-low")
-	if quit, ok := tt.Find("退出 MyDouyin"); !ok || quit.Y+quit.H > 560 {
+	if quit, ok := tt.Find("退出 XoDouyin"); !ok || quit.Y+quit.H > 560 {
 		t.Fatalf("in a low window 退出 is at %v", quit)
 	}
 	tt.SetSize(1100, 760)

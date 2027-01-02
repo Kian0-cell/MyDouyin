@@ -1,7 +1,7 @@
 package app
 
 var splitWindowEnText = map[string]string{
-	"MyDouyin 副屏窗口": "MyDouyin Secondary Window",
+	"XoDouyin 副屏窗口": "XoDouyin Secondary Window",
 	"%s 副屏窗口":       "%s Secondary Window",
 
 	"副屏窗口":        "Secondary Window",

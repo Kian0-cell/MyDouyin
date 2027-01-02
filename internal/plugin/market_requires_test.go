@@ -19,8 +19,8 @@ func TestMarketItemRequires(t *testing.T) {
 		{"supported", `{"id":"p","requires":["kit.v1"],"minAppVersion":"0.3.46"}`, ""},
 		{"no requires", `{"id":"p"}`, ""},
 		{"later version", `{"id":"p","requires":["kit.v1","kit.v2"],"minAppVersion":"0.3.47"}`, "升级到 v0.3.47 或更高版本"},
-		{"version not given", `{"id":"p","requires":["kit.v2"]}`, "请先升级 MyDouyin"},
-		{"version this app is past", `{"id":"p","requires":["kit.v2"],"minAppVersion":"0.3.40"}`, "请先升级 MyDouyin"},
+		{"version not given", `{"id":"p","requires":["kit.v2"]}`, "请先升级 XoDouyin"},
+		{"version this app is past", `{"id":"p","requires":["kit.v2"],"minAppVersion":"0.3.40"}`, "请先升级 XoDouyin"},
 	} {
 		var it MarketItem
 		if err := json.Unmarshal([]byte(c.item), &it); err != nil {

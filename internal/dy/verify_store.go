@@ -11,20 +11,24 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"douyin/internal/securestore"
 )
 
 // Optional hooks wired by Desktop to mirror long-storage verification state &
 // renewed cookies into Xo Rust Core's AES-256-GCM encrypted vault so tearing
-// down hidden WebView2 after 30s idle never loses 12h verification trust.
+// down hidden WebView2 after 30s idle never loses verification trust or cookies.
 var (
 	OnVerifyStateSaved func(sessionHash, verifyFp, msToken string, replyPageUntilUnix int64)
 	OnVerifyStateLoad  func() (sessionHash, verifyFp, msToken string, replyPageUntilUnix int64, ok bool)
 	OnCookiesSynced    func(cookieHeader string)
+	OnCookiesRestore   func() string
+	OnSessionCleared   func()
 )
 
 const (
 	verifyStateFileName   = "verify-state.json"
-	verifyTokenKeepMaxAge = 7 * 24 * time.Hour
+	verifyTokenKeepMaxAge = 30 * 24 * time.Hour // 30-day persistent verifyFp / msToken trust
 	cookieFlushInterval   = 3 * time.Second
 )
 
@@ -80,8 +84,10 @@ func (c *Client) saveVerifyState(untilNano int64) {
 
 func (c *Client) clearVerifyState() {
 	if path, ok := c.verifyStateFilePath(); ok {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = err
+		for _, p := range []string{path, path + ".bak"} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = err
+			}
 		}
 	}
 }
@@ -95,7 +101,7 @@ func (c *Client) restoreVerifyState(l *login) {
 	var st verifyState
 	loaded := false
 	if path, ok := c.verifyStateFilePath(); ok {
-		if raw, err := os.ReadFile(path); err == nil && json.Unmarshal(raw, &st) == nil {
+		if raw, err := securestore.ReadFile(path); err == nil && json.Unmarshal(raw, &st) == nil {
 			loaded = true
 		}
 	}
@@ -291,17 +297,7 @@ func (c *Client) absorbResponseCookies(rc []*http.Cookie) {
 					if writePrivate(file, b) == nil {
 						c.savedCookies = b
 						c.lastCookieFlush = now
-						if fn := OnCookiesSynced; fn != nil {
-							var parts []string
-							for _, ck := range merged {
-								if ck.Name != "" {
-									parts = append(parts, ck.Name+"="+ck.Value)
-								}
-							}
-							if len(parts) > 0 {
-								fn(strings.Join(parts, "; "))
-							}
-						}
+						notifyCookiesSynced(merged)
 					}
 				}
 			}
@@ -312,6 +308,44 @@ func (c *Client) absorbResponseCookies(rc []*http.Cookie) {
 			}
 		}
 	}
+}
+
+func notifyCookiesSynced(cs []Cookie) {
+	fn := OnCookiesSynced
+	if fn == nil || !LoggedIn(cs) {
+		return
+	}
+	parts := make([]string, 0, len(cs))
+	for _, ck := range cs {
+		if ck.Name != "" && ck.Value != "" {
+			parts = append(parts, ck.Name+"="+ck.Value)
+		}
+	}
+	if len(parts) > 0 {
+		fn(strings.Join(parts, "; "))
+	}
+}
+
+func parseCookieHeaderToCookies(raw string) []Cookie {
+	var out []Cookie
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		name, val, ok := strings.Cut(part, "=")
+		name, val = strings.TrimSpace(name), strings.TrimSpace(val)
+		if !ok || name == "" || val == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, Cookie{
+			Name:   name,
+			Value:  val,
+			Domain: ".douyin.com",
+			Path:   "/",
+			Secure: true,
+		})
+	}
+	return out
 }
 
 // FlushCookies immediately writes any in-memory renewed cookies to cookies.json.
@@ -335,14 +369,14 @@ func (c *Client) FlushCookies() {
 	if writePrivate(file, b) == nil {
 		c.savedCookies = b
 		c.lastCookieFlush = c.now()
+		notifyCookiesSynced(c.memCookies)
 	}
 }
 
 // mergeSyncedCookies merges cookies read from WebView (incoming) with the
 // client's in-memory cookies (existing) for the same session: preserving
 // incoming's order and renewed values while retaining LocalWeb provenance and
-// any unexpired dynamic verification tokens (msToken, s_v_web_id, UIFID) that
-// a partial WebView read omitted.
+// any unexpired dynamic verification/auth tokens that a partial WebView read omitted.
 func mergeSyncedCookies(existing, incoming []Cookie, nowUnix int64) []Cookie {
 	if len(existing) == 0 {
 		return incoming
@@ -372,8 +406,7 @@ func mergeSyncedCookies(existing, incoming []Cookie, nowUnix int64) []Cookie {
 		if k.Expires > 0 && k.Expires <= nowUnix {
 			continue
 		}
-		switch k.Name {
-		case "msToken", "s_v_web_id", "UIFID":
+		if isRenewableResponseCookie(k.Name, true) {
 			out = append(out, k)
 			present[k.Name] = true
 		}

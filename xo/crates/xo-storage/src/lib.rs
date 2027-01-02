@@ -56,10 +56,86 @@ struct VaultEnvelope {
     ciphertext_b64: String,
 }
 
-/// Atomic file write using temp-file + rename so sudden crashes never corrupt state.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // On Windows, fs::rename can fail with AlreadyExists or transient AV sharing lock.
+                #[cfg(windows)]
+                if dst.exists() {
+                    if let Ok(()) = replace_windows_file(src, dst) {
+                        return Ok(());
+                    }
+                }
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")
+    }))
+}
+
+#[cfg(windows)]
+fn replace_windows_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomic file write using temp-file + synced write + `.bak` snapshot + atomic replace
+/// so sudden crashes or Windows antivirus locks never wipe or corrupt persisted state.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // Preserve last known non-empty version into `<path>.bak` before replacing primary.
+    if let Ok(prev) = fs::read(path) {
+        if !prev.is_empty() && prev != data {
+            let bak = backup_path(path);
+            let bak_tmp = path.with_extension(format!("bak.tmp.{}", rand::random::<u32>()));
+            if let Ok(mut bf) = fs::File::create(&bak_tmp) {
+                if bf.write_all(&prev).is_ok() && bf.sync_all().is_ok() {
+                    drop(bf);
+                    let _ = rename_with_retry(&bak_tmp, &bak);
+                } else {
+                    let _ = fs::remove_file(&bak_tmp);
+                }
+            }
+        }
     }
     let tmp = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
     {
@@ -67,10 +143,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    if let Err(err) = rename_with_retry(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -88,20 +164,36 @@ impl EncryptedVault {
         let key_path = data_dir.join(".xo_vault.key");
         let key = load_or_create_key(&key_path)?;
         let vault_path = data_dir.join("sessions.xo.enc");
+        let bak_path = backup_path(&vault_path);
 
-        let sessions = if vault_path.exists() {
-            let raw = fs::read(&vault_path)?;
-            decrypt_sessions(&key, &raw).unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
+        let mut sessions = BTreeMap::new();
+        let mut recovered_from_bak = false;
+        if let Ok(raw) = fs::read(&vault_path) {
+            if let Ok(dec) = decrypt_sessions(&key, &raw) {
+                sessions = dec;
+            } else if let Ok(bak_raw) = fs::read(&bak_path) {
+                if let Ok(dec) = decrypt_sessions(&key, &bak_raw) {
+                    sessions = dec;
+                    recovered_from_bak = true;
+                }
+            }
+        } else if let Ok(bak_raw) = fs::read(&bak_path) {
+            if let Ok(dec) = decrypt_sessions(&key, &bak_raw) {
+                sessions = dec;
+                recovered_from_bak = true;
+            }
+        }
 
-        Ok(Self {
+        let vault = Self {
             path: vault_path,
             key,
             sessions: RwLock::new(sessions),
             flush_mu: Mutex::new(()),
-        })
+        };
+        if recovered_from_bak {
+            let _ = vault.flush();
+        }
+        Ok(vault)
     }
 
     pub fn get(&self, mode: &Mode) -> Option<ModeSession> {
@@ -138,15 +230,29 @@ impl EncryptedVault {
     }
 }
 
+fn parse_key_file(path: &Path) -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(path).ok()?;
+    let decoded = hex::decode(raw.trim()).ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    Some(key)
+}
+
 fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
-    if path.exists() {
-        let raw = fs::read_to_string(path)?;
-        let decoded = hex::decode(raw.trim()).map_err(|_| StorageError::Crypto)?;
-        if decoded.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&decoded);
-            return Ok(key);
+    if let Some(key) = parse_key_file(path) {
+        let bak = backup_path(path);
+        if !bak.exists() {
+            let _ = write_atomic(&bak, hex::encode(key).as_bytes());
         }
+        return Ok(key);
+    }
+    let bak = backup_path(path);
+    if let Some(key) = parse_key_file(&bak) {
+        let _ = write_atomic(path, hex::encode(key).as_bytes());
+        return Ok(key);
     }
     let mut seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut seed);
@@ -156,7 +262,9 @@ fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
     let digest = hasher.finalize();
     let mut key = [0u8; 32];
     key.copy_from_slice(&digest);
-    write_atomic(path, hex::encode(key).as_bytes())?;
+    let encoded = hex::encode(key);
+    write_atomic(path, encoded.as_bytes())?;
+    let _ = write_atomic(&bak, encoded.as_bytes());
     Ok(key)
 }
 
@@ -450,10 +558,19 @@ impl XoStorage {
 }
 
 fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    if let Ok(bytes) = fs::read(path) {
+        if let Ok(val) = serde_json::from_slice(&bytes) {
+            return val;
+        }
+    }
+    let bak = backup_path(path);
+    if let Ok(bytes) = fs::read(&bak) {
+        if let Ok(val) = serde_json::from_slice(&bytes) {
+            let _ = write_atomic(path, &bytes);
+            return val;
+        }
+    }
+    T::default()
 }
 
 #[cfg(test)]
@@ -515,6 +632,55 @@ mod tests {
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].position_sec, 42);
         assert_eq!(reopened.list_recent_searches(), vec!["XoDouyin", "Rust"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_vault_recovers_from_corrupt_primary_using_backup() {
+        let dir = temp_dir("vault_recover");
+        let vault = EncryptedVault::open(&dir).unwrap();
+        vault
+            .set(
+                &Mode::Douyin,
+                ModeSession {
+                    account: "Xiaoxi".into(),
+                    cookie_header: "sessionid=v1_token".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault
+            .set(
+                &Mode::Douyin,
+                ModeSession {
+                    account: "Xiaoxi".into(),
+                    cookie_header: "sessionid=v2_token".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Corrupt primary vault file; backup holds the previous valid encrypted snapshot.
+        fs::write(dir.join("sessions.xo.enc"), b"truncated-garbage").unwrap();
+
+        let reopened = EncryptedVault::open(&dir).unwrap();
+        let got = reopened.get(&Mode::Douyin).expect("backup should recover session");
+        assert_eq!(got.cookie_header, "sessionid=v1_token");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_json_recovers_from_backup_when_primary_truncated() {
+        let dir = temp_dir("json_recover");
+        let st = XoStorage::open(dir.join("data"), dir.join("cache")).unwrap();
+        st.record_search("first").unwrap();
+        st.record_search("second").unwrap();
+
+        fs::write(dir.join("data").join("search_recent.json"), b"{bad").unwrap();
+        let reopened = XoStorage::open(dir.join("data"), dir.join("cache")).unwrap();
+        assert_eq!(reopened.list_recent_searches(), vec!["first"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

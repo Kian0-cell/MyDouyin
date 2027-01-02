@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,5 +137,67 @@ func TestLoginOwnerTreatsVerifyDataAsErrVerifyNotLogout(t *testing.T) {
 	ok, err := c.CheckLogin([]Cookie{{Name: "sessionid", Value: "s"}})
 	if ok || !errors.Is(err, ErrVerify) {
 		t.Fatalf("CheckLogin with verify_data: ok=%v err=%v, want false + ErrVerify (inconclusive, never logout!)", ok, err)
+	}
+}
+
+func TestSavedCookiesRecoversFromBackupOnCorruptPrimary(t *testing.T) {
+	dir := t.TempDir()
+	c := newAt(dir, http.DefaultTransport)
+	v1 := []Cookie{{Name: "sessionid", Value: "sess_v1", Domain: ".douyin.com", Path: "/"}}
+	v2 := []Cookie{{Name: "sessionid", Value: "sess_v2", Domain: ".douyin.com", Path: "/"}}
+	if err := c.SaveCookies(v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SaveCookies(v2); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt primary cookies.json with truncated JSON; cookies.json.bak still holds v1.
+	if err := os.WriteFile(filepath.Join(dir, "cookies.json"), []byte(`[{"name":"broken`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.SavedCookies()
+	if err != nil {
+		t.Fatalf("SavedCookies failed to recover from backup: %v", err)
+	}
+	if SessionOf(got) != "sess_v1" {
+		t.Fatalf("recovered session = %q, want sess_v1", SessionOf(got))
+	}
+}
+
+func TestMergeSyncedCookiesRetainsAllUnexpiredAuthSupportTokens(t *testing.T) {
+	t.Parallel()
+	now := int64(1_800_000_000)
+	existing := []Cookie{
+		{Name: "sessionid", Value: "s1", LocalWeb: true},
+		{Name: "msToken", Value: "ms_old", Expires: now + 3600},
+		{Name: "sid_guard", Value: "guard_1", Expires: now + 3600},
+		{Name: "d_ticket", Value: "dt_1", Expires: now + 3600},
+		{Name: "passport_csrf_token", Value: "csrf_1", Expires: now + 3600},
+		{Name: "ttwid", Value: "tt_1", Expires: now + 3600},
+	}
+	incoming := []Cookie{
+		{Name: "sessionid", Value: "s1"},
+		{Name: "msToken", Value: "ms_new", Expires: now + 7200},
+	}
+	merged := mergeSyncedCookies(existing, incoming, now)
+	want := map[string]string{
+		"sessionid":           "s1",
+		"msToken":             "ms_new",
+		"sid_guard":           "guard_1",
+		"d_ticket":            "dt_1",
+		"passport_csrf_token": "csrf_1",
+		"ttwid":               "tt_1",
+	}
+	got := make(map[string]string, len(merged))
+	for _, ck := range merged {
+		got[ck.Name] = ck.Value
+	}
+	for k, wv := range want {
+		if got[k] != wv {
+			t.Fatalf("merged[%q] = %q, want %q", k, got[k], wv)
+		}
+	}
+	if !merged[0].LocalWeb {
+		t.Fatal("merged sessionid lost LocalWeb provenance")
 	}
 }

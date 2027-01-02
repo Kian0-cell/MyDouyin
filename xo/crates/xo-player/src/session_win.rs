@@ -821,8 +821,8 @@ struct D3d11SrRenderer {
     src_rtv: Option<ID3D11RenderTargetView>,
     src_w: u32,
     src_h: u32,
-    /// 6-slot private GPU staging pool for lock-free dual-thread async decode (`#3`, pairs with `MAX_VIDEO_Q = 4`)
-    staged_pool: [Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11RenderTargetView, u32, u32)>; 6],
+    /// 12-slot private GPU staging pool for lock-free dual-thread async decode (`#3`, pairs with `MAX_VIDEO_Q = 10` on 60fps live / `4` on VOD)
+    staged_pool: [Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11RenderTargetView, u32, u32)>; 12],
     next_staged: usize,
     // NV12 GPU conversion scratch textures (CPU upload + GPU NV12 copy target)
     nv12_y_tex: Option<ID3D11Texture2D>,
@@ -877,7 +877,7 @@ impl D3d11SrRenderer {
             src_rtv: None,
             src_w: 0,
             src_h: 0,
-            staged_pool: [None, None, None, None, None, None],
+            staged_pool: std::array::from_fn(|_| None),
             next_staged: 0,
             nv12_y_tex: None,
             nv12_y_srv: None,
@@ -931,7 +931,7 @@ impl D3d11SrRenderer {
         self.src_tex = None;
         self.src_srv = None;
         self.src_rtv = None;
-        self.staged_pool = [None, None, None, None, None, None];
+        self.staged_pool = std::array::from_fn(|_| None);
         self.nv12_y_tex = None;
         self.nv12_y_srv = None;
         self.nv12_uv_tex = None;
@@ -1504,7 +1504,7 @@ impl D3d11SrRenderer {
         src_h: u32,
     ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32), String> {
         let idx = self.next_staged;
-        self.next_staged = (self.next_staged + 1) % 6;
+        self.next_staged = (self.next_staged + 1) % self.staged_pool.len();
         let saved = (
             self.src_tex.take(),
             self.src_srv.take(),
@@ -3067,8 +3067,10 @@ fn run_async_decode_thread(
     let mut audio_preroll_until_us: i64 = -1;
     let mut audio_preroll_skipped: u32 = 0;
 
-    const MAX_VIDEO_Q: usize = 4; // Pairs with 6-slot `staged_pool` for silky zero-starvation 2.5x/3.0x boost!
-    const MAX_AUDIO_Q: usize = 20;
+    // Live 60fps streams need >= 10 frames (~166ms) cushion to absorb 200-400ms
+    // fMP4/FLV fragment bursts cleanly without periodic freeze-and-play stalls!
+    let max_video_q: usize = if is_live { 10 } else { 4 };
+    let max_audio_q: usize = if is_live { 32 } else { 20 };
 
     while !ctrl.closed.load(Ordering::Relaxed) {
         let (want_seek, need_audio, need_video) = {
@@ -3076,8 +3078,8 @@ fn run_async_decode_thread(
             if s.seek_gen != applied_seek_gen {
                 (Some((s.seek_gen, s.seek_target_us)), false, false)
             } else {
-                let na = has_audio && !audio_eos && s.audio_q.len() < MAX_AUDIO_Q;
-                let nv = has_video && !video_eos && s.video_q.len() < MAX_VIDEO_Q;
+                let na = has_audio && !audio_eos && s.audio_q.len() < max_audio_q;
+                let nv = has_video && !video_eos && s.video_q.len() < max_video_q;
                 if !na && !nv {
                     pipe.space_cv.wait_for(&mut s, Duration::from_millis(10));
                     continue;
@@ -3605,19 +3607,26 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         } else {
             0
         };
-        // P1 #5: Live low-latency adaptive WSOLA catchup (1.0x <-> 1.06x / 0.96x)
+        // P1 #5: Live low-latency adaptive WSOLA catchup with wide hysteresis quiet zone
+        // (128 KB .. 4.5 MB stays strictly 1.000x bypassing WSOLA so 60fps live playback
+        // never thrashes the clock or micro-stutters between 400ms CDN fragment bursts!).
         let rate = if is_live && (user_rate - 1.0).abs() < 0.01 {
-            let target = if live_buf_bytes > 2_600_000 {
-                1.06
-            } else if live_buf_bytes > 0 && live_buf_bytes < 260_000 {
-                0.96
-            } else if live_buf_bytes >= 450_000 && live_buf_bytes <= 2_000_000 {
+            let target = if live_buf_bytes > 4_500_000 {
+                1.04
+            } else if live_buf_bytes > 0 && live_buf_bytes < 64_000 {
+                0.97
+            } else if live_buf_bytes >= 128_000 && live_buf_bytes <= 3_500_000 {
                 1.00
             } else {
                 live_catchup_rate
             };
-            live_catchup_rate += (target - live_catchup_rate) * 0.08;
-            live_catchup_rate.clamp(0.95, 1.08)
+            live_catchup_rate += (target - live_catchup_rate) * 0.04;
+            let clamped = live_catchup_rate.clamp(0.96, 1.06);
+            if (clamped - 1.0).abs() < 0.006 {
+                1.0
+            } else {
+                (clamped * 100.0).round() / 100.0
+            }
         } else {
             live_catchup_rate = 1.0;
             user_rate
@@ -3625,10 +3634,9 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         let volume = ctrl.volume();
         let pcfg = ctrl.engine.current_config();
 
-        // Re-anchor presentation clock cleanly whenever playback speed changes (e.g. long-press
-        // Right Arrow 1.0x <-> 2.5x boost!) so elapsed wall time is NEVER multiplied by the new rate,
-        // and video-only streams (Douyin mp4Split) pivot cleanly off the exact frame on screen!
-        if (rate - prev_rate).abs() > 1e-4 {
+        // Re-anchor presentation clock cleanly whenever playback speed changes meaningfully
+        // (e.g. long-press Right Arrow 1.0x <-> 2.5x boost or quantized live catchup step).
+        if (rate - prev_rate).abs() > 0.005 {
             if clock_initialized {
                 let cur_pts = if !has_audio && last_presented_pts_us >= 0 {
                     last_presented_pts_us
@@ -3692,7 +3700,21 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     } else {
                         let wall_est = clock_anchor_pts_us
                             + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
-                        if (heard_us - wall_est).abs() > 25_000 {
+                        let drift = heard_us - wall_est;
+                        if is_live {
+                            // Live streams have 20-50ms AAC burst jitter: use a 75ms deadband
+                            // with gentle 25% proportional nudge (hard-snap only on >400ms jump)
+                            // so audio jitter NEVER jerks or freezes 60fps live video pacing!
+                            if drift.abs() > 400_000 {
+                                clock_anchor_pts_us = heard_us;
+                                clock_anchor_wall = Instant::now();
+                                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                            } else if drift.abs() > 75_000 {
+                                clock_anchor_pts_us = wall_est + drift / 4;
+                                clock_anchor_wall = Instant::now();
+                                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                            }
+                        } else if drift.abs() > 25_000 {
                             clock_anchor_pts_us = heard_us;
                             clock_anchor_wall = Instant::now();
                             ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
@@ -3794,14 +3816,20 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             let mut delta_us = vpts_us - now_pts_us;
             diag_av_sync_ms = (delta_us as f32) / 1000.0;
 
-            if is_live && (delta_us < -150_000 || delta_us > 1_500_000) {
-                clock_anchor_pts_us = vpts_us;
-                clock_anchor_wall = Instant::now();
-                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
-                if delta_us.abs() > 1_500_000 {
-                    last_presented_pts_us = -1;
+            if is_live && (!has_audio || delta_us.abs() > 2_000_000) {
+                // On live streams with audio, Audio is the sole smooth master clock:
+                // NEVER let minor 150ms video/audio mux skew overwrite clock_anchor_pts_us
+                // (which caused an infinite ping-pong freeze loop with audio clock sync!).
+                // Only re-anchor on genuine >2s stream discontinuity or video-only streams.
+                if !has_audio && delta_us.abs() > 400_000 || delta_us.abs() > 2_000_000 {
+                    clock_anchor_pts_us = vpts_us;
+                    clock_anchor_wall = Instant::now();
+                    ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                    if delta_us.abs() > 2_000_000 {
+                        last_presented_pts_us = -1;
+                    }
+                    delta_us = 0;
                 }
-                delta_us = 0;
             } else if !is_live
                 && (delta_us > 1_200_000
                     || (seek_frame_pending && (delta_us > 500_000 || !has_audio)))
@@ -3827,8 +3855,14 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 continue;
             }
 
-            let late_thresh = if is_live { -250_000 } else { -100_000 };
-            let max_skips = if !is_live && delta_us < -500_000 { 12 } else { 2 };
+            let late_thresh = if is_live { -350_000 } else { -100_000 };
+            let max_skips = if is_live {
+                1
+            } else if delta_us < -500_000 {
+                12
+            } else {
+                2
+            };
             let skip_late = delta_us < late_thresh
                 && !is_opening_frame
                 && consecutive_skips < max_skips;

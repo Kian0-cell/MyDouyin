@@ -151,3 +151,28 @@ func TestDefaultTakesTheKeyOfTheEnvironment(t *testing.T) {
 		t.Fatal("a bad key went unnoticed")
 	}
 }
+
+func TestReadFileRecoversFromBackupWhenPrimaryTruncatedAndRespectsLogoutRemove(t *testing.T) {
+	use(t, 7)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cookies.json")
+	if err := WriteFile(path, []byte(`[{"name":"sessionid","value":"v1"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(path, []byte(`[{"name":"sessionid","value":"v2"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	// Truncate primary to 0 bytes (simulating power-loss/crash): ReadFile recovers from backup.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantRead(t, path, `[{"name":"sessionid","value":"v1"}]`)
+
+	// Explicit os.Remove (logout): must NOT resurrect from backup!
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadFile after os.Remove = %v, want os.ErrNotExist", err)
+	}
+}

@@ -277,7 +277,7 @@ func dyErr(err error) error {
 		if runtime.GOOS == "ios" {
 			return ErrNeedCompanion("抖音要求先完成安全验证：请点击「去完成验证」在官方页面浏览/验证一次后再重试")
 		}
-		return ErrNeedCompanion("抖音要求先完成验证：请在配对的电脑上打开 MyDouyin 刷一下抖音，过了验证再试")
+		return ErrNeedCompanion("抖音要求先完成验证：请在配对的电脑上打开 XoDouyin 刷一下抖音，过了验证再试")
 	}
 	return err
 }
@@ -1564,7 +1564,7 @@ func (m *dyMode) Emotes(_ context.Context) ([]EmotePackage, error) {
 // desktop or the official app left them nowhere to pass it.
 func (m *dyMode) readErr(err error) error {
 	if ve, ok := errors.AsType[*dy.VerifyError](err); ok && m.e != nil && m.e.dyPageHere() {
-		msg := "抖音要求先完成验证：在本机打开抖音页面完成验证后会自动重试，也可以在配对的电脑上打开 MyDouyin 刷一下抖音再试"
+		msg := "抖音要求先完成验证：在本机打开抖音页面完成验证后会自动重试，也可以在配对的电脑上打开 XoDouyin 刷一下抖音再试"
 		if ve.Unsigned {
 			msg = "这个抖音登录没有本机签名（多半是从其他设备同步来的），抖音不返回内容：在本机重新登录后会自动重试"
 		}

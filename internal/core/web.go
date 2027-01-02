@@ -86,12 +86,12 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 		}
 	}
 	if desktopOnly {
-		err := ErrNeedCompanion("电脑伴侣离线：请打开电脑上的 MyDouyin。若要独立使用，请在「设置 → 客厅伴侣」中断开配对")
+		err := ErrNeedCompanion("电脑伴侣离线：请打开电脑上的 XoDouyin。若要独立使用，请在「设置 → 客厅伴侣」中断开配对")
 		w.e.recordDiag("companion_route", http.StatusServiceUnavailable, "companion_offline", err.Error())
 		return WebResult{}, err
 	}
 	if !w.e.bridge.Connected() {
-		return WebResult{}, ErrNeedCompanion("此操作需要网页签名：请在电脑上打开 MyDouyin 的「客厅伴侣服务」并配对，或使用带 WebView 的电视系统")
+		return WebResult{}, ErrNeedCompanion("此操作需要网页签名：请在电脑上打开 XoDouyin 的「客厅伴侣服务」并配对，或使用带 WebView 的电视系统")
 	}
 	if w.platform != "douyin" {
 		seeds = w.e.seedCookies(w.platform, page)

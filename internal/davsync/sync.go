@@ -507,7 +507,7 @@ func (k *keyring) open(b []byte, set, passphrase string) (map[string]Row, error)
 		return nil, damaged
 	}
 	if s.Version > syncVersion || s.KDF != accountsKDF {
-		return nil, errors.New("云端的同步数据来自更新版本的 MyDouyin，请先更新")
+		return nil, errors.New("云端的同步数据来自更新版本的 XoDouyin，请先更新")
 	}
 	aead, err := k.key(passphrase, string(s.Salt), s.Iterations)
 	if err != nil {

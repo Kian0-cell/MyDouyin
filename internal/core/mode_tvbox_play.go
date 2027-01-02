@@ -429,7 +429,7 @@ func (t *tvboxMode) streamErr(src string, err error) error {
 		return ErrUpstream(fmt.Errorf("本机 T3 片源的视频代理（端口 %s）没有取到视频，请重试或换一条线路：%w", port, err))
 	case engine == "":
 		return ErrNeedCompanion("这条线路的视频要由安卓源引擎在本机 127.0.0.1:" + port + " 提供，这台设备上没有安卓源引擎：" +
-			"请在电脑上打开 MyDouyin 的客厅伴侣服务、开启安卓源引擎并与电视配对后再播，或到电脑端观看")
+			"请在电脑上打开 XoDouyin 的客厅伴侣服务、开启安卓源引擎并与电视配对后再播，或到电脑端观看")
 	case errors.As(err, &dial):
 		return &Error{Status: http.StatusBadGateway, Code: "upstream", Action: ActionRetry,
 			Message: "连不上已配对的伴侣：这条线路的视频要经电脑或 NAS 上的安卓源引擎转来，请确认伴侣正在运行、和这台设备在同一局域网后重试"}

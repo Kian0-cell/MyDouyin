@@ -86,7 +86,7 @@ var enTextTVBox = map[string]string{
 	"（连接中…）":       " (connecting…)",
 	"正在搜索局域网里的电视…": "Looking for TVs on your local network…",
 	"没有发现可投屏的设备，确认电视和电脑在同一局域网": "No cast devices found. Make sure the TV and computer are on the same local network",
-	"发送到客厅 MyDouyin TV": "Send to living-room MyDouyin TV",
+	"发送到客厅 XoDouyin TV": "Send to living-room XoDouyin TV",
 	"断开投屏":              "Stop casting",
 	"已断开「%s」的投屏":        "Stopped casting to \"%s\"",
 	"画质 %d":             "Quality %d",

@@ -36,7 +36,7 @@ const (
 )
 
 var (
-	sessionVaultFilters = []mygo.FileFilter{{Name: "MyDouyin 加密登录会话", Extensions: []string{"mydouyin-sessions", "json"}}}
+	sessionVaultFilters = []mygo.FileFilter{{Name: "XoDouyin 加密登录会话", Extensions: []string{"xodouyin-sessions", "mydouyin-sessions", "json"}}}
 )
 
 type sessionVaultEnvelope = davsync.SessionVaultEnvelope
@@ -240,7 +240,7 @@ func (a *app) openSessionVaultImportPicker() {
 		if err == nil {
 			name = filepath.Base(paths[0])
 			if info, statErr := os.Stat(paths[0]); statErr == nil && info.Size() > sessionVaultMaxBytes {
-				err = errors.New("这不是有效的 MyDouyin 加密登录会话文件")
+				err = errors.New("这不是有效的 XoDouyin 加密登录会话文件")
 			} else {
 				raw, err = os.ReadFile(paths[0])
 			}
@@ -284,7 +284,7 @@ func (a *app) runSessionVaultExport() {
 		if err == nil {
 			dest, err = mygo.Dialog.Save(mygo.SaveDialogOptions{
 				Parent: win, Title: tl("导出加密登录会话"), Filters: sessionVaultFilters,
-				DefaultPath: "MyDouyin-加密会话-" + now.Format("20060102-1504") + ".mydouyin-sessions",
+				DefaultPath: "XoDouyin-加密会话-" + now.Format("20060102-1504") + ".mydouyin-sessions",
 			})
 			if err == nil && dest != "" {
 				err = os.WriteFile(dest, sealed, 0o600)
