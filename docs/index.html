@@ -218,8 +218,8 @@
             <div class="card-icon" style="color:var(--cyan);border-color:var(--cyan-border);background:var(--cyan-soft)">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M7 10l3-3 2 2 5-5"/></svg>
             </div>
-            <h3>自研 Rust `xo-player 0.9.0` · 10/14-Tap 4K 超分 &amp; 真 HDR10</h3>
-            <p>Windows 端已 100% 告别旧版 Go 播放器：全局共享多线程 D3D11 设备预编译 6 套 HLSL 着色器，支持 <strong>10-Tap 极速 4K</strong>、<strong>14-Tap 旗舰 4K</strong>、<strong>5-Tap 原生 4K RCAS 快路径</strong>与 <strong>10-bit P010 HDR10/HLG → BT.709 ACES 电影级色调映射</strong>，同管线零开销叠加 4 档色彩护眼预设并支持 TDR / 休眠唤醒自愈。</p>
+            <h3>自研 Rust `xo-player 0.9.0` · 10/14-Tap 4K 超分 · 左右对比 &amp; 零裁剪全景</h3>
+            <p>Windows 端 100% 由自研 Rust 引擎接管：共享多线程 D3D11 预编译 6 套 HLSL 着色器，支持 <strong>10-Tap / 14-Tap 旗舰 4K</strong>、<strong>4 档双尺度细节精修</strong>、<strong>真 GPU 左右原画｜超分对比</strong>、<strong>非线性中心 1:1 零裁剪智能全覆盖</strong> 与 <strong>10-bit HDR10/HLG ACES 色调映射</strong>，暂停态也可 &lt;0.3ms 实时预览并支持 TDR / 休眠唤醒自愈。</p>
           </div>
           <div class="tag-list">
             <span class="spec-tag">共享 D3D11 零重建</span>
@@ -560,6 +560,10 @@
             <a class="mono" style="font-size:12px;color:var(--crimson)" href="https://github.com/Kian0-cell/MyDouyin/releases" target="_blank" rel="noopener">全部 Release ↗</a>
           </div>
           <div class="changelog-list">
+            <div class="cl-item">
+              <div class="cl-head"><span class="cl-ver">v0.3.73</span><span class="cl-date">2027-01-02</span></div>
+              <p>智能全覆盖升级 GPU 非线性中心 1:1 零裁剪全景适配（横屏 0 黑边 0 裁字幕且竖屏不动、切视频 0 闪边）；评论抽屉视觉精修与 180ms 零黑边同频过渡、长简介紧凑折叠展开；全面打通真 14-Tap 旗舰 4K、4 档细节精修、目标分辨率与真 GPU 左右原画｜超分分屏对比（暂停态 &lt;0.3ms 实时生效）。</p>
+            </div>
             <div class="cl-item">
               <div class="cl-head"><span class="cl-ver">v0.3.72</span><span class="cl-date">2027-01-02</span></div>
               <p>自研 Rust 播放内核跃升至 xo-player 0.9.0（11 项底层优化全落地）：共享 D3D11 + 14-Tap 旗舰 4K / 5-Tap 4K RCAS、真 10-bit HDR10/HLG ACES 色调映射、双线程异步 6 槽预解、Condvar 零轮询唤醒、Enhanced-FLV 4K 直播与 WSOLA 追帧、蓝牙热插拔 &amp; TDR 休眠自愈、Auto-Level 响度均衡、Ctrl+Shift+D 极客诊断 OSD、144Hz 弹幕与精准无卡顿快退/长按加速。</p>
