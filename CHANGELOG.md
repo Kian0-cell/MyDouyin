@@ -1,5 +1,19 @@
 # XoDouyin 更新日志
 
+## v0.3.72 (2027-01-02)
+
+- **自研 Rust 播放内核全面升级至 `xo-player 0.9.0`（全 11 项优化落地）**：上线全局共享多线程 D3D11 设备 + 14-Tap 旗舰 4K / 5-Tap 原生 4K RCAS、真 10-bit HDR10（PQ）/ HLG → BT.709 ACES 色调映射、双线程异步预解（6 槽 GPU 预备池 + 4 帧视频 / 20 块音频队列）、Condvar 事件驱动零轮询唤醒（`XoPlayerSessionWait`）、Enhanced-FLV（HEVC/AV1）4K 直播 + CDN 指数退避断流自愈、直播水位自适应 WSOLA 无感追帧（`1.06×/0.96×`）、WASAPI 耳机/蓝牙热插拔自愈、Auto-Level 动态 RMS 响度均衡、D3D11 TDR/休眠唤醒自愈与 `Ctrl+Shift+D` 极客性能诊断 OSD。
+- **彻底消除长按加速卡顿与 `-5s` 快退回弹**：修复倍速切换时钟重锚与 WASAPI 队列倍速换算、补齐 DXVA GOP 精准快跳 preroll 与暂停态快退即刻出帧，长按 `→` 加速按下/松开与连按 `←` `-5s` 均精准丝滑零顿挫。
+- **进度条 `0:00 - X:XX` 时长胶囊 + 胶囊设置优化 + 文档与官网全面焕新**：升级进度条与右侧时长胶囊，优化设置页胶囊开关，并全面更新 `README.md`、`README.en.md`、`xo/README.md` 及官网介绍。
+
+## v0.3.71 (2027-01-01)
+
+- **144Hz/240Hz 高刷插值丝滑弹幕 + 直播零卡顿 + 冷启解析提速**：双层单调插值时钟告别弹幕掉帧重影；直播滑窗扩容至 16 MiB 并启用 HLS 流水线并发预取；全局 HLSL DXBC 缓存 + 单请求流探测大幅缩短视频与直播起播时间。
+
+## v0.3.70 (2027-01-01)
+
+- **Windows 端 100% 纯 Rust `xo-player` 接管**：彻底移除旧版 Go `mfEngine`，修复直播停在封面（`0xC00D36EE`）、2K/4K 周期掉帧、DXVA 抽帧回跳与 P010/BGRX 黑屏问题。
+
 ## v0.3.64 (2026-12-28)
 
 - **iOS 端同步上游最新 19 项更新并全面接入 iOS 26 原生液态玻璃 + 自动打包 IPA**：同步 `ios/MyDouyin/` 与 `cmd/ioscore`；新增 `DesignSystem/LiquidGlass.swift`（UIKit `UIGlassEffect` + SwiftUI `.glassEffect`）并覆盖迷你音频条、侧边栏、播放器 HUD、阅读器 HUD、卡片胶囊与 Toast；更新 `release-ios.yml` 自动构建 `MyDouyinCore.xcframework` 并输出未签名 IPA 同步至 GitHub Releases 与 Cloudflare R2。
