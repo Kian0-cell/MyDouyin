@@ -1,4 +1,4 @@
-# 参与 MyDouyin
+# 参与 XoDouyin
 
 谢谢你愿意来反馈和贡献！下面几条是最低要求，不满足的 issue 和 PR 会被直接关闭。
 
@@ -15,7 +15,7 @@
 接入新站点优先写成插件，不用改主仓代码，也不用等合并就能自己安装和分享。
 
 - [插件开发者手册](guides/dev/plugin-sdk.md)和[踩坑宝典](guides/dev/plugin-pitfalls.md)讲接口、模板和常见问题。用 AI 写时，把 [`sdk/AI_GUIDE.md`](sdk/AI_GUIDE.md) 整份交给它。
-- 类型、清单 Schema 和各端能力矩阵在 [`sdk/`](sdk/)。用 `mydouyin plugin init` 生成骨架，发布前 `mydouyin plugin verify <目录>` 不能有 `FAIL`。
+- 类型、清单 Schema 和各端能力矩阵在 [`sdk/`](sdk/)。用 `xodouyin plugin init` 生成骨架，发布前 `xodouyin plugin verify <目录>` 不能有 `FAIL`。
 - 改动插件接口的 PR，要同步更新 `sdk/`，并通过 `go test ./internal/plugin -run TestPluginSDKArtifactsInSync`。
 
 ## 提 PR

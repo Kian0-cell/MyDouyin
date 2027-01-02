@@ -1,10 +1,10 @@
-# MyDouyin Roadmap
+# XoDouyin Roadmap
 
-本文档记录 MyDouyin 的中长期大平台与跨端规划，与日常 Bug 修复和小版本交互迭代分开跟踪。
+本文档记录 XoDouyin 的中长期大平台与跨端规划，与日常 Bug 修复和小版本交互迭代分开跟踪。
 
 ## 当前已支持范围
 
-- **桌面端**：macOS（Apple Silicon / Intel）、Windows 10 / 11（x64 / ARM64），内置抖音（MyDouyin）、红果短剧（MyHongguo）、TikTok（MyTikTok）、哔哩哔哩（MyBili）、YouTube（MyYouTube）、人人视频（MyRenren）、TVBox 影视（MyTV）、番茄小说（MyFanqie）、聚合直播（MyLive：虎牙 / 斗鱼 / B站 / 抖音四平台纯净直连与多屏同播）与喜马拉雅（MyXimalaya：有声书 / 播客与跨模式后台常驻续播）十种模式。
+- **桌面端**：macOS（Apple Silicon / Intel）、Windows 10 / 11（x64 / ARM64），内置抖音（XoDouyin）、红果短剧（MyHongguo）、TikTok（MyTikTok）、哔哩哔哩（MyBili）、YouTube（MyYouTube）、人人视频（MyRenren）、TVBox 影视（MyTV）、番茄小说（MyFanqie）、聚合直播（MyLive：虎牙 / 斗鱼 / B站 / 抖音四平台纯净直连与多屏同播）与喜马拉雅（MyXimalaya：有声书 / 播客与跨模式后台常驻续播）十种模式。
 - **Android / Android TV**：已推出并持续迭代，版本进展与反馈集中追踪于 [#8](https://github.com/margbug01/MyDouyin/issues/8)。
 
 ## 大平台与跨端规划（远期）
