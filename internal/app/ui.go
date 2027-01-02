@@ -612,6 +612,12 @@ func (a *app) view(c *ui.Context) {
 				a.eqOpen = !a.eqOpen
 			}
 		})
+		c.OnShortcut(ui.Ctrl|ui.Shift, ui.KeyD, func() {
+			if !c.ShortcutRepeated() {
+				a.diagOSDOpen = !a.diagOSDOpen
+				a.toast = onOff(a.diagOSDOpen, "已开启 xo-player 0.9.0 极客性能诊断面板", "已关闭极客性能诊断面板")
+			}
+		})
 		if a.hgPlaying() && a.hg.player != nil {
 			a.hgPickerKeys(c) // before ↑/↓, the seek keys and Escape, which it takes while 选集 picks
 		}
@@ -3972,7 +3978,7 @@ func (a *app) barMoreSections(c *ui.Context, overflow, enhance, utility []func()
 					ui.Box(c).Height(1).Background(ui.RGBA(255, 255, 255, 0.08))
 				}
 			}
-			if len(utility) > 0 {
+			if len(utility) > 0 || runtime.GOOS == "windows" {
 				ui.Column(c.Key("bar-more-utility")).Gap(4).Children(func() {
 					if !compactMenu {
 						ui.Text(c, tl("快捷工具")).FontSize(10.5).FontWeight(boldWeight(600)).
@@ -3981,6 +3987,25 @@ func (a *app) barMoreSections(c *ui.Context, overflow, enhance, utility []func()
 					ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 						for _, draw := range utility {
 							draw()
+						}
+						if runtime.GOOS == "windows" {
+							db := ui.ButtonBase(c.Key("bar-more-diag-osd")).Height(26).PaddingX(10).Radius(13).Gap(5).
+								AlignItems(ui.Center).FocusRing(false).Tooltip(tl("切换 xo-player 0.9.0 极客性能诊断浮层 (Ctrl+Shift+D)")).
+								Label(tl("极客诊断 OSD"))
+							if a.diagOSDOpen {
+								db.Background(ui.RGBA(34, 211, 238, 0.22)).Border(1, ui.RGBA(34, 211, 238, 0.60))
+							} else {
+								db.Background(ui.RGBA(255, 255, 255, 0.08)).Border(1, ui.RGBA(255, 255, 255, 0.14))
+							}
+							db.Children(func() {
+								ui.Box(c).Size(5, 5).Radius(2.5).Background(onOff(a.diagOSDOpen, ui.RGB(34, 211, 238), ui.RGBA(255, 255, 255, 0.45))).Shrink(0)
+								ui.Text(c, tl(onOff(a.diagOSDOpen, "诊断 OSD · 开", "诊断 OSD"))).FontSize(11.5).FontWeight(boldWeight(600)).
+									TextColor(onOff(a.diagOSDOpen, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.86))).SingleLine()
+							})
+							if db.Clicked() {
+								a.diagOSDOpen = !a.diagOSDOpen
+								a.barMoreOpen = false
+							}
 						}
 					})
 				})
@@ -5513,22 +5538,11 @@ func (a *app) progress(c *ui.Context, s *slot, at, of time.Duration) {
 				p.AnimationFrameRate(progressFPS)
 			}
 		}
-		h := float32(3)
-		if hot {
-			h = 5
-		}
-		y := r.Y + r.H/2 - h/2
-		// A faint dark edge keeps the line seen over a bright picture.
-		p.Fill(ui.Rect{X: r.X - 1, Y: y - 1, W: r.W + 2, H: h + 2}, ui.RGBA(0, 0, 0, 0.25), h/2+1)
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: h}, ui.RGBA(255, 255, 255, 0.3), h/2)
-		if hot && !a.dragging && pointer > f {
-			p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
-		}
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * f, H: h}, white, h/2)
+		y, h := drawModernProgressTrack(p, r, f, pointer, hot, a.dragging, vid.accent)
 		// Highlight detected ad / sponsor / intro / outro spans on the progress bar.
 		drawAdSegmentsOnBar(p, r, y, h, of, adSegs)
 		// The chapters' dots: white, a dark ring keeping them seen on the
-		// played (white) stretch; none at 0, where the line begins anyway.
+		// played stretch; none at 0, where the line begins anyway.
 		if of > 0 {
 			d := h + 2
 			for _, ch := range s.v.Chapters {
@@ -5540,26 +5554,30 @@ func (a *app) progress(c *ui.Context, s *slot, at, of time.Duration) {
 				p.Fill(ui.Rect{X: cx - d/2, Y: y + h/2 - d/2, W: d, H: d}, white, d/2)
 			}
 		}
-		if hot {
-			const k = 13
-			p.Fill(ui.Rect{X: r.X + r.W*f - k/2, Y: y + h/2 - k/2, W: k, H: k}, white, k/2)
-		}
+		drawModernProgressKnob(p, r, y, h, f, hot, vid.accent)
 	})
-	if hot && of > 0 && w > 0 {
+	if of > 0 && w > 0 {
+		shownCur := at
+		if a.dragging {
+			shownCur = time.Duration(float64(of) * float64(a.dragAt))
+		}
 		bar.Children(func() {
-			t := time.Duration(float64(of) * float64(pointer))
-			text := clock(t)
-			if ch, ok := s.v.ChapterAt(t); ok {
-				text += " · " + ch.Title
+			progressRangePill(c, "progress-range", w, pointer, hot, shownCur, of)
+			if hot {
+				t := time.Duration(float64(of) * float64(pointer))
+				text := clock(t)
+				if ch, ok := s.v.ChapterAt(t); ok {
+					text += " · " + ch.Title
+				}
+				if sg, ok := adSegmentAtTime(adSegs, t); ok {
+					text += " · ⚡ " + sg.Label
+				}
+				var fr *media.Frames
+				if !a.pipOn {
+					fr = s.v.Thumbs
+				}
+				seekTipWithTotal(c, a.img, fr, w, pointer, t, of, text)
 			}
-			if sg, ok := adSegmentAtTime(adSegs, t); ok {
-				text += " · ⚡ " + sg.Label
-			}
-			var fr *media.Frames
-			if !a.pipOn {
-				fr = s.v.Thumbs
-			}
-			seekTip(c, a.img, fr, w, pointer, t, text)
 		})
 	}
 }

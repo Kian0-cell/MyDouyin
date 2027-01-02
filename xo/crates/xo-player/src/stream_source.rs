@@ -1,4 +1,4 @@
-//! Pure-Rust Streaming Sources for `xo-player 0.8.0`:
+//! Pure-Rust Streaming Sources for `xo-player 0.9.0`:
 //! - **MemoryByteSource**: Zero-copy in-memory byte source (`video.OpenData`)
 //! - **HttpRangeByteSource**: Loopback/remote HTTP Range seekable reader with 512 KiB
 //!   read-ahead, head/tail `moov` RAM caches, and direct loopback bypass (fixes Win11 26H2)
@@ -83,6 +83,11 @@ pub trait XoByteSource: Send + Sync {
 
     /// MIME content type hint for Media Foundation (`video/mp4`, `video/mp2t`, `audio/mp4`, etc.).
     fn content_type(&self) -> &str;
+
+    /// Current unread buffered bytes in the live pipe (used for low-latency 1.0x↔1.06x WSOLA catchup).
+    fn live_buffered_bytes(&self) -> Option<usize> {
+        None
+    }
 
     /// Signals background workers to stop and unblocks any waiting readers.
     fn close(&self);
@@ -243,6 +248,10 @@ impl LiveBytePipe {
 
     pub fn is_closed(&self) -> bool {
         self.inner.lock().closed
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.inner.lock().buf.len()
     }
 
     pub fn read_blocking(&self, dst: &mut [u8]) -> Result<usize, String> {
@@ -762,13 +771,17 @@ impl XoByteSource for HlsByteSource {
         &self.mime
     }
 
+    fn live_buffered_bytes(&self) -> Option<usize> {
+        Some(self.pipe.buffered_bytes())
+    }
+
     fn close(&self) {
         self.pipe.close();
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Pure-Rust Live FLV -> Fragmented MP4 (`fMP4`) Streaming Remuxer
+// 4. Pure-Rust Live FLV / Enhanced-FLV -> Fragmented MP4 (`fMP4`) Streaming Remuxer
 // ---------------------------------------------------------------------------
 
 struct PendingSample {
@@ -778,11 +791,12 @@ struct PendingSample {
     data: Vec<u8>,
 }
 
-/// Converts streaming FLV (H.264/HEVC + AAC) into ISO BMFF fragmented MP4 (`ftyp`+`moov`+`moof`/`mdat`)
-/// so Windows Media Foundation decodes live FLV with 100% hardware DXVA and zero FFmpeg.
+/// Converts streaming FLV & Enhanced-FLV (H.264 / HEVC `hvc1` / AV1 `av01` + AAC) into ISO BMFF
+/// fragmented MP4 (`ftyp`+`moov`+`moof`/`mdat`) with seamless reconnect DTS continuity so Windows
+/// Media Foundation decodes live 4K FLV with 100% hardware DXVA and zero FFmpeg.
 pub struct FlvToFmp4Muxer {
     demux: FlvDemuxer,
-    video_codec: Option<u8>, // 7 = H.264 (AVC), 12 = HEVC
+    video_codec: Option<u8>, // 7 = H.264 (AVC), 12 = HEVC, 13 = AV1
     video_config: Option<Vec<u8>>,
     audio_config: Option<Vec<u8>>,
     audio_sample_rate: u32,
@@ -790,6 +804,9 @@ pub struct FlvToFmp4Muxer {
     init_emitted: bool,
     seq_no: u32,
     base_dts_ms: Option<u32>,
+    dts_offset_ms: u32,
+    last_emitted_dts_ms: u32,
+    reconnect_reanchor: bool,
     pending_video: Vec<PendingSample>,
     pending_audio: Vec<PendingSample>,
 }
@@ -806,6 +823,9 @@ impl Default for FlvToFmp4Muxer {
             init_emitted: false,
             seq_no: 1,
             base_dts_ms: None,
+            dts_offset_ms: 0,
+            last_emitted_dts_ms: 0,
+            reconnect_reanchor: false,
             pending_video: Vec::new(),
             pending_audio: Vec::new(),
         }
@@ -813,6 +833,33 @@ impl Default for FlvToFmp4Muxer {
 }
 
 impl FlvToFmp4Muxer {
+    /// Prepares the muxer for a fresh HTTP-FLV CDN connection after a transient disconnect
+    /// so the new stream's `FLV` header parses cleanly and timestamps continue monotonically
+    /// without restarting the Media Foundation reader.
+    pub fn on_reconnect(&mut self) {
+        self.demux.reset_for_reconnect();
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        if self.init_emitted {
+            self.reconnect_reanchor = true;
+        }
+    }
+
+    fn map_dts(&mut self, raw_dts_ms: u32) -> u32 {
+        if self.reconnect_reanchor {
+            self.reconnect_reanchor = false;
+            let next_start = self.last_emitted_dts_ms.saturating_add(33);
+            let origin = self.base_dts_ms.unwrap_or(0);
+            let mapped_target = next_start.max(origin);
+            self.dts_offset_ms = mapped_target.wrapping_sub(raw_dts_ms);
+        }
+        let mapped = raw_dts_ms.wrapping_add(self.dts_offset_ms);
+        if mapped > self.last_emitted_dts_ms {
+            self.last_emitted_dts_ms = mapped;
+        }
+        mapped
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
         let frames = self.demux.push(bytes);
         let mut out = Vec::new();
@@ -838,6 +885,7 @@ impl FlvToFmp4Muxer {
                     cts_ms,
                     data,
                 } => {
+                    let dts_ms = self.map_dts(dts_ms);
                     if self.video_codec.is_none() {
                         self.video_codec = Some(codec_id);
                     }
@@ -862,6 +910,7 @@ impl FlvToFmp4Muxer {
                     }
                 }
                 FlvMediaFrame::AudioFrame { dts_ms, data } => {
+                    let dts_ms = self.map_dts(dts_ms);
                     if self.base_dts_ms.is_none() {
                         self.base_dts_ms = Some(dts_ms);
                     }
@@ -933,8 +982,8 @@ impl FlvToFmp4Muxer {
         let mut mvex_body = Vec::new();
 
         if let Some(ref vcfg) = self.video_config {
-            let is_hevc = self.video_codec == Some(12);
-            let trak = build_video_trak(1, is_hevc, vcfg, 1920, 1080);
+            let codec_id = self.video_codec.unwrap_or(7);
+            let trak = build_video_trak(1, codec_id, vcfg, 1920, 1080);
             moov_body.extend_from_slice(&trak);
             mvex_body.extend_from_slice(&build_trex(1));
         }
@@ -1043,7 +1092,7 @@ fn build_trex(track_id: u32) -> Vec<u8> {
     out
 }
 
-fn build_video_trak(track_id: u32, is_hevc: bool, config_box_data: &[u8], w: u16, h: u16) -> Vec<u8> {
+fn build_video_trak(track_id: u32, codec_id: u8, config_box_data: &[u8], w: u16, h: u16) -> Vec<u8> {
     let mut trak_body = Vec::new();
     // tkhd (v0, flags=3 enabled+in_movie)
     let mut tkhd = vec![0u8; 84];
@@ -1082,14 +1131,19 @@ fn build_video_trak(track_id: u32, is_hevc: bool, config_box_data: &[u8], w: u16
     sample_entry[40..42].copy_from_slice(&1u16.to_be_bytes()); // frame_count
     sample_entry[74..76].copy_from_slice(&0x0018u16.to_be_bytes()); // depth=24
     sample_entry[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
-    if is_hevc {
-        write_box(&mut sample_entry, b"hvcC", config_box_data);
-    } else {
-        write_box(&mut sample_entry, b"avcC", config_box_data);
+    match codec_id {
+        12 => write_box(&mut sample_entry, b"hvcC", config_box_data),
+        13 => write_box(&mut sample_entry, b"av1C", config_box_data),
+        _ => write_box(&mut sample_entry, b"avcC", config_box_data),
     }
+    let sample_fourcc = match codec_id {
+        12 => b"hvc1",
+        13 => b"av01",
+        _ => b"avc1",
+    };
     let mut stsd = vec![0u8; 8];
     stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
-    write_box(&mut stsd, if is_hevc { b"hvc1" } else { b"avc1" }, &sample_entry);
+    write_box(&mut stsd, sample_fourcc, &sample_entry);
     write_box(&mut stbl, b"stsd", &stsd);
     write_box(&mut stbl, b"stts", &[0u8; 8]);
     write_box(&mut stbl, b"stsc", &[0u8; 8]);
@@ -1261,35 +1315,75 @@ impl FlvLiveByteSource {
 
         let pipe_bg = pipe.clone();
         io_runtime().spawn(async move {
-            let resp = match client.get(&url_owned).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    pipe_bg.fail(format!("FLV HTTP {} for {url_owned}", r.status()));
-                    return;
-                }
-                Err(e) => {
-                    pipe_bg.fail(format!("FLV GET {url_owned}: {e}"));
-                    return;
-                }
-            };
             let mut mux = FlvToFmp4Muxer::default();
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            let mut retries = 0u32;
+            const MAX_RETRIES: u32 = 6;
+
+            loop {
                 if pipe_bg.is_closed() {
                     return;
                 }
-                match chunk {
-                    Ok(bytes) => {
-                        let fmp4 = mux.push(&bytes);
-                        if !fmp4.is_empty() && !pipe_bg.push(&fmp4) {
+                let resp = match client.get(&url_owned).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        retries += 1;
+                        if retries > MAX_RETRIES || r.status().as_u16() == 404 {
+                            pipe_bg.fail(format!("FLV HTTP {} for {url_owned}", r.status()));
                             return;
                         }
+                        let backoff_ms = (300u64 << (retries - 1).min(4)).min(4000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
                     }
                     Err(e) => {
-                        pipe_bg.fail(format!("FLV stream read error: {e}"));
+                        retries += 1;
+                        if retries > MAX_RETRIES {
+                            pipe_bg.fail(format!("FLV GET {url_owned}: {e}"));
+                            return;
+                        }
+                        let backoff_ms = (300u64 << (retries - 1).min(4)).min(4000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                };
+                let mut stream = resp.bytes_stream();
+                let mut got_data = false;
+                let mut stream_err = false;
+                while let Some(chunk) = stream.next().await {
+                    if pipe_bg.is_closed() {
                         return;
                     }
+                    match chunk {
+                        Ok(bytes) => {
+                            if !bytes.is_empty() {
+                                got_data = true;
+                                retries = 0;
+                            }
+                            let fmp4 = mux.push(&bytes);
+                            if !fmp4.is_empty() && !pipe_bg.push(&fmp4) {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[xo-player] FLV transient read error (reconnecting): {e}");
+                            stream_err = true;
+                            break;
+                        }
+                    }
                 }
+                if pipe_bg.is_closed() {
+                    return;
+                }
+                if stream_err || got_data {
+                    retries += 1;
+                    if retries <= MAX_RETRIES {
+                        mux.on_reconnect();
+                        let backoff_ms = (300u64 << (retries - 1).min(4)).min(4000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                }
+                break;
             }
             let tail = mux.flush();
             if !tail.is_empty() {
@@ -1317,6 +1411,10 @@ impl XoByteSource for FlvLiveByteSource {
 
     fn content_type(&self) -> &str {
         "video/mp4"
+    }
+
+    fn live_buffered_bytes(&self) -> Option<usize> {
+        Some(self.pipe.buffered_bytes())
     }
 
     fn close(&self) {
@@ -1747,6 +1845,10 @@ impl XoByteSource for HttpStreamingByteSource {
 
     fn content_type(&self) -> &str {
         &self.mime
+    }
+
+    fn live_buffered_bytes(&self) -> Option<usize> {
+        Some(self.pipe.buffered_bytes())
     }
 
     fn close(&self) {
@@ -2194,5 +2296,57 @@ mod tests {
             1,
             "extensionless live HLS route must open in 1 HTTP request, not 3!"
         );
+    }
+
+    #[test]
+    fn enhanced_flv_hevc_hvc1_remux_and_reconnect_maintain_monotonic_fmp4() {
+        let mut flv = Vec::new();
+        flv.extend_from_slice(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00");
+        let push_tag = |buf: &mut Vec<u8>, tag_type: u8, ts_ms: u32, payload: &[u8]| {
+            let sz = payload.len();
+            buf.push(tag_type);
+            buf.push(((sz >> 16) & 0xFF) as u8);
+            buf.push(((sz >> 8) & 0xFF) as u8);
+            buf.push((sz & 0xFF) as u8);
+            buf.push(((ts_ms >> 16) & 0xFF) as u8);
+            buf.push(((ts_ms >> 8) & 0xFF) as u8);
+            buf.push((ts_ms & 0xFF) as u8);
+            buf.push(((ts_ms >> 24) & 0xFF) as u8);
+            buf.extend_from_slice(&[0, 0, 0]);
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(&((11 + sz) as u32).to_be_bytes());
+        };
+        let mut seq_hdr = vec![0x90];
+        seq_hdr.extend_from_slice(b"hvc1");
+        seq_hdr.extend_from_slice(&[0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00]);
+        push_tag(&mut flv, 9, 0, &seq_hdr);
+        let mut kf = vec![0x93];
+        kf.extend_from_slice(b"hvc1");
+        kf.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAF, 0x02]);
+        push_tag(&mut flv, 9, 100, &kf);
+
+        let mut mux = FlvToFmp4Muxer::default();
+        let mut out = mux.push(&flv);
+        out.extend_from_slice(&mux.flush());
+        let boxes = parse_mp4_boxes(&out);
+        let kinds: Vec<[u8; 4]> = boxes.iter().map(|b| b.kind).collect();
+        assert!(kinds.contains(b"ftyp"));
+        assert!(kinds.contains(b"moov"));
+        assert!(kinds.contains(b"moof"));
+        assert!(out.windows(4).any(|w| w == b"hvc1"), "expected hvc1 sample entry in moov");
+        assert!(out.windows(4).any(|w| w == b"hvcC"), "expected hvcC config box in moov");
+
+        mux.on_reconnect();
+        let mut flv2 = Vec::new();
+        flv2.extend_from_slice(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00");
+        push_tag(&mut flv2, 9, 0, &seq_hdr);
+        push_tag(&mut flv2, 9, 0, &kf);
+        let mut out2 = mux.push(&flv2);
+        out2.extend_from_slice(&mux.flush());
+        let boxes2 = parse_mp4_boxes(&out2);
+        let kinds2: Vec<[u8; 4]> = boxes2.iter().map(|b| b.kind).collect();
+        assert!(!kinds2.contains(b"ftyp"), "reconnect must NOT re-emit ftyp/moov");
+        assert!(kinds2.contains(b"moof"), "reconnect must emit continuous moof fragment");
+        assert!(mux.last_emitted_dts_ms >= 133, "reconnect DTS must advance monotonically: {}", mux.last_emitted_dts_ms);
     }
 }

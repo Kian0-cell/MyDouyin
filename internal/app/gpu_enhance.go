@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"douyin/internal/xo"
 	"github.com/egoist/mygo/ui"
 	uivideo "github.com/egoist/mygo/ui/video"
 )
@@ -308,6 +309,14 @@ func (a *app) applySuperResMode() {
 		uivideo.SetSuperResTarget(uivideo.SuperResTargetAuto)
 	}
 	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
+	if m == "off" {
+		a.xoPlayerSRMode = "off"
+	} else if st == "ultra" {
+		a.xoPlayerSRMode = "tap14"
+	} else if a.xoPlayerSRMode == "off" || a.xoPlayerSRMode == "" {
+		a.xoPlayerSRMode = "tap10"
+	}
+	a.syncXoRustPlayer()
 }
 
 const defaultSuperResBadgeOpacity = 0.85
@@ -384,10 +393,10 @@ func (a *app) builtinSuperResSettings(c *ui.Context, group func(string, func()),
 			}
 		})
 		strengthOpts := []struct{ id, label string }{
-			{"light", "轻度（自然保真）"},
-			{"medium", "标准（超清推荐）"},
-			{"strong", "强效（锐利纹理）"},
-			{"ultra", "极致（4K双尺度精修）"},
+			{"light", "轻度（10-Tap 自然保真）"},
+			{"medium", "标准（10-Tap 超清推荐）"},
+			{"strong", "强效（10-Tap 锐利纹理）"},
+			{"ultra", "极致（14-Tap 旗舰 4K）"},
 		}
 		strengthLabels := make([]string, len(strengthOpts))
 		curStrength := strengthOpts[1].label
@@ -835,7 +844,115 @@ func (a *app) superResBadge(c *ui.Context) {
 						}
 					})
 				})
+
+				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, tl("极客性能诊断 OSD (Ctrl+Shift+D)")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.76)).Grow(1)
+					db := ui.ButtonBase(c.Key("vsr-diag-osd-toggle")).Height(22).PaddingX(9).Radius(6).
+						AlignItems(ui.Center).FocusRing(false).Label(tl("极客性能诊断开关"))
+					if a.diagOSDOpen {
+						db.Background(ui.RGBA(34, 211, 238, 0.24)).Border(1, ui.RGBA(34, 211, 238, 0.75))
+					} else {
+						db.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.12))
+					}
+					db.Children(func() {
+						ui.Text(c, tl(onOff(a.diagOSDOpen, "显示中", "开启"))).FontSize(10.5).FontWeight(700).
+							TextColor(onOff(a.diagOSDOpen, ui.RGB(207, 250, 254), ui.RGBA(255, 255, 255, 0.65))).SingleLine()
+					})
+					if db.Clicked() {
+						a.diagOSDOpen = !a.diagOSDOpen
+					}
+				})
 			})
+		}
+	})
+}
+
+// playerDiagOSD renders a compact, live geek performance diagnostics overlay
+// (#11) in the top-left corner of the video stage when enabled via Ctrl+Shift+D,
+// the `···` toolbox, the VSR badge menu, or Settings.
+func (a *app) playerDiagOSD(c *ui.Context) {
+	if !a.diagOSDOpen || a.clear || !xo.Default().Active() {
+		return
+	}
+	st := xo.Default().LivePlayerStatusFresh(450*time.Millisecond, func() {
+		a.post(func() { a.redraw() })
+	})
+	live := st.Telemetry.Live
+	topPad := float32(14)
+	if a.theater {
+		topPad = 16
+	}
+
+	ui.Column(c.Key("xo-diag-osd")).Absolute().Top(topPad).Left(14).ZIndex(22).PassThrough().
+		Width(312).Padding(10, 12).Gap(5).Radius(12).
+		Background(ui.RGBA(10, 14, 20, 0.78)).Border(1, ui.RGBA(56, 224, 248, 0.34)).Children(func() {
+		// Header row: engine version + async/event-wake badges
+		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			drawStatusOrb(c, "xo-diag-orb", 8, ui.RGB(34, 211, 238), live.RenderFPS > 0)
+			ui.Text(c, tl("xo-player 0.9.0")).FontSize(11.5).FontWeight(700).TextColor(ui.RGB(232, 252, 255)).SingleLine()
+			if live.AsyncDecodeActive {
+				ui.Box(c).Padding(1, 5).Radius(4).Background(ui.RGBA(34, 211, 238, 0.20)).Children(func() {
+					ui.Text(c, tl("双线程异步")).FontSize(9).FontWeight(700).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+				})
+			}
+			if live.EventWakeActive {
+				ui.Box(c).Padding(1, 5).Radius(4).Background(ui.RGBA(34, 197, 94, 0.20)).Children(func() {
+					ui.Text(c, tl("事件唤醒")).FontSize(9).FontWeight(700).TextColor(ui.RGB(134, 239, 172)).SingleLine()
+				})
+			}
+			ui.Box(c).Grow(1)
+			ui.Text(c, "Ctrl+Shift+D").FontSize(9).TextColor(ui.RGBA(255, 255, 255, 0.42)).SingleLine()
+		})
+
+		ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.10))
+
+		decMode := live.DecodeMode
+		if decMode == "" {
+			decMode = "待机"
+		}
+		res := live.Resolution
+		if res == "" {
+			res = "-"
+		}
+		srPipe := live.SRPipeline
+		if srPipe == "" {
+			srPipe = "直出"
+		}
+
+		diagRow := func(k, v string, accent ui.Color) {
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, tl(k)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.56)).Width(62).SingleLine()
+				ui.Text(c, v).FontSize(10.5).FontWeight(600).TextColor(accent).SingleLine()
+			})
+		}
+
+		fpsColor := ui.RGB(134, 239, 172)
+		if live.RenderFPS > 0 && live.RenderFPS < 22 {
+			fpsColor = ui.RGB(251, 191, 36)
+		}
+		diagRow("解码 / 帧率", fmt.Sprintf("%s · %s · %.1f fps · 丢帧 %d", decMode, res, live.RenderFPS, live.DroppedFrames), fpsColor)
+		diagRow("超分 / GPU", fmt.Sprintf("%s · %.2f ms · 预解队列 %d/4", srPipe, float64(live.GPURenderUs)/1000.0, live.VideoQueueDepth), ui.RGB(125, 236, 252))
+
+		loudLabel := "关"
+		if a.loudnessNorm {
+			loudLabel = fmt.Sprintf("%+.1f dB", live.LoudnessGainDB)
+		}
+		syncColor := ui.RGB(226, 232, 240)
+		if live.AVSyncMs > 45 || live.AVSyncMs < -45 {
+			syncColor = ui.RGB(251, 191, 36)
+		}
+		diagRow("同步 / 响度", fmt.Sprintf("A/V %+.1f ms · 响度均衡 %s", live.AVSyncMs, loudLabel), syncColor)
+
+		if live.LiveBufferKB > 0 || (live.LiveCatchupRate > 0 && (live.LiveCatchupRate < 0.99 || live.LiveCatchupRate > 1.01)) {
+			rate := live.LiveCatchupRate
+			if rate <= 0 {
+				rate = 1.0
+			}
+			diagRow("直播 / 追帧", fmt.Sprintf("缓冲 %d KB · 追帧速率 %.2f×", live.LiveBufferKB, rate), ui.RGB(253, 224, 71))
+		}
+		if st.Capabilities.D3D11SR.AdapterName != "" {
+			diagRow("显卡 / 会话", fmt.Sprintf("%s · %d 路 / %d 帧", st.Capabilities.D3D11SR.AdapterName, st.Telemetry.ActiveSessions, st.Telemetry.FramesRendered), ui.RGBA(255, 255, 255, 0.72))
 		}
 	})
 }

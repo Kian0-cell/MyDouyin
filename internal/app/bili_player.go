@@ -3203,17 +3203,7 @@ func (a *app) biliProgress(c *ui.Context, bp *biliPlayer, at, dur time.Duration)
 				p.AnimationFrameRate(progressFPS)
 			}
 		}
-		h := float32(3)
-		if hot {
-			h = 5
-		}
-		y := r.Y + r.H/2 - h/2
-		p.Fill(ui.Rect{X: r.X - 1, Y: y - 1, W: r.W + 2, H: h + 2}, ui.RGBA(0, 0, 0, 0.25), h/2+1)
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: h}, ui.RGBA(255, 255, 255, 0.3), h/2)
-		if hot && !bp.dragging && pointer > f {
-			p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
-		}
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * f, H: h}, accent, h/2)
+		y, h := drawModernProgressTrack(p, r, f, pointer, hot, bp.dragging, accent)
 		drawSponsorMarks(p, r, y, h, marks)
 		if dur > 0 && len(bp.chapters) > 0 {
 			for _, ch := range bp.chapters {
@@ -3224,27 +3214,33 @@ func (a *app) biliProgress(c *ui.Context, bp *biliPlayer, at, dur time.Duration)
 				p.Fill(ui.Rect{X: r.X + r.W*cf - 1, Y: y - 1, W: 2, H: h + 2}, ui.RGBA(255, 255, 255, 0.85), 1)
 			}
 		}
-		if hot {
-			const k = 13
-			p.Fill(ui.Rect{X: r.X + r.W*f - k/2, Y: y + h/2 - k/2, W: k, H: k}, white, k/2)
-		}
+		drawModernProgressKnob(p, r, y, h, f, hot, accent)
 	})
-	if hot && dur > 0 && w > 0 {
-		a.biliEnsureFrames(bp)
+	if dur > 0 && w > 0 {
+		if hot {
+			a.biliEnsureFrames(bp)
+		}
+		shownCur := at
+		if bp.dragging {
+			shownCur = time.Duration(float64(dur) * float64(bp.dragAt))
+		}
 		bar.Children(func() {
-			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			tipText := biliClock(hoverAt)
-			if ch, ok := bili.ActiveChapter(bp.chapters, hoverAt); ok && ch.Title != "" {
-				tipText = tipText + " · " + ch.Title
+			progressRangePill(c, "bili-progress-range", w, pointer, hot, shownCur, dur)
+			if hot {
+				hoverAt := time.Duration(float64(dur) * float64(pointer))
+				tipText := biliClock(hoverAt)
+				if ch, ok := bili.ActiveChapter(bp.chapters, hoverAt); ok && ch.Title != "" {
+					tipText = tipText + " · " + ch.Title
+				}
+				if name := sponsorMarkAt(marks, pointer, w); name != "" {
+					tipText = tipText + " · " + tl(name)
+				}
+				var fr *media.Frames
+				if bp.framesCID == bp.currentCID() && (bp.owner != nil || !a.pipOn) {
+					fr = bp.frames
+				}
+				seekTipWithTotal(c, a.bili.img, fr, w, pointer, hoverAt, dur, tipText)
 			}
-			if name := sponsorMarkAt(marks, pointer, w); name != "" {
-				tipText = tipText + " · " + tl(name)
-			}
-			var fr *media.Frames
-			if bp.framesCID == bp.currentCID() && (bp.owner != nil || !a.pipOn) {
-				fr = bp.frames
-			}
-			seekTip(c, a.bili.img, fr, w, pointer, hoverAt, tipText)
 		})
 	}
 }

@@ -3963,18 +3963,23 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 				a.saveSettings()
 			}
 		})
-		s.row("右侧操作栏按钮", "常用操作已支持快捷键，点选可隐藏不需要的右侧按钮（高亮为显示）", func() {
-			ui.Row(c).Gap(6).Wrap().Justify(ui.End).MaxWidth(320).Children(func() {
+		s.row("右侧操作栏按钮", "常用操作已支持快捷键，点选胶囊可隐藏不需要的右侧按钮（高亮为显示）", func() {
+			ui.Row(c).Gap(6).Wrap().Justify(ui.End).MaxWidth(380).Children(func() {
 				for _, item := range railButtonSpecs {
 					shown := !a.railHidden(item.id)
-					b := ui.ButtonBase(c.Key("rail-vis:" + item.id)).Height(26).PaddingX(9).Radius(6).AlignItems(ui.Center).
+					b := ui.ButtonBase(c.Key("rail-vis:" + item.id)).Height(26).PaddingX(11).Radius(13).Gap(5).AlignItems(ui.Center).
 						FocusRing(false).Label(tl("右侧按钮：" + item.label))
-					if shown {
-						b.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.55))
-					} else {
+					switch {
+					case shown:
+						b.Gradient(pal.accent.Mix(white, 0.14).Alpha(0.24), pal.accent.Alpha(0.14), 180).
+							Border(1, pal.accent.Alpha(0.55))
+					case b.Hovered():
+						b.Background(pal.raised).Border(1, pal.focusBorder)
+					default:
 						b.Background(pal.raised).Border(1, pal.hairline)
 					}
 					b.Children(func() {
+						ui.Box(c).Size(5, 5).Radius(2.5).Background(onOff(shown, pal.accent, pal.faint.Alpha(0.45))).Shrink(0)
 						ui.Text(c, tl(item.label)).FontSize(12).FontWeight(onOff(shown, 600, 500)).
 							TextColor(onOff(shown, pal.strong, pal.faint)).SingleLine()
 					})
@@ -5302,7 +5307,7 @@ func (a *app) xoCoreStatusRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	})
-	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · xo-player 0.8.0 纯 Rust 播放器（HLS/FLV/双轨 DASH） · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
+	row("已托管模块", "抖音/B站纯 Rust 签名与互动写接口 · 多线程断点下载 · 四平台直播 WS 弹幕枢纽 · B站热门/排行/Protobuf 弹幕/空降缓存 · 红果/番茄/TVBox(JSON+XML)/喜马拉雅全栈引擎 · xo-player 0.9.0 纯 Rust 播放器（共享D3D11/14-Tap旗舰4K/HDR10色调映射/Enhanced-FLV/直播无感追帧） · 56 MiB 封面 LRU · 双平台 AES-256-GCM 密库", func() {
 		ui.Row(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
 			Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 			ui.Text(c, tl("已全面接管")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
@@ -5359,6 +5364,23 @@ func (xoVideoBridge) Poll(id uint64) (uivideo.XoFramePacket, bool) {
 		FrameSeq:   pkt.FrameSeq,
 	}, true
 }
+func (xoVideoBridge) Wait(id, lastSeq uint64, lastState, timeoutMs uint32) (uivideo.XoFramePacket, bool, bool) {
+	pkt, ok, supported := xo.Default().PlayerSessionWait(id, lastSeq, lastState, timeoutMs)
+	if !supported || !ok {
+		return uivideo.XoFramePacket{}, ok, supported
+	}
+	return uivideo.XoFramePacket{
+		State:      pkt.State,
+		Width:      pkt.Width,
+		Height:     pkt.Height,
+		DurationUs: pkt.DurationUs,
+		PositionUs: pkt.PositionUs,
+		IntervalUs: pkt.IntervalUs,
+		NTHandle:   pkt.NTHandle,
+		NativeID:   pkt.NativeID,
+		FrameSeq:   pkt.FrameSeq,
+	}, true, true
+}
 
 func (a *app) xoRustPlayerEnabled() bool {
 	return !a.xoRustPlayerOff
@@ -5382,6 +5404,20 @@ func (a *app) syncXoRustPlayer() {
 		return
 	}
 	srMode := normalizeXoPlayerSRMode(a.xoPlayerSRMode)
+	if a.superResMode == "off" {
+		srMode = "off"
+	} else if a.superResStrength == "ultra" && srMode != "off" {
+		srMode = "tap14"
+	}
+	sharpness := float32(0.55)
+	switch a.superResStrength {
+	case "light":
+		sharpness = 0.35
+	case "strong":
+		sharpness = 0.78
+	case "ultra":
+		sharpness = 0.92
+	}
 	eq := a.eq
 	spd := a.speedOf(a.mode)
 	if spd <= 0 {
@@ -5395,7 +5431,7 @@ func (a *app) syncXoRustPlayer() {
 		ExperimentalEnabled: on,
 		SuperRes: xo.PlayerSuperResConfig{
 			Mode:        srMode,
-			Sharpness:   0.55,
+			Sharpness:   sharpness,
 			ColorPreset: normalizeVideoColorPreset(a.videoColorPreset),
 		},
 		EQ: xo.PlayerEQConfig{
@@ -5406,6 +5442,7 @@ func (a *app) syncXoRustPlayer() {
 		},
 		Tempo:           max(0.25, spd),
 		Volume:          float32(max(0.0, vol)),
+		LoudnessNorm:    a.loudnessNorm,
 		SMTCArtworkMode: normalizeSMTCArtworkMode(a.smtcArtworkMode),
 	}
 	go func() {
@@ -5422,15 +5459,28 @@ func (a *app) xoPlayerSettingsRows(
 ) {
 	on := a.xoRustPlayerEnabled()
 	st := xo.Default().LivePlayerStatus(func() { a.post(func() { a.redraw() }) })
-	desc := "自研 Rust xo-player 0.8.0 纯 Rust 播放内核已 100% 全面接管（windows-rs 直调 Media Foundation 硬件解码 + 自定义 HLS/FLV 直播 IMFByteStream + 双轨 DASH 精确音画同步 + D3D11 10/14-Tap 4K 超分 + WASAPI 10 段 EQ/WSOLA 变速不变调 + Smooth SMTC + WinRT OCR；已彻底移除 Go mfEngine）"
+	desc := "自研 Rust xo-player 0.9.0 纯 Rust 播放内核已 100% 全面接管（共享 D3D11 设备 + 原生 4K 5-Tap RCAS + 14-Tap 旗舰 4K + 真 10-bit HDR10/HLG ACES 色调映射 + Enhanced-FLV/HLS 直播低延迟无感追帧与断流自愈 + WASAPI 热插拔自愈 + TDR 唤醒自愈）"
 	if xo.Default().Active() && st.Capabilities.D3D11SR.AdapterName != "" {
+		live := st.Telemetry.Live
+		liveInfo := ""
+		if live.DecodeMode != "" || live.RenderFPS > 0 {
+			liveInfo = fmt.Sprintf(
+				" · 实时 %.1ffps / %s / %s / GPU %.2fms / A/V %.1fms",
+				live.RenderFPS,
+				onOff(live.DecodeMode != "", live.DecodeMode, "待机"),
+				onOff(live.SRPipeline != "", live.SRPipeline, "直出"),
+				float64(live.GPURenderUs)/1000.0,
+				live.AVSyncMs,
+			)
+		}
 		desc = fmt.Sprintf(
-			"自研 Rust xo-player 0.8.0 纯 Rust 全面接管中（GPU：%s · MF %s · HLS/FLV/双轨DASH · 10/14-Tap 4K 着色器 %s · 已直出 %d 帧/%d 路 · WASAPI %dHz · Smooth SMTC %s（%d次）· WinRT OCR %s（%d次）· 零 Go mfEngine）",
+			"自研 Rust xo-player 0.9.0 全面接管中（GPU：%s · MF %s · 10/14-Tap 旗舰 4K %s · 双线程异步解码 · 事件唤醒 · HDR10/HLG ACES · 直播追帧自愈 · 已直出 %d 帧/%d 路%s · WASAPI %dHz · SMTC %s（%d次）· OCR %s（%d次））",
 			st.Capabilities.D3D11SR.AdapterName,
 			onOff(st.Capabilities.MF.Ready, "就绪", "待机"),
 			onOff(st.Capabilities.D3D11SR.Shader10TapCompiled && st.Capabilities.D3D11SR.Shader14TapCompiled, "已编译", "待机"),
 			st.Telemetry.FramesRendered,
 			st.Telemetry.ActiveSessions,
+			liveInfo,
 			st.Capabilities.WASAPI.SampleRate,
 			onOff(st.Capabilities.SMTC.SmoothCompatible, "就绪", "待机"),
 			st.Telemetry.SMTCUpdates,
@@ -5438,15 +5488,30 @@ func (a *app) xoPlayerSettingsRows(
 			st.Telemetry.OCRCalls,
 		)
 	}
-	row("自研 Xo Rust 播放器引擎 (0.8.0)", desc, func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+	row("自研 Xo Rust 播放器引擎 (0.9.0)", desc, func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			osdBtn := ui.ButtonBase(c.Key("xo-diag-osd-toggle")).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).Gap(5).
+				FocusRing(false).Tooltip(tl("切换播放画面左上角极客性能诊断浮层（快捷键 Ctrl+Shift+D）")).Label(tl("极客诊断浮层"))
+			if a.diagOSDOpen {
+				osdBtn.Background(pal.accent.Alpha(0.20)).Border(1, pal.accent.Alpha(0.55))
+			} else {
+				osdBtn.Background(pal.raised).Border(1, pal.hairline)
+			}
+			osdBtn.Children(func() {
+				ui.Box(c).Size(5, 5).Radius(2.5).Background(onOff(a.diagOSDOpen, pal.accent, pal.faint.Alpha(0.45))).Shrink(0)
+				ui.Text(c, tl(onOff(a.diagOSDOpen, "诊断浮层 · 开", "诊断浮层"))).FontSize(11).FontWeight(boldWeight(600)).
+					TextColor(onOff(a.diagOSDOpen, pal.strong, pal.text)).SingleLine()
+			})
+			if osdBtn.Clicked() {
+				a.diagOSDOpen = !a.diagOSDOpen
+			}
 			if xo.Default().Active() {
-				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
+				ui.Row(c).Height(24).PaddingX(9).Radius(12).AlignItems(ui.Center).
 					Background(ui.Hex("#22c55e").Alpha(0.16)).Border(1, ui.Hex("#22c55e").Alpha(0.35)).Children(func() {
 					ui.Text(c, tl("100% 纯 Rust 接管")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#22c55e")).SingleLine()
 				})
 			} else {
-				ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).
+				ui.Row(c).Height(24).PaddingX(9).Radius(12).AlignItems(ui.Center).
 					Background(ui.Hex("#f59e0b").Alpha(0.16)).Border(1, ui.Hex("#f59e0b").Alpha(0.35)).Children(func() {
 					ui.Text(c, tl("待加载 xo_core.dll")).FontSize(11).FontWeight(boldWeight(600)).TextColor(ui.Hex("#f59e0b")).SingleLine()
 				})
@@ -5467,12 +5532,23 @@ func (a *app) xoPlayerSettingsRows(
 				switch v {
 				case srOpts[1]:
 					a.xoPlayerSRMode = "tap14"
+					a.superResStrength = "ultra"
+					if a.superResMode == "off" {
+						a.superResMode = "auto"
+					}
 				case srOpts[2]:
 					a.xoPlayerSRMode = "off"
+					a.superResMode = "off"
 				default:
 					a.xoPlayerSRMode = "tap10"
+					if a.superResStrength == "ultra" {
+						a.superResStrength = "medium"
+					}
+					if a.superResMode == "off" {
+						a.superResMode = "auto"
+					}
 				}
-				a.syncXoRustPlayer()
+				a.applySuperResMode()
 				a.saveSettings()
 			})
 		})

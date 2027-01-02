@@ -35,6 +35,7 @@ var (
 	procSessionSetMuted   *syscall.LazyProc
 	procSessionSetLoop    *syscall.LazyProc
 	procSessionPoll       *syscall.LazyProc
+	procSessionWait       *syscall.LazyProc
 	procSessionReadBack   *syscall.LazyProc
 	procSessionError      *syscall.LazyProc
 )
@@ -139,6 +140,7 @@ func loadDLL() (string, error) {
 		procSessionSetMuted = d.NewProc("XoPlayerSessionSetMuted")
 		procSessionSetLoop = d.NewProc("XoPlayerSessionSetLoop")
 		procSessionPoll = d.NewProc("XoPlayerSessionPoll")
+		procSessionWait = d.NewProc("XoPlayerSessionWait")
 		procSessionReadBack = d.NewProc("XoPlayerSessionReadBack")
 		procSessionError = d.NewProc("XoPlayerSessionError")
 		return p, nil
@@ -359,6 +361,20 @@ func nativePlayerSessionPoll(id uint64, out *FramePacket) bool {
 	}
 	ok, _, _ := procSessionPoll.Call(uintptr(id), uintptr(unsafe.Pointer(out)))
 	return ok != 0
+}
+
+func nativePlayerSessionWait(id, lastSeq uint64, lastState, timeoutMs uint32, out *FramePacket) (pktOK bool, supported bool) {
+	if out == nil || procSessionWait == nil || procSessionWait.Find() != nil {
+		return false, false
+	}
+	ok, _, _ := procSessionWait.Call(
+		uintptr(id),
+		uintptr(lastSeq),
+		uintptr(lastState),
+		uintptr(timeoutMs),
+		uintptr(unsafe.Pointer(out)),
+	)
+	return ok != 0, true
 }
 
 func nativePlayerSessionReadBack(id uint64, dst []byte) (w, h, n int, ok bool) {

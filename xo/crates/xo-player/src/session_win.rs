@@ -15,14 +15,14 @@
 
 #![cfg(target_os = "windows")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::core::{Interface, HSTRING, PROPVARIANT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -53,7 +53,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    MMDeviceEnumerator, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_SHAREMODE_SHARED,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFDXGIBuffer, IMFSample, IMFSourceReader, MFCreateAttributes,
@@ -63,7 +64,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_P010, MFVideoFormat_RGB32, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
@@ -76,10 +78,10 @@ use windows::Win32::System::Com::{
 
 use crate::dsp::AudioDspChain;
 use crate::session::XoFramePacket;
-use crate::sr_shader::{SrMode, HLSL_SR_10TAP_PS, HLSL_SR_14TAP_PS};
+use crate::sr_shader::{SrMode, HLSL_SR_10TAP_PS, HLSL_SR_14TAP_PS, HLSL_SR_4K_RCAS_PS};
 use crate::stream_source::{resolve_stream_source, MemoryByteSource, XoByteSource};
 use crate::win_bytestream::XoComByteStream;
-use crate::XoPlayerEngine;
+use crate::{LivePlayerDiagnostics, XoPlayerEngine};
 
 const RING_SLOTS: usize = 3;
 
@@ -130,34 +132,98 @@ float4 PSMain(PSIn i) : SV_TARGET {
 }
 "#;
 
+/// Full-featured YUV -> BGRA pixel shader supporting NV12 & 10-bit P010,
+/// BT.601 / BT.709 / BT.2020 color matrices, Limited & Full nominal ranges,
+/// and true HDR10 (ST.2084 PQ) / HLG -> BT.709 SDR ACES filmic tone mapping!
 const HLSL_NV12_TO_BGRA_PS: &str = r#"
 Texture2D<float> yTex : register(t0);
 Texture2D<float2> uvTex : register(t1);
 SamplerState linSamp : register(s0);
 cbuffer Nv12Params : register(b0) {
     float2 uvScale;
-    float isBt709;
-    float pad0;
+    float colorMeta; // matrix (0=BT.601, 1=BT.709, 2=BT.2020) + 10.0 if full-range
+    float hdrMode;   // 0=SDR, 1=HDR10 PQ (ST.2084), 2=HLG
 };
 struct PSIn {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
+
+float3 pqToLinear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 24.0;
+}
+
+float3 hlgToLinear(float3 hlg) {
+    float3 v = max(hlg, 0.0);
+    float3 lo = (v * v) / 3.0;
+    float3 hi = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    float3 lin = (v <= 0.5) ? lo : hi;
+    return lin * 4.5;
+}
+
+float3 bt2020ToBt709(float3 c) {
+    float3 r;
+    r.r =  1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b;
+    r.g = -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b;
+    r.b = -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b;
+    return max(r, 0.0);
+}
+
+float3 acesToneMap(float3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 linearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return (c <= 0.0031308) ? lo : hi;
+}
+
 float4 PSMain(PSIn i) : SV_TARGET {
     float2 suv = i.uv * uvScale;
-    float y = (yTex.Sample(linSamp, suv) - (16.0 / 255.0)) * (255.0 / 219.0);
-    float2 uv = uvTex.Sample(linSamp, suv) - float2(0.5, 0.5);
-    float u = uv.x * (255.0 / 224.0);
-    float v = uv.y * (255.0 / 224.0);
+    float fullRange = (colorMeta >= 9.5) ? 1.0 : 0.0;
+    float matrixId = colorMeta - fullRange * 10.0;
+
+    float rawY = yTex.Sample(linSamp, suv);
+    float2 rawUV = uvTex.Sample(linSamp, suv) - float2(0.5, 0.5);
+    float y = (fullRange > 0.5) ? rawY : (rawY - (16.0 / 255.0)) * (255.0 / 219.0);
+    float u = (fullRange > 0.5) ? rawUV.x : rawUV.x * (255.0 / 224.0);
+    float v = (fullRange > 0.5) ? rawUV.y : rawUV.y * (255.0 / 224.0);
+
     float3 rgb;
-    if (isBt709 > 0.5) {
+    if (matrixId >= 1.5) {
+        // BT.2020 NCL
+        rgb.r = y + 1.4746 * v;
+        rgb.g = y - 0.164553 * u - 0.571353 * v;
+        rgb.b = y + 1.8814 * u;
+    } else if (matrixId >= 0.5) {
+        // BT.709
         rgb.r = y + 1.5748 * v;
         rgb.g = y - 0.187324 * u - 0.468124 * v;
         rgb.b = y + 1.8556 * u;
     } else {
+        // BT.601
         rgb.r = y + 1.402 * v;
         rgb.g = y - 0.344136 * u - 0.714136 * v;
         rgb.b = y + 1.772 * u;
+    }
+    rgb = saturate(rgb);
+
+    if (hdrMode >= 0.5 && hdrMode < 1.5) {
+        float3 lin = bt2020ToBt709(pqToLinear(rgb));
+        rgb = linearToSrgb(acesToneMap(lin));
+    } else if (hdrMode >= 1.5) {
+        float3 lin = bt2020ToBt709(hlgToLinear(rgb));
+        rgb = linearToSrgb(acesToneMap(lin));
     }
     return float4(saturate(rgb), 1.0);
 }
@@ -175,8 +241,25 @@ struct SrCBuffer {
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_NATIVE_ID: AtomicU64 = AtomicU64::new(100_000);
 static TOTAL_FRAMES_RENDERED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_DROPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SESSIONS: OnceLock<Mutex<BTreeMap<u64, Arc<PlayerSession>>>> = OnceLock::new();
+static LIVE_DIAG: OnceLock<Mutex<LivePlayerDiagnostics>> = OnceLock::new();
 static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+pub fn live_telemetry_snapshot() -> LivePlayerDiagnostics {
+    let mut d = LIVE_DIAG
+        .get_or_init(|| Mutex::new(LivePlayerDiagnostics::default()))
+        .lock()
+        .clone();
+    d.dropped_frames = TOTAL_DROPPED_FRAMES.load(Ordering::Relaxed);
+    d
+}
+
+fn update_live_diag(diag: LivePlayerDiagnostics) {
+    *LIVE_DIAG
+        .get_or_init(|| Mutex::new(LivePlayerDiagnostics::default()))
+        .lock() = diag;
+}
 
 fn ensure_mf_started() -> Result<(), String> {
     MF_INIT
@@ -191,6 +274,39 @@ fn sessions() -> &'static Mutex<BTreeMap<u64, Arc<PlayerSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorMeta {
+    /// 0 = BT.601, 1 = BT.709, 2 = BT.2020
+    matrix_id: u8,
+    full_range: bool,
+    /// 0 = SDR, 1 = HDR10 (ST.2084 PQ), 2 = HLG
+    hdr_mode: u8,
+}
+
+impl ColorMeta {
+    fn default_for(disp_h: u32, is_p010: bool) -> Self {
+        Self {
+            matrix_id: if is_p010 {
+                2
+            } else if disp_h > 576 {
+                1
+            } else {
+                0
+            },
+            full_range: false,
+            hdr_mode: 0,
+        }
+    }
+
+    fn packed_meta(self) -> f32 {
+        (self.matrix_id as f32) + if self.full_range { 10.0 } else { 0.0 }
+    }
+
+    fn packed_hdr(self) -> f32 {
+        self.hdr_mode as f32
+    }
+}
+
 pub fn prewarm() {
     static WARMED: OnceLock<()> = OnceLock::new();
     WARMED.get_or_init(|| {
@@ -199,6 +315,7 @@ pub fn prewarm() {
             .spawn(|| {
                 let _ = ensure_mf_started();
                 let _ = compiled_sr_shaders();
+                let _ = acquire_shared_gpu();
             });
     });
 }
@@ -243,6 +360,13 @@ struct SharedControl {
     sources: Mutex<Vec<Arc<dyn XoByteSource>>>,
     // Exact diagnostic error string when entering STATE_FAILED
     last_error: Mutex<String>,
+    // Seek-in-flight snapshot guard so Go / splitAudio NEVER see a stale pre-seek
+    // position_us while xo-decode is executing SetCurrentPosition + fast-skip!
+    seek_in_flight: AtomicBool,
+    seek_target_snapshot_us: AtomicI64,
+    // P0 #4: Event-driven zero-polling wakeup for Go host (`XoPlayerSessionWait`)
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
 }
 
 impl SharedControl {
@@ -269,7 +393,16 @@ impl SharedControl {
             last_rgba: Mutex::new((0, 0, Vec::new())),
             sources: Mutex::new(Vec::new()),
             last_error: Mutex::new(String::new()),
+            seek_in_flight: AtomicBool::new(false),
+            seek_target_snapshot_us: AtomicI64::new(0),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
         })
+    }
+
+    fn notify_waiters(&self) {
+        let _g = self.wait_lock.lock();
+        self.wait_cv.notify_all();
     }
 
     fn publish_frame(&self, nt_handle: u64, native_id: u64, ow: u32, oh: u32) -> u64 {
@@ -277,6 +410,8 @@ impl SharedControl {
         let next_seq = p.4 + 1;
         *p = (nt_handle, native_id, ow, oh, next_seq);
         self.frame_seq.store(next_seq, Ordering::Release);
+        drop(p);
+        self.notify_waiters();
         next_seq
     }
 
@@ -284,6 +419,7 @@ impl SharedControl {
         eprintln!("[xo-player] {msg}");
         *self.last_error.lock() = msg;
         self.state.store(STATE_FAILED, Ordering::Release);
+        self.notify_waiters();
     }
 
     fn rate(&self) -> f64 {
@@ -306,16 +442,25 @@ impl SharedControl {
         let (nt_handle, native_id, width, height, frame_seq) = *self.published.lock();
         let state = self.state.load(Ordering::Acquire);
         let duration_us = self.duration_us.load(Ordering::Relaxed);
-        let mut pos_us = self.position_us.load(Ordering::Relaxed);
-        if state == STATE_READY && self.playing.load(Ordering::Relaxed) {
+        let mut pos_us = if self.seek_in_flight.load(Ordering::Acquire) {
+            self.seek_target_snapshot_us.load(Ordering::Acquire)
+        } else {
+            self.position_us.load(Ordering::Relaxed)
+        };
+        if !self.seek_in_flight.load(Ordering::Acquire)
+            && state == STATE_READY
+            && self.playing.load(Ordering::Relaxed)
+        {
             if let Some((anchor_pts, anchor_at)) = *self.clock_anchor.lock() {
                 let elapsed_us = (anchor_at.elapsed().as_micros() as i64).min(250_000);
                 let extrap = anchor_pts + ((elapsed_us as f64) * self.rate()) as i64;
-                pos_us = if duration_us > 0 {
-                    extrap.clamp(0, duration_us)
-                } else {
-                    extrap.max(0)
-                };
+                if extrap >= pos_us || (anchor_pts - pos_us).abs() > 500_000 {
+                    pos_us = if duration_us > 0 {
+                        extrap.clamp(0, duration_us)
+                    } else {
+                        extrap.max(0)
+                    };
+                }
             }
         }
         XoFramePacket {
@@ -344,6 +489,7 @@ impl Drop for PlayerSession {
         for s in self.ctrl.sources.lock().iter() {
             s.close();
         }
+        self.ctrl.notify_waiters();
         // Detach worker so teardown of MF/D3D11/WASAPI never blocks UI feed scrolling
         let _ = self.worker.lock().take();
     }
@@ -374,10 +520,11 @@ struct CompiledSrShaders {
     ps_pass: Vec<u8>,
     ps_10tap: Vec<u8>,
     ps_14tap: Vec<u8>,
+    ps_4k_rcas: Vec<u8>,
     ps_nv12: Vec<u8>,
 }
 
-/// Compiles all 5 HLSL `vs_5_0`/`ps_5_0` shaders ONCE per process and caches the DXBC
+/// Compiles all 6 HLSL `vs_5_0`/`ps_5_0` shaders ONCE per process and caches the DXBC
 /// bytecode in RAM (eliminates 100-250ms of redundant `D3DCompile` CPU burn on every
 /// video swipe and live room open!).
 fn compiled_sr_shaders() -> Result<&'static CompiledSrShaders, String> {
@@ -388,27 +535,196 @@ fn compiled_sr_shaders() -> Result<&'static CompiledSrShaders, String> {
             ps_pass: compile_hlsl(HLSL_PASSTHROUGH_PS, "PSMain", "ps_5_0")?,
             ps_10tap: compile_hlsl(HLSL_SR_10TAP_PS, "PSMain", "ps_5_0")?,
             ps_14tap: compile_hlsl(HLSL_SR_14TAP_PS, "PSMain", "ps_5_0")?,
+            ps_4k_rcas: compile_hlsl(HLSL_SR_4K_RCAS_PS, "PSMain", "ps_5_0")?,
             ps_nv12: compile_hlsl(HLSL_NV12_TO_BGRA_PS, "PSMain", "ps_5_0")?,
         })
     });
     res.as_ref().map_err(|e| e.clone())
 }
 
-struct D3d11SrRenderer {
+/// Process-wide shared multithreaded D3D11 hardware device & compiled GPU shader objects.
+/// Eliminates per-session `D3D11CreateDevice` overhead (saves 30-70ms per video swipe)
+/// and reduces multi-session 4K VRAM overhead, with automatic TDR/sleep-wake recovery!
+struct SharedGpuContext {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     ps_pass: ID3D11PixelShader,
     ps_10tap: ID3D11PixelShader,
     ps_14tap: ID3D11PixelShader,
+    ps_4k_rcas: ID3D11PixelShader,
     ps_nv12: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     cbuf: ID3D11Buffer,
+    draw_lock: Mutex<()>,
+}
+
+unsafe impl Send for SharedGpuContext {}
+unsafe impl Sync for SharedGpuContext {}
+
+static SHARED_GPU: OnceLock<Mutex<Option<Arc<SharedGpuContext>>>> = OnceLock::new();
+
+fn create_shared_gpu() -> Result<Arc<SharedGpuContext>, String> {
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut device: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let created = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            flags,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )
+        .or_else(|_| {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+        })
+    };
+    created.map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+    let device = device.ok_or_else(|| "null D3D11 device".to_string())?;
+    let ctx = ctx.ok_or_else(|| "null D3D11 context".to_string())?;
+
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+
+    let shaders = compiled_sr_shaders()?;
+    let mut vs = None;
+    let mut ps_pass = None;
+    let mut ps_10tap = None;
+    let mut ps_14tap = None;
+    let mut ps_4k_rcas = None;
+    let mut ps_nv12 = None;
+    unsafe {
+        device
+            .CreateVertexShader(&shaders.vs, None, Some(&mut vs))
+            .map_err(|e| format!("CreateVertexShader: {e}"))?;
+        device
+            .CreatePixelShader(&shaders.ps_pass, None, Some(&mut ps_pass))
+            .map_err(|e| format!("CreatePixelShader pass: {e}"))?;
+        device
+            .CreatePixelShader(&shaders.ps_10tap, None, Some(&mut ps_10tap))
+            .map_err(|e| format!("CreatePixelShader 10tap: {e}"))?;
+        device
+            .CreatePixelShader(&shaders.ps_14tap, None, Some(&mut ps_14tap))
+            .map_err(|e| format!("CreatePixelShader 14tap: {e}"))?;
+        device
+            .CreatePixelShader(&shaders.ps_4k_rcas, None, Some(&mut ps_4k_rcas))
+            .map_err(|e| format!("CreatePixelShader 4k_rcas: {e}"))?;
+        device
+            .CreatePixelShader(&shaders.ps_nv12, None, Some(&mut ps_nv12))
+            .map_err(|e| format!("CreatePixelShader nv12: {e}"))?;
+    }
+
+    let samp_desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    unsafe {
+        device
+            .CreateSamplerState(&samp_desc, Some(&mut sampler))
+            .map_err(|e| format!("CreateSamplerState: {e}"))?;
+    }
+
+    let cbuf_desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<SrCBuffer>() as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    let mut cbuf = None;
+    unsafe {
+        device
+            .CreateBuffer(&cbuf_desc, None, Some(&mut cbuf))
+            .map_err(|e| format!("CreateBuffer cbuf: {e}"))?;
+    }
+
+    Ok(Arc::new(SharedGpuContext {
+        device,
+        ctx,
+        vs: vs.unwrap(),
+        ps_pass: ps_pass.unwrap(),
+        ps_10tap: ps_10tap.unwrap(),
+        ps_14tap: ps_14tap.unwrap(),
+        ps_4k_rcas: ps_4k_rcas.unwrap(),
+        ps_nv12: ps_nv12.unwrap(),
+        sampler: sampler.unwrap(),
+        cbuf: cbuf.unwrap(),
+        draw_lock: Mutex::new(()),
+    }))
+}
+
+fn acquire_shared_gpu() -> Result<Arc<SharedGpuContext>, String> {
+    let slot = SHARED_GPU.get_or_init(|| Mutex::new(None));
+    let mut g = slot.lock();
+    if let Some(ref gpu) = *g {
+        if unsafe { gpu.device.GetDeviceRemovedReason().is_ok() } {
+            return Ok(gpu.clone());
+        }
+        eprintln!("[xo-player] D3D11 device removed (TDR/sleep-wake), rebuilding shared GPU context...");
+        *g = None;
+    }
+    let fresh = create_shared_gpu()?;
+    *g = Some(fresh.clone());
+    Ok(fresh)
+}
+
+fn invalidate_shared_gpu(dead: &Arc<SharedGpuContext>) {
+    if let Some(slot) = SHARED_GPU.get() {
+        let mut g = slot.lock();
+        if let Some(ref cur) = *g {
+            if Arc::ptr_eq(cur, dead) {
+                *g = None;
+            }
+        }
+    }
+}
+
+struct D3d11SrRenderer {
+    gpu: Arc<SharedGpuContext>,
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    ps_pass: ID3D11PixelShader,
+    ps_10tap: ID3D11PixelShader,
+    ps_14tap: ID3D11PixelShader,
+    ps_4k_rcas: ID3D11PixelShader,
+    ps_nv12: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cbuf: ID3D11Buffer,
+    color_meta: ColorMeta,
     src_tex: Option<ID3D11Texture2D>,
     src_srv: Option<ID3D11ShaderResourceView>,
     src_rtv: Option<ID3D11RenderTargetView>,
     src_w: u32,
     src_h: u32,
+    /// 6-slot private GPU staging pool for lock-free dual-thread async decode (`#3`, pairs with `MAX_VIDEO_Q = 4`)
+    staged_pool: [Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11RenderTargetView, u32, u32)>; 6],
+    next_staged: usize,
     // NV12 GPU conversion scratch textures (CPU upload + GPU NV12 copy target)
     nv12_y_tex: Option<ID3D11Texture2D>,
     nv12_y_srv: Option<ID3D11ShaderResourceView>,
@@ -440,116 +756,27 @@ struct D3d11SrRenderer {
 
 impl D3d11SrRenderer {
     fn new() -> Result<Self, String> {
-        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device: Option<ID3D11Device> = None;
-        let mut ctx: Option<ID3D11DeviceContext> = None;
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        let created = unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                flags,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )
-            .or_else(|_| {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut ctx),
-                )
-            })
-        };
-        created.map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-        let device = device.ok_or_else(|| "null D3D11 device".to_string())?;
-        let ctx = ctx.ok_or_else(|| "null D3D11 context".to_string())?;
-
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
-
-        let shaders = compiled_sr_shaders()?;
-
-        let mut vs = None;
-        let mut ps_pass = None;
-        let mut ps_10tap = None;
-        let mut ps_14tap = None;
-        let mut ps_nv12 = None;
-        unsafe {
-            device
-                .CreateVertexShader(&shaders.vs, None, Some(&mut vs))
-                .map_err(|e| format!("CreateVertexShader: {e}"))?;
-            device
-                .CreatePixelShader(&shaders.ps_pass, None, Some(&mut ps_pass))
-                .map_err(|e| format!("CreatePixelShader pass: {e}"))?;
-            device
-                .CreatePixelShader(&shaders.ps_10tap, None, Some(&mut ps_10tap))
-                .map_err(|e| format!("CreatePixelShader 10tap: {e}"))?;
-            device
-                .CreatePixelShader(&shaders.ps_14tap, None, Some(&mut ps_14tap))
-                .map_err(|e| format!("CreatePixelShader 14tap: {e}"))?;
-            device
-                .CreatePixelShader(&shaders.ps_nv12, None, Some(&mut ps_nv12))
-                .map_err(|e| format!("CreatePixelShader nv12: {e}"))?;
-        }
-
-        let samp_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            MinLOD: 0.0,
-            MaxLOD: f32::MAX,
-            ..Default::default()
-        };
-        let mut sampler = None;
-        unsafe {
-            device
-                .CreateSamplerState(&samp_desc, Some(&mut sampler))
-                .map_err(|e| format!("CreateSamplerState: {e}"))?;
-        }
-
-        let cbuf_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<SrCBuffer>() as u32,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        let mut cbuf = None;
-        unsafe {
-            device
-                .CreateBuffer(&cbuf_desc, None, Some(&mut cbuf))
-                .map_err(|e| format!("CreateBuffer cbuf: {e}"))?;
-        }
-
+        let gpu = acquire_shared_gpu()?;
         Ok(Self {
-            device,
-            ctx,
-            vs: vs.unwrap(),
-            ps_pass: ps_pass.unwrap(),
-            ps_10tap: ps_10tap.unwrap(),
-            ps_14tap: ps_14tap.unwrap(),
-            ps_nv12: ps_nv12.unwrap(),
-            sampler: sampler.unwrap(),
-            cbuf: cbuf.unwrap(),
+            device: gpu.device.clone(),
+            ctx: gpu.ctx.clone(),
+            vs: gpu.vs.clone(),
+            ps_pass: gpu.ps_pass.clone(),
+            ps_10tap: gpu.ps_10tap.clone(),
+            ps_14tap: gpu.ps_14tap.clone(),
+            ps_4k_rcas: gpu.ps_4k_rcas.clone(),
+            ps_nv12: gpu.ps_nv12.clone(),
+            sampler: gpu.sampler.clone(),
+            cbuf: gpu.cbuf.clone(),
+            gpu,
+            color_meta: ColorMeta::default_for(1080, false),
             src_tex: None,
             src_srv: None,
             src_rtv: None,
             src_w: 0,
             src_h: 0,
+            staged_pool: [None, None, None, None, None, None],
+            next_staged: 0,
             nv12_y_tex: None,
             nv12_y_srv: None,
             nv12_uv_tex: None,
@@ -575,6 +802,46 @@ impl D3d11SrRenderer {
             next_slot: 0,
             staging: None,
         })
+    }
+
+    fn try_recover_device_lost(&mut self) -> bool {
+        if unsafe { self.device.GetDeviceRemovedReason().is_ok() } {
+            return false;
+        }
+        invalidate_shared_gpu(&self.gpu);
+        let Ok(fresh) = acquire_shared_gpu() else {
+            return false;
+        };
+        self.device = fresh.device.clone();
+        self.ctx = fresh.ctx.clone();
+        self.vs = fresh.vs.clone();
+        self.ps_pass = fresh.ps_pass.clone();
+        self.ps_10tap = fresh.ps_10tap.clone();
+        self.ps_14tap = fresh.ps_14tap.clone();
+        self.ps_4k_rcas = fresh.ps_4k_rcas.clone();
+        self.ps_nv12 = fresh.ps_nv12.clone();
+        self.sampler = fresh.sampler.clone();
+        self.cbuf = fresh.cbuf.clone();
+        self.gpu = fresh;
+        self.src_tex = None;
+        self.src_srv = None;
+        self.src_rtv = None;
+        self.staged_pool = [None, None, None, None, None, None];
+        self.nv12_y_tex = None;
+        self.nv12_y_srv = None;
+        self.nv12_uv_tex = None;
+        self.nv12_uv_srv = None;
+        self.nv12_gpu_tex = None;
+        self.nv12_gpu_y_srv = None;
+        self.nv12_gpu_uv_srv = None;
+        self.p010_gpu_tex = None;
+        self.p010_gpu_y_srv = None;
+        self.p010_gpu_uv_srv = None;
+        self.compat_gpu_tex = None;
+        self.compat_gpu_srv = None;
+        self.ring = [None, None, None];
+        self.staging = None;
+        true
     }
 
     fn ensure_source(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -841,9 +1108,10 @@ impl D3d11SrRenderer {
         let cb = SrCBuffer {
             texel_w: (disp_w as f32) / (tex_w.max(1) as f32),
             texel_h: (disp_h as f32) / (tex_h.max(1) as f32),
-            sharpness: if disp_h > 576 { 1.0 } else { 0.0 },
-            color_mode: 0.0,
+            sharpness: self.color_meta.packed_meta(),
+            color_mode: self.color_meta.packed_hdr(),
         };
+        let _draw_guard = self.gpu.draw_lock.lock();
         unsafe {
             self.ctx.UpdateSubresource(
                 &self.cbuf,
@@ -1044,6 +1312,7 @@ impl D3d11SrRenderer {
                     bottom: ch,
                     back: 1,
                 };
+                let _draw_guard = self.gpu.draw_lock.lock();
                 unsafe {
                     if let Some(ctex) = &self.compat_gpu_tex {
                         self.ctx.CopySubresourceRegion(
@@ -1106,6 +1375,79 @@ impl D3d11SrRenderer {
         // Submit the copy immediately before IMFSample drops so GPU executes copy before DXVA reuses slice!
         unsafe { self.ctx.Flush() };
         Ok((src_w, src_h))
+    }
+
+    /// Stages a decoded GPU texture into the next slot of our 6-slot private
+    /// `staged_pool` while `IMFSample` is still alive, returning the cloned `(tex, srv, w, h)`
+    /// for zero-copy handoff to the async present/SR thread (`#3`).
+    fn stage_gpu_tex_to_pool(
+        &mut self,
+        gpu_tex: &ID3D11Texture2D,
+        subresource: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32), String> {
+        let idx = self.next_staged;
+        self.next_staged = (self.next_staged + 1) % 6;
+        let saved = (
+            self.src_tex.take(),
+            self.src_srv.take(),
+            self.src_rtv.take(),
+            self.src_w,
+            self.src_h,
+        );
+        if let Some((t, s, r, w, h)) = self.staged_pool[idx].take() {
+            self.src_tex = Some(t);
+            self.src_srv = Some(s);
+            self.src_rtv = Some(r);
+            self.src_w = w;
+            self.src_h = h;
+        } else {
+            self.src_w = 0;
+            self.src_h = 0;
+        }
+        let stage_res = self.stage_gpu_tex(gpu_tex, subresource, src_w, src_h);
+        let out = match (&self.src_tex, &self.src_srv) {
+            (Some(t), Some(s)) => Ok((t.clone(), s.clone(), self.src_w, self.src_h)),
+            _ => Err("staged pool slot missing".into()),
+        };
+        if let (Some(t), Some(s), Some(r)) = (
+            self.src_tex.take(),
+            self.src_srv.take(),
+            self.src_rtv.take(),
+        ) {
+            self.staged_pool[idx] = Some((t, s, r, self.src_w, self.src_h));
+        }
+        self.src_tex = saved.0;
+        self.src_srv = saved.1;
+        self.src_rtv = saved.2;
+        self.src_w = saved.3;
+        self.src_h = saved.4;
+        stage_res?;
+        out
+    }
+
+    fn render_staged_srv(
+        &mut self,
+        srv: &ID3D11ShaderResourceView,
+        src_w: u32,
+        src_h: u32,
+        sr_mode: SrMode,
+        sharpness: f32,
+        color_mode: f32,
+        capture_rgba: Option<&mut (u32, u32, Vec<u8>)>,
+    ) -> Result<(HANDLE, u64, u32, u32), String> {
+        let (handle, native_id, out_w, out_h, slot_idx) =
+            self.run_sr_pass_with_srv(Some(srv.clone()), src_w, src_h, sr_mode, sharpness, color_mode)?;
+        if let Some(cap) = capture_rgba {
+            let mut rgba = Vec::new();
+            if let Ok((rw, rh)) = self.copy_slot_to_rgba(slot_idx, &mut rgba) {
+                cap.0 = rw;
+                cap.1 = rh;
+                cap.2 = rgba;
+            }
+        }
+        Ok((handle, native_id, out_w, out_h))
     }
 
     fn render_staged_src(
@@ -1283,6 +1625,19 @@ impl D3d11SrRenderer {
         sharpness: f32,
         color_mode: f32,
     ) -> Result<(HANDLE, u64, u32, u32, usize), String> {
+        let srv = self.src_srv.clone();
+        self.run_sr_pass_with_srv(srv, src_w, src_h, sr_mode, sharpness, color_mode)
+    }
+
+    fn run_sr_pass_with_srv(
+        &mut self,
+        input_srv: Option<ID3D11ShaderResourceView>,
+        src_w: u32,
+        src_h: u32,
+        sr_mode: SrMode,
+        sharpness: f32,
+        color_mode: f32,
+    ) -> Result<(HANDLE, u64, u32, u32, usize), String> {
         let (out_w, out_h) = compute_sr_output_size(src_w, src_h, sr_mode);
         let mut slot_idx = self.next_slot;
         self.next_slot = (self.next_slot + 1) % RING_SLOTS;
@@ -1299,13 +1654,25 @@ impl D3d11SrRenderer {
             }
         }
 
-        // Update shader constant buffer
+        // Update shader constant buffer & run GPU SR / fast native-4K 5-Tap RCAS pass
         let cb = SrCBuffer {
             texel_w: 1.0 / (src_w.max(1) as f32),
             texel_h: 1.0 / (src_h.max(1) as f32),
             sharpness: sharpness.clamp(0.0, 1.0),
             color_mode,
         };
+        let slot = self.ring[slot_idx].as_ref().unwrap();
+        let native_high_res = out_w == src_w && out_h == src_h && src_w.max(src_h) >= 2560;
+        // Flagship `SrMode::Tap14` ALWAYS runs full 14-Tap Dual-Axis Lanczos3 + Anti-Ringing!
+        // `SrMode::Tap10` uses fast 5-Tap RCAS on native 2K/4K and 10-Tap directional upscale below 2K.
+        let ps = match sr_mode {
+            SrMode::Off => &self.ps_pass,
+            SrMode::Tap14 => &self.ps_14tap,
+            SrMode::Tap10 if native_high_res => &self.ps_4k_rcas,
+            SrMode::Tap10 => &self.ps_10tap,
+        };
+
+        let _draw_guard = self.gpu.draw_lock.lock();
         unsafe {
             self.ctx.UpdateSubresource(
                 &self.cbuf,
@@ -1315,16 +1682,6 @@ impl D3d11SrRenderer {
                 0,
                 0,
             );
-        }
-
-        let slot = self.ring[slot_idx].as_ref().unwrap();
-        let ps = match sr_mode {
-            SrMode::Tap14 => &self.ps_14tap,
-            SrMode::Tap10 => &self.ps_10tap,
-            SrMode::Off => &self.ps_pass,
-        };
-
-        unsafe {
             slot.mutex
                 .AcquireSync(0, 100)
                 .map_err(|e| format!("AcquireSync: {e}"))?;
@@ -1338,7 +1695,7 @@ impl D3d11SrRenderer {
                 MaxDepth: 1.0,
             };
             let rtvs = [Some(slot.rtv.clone())];
-            let srvs = [self.src_srv.clone()];
+            let srvs = [input_srv];
             let samps = [Some(self.sampler.clone())];
             let cbufs = [Some(self.cbuf.clone())];
 
@@ -1493,6 +1850,7 @@ struct WasapiAudioSink {
     channels: usize,
     buffer_frames: u32,
     started: bool,
+    device_lost: bool,
     dsp: AudioDspChain,
     pending_pcm: Vec<f32>,
 }
@@ -1527,9 +1885,15 @@ impl WasapiAudioSink {
             channels: ch,
             buffer_frames,
             started: false,
+            device_lost: false,
             dsp: AudioDspChain::new(sr, 2),
             pending_pcm: Vec::new(),
         })
+    }
+
+    fn is_device_lost_err(err: &windows::core::Error) -> bool {
+        let code = err.code();
+        code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
     }
 
     fn set_playing(&mut self, playing: bool) {
@@ -1568,6 +1932,7 @@ impl WasapiAudioSink {
         src_sr: u32,
         src_ch: usize,
         eq_cfg: &crate::dsp::EqConfig,
+        loudness_norm: bool,
         rate: f64,
         volume: f32,
     ) -> usize {
@@ -1624,6 +1989,7 @@ impl WasapiAudioSink {
         if self.dsp.eq.config() != eq_cfg {
             self.dsp.eq.set_config(eq_cfg.clone());
         }
+        self.dsp.loudness.enabled = loudness_norm;
         self.dsp.tempo.set_tempo(rate);
         self.dsp.volume = volume;
         let processed = self.dsp.process(&resampled);
@@ -1632,15 +1998,32 @@ impl WasapiAudioSink {
     }
 
     fn drain_to_device(&mut self) -> usize {
-        let pad = unsafe { self.client.GetCurrentPadding().unwrap_or(self.buffer_frames) };
+        if self.device_lost {
+            return 0;
+        }
+        let pad = match unsafe { self.client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(e) => {
+                if Self::is_device_lost_err(&e) {
+                    self.device_lost = true;
+                }
+                return 0;
+            }
+        };
         let avail = self.buffer_frames.saturating_sub(pad) as usize;
         let have_frames = self.pending_pcm.len() / 2;
         let to_write = avail.min(have_frames);
         if to_write == 0 {
             return 0;
         }
-        let Ok(ptr) = (unsafe { self.render.GetBuffer(to_write as u32) }) else {
-            return 0;
+        let ptr = match unsafe { self.render.GetBuffer(to_write as u32) } {
+            Ok(p) => p,
+            Err(e) => {
+                if Self::is_device_lost_err(&e) {
+                    self.device_lost = true;
+                }
+                return 0;
+            }
         };
         let out_slice = unsafe {
             std::slice::from_raw_parts_mut(ptr as *mut f32, to_write * self.channels)
@@ -1657,7 +2040,11 @@ impl WasapiAudioSink {
                 out_slice[base + extra_ch] = 0.0;
             }
         }
-        let _ = unsafe { self.render.ReleaseBuffer(to_write as u32, 0) };
+        if let Err(e) = unsafe { self.render.ReleaseBuffer(to_write as u32, 0) } {
+            if Self::is_device_lost_err(&e) {
+                self.device_lost = true;
+            }
+        }
         self.pending_pcm.drain(0..to_write * 2);
         to_write
     }
@@ -1680,6 +2067,7 @@ struct OpenedReader {
     reader: IMFSourceReader,
     has_video: bool,
     pix_fmt: VideoPixelFormat,
+    color_meta: ColorMeta,
     coded_w: u32,
     coded_h: u32,
     width: u32,
@@ -1777,7 +2165,7 @@ enum EitherSource<'a> {
 fn read_video_type_info(
     reader: &IMFSourceReader,
     pix_fmt: VideoPixelFormat,
-) -> Option<(u32, u32, u32, u32, i32, i64)> {
+) -> Option<(u32, u32, u32, u32, i32, i64, ColorMeta)> {
     let cur_vtype =
         unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32).ok()? };
     let size_packed = unsafe { cur_vtype.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
@@ -1834,7 +2222,26 @@ fn read_video_type_info(
     if fps_num > 0 && fps_den > 0 {
         interval_us = ((1_000_000 * fps_den) / fps_num).clamp(4_000, 100_000);
     }
-    Some((coded_w, coded_h, disp_w, disp_h, default_stride, interval_us))
+    let mut color_meta = ColorMeta::default_for(disp_h, pix_fmt == VideoPixelFormat::P010);
+    if let Ok(mat) = unsafe { cur_vtype.GetUINT32(&MF_MT_YUV_MATRIX) } {
+        color_meta.matrix_id = match mat {
+            1 => 1, // MFVideoTransferMatrix_BT709
+            2 => 0, // MFVideoTransferMatrix_BT601
+            4 | 5 => 2, // MFVideoTransferMatrix_BT2020_10 / BT2020_12
+            _ => color_meta.matrix_id,
+        };
+    }
+    if let Ok(nr) = unsafe { cur_vtype.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) } {
+        color_meta.full_range = nr == 1; // MFNominalRange_0_255
+    }
+    if let Ok(tf) = unsafe { cur_vtype.GetUINT32(&MF_MT_TRANSFER_FUNCTION) } {
+        color_meta.hdr_mode = match tf {
+            15 => 1, // MFVideoTransFunc_2084 (HDR10 PQ)
+            16 => 2, // MFVideoTransFunc_HLG
+            _ => 0,
+        };
+    }
+    Some((coded_w, coded_h, disp_w, disp_h, default_stride, interval_us, color_meta))
 }
 
 fn try_configure_reader_once(
@@ -1851,6 +2258,7 @@ fn try_configure_reader_once(
     // converted on GPU by our HLSL shader!), then RGB32 / ARGB32 fallback.
     let mut has_video = false;
     let mut pix_fmt = VideoPixelFormat::Bgra;
+    let mut color_meta = ColorMeta::default_for(1080, false);
     let mut coded_w = 0u32;
     let mut coded_h = 0u32;
     let mut width = 0u32;
@@ -1893,7 +2301,7 @@ fn try_configure_reader_once(
             }
         }
         if negotiated {
-            if let Some((cw, ch, dw, dh, stride, iv)) = read_video_type_info(&reader, pix_fmt) {
+            if let Some((cw, ch, dw, dh, stride, iv, cm)) = read_video_type_info(&reader, pix_fmt) {
                 has_video = true;
                 coded_w = cw;
                 coded_h = ch;
@@ -1901,6 +2309,7 @@ fn try_configure_reader_once(
                 height = dh;
                 default_stride = stride;
                 interval_us = iv;
+                color_meta = cm;
             }
         }
     } else {
@@ -1970,6 +2379,7 @@ fn try_configure_reader_once(
         reader,
         has_video,
         pix_fmt,
+        color_meta,
         coded_w,
         coded_h,
         width,
@@ -2076,6 +2486,13 @@ fn configure_source_reader(
 }
 
 enum DecodedVideoFrame {
+    StagedSrv {
+        srv: ID3D11ShaderResourceView,
+        #[allow(dead_code)]
+        tex: ID3D11Texture2D,
+        w: u32,
+        h: u32,
+    },
     StagedGpu {
         w: u32,
         h: u32,
@@ -2366,6 +2783,393 @@ fn extract_cpu_video_frame(
     })
 }
 
+unsafe impl Send for DecodedVideoFrame {}
+
+struct SendOpenedReader(OpenedReader);
+unsafe impl Send for SendOpenedReader {}
+
+struct DecodedAudioChunk {
+    pts_us: i64,
+    samples: Vec<f32>,
+    sr: u32,
+    ch: usize,
+}
+
+struct DecodedVideoItem {
+    pts_us: i64,
+    frame: DecodedVideoFrame,
+    decode_label: String,
+    src_w: u32,
+    src_h: u32,
+}
+
+struct AsyncDecodeState {
+    video_q: VecDeque<DecodedVideoItem>,
+    audio_q: VecDeque<DecodedAudioChunk>,
+    video_eos: bool,
+    audio_eos: bool,
+    first_frame_err: Option<String>,
+    seek_gen: u64,
+    seek_target_us: i64,
+}
+
+struct AsyncDecodePipe {
+    state: Mutex<AsyncDecodeState>,
+    data_cv: Condvar,
+    space_cv: Condvar,
+}
+
+impl AsyncDecodePipe {
+    fn new(has_video: bool, has_audio: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AsyncDecodeState {
+                video_q: VecDeque::with_capacity(5),
+                audio_q: VecDeque::with_capacity(24),
+                video_eos: !has_video,
+                audio_eos: !has_audio,
+                first_frame_err: None,
+                seek_gen: 0,
+                seek_target_us: 0,
+            }),
+            data_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+        })
+    }
+
+    fn request_seek(&self, seek_us: i64, has_video: bool, has_audio: bool) {
+        let mut s = self.state.lock();
+        s.seek_gen = s.seek_gen.wrapping_add(1);
+        s.seek_target_us = seek_us;
+        s.video_q.clear();
+        s.audio_q.clear();
+        s.video_eos = !has_video;
+        s.audio_eos = !has_audio;
+        drop(s);
+        self.space_cv.notify_all();
+    }
+
+    fn wake_all(&self) {
+        self.space_cv.notify_all();
+        self.data_cv.notify_all();
+    }
+}
+
+fn describe_decode_label(pix_fmt: VideoPixelFormat, cm: ColorMeta, is_gpu: bool) -> String {
+    let prefix = if is_gpu { "DXVA" } else { "CPU" };
+    let fmt = match pix_fmt {
+        VideoPixelFormat::P010 => "P010",
+        VideoPixelFormat::Nv12 => "NV12",
+        VideoPixelFormat::Bgra => "BGRA",
+    };
+    let hdr = match cm.hdr_mode {
+        1 => " HDR10",
+        2 => " HLG",
+        _ => "",
+    };
+    format!("{prefix} {fmt}{hdr}")
+}
+
+fn run_async_decode_thread(
+    primary_send: SendOpenedReader,
+    dual_audio_send: Option<SendOpenedReader>,
+    ctrl: Arc<SharedControl>,
+    pipe: Arc<AsyncDecodePipe>,
+) {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let primary = primary_send.0;
+    let dual_audio = dual_audio_send.map(|s| s.0);
+
+    let mut stager = match D3d11SrRenderer::new() {
+        Ok(r) => r,
+        Err(e) => {
+            pipe.state.lock().first_frame_err = Some(format!("D3D11 stager init: {e}"));
+            pipe.data_cv.notify_all();
+            return;
+        }
+    };
+    stager.color_meta = primary.color_meta;
+
+    let has_video = primary.has_video;
+    let pix_fmt = primary.pix_fmt;
+    let mut coded_w = primary.coded_w;
+    let mut coded_h = primary.coded_h;
+    let mut src_w = primary.width;
+    let mut src_h = primary.height;
+    let mut default_stride = primary.default_stride;
+    let is_live = primary.is_live;
+    let has_audio = dual_audio
+        .as_ref()
+        .map(|a| a.has_audio)
+        .unwrap_or(primary.has_audio);
+    let mut audio_src_sr = dual_audio
+        .as_ref()
+        .map(|a| a.audio_sr)
+        .unwrap_or(primary.audio_sr);
+    let mut audio_src_ch = dual_audio
+        .as_ref()
+        .map(|a| a.audio_ch)
+        .unwrap_or(primary.audio_ch);
+
+    let video_reader = &primary.reader;
+    let audio_reader = dual_audio
+        .as_ref()
+        .map(|a| &a.reader)
+        .unwrap_or(&primary.reader);
+
+    let mut applied_seek_gen = 0u64;
+    let mut video_eos = !has_video;
+    let mut audio_eos = !has_audio;
+    let mut decoded_video_count = 0u64;
+    // Frame-accurate seek fast-skip target (microseconds): after SetCurrentPosition lands
+    // on an earlier IDR keyframe, skip GPU staging/uploading pre-target frames so -5s/+5s
+    // lands dead-on the requested second even on 10s-GOP Douyin MP4s!
+    let mut video_preroll_until_us: i64 = -1;
+    let mut video_preroll_skipped: u32 = 0;
+    let mut audio_preroll_until_us: i64 = -1;
+    let mut audio_preroll_skipped: u32 = 0;
+
+    const MAX_VIDEO_Q: usize = 4; // Pairs with 6-slot `staged_pool` for silky zero-starvation 2.5x/3.0x boost!
+    const MAX_AUDIO_Q: usize = 20;
+
+    while !ctrl.closed.load(Ordering::Relaxed) {
+        let (want_seek, need_audio, need_video) = {
+            let mut s = pipe.state.lock();
+            if s.seek_gen != applied_seek_gen {
+                (Some((s.seek_gen, s.seek_target_us)), false, false)
+            } else {
+                let na = has_audio && !audio_eos && s.audio_q.len() < MAX_AUDIO_Q;
+                let nv = has_video && !video_eos && s.video_q.len() < MAX_VIDEO_Q;
+                if !na && !nv {
+                    pipe.space_cv.wait_for(&mut s, Duration::from_millis(10));
+                    continue;
+                }
+                (None, na, nv)
+            }
+        };
+
+        if let Some((seek_gen, seek_us)) = want_seek {
+            if !is_live {
+                let pos_100ns = seek_us.saturating_mul(10);
+                let pv = PROPVARIANT::from(pos_100ns);
+                unsafe {
+                    let _ = video_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
+                    if let Err(e) = video_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv) {
+                        eprintln!("[xo-player] SetCurrentPosition(video, {seek_us}us) failed: {e}, retrying");
+                        let pv_retry = PROPVARIANT::from(pos_100ns);
+                        let _ = video_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv_retry);
+                    }
+                    if dual_audio.is_some() {
+                        let pv2 = PROPVARIANT::from(pos_100ns);
+                        let _ = audio_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
+                        if let Err(e) = audio_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv2) {
+                            eprintln!("[xo-player] SetCurrentPosition(audio, {seek_us}us) failed: {e}");
+                        }
+                    }
+                }
+                video_preroll_until_us = if seek_us > 120_000 { seek_us - 80_000 } else { -1 };
+                video_preroll_skipped = 0;
+                audio_preroll_until_us = if seek_us > 120_000 { seek_us - 80_000 } else { -1 };
+                audio_preroll_skipped = 0;
+            }
+            applied_seek_gen = seek_gen;
+            video_eos = !has_video;
+            audio_eos = !has_audio;
+            continue;
+        }
+
+        // Decode audio chunk ahead (keeps WASAPI fed even during 4K B-frame bursts!)
+        if need_audio && !ctrl.closed.load(Ordering::Relaxed) {
+            let mut flags = 0u32;
+            let mut ts_100ns = 0i64;
+            let mut sample = None;
+            let hr = unsafe {
+                audio_reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts_100ns),
+                    Some(&mut sample),
+                )
+            };
+            if hr.is_err() || (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+                audio_eos = true;
+                pipe.state.lock().audio_eos = true;
+                pipe.data_cv.notify_all();
+            } else {
+                if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+                    if let Ok(cur_a) = unsafe {
+                        audio_reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+                    } {
+                        audio_src_sr = unsafe {
+                            cur_a
+                                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                                .unwrap_or(audio_src_sr)
+                                .clamp(8_000, 192_000)
+                        };
+                        audio_src_ch = unsafe {
+                            cur_a
+                                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                                .unwrap_or(audio_src_ch as u32)
+                                .clamp(1, 8) as usize
+                        };
+                    }
+                }
+                if let Some(s) = sample {
+                    let apts_us = ts_100ns / 10;
+                    if audio_preroll_until_us > 0
+                        && apts_us < audio_preroll_until_us
+                        && audio_preroll_skipped < 600
+                    {
+                        audio_preroll_skipped += 1;
+                    } else {
+                        audio_preroll_until_us = -1;
+                        if let Ok(buf) = unsafe { s.ConvertToContiguousBuffer() } {
+                            let mut ptr = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() } {
+                                let count = (cur_len as usize) / 4;
+                                let floats =
+                                    unsafe { std::slice::from_raw_parts(ptr as *const f32, count) }
+                                        .to_vec();
+                                let _ = unsafe { buf.Unlock() };
+                                let mut st = pipe.state.lock();
+                                if st.seek_gen == applied_seek_gen {
+                                    st.audio_q.push_back(DecodedAudioChunk {
+                                        pts_us: apts_us,
+                                        samples: floats,
+                                        sr: audio_src_sr,
+                                        ch: audio_src_ch,
+                                    });
+                                    drop(st);
+                                    pipe.data_cv.notify_all();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Decode & GPU-stage next video frame into triple-buffered `staged_pool` ahead of presentation!
+        if need_video && !ctrl.closed.load(Ordering::Relaxed) {
+            let mut flags = 0u32;
+            let mut ts_100ns = 0i64;
+            let mut sample = None;
+            let hr = unsafe {
+                video_reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts_100ns),
+                    Some(&mut sample),
+                )
+            };
+            if let Err(e) = hr {
+                let mut st = pipe.state.lock();
+                if decoded_video_count == 0 {
+                    st.first_frame_err = Some(format!("ReadSample(video frame0): {e}"));
+                }
+                video_eos = true;
+                st.video_eos = true;
+                drop(st);
+                pipe.data_cv.notify_all();
+            } else if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+                video_eos = true;
+                pipe.state.lock().video_eos = true;
+                pipe.data_cv.notify_all();
+            } else {
+                if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+                    if let Some((cw, ch, dw, dh, stride, iv, cm)) =
+                        read_video_type_info(video_reader, pix_fmt)
+                    {
+                        coded_w = cw;
+                        coded_h = ch;
+                        src_w = dw;
+                        src_h = dh;
+                        default_stride = stride;
+                        stager.color_meta = cm;
+                        ctrl.interval_us.store(iv, Ordering::Relaxed);
+                    }
+                }
+                if let Some(s) = sample {
+                    let vpts_us = ts_100ns / 10;
+                    // Fast-skip pre-target GOP frames on DXVA without GPU staging/rendering
+                    // so -5s / +5s seeks land frame-accurately on long-GOP MP4s!
+                    if video_preroll_until_us > 0
+                        && vpts_us < video_preroll_until_us
+                        && video_preroll_skipped < 360
+                    {
+                        video_preroll_skipped += 1;
+                        continue;
+                    }
+                    video_preroll_until_us = -1;
+                    if let Some(frame) = extract_video_frame(
+                        s,
+                        pix_fmt,
+                        coded_w,
+                        coded_h,
+                        src_w,
+                        src_h,
+                        default_stride,
+                    ) {
+                        let (ready_frame, is_gpu) = match frame {
+                            DecodedVideoFrame::Gpu {
+                                sample: keep_alive,
+                                tex,
+                                subresource,
+                                w,
+                                h,
+                            } => match stager.stage_gpu_tex_to_pool(&tex, subresource, w, h) {
+                                Ok((st_tex, st_srv, sw, sh)) => (
+                                    DecodedVideoFrame::StagedSrv {
+                                        srv: st_srv,
+                                        tex: st_tex,
+                                        w: sw,
+                                        h: sh,
+                                    },
+                                    true,
+                                ),
+                                Err(e) => {
+                                    eprintln!("[xo-player] async GPU stage fallback to CPU: {e}");
+                                    match extract_cpu_video_frame(
+                                        &keep_alive,
+                                        pix_fmt,
+                                        coded_w,
+                                        coded_h,
+                                        src_w,
+                                        src_h,
+                                        default_stride,
+                                    ) {
+                                        Some(cpu_f) => (cpu_f, false),
+                                        None => continue,
+                                    }
+                                }
+                            },
+                            other => (other, false),
+                        };
+                        decoded_video_count += 1;
+                        let label = describe_decode_label(pix_fmt, stager.color_meta, is_gpu);
+                        let mut st = pipe.state.lock();
+                        if st.seek_gen == applied_seek_gen {
+                            st.video_q.push_back(DecodedVideoItem {
+                                pts_us: vpts_us,
+                                frame: ready_frame,
+                                decode_label: label,
+                                src_w,
+                                src_h,
+                            });
+                            drop(st);
+                            pipe.data_cv.notify_all();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(e) = ensure_mf_started() {
@@ -2491,12 +3295,6 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     };
 
     let has_video = primary.has_video;
-    let pix_fmt = primary.pix_fmt;
-    let mut coded_w = primary.coded_w;
-    let mut coded_h = primary.coded_h;
-    let mut src_w = primary.width;
-    let mut src_h = primary.height;
-    let mut default_stride = primary.default_stride;
     let is_live = primary.is_live;
     let duration_us = primary
         .duration_us
@@ -2506,58 +3304,84 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         .as_ref()
         .map(|a| a.has_audio)
         .unwrap_or(primary.has_audio);
-    let mut audio_src_sr = dual_audio
-        .as_ref()
-        .map(|a| a.audio_sr)
-        .unwrap_or(primary.audio_sr);
-    let mut audio_src_ch = dual_audio
-        .as_ref()
-        .map(|a| a.audio_ch)
-        .unwrap_or(primary.audio_ch);
-
-    let video_reader = &primary.reader;
-    let audio_reader = dual_audio
-        .as_ref()
-        .map(|a| &a.reader)
-        .unwrap_or(&primary.reader);
 
     ctrl.duration_us.store(duration_us, Ordering::Relaxed);
     ctrl.interval_us.store(interval_us, Ordering::Relaxed);
+
+    // P0 #3: Launch dedicated async decode-ahead thread (triple-buffered GPU pre-staging + 20-chunk audio queue!)
+    let decode_pipe = AsyncDecodePipe::new(has_video, has_audio);
+    let decode_pipe_bg = decode_pipe.clone();
+    let ctrl_dec = ctrl.clone();
+    let send_primary = SendOpenedReader(primary);
+    let send_dual = dual_audio.map(SendOpenedReader);
+    let decode_worker = std::thread::Builder::new()
+        .name("xo-decode".into())
+        .spawn(move || {
+            run_async_decode_thread(
+                send_primary,
+                send_dual,
+                ctrl_dec,
+                decode_pipe_bg,
+            );
+        })
+        .ok();
+
+    struct DecodeCleanupGuard {
+        pipe: Arc<AsyncDecodePipe>,
+        worker: Option<JoinHandle<()>>,
+    }
+    impl Drop for DecodeCleanupGuard {
+        fn drop(&mut self) {
+            self.pipe.wake_all();
+            let _ = self.worker.take();
+        }
+    }
+    let _dec_guard = DecodeCleanupGuard {
+        pipe: decode_pipe.clone(),
+        worker: decode_worker,
+    };
 
     // Master A/V Sync clock anchored to monotonic wall time + audio playback progress
     let mut clock_anchor_wall = Instant::now();
     let mut clock_anchor_pts_us: i64 = 0;
     let mut clock_initialized = false;
-    let mut video_eos = !has_video;
-    let mut audio_eos = !has_audio;
     let mut last_audio_pts_us: i64 = 0;
     let mut last_presented_pts_us: i64 = -1;
     let mut consecutive_render_errs: u32 = 0;
     let mut consecutive_skips: u32 = 0;
+    let mut live_catchup_rate: f64 = 1.0;
+    let mut prev_rate: f64 = ctrl.rate();
 
-    let mut cached_video: Option<(i64, DecodedVideoFrame)> = None;
+    // Live diagnostic telemetry rolling window (#11)
+    let mut diag_last_flush = Instant::now();
+    let mut diag_fps_frames = 0u32;
+    let mut diag_fps_val = 0.0f32;
+    let mut diag_gpu_us = 0u32;
+    let mut diag_av_sync_ms = 0.0f32;
+    let mut diag_decode_mode = String::new();
+    let mut diag_sr_pipeline = String::new();
+    let mut diag_resolution = String::new();
+
+    let mut cached_video: Option<DecodedVideoItem> = None;
+    let mut seek_frame_pending = false;
+    let mut seek_target_us: i64 = -1;
+    let mut seek_was_backward = false;
+    let mut post_seek_stale_drops: u32 = 0;
 
     while !ctrl.closed.load(Ordering::Relaxed) {
-        // 1. Handle Seek request immediately (< 50ms flush & jump across both tracks in Dual-DASH!)
+        // 1. Handle Seek request immediately (< 20ms async queue flush & jump across both tracks!)
         let seek_us = ctrl.seek_req_us.swap(-1, Ordering::AcqRel);
         if seek_us >= 0 && !is_live {
-            let pos_100ns = seek_us.saturating_mul(10);
-            let pv = PROPVARIANT::from(pos_100ns);
-            unsafe {
-                let _ = video_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
-                let _ = video_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
-                if dual_audio.is_some() {
-                    let pv2 = PROPVARIANT::from(pos_100ns);
-                    let _ = audio_reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
-                    let _ = audio_reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv2);
-                }
-            }
+            let prev_pts = last_presented_pts_us.max(ctrl.position_us.load(Ordering::Relaxed));
+            seek_was_backward = prev_pts >= 0 && seek_us + 500_000 < prev_pts;
+            seek_target_us = seek_us;
+            seek_frame_pending = has_video;
+            post_seek_stale_drops = 0;
+            decode_pipe.request_seek(seek_us, has_video, has_audio);
             if let Some(a) = audio.as_mut() {
                 a.flush();
             }
             cached_video = None;
-            video_eos = !has_video;
-            audio_eos = !has_audio;
             clock_anchor_pts_us = seek_us;
             clock_anchor_wall = Instant::now();
             clock_initialized = true;
@@ -2568,15 +3392,23 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             if ctrl.state.load(Ordering::Relaxed) == STATE_ENDED {
                 ctrl.state.store(STATE_READY, Ordering::Release);
             }
+            ctrl.notify_waiters();
         }
 
         let playing = ctrl.playing.load(Ordering::Relaxed);
+        // Automatic WASAPI audio hot-plug recovery (headphones/Bluetooth switch!)
+        if let Some(a) = audio.as_ref() {
+            if a.device_lost {
+                eprintln!("[xo-player] audio device changed/lost, reopening WASAPI endpoint...");
+                audio = WasapiAudioSink::try_open();
+            }
+        }
         if let Some(a) = audio.as_mut() {
             a.set_playing(playing && clock_initialized);
         }
 
-        let first_frame_ready =
-            ctrl.frame_seq.load(Ordering::Relaxed) > 0 || (!has_video && clock_initialized);
+        let first_frame_ready = !seek_frame_pending
+            && (ctrl.frame_seq.load(Ordering::Relaxed) > 0 || (!has_video && clock_initialized));
         if !playing && first_frame_ready {
             // Serve on-demand OCR/Screenshot readback cleanly even while paused!
             if ctrl.readback_req.swap(false, Ordering::AcqRel) {
@@ -2596,12 +3428,60 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             continue;
         }
 
-        let rate = ctrl.rate();
+        let user_rate = ctrl.rate();
+        let live_buf_bytes = if is_live {
+            ctrl.sources
+                .lock()
+                .first()
+                .and_then(|s| s.live_buffered_bytes())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        // P1 #5: Live low-latency adaptive WSOLA catchup (1.0x <-> 1.06x / 0.96x)
+        let rate = if is_live && (user_rate - 1.0).abs() < 0.01 {
+            let target = if live_buf_bytes > 2_600_000 {
+                1.06
+            } else if live_buf_bytes > 0 && live_buf_bytes < 260_000 {
+                0.96
+            } else if live_buf_bytes >= 450_000 && live_buf_bytes <= 2_000_000 {
+                1.00
+            } else {
+                live_catchup_rate
+            };
+            live_catchup_rate += (target - live_catchup_rate) * 0.08;
+            live_catchup_rate.clamp(0.95, 1.08)
+        } else {
+            live_catchup_rate = 1.0;
+            user_rate
+        };
         let volume = ctrl.volume();
         let pcfg = ctrl.engine.current_config();
 
-        // 2. Keep WASAPI audio buffer topped up (Audio-Master A/V Sync; deeper 120ms cushion on live!)
-        if has_audio && !audio_eos {
+        // Re-anchor presentation clock cleanly whenever playback speed changes (e.g. long-press
+        // Right Arrow 1.0x <-> 2.5x boost!) so elapsed wall time is NEVER multiplied by the new rate,
+        // and video-only streams (Douyin mp4Split) pivot cleanly off the exact frame on screen!
+        if (rate - prev_rate).abs() > 1e-4 {
+            if clock_initialized {
+                let cur_pts = if !has_audio && last_presented_pts_us >= 0 {
+                    last_presented_pts_us
+                } else {
+                    clock_anchor_pts_us
+                        + ((clock_anchor_wall.elapsed().as_micros() as f64) * prev_rate) as i64
+                };
+                clock_anchor_pts_us = cur_pts;
+                clock_anchor_wall = Instant::now();
+                consecutive_skips = 0;
+                if !ctrl.seek_in_flight.load(Ordering::Acquire) {
+                    ctrl.set_clock_anchor(cur_pts, clock_anchor_wall);
+                }
+            }
+            prev_rate = rate;
+        }
+
+        // 2. Pop pre-decoded audio PCM from async queue into WASAPI (zero blocking I/O!)
+        let mut audio_eos_now = !has_audio;
+        if has_audio {
             if let Some(a) = audio.as_mut() {
                 a.drain_to_device();
                 let target_audio_us = if is_live { 120_000 } else { 70_000 };
@@ -2611,195 +3491,127 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     && pulls < max_pulls
                     && !ctrl.closed.load(Ordering::Relaxed)
                 {
-                    pulls += 1;
-                    let mut flags = 0u32;
-                    let mut ts_100ns = 0i64;
-                    let mut sample = None;
-                    let hr = unsafe {
-                        audio_reader.ReadSample(
-                            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                            0,
-                            None,
-                            Some(&mut flags),
-                            Some(&mut ts_100ns),
-                            Some(&mut sample),
-                        )
+                    let popped = {
+                        let mut st = decode_pipe.state.lock();
+                        let item = st.audio_q.pop_front();
+                        audio_eos_now = st.audio_eos && st.audio_q.is_empty();
+                        item
                     };
-                    if hr.is_err() || (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-                        audio_eos = true;
+                    let Some(chunk) = popped else {
                         break;
-                    }
-                    if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
-                        if let Ok(cur_a) = unsafe {
-                            audio_reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
-                        } {
-                            audio_src_sr = unsafe {
-                                cur_a
-                                    .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                                    .unwrap_or(audio_src_sr)
-                                    .clamp(8_000, 192_000)
-                            };
-                            audio_src_ch = unsafe {
-                                cur_a
-                                    .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
-                                    .unwrap_or(audio_src_ch as u32)
-                                    .clamp(1, 8) as usize
-                            };
-                        }
-                    }
-                    if let Some(s) = sample {
-                        if let Ok(buf) = unsafe { s.ConvertToContiguousBuffer() } {
-                            let mut ptr = std::ptr::null_mut();
-                            let mut cur_len = 0u32;
-                            if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() } {
-                                let count = (cur_len as usize) / 4;
-                                let floats =
-                                    unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
-                                a.push_decoded_f32(
-                                    floats,
-                                    audio_src_sr,
-                                    audio_src_ch,
-                                    &pcfg.eq,
-                                    rate,
-                                    volume,
-                                );
-                                let _ = unsafe { buf.Unlock() };
-                            }
-                        }
-                        let apts = ts_100ns / 10;
-                        last_audio_pts_us = apts;
-                        let heard_us = (apts - a.queued_duration_us()).max(0);
-                        if !clock_initialized {
+                    };
+                    decode_pipe.space_cv.notify_one();
+                    pulls += 1;
+                    a.push_decoded_f32(
+                        &chunk.samples,
+                        chunk.sr,
+                        chunk.ch,
+                        &pcfg.eq,
+                        pcfg.loudness_norm,
+                        rate,
+                        volume,
+                    );
+                    last_audio_pts_us = chunk.pts_us;
+                    // Real-time WASAPI queue duration represents `queued_us * rate` of media PTS
+                    // time after WSOLA time-stretching; scaling by `rate` eliminates ±100ms A/V
+                    // clock snaps when toggling long-press 2.5x boost on and off!
+                    let queued_media_us = ((a.queued_duration_us() as f64) * rate) as i64;
+                    let heard_us = (chunk.pts_us - queued_media_us).max(0);
+                    if !clock_initialized {
+                        clock_anchor_pts_us = heard_us;
+                        clock_anchor_wall = Instant::now();
+                        clock_initialized = true;
+                        ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                    } else {
+                        let wall_est = clock_anchor_pts_us
+                            + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
+                        if (heard_us - wall_est).abs() > 25_000 {
                             clock_anchor_pts_us = heard_us;
                             clock_anchor_wall = Instant::now();
-                            clock_initialized = true;
                             ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
-                        } else {
-                            // Gently lock monotonic anchor onto real WASAPI playback clock
-                            let wall_est = clock_anchor_pts_us
-                                + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
-                            if (heard_us - wall_est).abs() > 25_000 {
-                                clock_anchor_pts_us = heard_us;
-                                clock_anchor_wall = Instant::now();
-                                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
-                            }
-                        }
-                        // Pure-audio playback (e.g. Bili 听视频 / music mode): mark ready & track position
-                        if !has_video {
-                            ctrl.set_clock_anchor(heard_us, Instant::now());
-                            ctrl.state.store(STATE_READY, Ordering::Release);
                         }
                     }
+                    if !has_video {
+                        ctrl.set_clock_anchor(heard_us, Instant::now());
+                        ctrl.state.store(STATE_READY, Ordering::Release);
+                        ctrl.notify_waiters();
+                    }
                 }
+            } else {
+                let mut st = decode_pipe.state.lock();
+                st.audio_q.clear();
+                audio_eos_now = st.audio_eos;
+                drop(st);
+                decode_pipe.space_cv.notify_one();
             }
         }
 
         // Pure-audio EOS / pacing branch
         if !has_video {
-            if audio_eos {
+            if audio_eos_now {
                 if !is_live && ctrl.loop_on.load(Ordering::Relaxed) {
                     ctrl.seek_req_us.store(0, Ordering::Release);
                 } else {
                     ctrl.state.store(STATE_ENDED, Ordering::Release);
+                    ctrl.notify_waiters();
                     std::thread::sleep(Duration::from_millis(16));
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(4));
             }
             continue;
         }
 
-        // 3. Decode next video frame if not already buffered
-        if cached_video.is_none() && !video_eos {
-            let mut flags = 0u32;
-            let mut ts_100ns = 0i64;
-            let mut sample = None;
-            let hr = unsafe {
-                video_reader.ReadSample(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut ts_100ns),
-                    Some(&mut sample),
-                )
-            };
-            if let Err(e) = hr {
-                if ctrl.frame_seq.load(Ordering::Relaxed) == 0 {
-                    ctrl.set_failed(format!("ReadSample(video frame0): {e}"));
-                    return;
+        // 3. Pop pre-staged GPU video frame from async decode queue (ZERO decode stall on present thread!)
+        let mut video_eos_now = false;
+        let mut vq_depth = 0u32;
+        if cached_video.is_none() {
+            let mut st = decode_pipe.state.lock();
+            if let Some(err) = st.first_frame_err.take() {
+                drop(st);
+                ctrl.set_failed(err);
+                return;
+            }
+            while let Some(item) = st.video_q.pop_front() {
+                // Guard against stale pre-seek DXVA reorder leftovers right after a backward seek
+                if seek_frame_pending
+                    && seek_was_backward
+                    && post_seek_stale_drops < 6
+                    && seek_target_us >= 0
+                    && item.pts_us > seek_target_us + 2_000_000
+                {
+                    post_seek_stale_drops += 1;
+                    continue;
                 }
-                video_eos = true;
-            } else if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-                video_eos = true;
-            } else {
-                if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
-                    if let Some((cw, ch, dw, dh, stride, iv)) =
-                        read_video_type_info(video_reader, pix_fmt)
-                    {
-                        coded_w = cw;
-                        coded_h = ch;
-                        src_w = dw;
-                        src_h = dh;
-                        default_stride = stride;
-                        ctrl.interval_us.store(iv, Ordering::Relaxed);
-                    }
-                }
-                if let Some(s) = sample {
-                    let vpts_us = ts_100ns / 10;
-                    // Guard against non-monotonic backwards B-frame PTS jumping backwards on screen!
-                    let is_stale_backwards = !is_live
-                        && last_presented_pts_us >= 0
-                        && vpts_us < last_presented_pts_us;
-                    if !is_stale_backwards {
-                        if let Some(frame) = extract_video_frame(
-                            s,
-                            pix_fmt,
-                            coded_w,
-                            coded_h,
-                            src_w,
-                            src_h,
-                            default_stride,
-                        ) {
-                            // CRITICAL: Stage DXVA GPU textures IMMEDIATELY into renderer.src_tex while
-                            // IMFSample is STILL ALIVE, then drop IMFSample so the DXVA DPB pool can NEVER
-                            // overwrite our slice while waiting for PTS (eliminates forward/backward frame jumping!).
-                            let ready_frame = match frame {
-                                DecodedVideoFrame::Gpu {
-                                    sample: keep_alive,
-                                    tex,
-                                    subresource,
-                                    w,
-                                    h,
-                                } => match renderer.stage_gpu_tex(&tex, subresource, w, h) {
-                                    Ok((sw, sh)) => DecodedVideoFrame::StagedGpu { w: sw, h: sh },
-                                    Err(e) => {
-                                        eprintln!("[xo-player] GPU stage fallback to CPU: {e}");
-                                        match extract_cpu_video_frame(
-                                            &keep_alive,
-                                            pix_fmt,
-                                            coded_w,
-                                            coded_h,
-                                            src_w,
-                                            src_h,
-                                            default_stride,
-                                        ) {
-                                            Some(cpu_f) => cpu_f,
-                                            None => continue,
-                                        }
-                                    }
-                                },
-                                other => other,
-                            };
-                            cached_video = Some((vpts_us, ready_frame));
-                        }
-                    }
+                // Only drop genuine short B-frame micro-reorder steps (<= 350ms).
+                // Never drop larger backward discontinuities (> 350ms) such as post-seek keyframes!
+                let back_us = if last_presented_pts_us >= 0 {
+                    last_presented_pts_us - item.pts_us
+                } else {
+                    0
+                };
+                let is_stale_backwards = !is_live && back_us > 0 && back_us <= 350_000;
+                if !is_stale_backwards {
+                    cached_video = Some(item);
+                    break;
                 }
             }
+            vq_depth = st.video_q.len() as u32;
+            video_eos_now = st.video_eos && st.video_q.is_empty();
+            if cached_video.is_none() && !video_eos_now {
+                decode_pipe.data_cv.wait_for(&mut st, Duration::from_millis(4));
+            }
+            drop(st);
+            if cached_video.is_some() {
+                decode_pipe.space_cv.notify_one();
+            }
+        } else {
+            vq_depth = decode_pipe.state.lock().video_q.len() as u32;
         }
 
         // 4. Present video frame when its PTS reaches master clock (via D3D11 10/14-Tap 4K HLSL shader!)
-        if let Some((vpts_us, frame)) = cached_video.take() {
+        if let Some(item) = cached_video.take() {
+            let vpts_us = item.pts_us;
             if !clock_initialized {
                 clock_anchor_pts_us = vpts_us;
                 clock_anchor_wall = Instant::now();
@@ -2813,10 +3625,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
             let now_pts_us = clock_anchor_pts_us
                 + ((clock_anchor_wall.elapsed().as_micros() as f64) * rate) as i64;
             let mut delta_us = vpts_us - now_pts_us;
+            diag_av_sync_ms = (delta_us as f32) / 1000.0;
 
-            // Live HLS/FLV smooth jitter absorption: if a fragment arrived late (>150ms) or PTS
-            // jumped (>1.5s), re-anchor cleanly and RENDER the frame instead of dropping bursts of
-            // live frames ("观看直播播放一会卡一会")!
             if is_live && (delta_us < -150_000 || delta_us > 1_500_000) {
                 clock_anchor_pts_us = vpts_us;
                 clock_anchor_wall = Instant::now();
@@ -2825,13 +3635,21 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     last_presented_pts_us = -1;
                 }
                 delta_us = 0;
+            } else if !is_live
+                && (delta_us > 1_200_000
+                    || (seek_frame_pending && (delta_us > 500_000 || !has_audio)))
+            {
+                // Never freeze the picture for multiple seconds when video is ahead of
+                // the audio/wall clock after a seek (or across an MP4 edit-list gap)!
+                clock_anchor_pts_us = vpts_us;
+                clock_anchor_wall = Instant::now();
+                ctrl.set_clock_anchor(clock_anchor_pts_us, clock_anchor_wall);
+                delta_us = 0;
             }
 
-            // Present opening frame immediately (even if paused during preload) so UI exits Loading without delay!
-            let is_opening_frame = ctrl.frame_seq.load(Ordering::Relaxed) == 0;
+            let is_opening_frame = ctrl.frame_seq.load(Ordering::Relaxed) == 0 || seek_frame_pending;
             if !is_opening_frame && delta_us > 1_500 {
-                // Frame is in the future: put back and pace tightly (<0.5ms jitter on 2K/4K 60fps!)
-                cached_video = Some((vpts_us, frame));
+                cached_video = Some(item);
                 let real_wait_us = ((delta_us as f64) / rate) as i64;
                 if real_wait_us > 4_000 {
                     let sleep_ms = ((real_wait_us - 2_000) / 1000).clamp(1, 5) as u64;
@@ -2842,11 +3660,11 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 continue;
             }
 
-            // Skip GPU shader pass only if severely behind on VOD (never drop >2 consecutive frames so motion stays smooth)
             let late_thresh = if is_live { -250_000 } else { -100_000 };
+            let max_skips = if !is_live && delta_us < -500_000 { 12 } else { 2 };
             let skip_late = delta_us < late_thresh
-                && ctrl.frame_seq.load(Ordering::Relaxed) > 0
-                && consecutive_skips < 2;
+                && !is_opening_frame
+                && consecutive_skips < max_skips;
             if !skip_late {
                 consecutive_skips = 0;
                 let color_mode = match pcfg.super_res.color_preset.as_str() {
@@ -2855,15 +3673,35 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                     "eyecare" => 3.0,
                     _ => 0.0,
                 };
-                // ZERO GPU->CPU staging stalls during normal 2K/4K playback!
-                // Only read back RGBA on-demand when Screenshot or WinRT OCR explicitly calls readback_session().
                 let want_readback = ctrl.readback_req.swap(false, Ordering::AcqRel);
                 let mut cap_guard = if want_readback {
                     Some(ctrl.last_rgba.lock())
                 } else {
                     None
                 };
-                let res = match frame {
+                let gpu_t0 = Instant::now();
+                let (out_w_est, out_h_est) =
+                    compute_sr_output_size(item.src_w, item.src_h, pcfg.super_res.mode);
+                let native_hi =
+                    out_w_est == item.src_w && out_h_est == item.src_h && item.src_w.max(item.src_h) >= 2560;
+                diag_sr_pipeline = match pcfg.super_res.mode {
+                    SrMode::Off => "原生直出".into(),
+                    SrMode::Tap14 => "14-Tap 旗舰 4K".into(),
+                    SrMode::Tap10 if native_hi => "5-Tap 4K RCAS".into(),
+                    SrMode::Tap10 => "10-Tap 极速 4K".into(),
+                };
+                diag_decode_mode = item.decode_label;
+
+                let res = match item.frame {
+                    DecodedVideoFrame::StagedSrv { srv, w, h, .. } => renderer.render_staged_srv(
+                        &srv,
+                        w,
+                        h,
+                        pcfg.super_res.mode,
+                        pcfg.super_res.sharpness,
+                        color_mode,
+                        cap_guard.as_deref_mut(),
+                    ),
                     DecodedVideoFrame::StagedGpu { w, h } => renderer.render_staged_src(
                         w,
                         h,
@@ -2925,23 +3763,37 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         cap_guard.as_deref_mut(),
                     ),
                 };
+                diag_gpu_us = gpu_t0.elapsed().as_micros() as u32;
                 drop(cap_guard);
                 if want_readback {
                     ctrl.readback_seq.fetch_add(1, Ordering::Release);
                 }
 
+                // If a new seek arrived while GPU was rendering this frame, discard it
+                // immediately so we NEVER publish a stale pre-seek frame or position!
+                if ctrl.seek_req_us.load(Ordering::Acquire) >= 0 {
+                    continue;
+                }
+
                 match res {
                     Ok((nt_handle, native_id, ow, oh)) => {
                         consecutive_render_errs = 0;
+                        seek_frame_pending = false;
+                        ctrl.seek_in_flight.store(false, Ordering::Release);
+                        ctrl.state.store(STATE_READY, Ordering::Release);
                         ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
                         TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
-                        ctrl.state.store(STATE_READY, Ordering::Release);
                         last_presented_pts_us = vpts_us;
+                        diag_fps_frames += 1;
+                        diag_resolution = format!("{}x{} → {}x{}", item.src_w, item.src_h, ow, oh);
                     }
                     Err(e) => {
                         consecutive_render_errs = consecutive_render_errs.saturating_add(1);
                         eprintln!("[xo-player] render error ({consecutive_render_errs}): {e}");
-                        if ctrl.frame_seq.load(Ordering::Relaxed) == 0 && consecutive_render_errs >= 10 {
+                        if renderer.try_recover_device_lost() {
+                            eprintln!("[xo-player] recovered D3D11 shared GPU after TDR/sleep-wake");
+                            consecutive_render_errs = 0;
+                        } else if ctrl.frame_seq.load(Ordering::Relaxed) == 0 && consecutive_render_errs >= 10 {
                             ctrl.set_failed(format!("render failed: {e}"));
                             return;
                         }
@@ -2949,22 +3801,54 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 }
             } else {
                 consecutive_skips += 1;
+                TOTAL_DROPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
                 last_presented_pts_us = vpts_us;
             }
-            let reported_pos = vpts_us.max(last_audio_pts_us.min(vpts_us));
-            ctrl.position_us.store(reported_pos, Ordering::Relaxed);
-            if !has_audio {
+            if ctrl.seek_req_us.load(Ordering::Acquire) < 0 {
+                let reported_pos = vpts_us.max(last_audio_pts_us.min(vpts_us));
                 ctrl.set_clock_anchor(reported_pos, Instant::now());
             }
-        } else if video_eos {
+
+            // Refresh live OSD diagnostics every ~250ms (zero hot-path lock overhead)
+            let dt_diag = diag_last_flush.elapsed();
+            if dt_diag >= Duration::from_millis(250) {
+                let secs = dt_diag.as_secs_f32().max(0.001);
+                let inst_fps = (diag_fps_frames as f32) / secs;
+                diag_fps_val = if diag_fps_val <= 0.1 {
+                    inst_fps
+                } else {
+                    diag_fps_val * 0.6 + inst_fps * 0.4
+                };
+                diag_fps_frames = 0;
+                diag_last_flush = Instant::now();
+                let loud_db = audio
+                    .as_ref()
+                    .map(|a| a.dsp.loudness.current_gain_db())
+                    .unwrap_or(0.0);
+                update_live_diag(LivePlayerDiagnostics {
+                    render_fps: (diag_fps_val * 10.0).round() / 10.0,
+                    dropped_frames: TOTAL_DROPPED_FRAMES.load(Ordering::Relaxed),
+                    decode_mode: diag_decode_mode.clone(),
+                    sr_pipeline: diag_sr_pipeline.clone(),
+                    resolution: diag_resolution.clone(),
+                    gpu_render_us: diag_gpu_us,
+                    av_sync_ms: (diag_av_sync_ms * 10.0).round() / 10.0,
+                    live_buffer_kb: (live_buf_bytes / 1024) as u32,
+                    live_catchup_rate: (rate as f32 * 100.0).round() / 100.0,
+                    video_queue_depth: vq_depth,
+                    loudness_gain_db: (loud_db * 10.0).round() / 10.0,
+                    async_decode_active: true,
+                    event_wake_active: true,
+                });
+            }
+        } else if video_eos_now {
             if !is_live && ctrl.loop_on.load(Ordering::Relaxed) {
                 ctrl.seek_req_us.store(0, Ordering::Release);
             } else {
                 ctrl.state.store(STATE_ENDED, Ordering::Release);
+                ctrl.notify_waiters();
                 std::thread::sleep(Duration::from_millis(16));
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -3041,10 +3925,11 @@ pub fn open_memory_session(engine: Arc<XoPlayerEngine>, data: Vec<u8>) -> u64 {
 pub fn close_session(id: u64) {
     if let Some(sess) = sessions().lock().remove(&id) {
         sess.ctrl.closed.store(true, Ordering::SeqCst);
-        // Immediately wake any blocking live HLS/FLV byte stream reads; worker exits & drops MF/D3D11 off-thread
+        // Immediately wake any blocking live HLS/FLV byte stream reads & event waiters
         for s in sess.ctrl.sources.lock().iter() {
             s.close();
         }
+        sess.ctrl.notify_waiters();
         let _ = sess.worker.lock().take();
     }
 }
@@ -3063,16 +3948,33 @@ pub fn pause_session(id: u64) {
 
 pub fn seek_session(id: u64, pos_us: i64) {
     if let Some(sess) = sessions().lock().get(&id).cloned() {
-        sess.ctrl.seek_req_us.store(pos_us.max(0), Ordering::Release);
+        let clamped = pos_us.max(0);
+        sess.ctrl.seek_target_snapshot_us.store(clamped, Ordering::Release);
+        sess.ctrl.seek_in_flight.store(true, Ordering::Release);
+        sess.ctrl.seek_req_us.store(clamped, Ordering::Release);
+        sess.ctrl.set_clock_anchor(clamped, Instant::now());
+        sess.ctrl.notify_waiters();
     }
 }
 
 pub fn set_session_rate(id: u64, rate: f64) {
     if let Some(sess) = sessions().lock().get(&id).cloned() {
         if rate.is_finite() && rate > 0.0 {
+            let new_rate = rate.clamp(0.25, 4.0);
+            let old_rate = sess.ctrl.rate();
+            if !sess.ctrl.seek_in_flight.load(Ordering::Acquire) {
+                let mut g = sess.ctrl.clock_anchor.lock();
+                if let Some((anchor_pts, anchor_at)) = *g {
+                    let elapsed_us = (anchor_at.elapsed().as_micros() as i64).min(250_000);
+                    let cur_pts = anchor_pts + ((elapsed_us as f64) * old_rate) as i64;
+                    let now = Instant::now();
+                    *g = Some((cur_pts, now));
+                    sess.ctrl.position_us.store(cur_pts, Ordering::Relaxed);
+                }
+            }
             sess.ctrl
                 .rate_bits
-                .store(rate.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
+                .store(new_rate.to_bits(), Ordering::Relaxed);
         }
     }
 }
@@ -3101,6 +4003,29 @@ pub fn set_session_loop(id: u64, loop_on: bool) {
 
 pub fn poll_session(id: u64) -> Option<XoFramePacket> {
     let sess = sessions().lock().get(&id).cloned()?;
+    Some(sess.ctrl.snapshot())
+}
+
+/// P0 #4: Event-driven zero-polling wait — blocks silently on `wait_cv` (0% idle CPU)
+/// until `frame_seq != last_seq` or `state != last_state` or session closes or `timeout_ms` elapses.
+pub fn wait_session(
+    id: u64,
+    last_seq: u64,
+    last_state: u32,
+    timeout_ms: u32,
+) -> Option<XoFramePacket> {
+    let sess = sessions().lock().get(&id).cloned()?;
+    let timeout = Duration::from_millis(timeout_ms.clamp(1, 500) as u64);
+    let mut g = sess.ctrl.wait_lock.lock();
+    let pkt = sess.ctrl.snapshot();
+    if pkt.frame_seq != last_seq
+        || pkt.state != last_state
+        || sess.ctrl.closed.load(Ordering::Acquire)
+    {
+        return Some(pkt);
+    }
+    sess.ctrl.wait_cv.wait_for(&mut g, timeout);
+    drop(g);
     Some(sess.ctrl.snapshot())
 }
 
@@ -3235,7 +4160,31 @@ mod tests {
                 "P010 GPU stage produced black/wrong pixel: {:?}",
                 &cap2.2[mid..mid + 4]
             );
+
+            // 3. HDR10 ST.2084 PQ (BT.2020 -> BT.709 ACES filmic tone map) on P010!
+            r.color_meta = ColorMeta {
+                matrix_id: 2,
+                full_range: false,
+                hdr_mode: 1,
+            };
+            r.stage_gpu_tex(&p010_tex, 0, w, h)
+                .expect("stage_gpu_tex HDR10 P010 failed");
+            let mut cap_hdr = (0u32, 0u32, Vec::new());
+            r.render_staged_src(w, h, SrMode::Off, 0.0, 0.0, Some(&mut cap_hdr))
+                .expect("render_staged_src HDR10 P010 failed");
+            assert!(
+                cap_hdr.2[mid] > 120 && cap_hdr.2[mid + 1] > 120 && cap_hdr.2[mid + 2] > 120,
+                "HDR10 ACES tone-mapped P010 produced unexpected pixel: {:?}",
+                &cap_hdr.2[mid..mid + 4]
+            );
         }
+
+        // 4. Shared D3D11 GPU context reuse across sessions (zero per-session D3D11CreateDevice!)
+        let r2 = D3d11SrRenderer::new().expect("second D3d11SrRenderer::new failed");
+        assert!(
+            Arc::ptr_eq(&r.gpu, &r2.gpu),
+            "expected shared global D3D11 GPU context across sessions"
+        );
     }
 
     #[test]
@@ -3563,5 +4512,160 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         assert!(ready, "live HLS .m3u8 failed to decode frames (err={last_err})");
+    }
+
+    #[test]
+    fn backward_seek_keeps_advancing_video_frames_without_freezing() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sample_mp4 = manifest_dir.join("../../../cmd/drama-preview/clips/1.mp4");
+        if !sample_mp4.exists() {
+            return;
+        }
+        let engine = XoPlayerEngine::new();
+        let sid = open_session(engine, sample_mp4.to_str().unwrap());
+        assert_ne!(sid, 0);
+        set_session_muted(sid, true);
+
+        // 1. Play forward until we have rendered frames and reached >= 1.2s (or 50% of duration)
+        let mut played_far = false;
+        let mut before_seq = 0u64;
+        let mut before_pos = 0i64;
+        let mut dur = 0i64;
+        for _ in 0..250 {
+            if let Some(pkt) = poll_session(sid) {
+                before_seq = pkt.frame_seq;
+                before_pos = pkt.position_us;
+                dur = pkt.duration_us;
+                if pkt.state == STATE_FAILED {
+                    let err = session_error(sid);
+                    close_session(sid);
+                    panic!("playback failed before seek: {err}");
+                }
+                let goal = if dur > 0 { (dur / 2).min(1_000_000) } else { 800_000 };
+                if pkt.state == STATE_READY && pkt.frame_seq >= 10 && pkt.position_us >= goal {
+                    played_far = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        eprintln!("[seek-test] pre-seek: played_far={played_far} seq={before_seq} pos={before_pos} dur={dur}");
+        assert!(played_far, "video did not advance before seek (seq={before_seq}, pos={before_pos}, dur={dur})");
+
+        // 2. Seek forward to 10s, then repeatedly seek BACKWARDS (-5s, -3s) like Left Arrow!
+        seek_session(sid, 10_000_000);
+        std::thread::sleep(Duration::from_millis(350));
+        let at_10s = poll_session(sid).unwrap();
+        seek_session(sid, 5_000_000);
+        std::thread::sleep(Duration::from_millis(150));
+        let after_start = poll_session(sid).unwrap();
+        // Verify event-driven wait_session wakes promptly on the next rendered frame
+        let t_wait = Instant::now();
+        let waited = wait_session(sid, after_start.frame_seq, after_start.state, 300).unwrap();
+        let wait_ms = t_wait.elapsed().as_millis();
+        std::thread::sleep(Duration::from_millis(650));
+        let after_end = poll_session(sid).unwrap();
+
+        // 3. Pause and seek backwards again — picture MUST still render a fresh frame while paused!
+        pause_session(sid);
+        std::thread::sleep(Duration::from_millis(50));
+        let paused_before = poll_session(sid).unwrap();
+        seek_session(sid, 1_500_000);
+        std::thread::sleep(Duration::from_millis(250));
+        let paused_after = poll_session(sid).unwrap();
+
+        eprintln!(
+            "[seek-test] at_10s=(seq={}, pos={}) back_5s_start=(seq={}, pos={}) wait=({}ms, seq={}) back_5s_end=(seq={}, pos={}) paused_seek=({} -> {})",
+            at_10s.frame_seq, at_10s.position_us, after_start.frame_seq, after_start.position_us,
+            wait_ms, waited.frame_seq, after_end.frame_seq, after_end.position_us,
+            paused_before.frame_seq, paused_after.frame_seq
+        );
+        close_session(sid);
+
+        let delta_frames = after_end.frame_seq.saturating_sub(after_start.frame_seq);
+        assert!(
+            delta_frames >= 6,
+            "video picture froze after backward seek! delta_frames={delta_frames}, start=({}, {}), end=({}, {})",
+            after_start.frame_seq, after_start.position_us, after_end.frame_seq, after_end.position_us
+        );
+        assert!(
+            waited.frame_seq > after_start.frame_seq && wait_ms < 250,
+            "wait_session did not wake promptly on frame update (wait_ms={wait_ms})"
+        );
+        assert!(
+            paused_after.frame_seq > paused_before.frame_seq,
+            "seeking while paused did not present the new seeked frame!"
+        );
+    }
+
+    #[test]
+    fn rate_boost_and_release_stay_monotonic_without_stutter() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sample_mp4 = manifest_dir.join("../../../cmd/drama-preview/clips/1.mp4");
+        if !sample_mp4.exists() {
+            return;
+        }
+        let engine = XoPlayerEngine::new();
+        let sid = open_session(engine, sample_mp4.to_str().unwrap());
+        assert_ne!(sid, 0);
+        set_session_muted(sid, true);
+
+        // 1. Warm up at 1.0x until >= 0.8s
+        let mut warmed = false;
+        for _ in 0..200 {
+            if let Some(pkt) = poll_session(sid) {
+                if pkt.state == STATE_READY && pkt.frame_seq >= 10 && pkt.position_us >= 800_000 {
+                    warmed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(warmed, "video failed to warm up at 1.0x");
+
+        // 2. Engage 2.5x long-press boost and sample continuously for 500ms:
+        //    position must stay monotonic (no clock jump!) and frames must advance rapidly!
+        let before_boost = poll_session(sid).unwrap();
+        set_session_rate(sid, 2.5);
+        let mut prev_pos = before_boost.position_us;
+        let mut max_jump_us = 0i64;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            let pkt = poll_session(sid).unwrap();
+            let step = pkt.position_us - prev_pos;
+            if step.abs() > max_jump_us {
+                max_jump_us = step.abs();
+            }
+            prev_pos = pkt.position_us;
+        }
+        let after_boost = poll_session(sid).unwrap();
+
+        // 3. Release back to 1.0x and verify immediate smooth continuation (no freeze!)
+        set_session_rate(sid, 1.0);
+        std::thread::sleep(Duration::from_millis(400));
+        let after_release = poll_session(sid).unwrap();
+        close_session(sid);
+
+        let boost_frames = after_boost.frame_seq.saturating_sub(before_boost.frame_seq);
+        let release_frames = after_release.frame_seq.saturating_sub(after_boost.frame_seq);
+        eprintln!(
+            "[rate-test] before=({}, {}) boost=({}, {}, +{boost_frames}f, max_jump={}ms) release=({}, {}, +{release_frames}f)",
+            before_boost.frame_seq, before_boost.position_us,
+            after_boost.frame_seq, after_boost.position_us, max_jump_us / 1000,
+            after_release.frame_seq, after_release.position_us
+        );
+        assert!(
+            boost_frames >= 12,
+            "2.5x boost stalled or dropped too many frames (boost_frames={boost_frames})"
+        );
+        assert!(
+            release_frames >= 6,
+            "release from 2.5x -> 1.0x froze or stuttered (release_frames={release_frames})"
+        );
+        assert!(
+            max_jump_us < 600_000,
+            "rate transition caused an abnormal clock jump ({}ms)",
+            max_jump_us / 1000
+        );
     }
 }

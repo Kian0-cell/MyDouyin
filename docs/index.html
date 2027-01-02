@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark light" />
-  <title>XoDouyin — 原生多平台 4K 超分与智能去广告桌面影音终端</title>
-  <meta name="description" content="XoDouyin（Kian0-cell/MyDouyin）是纯 Go 原生跨平台多站点影音客户端，单窗口集成抖音、B站、YouTube、红果短剧、TikTok、TVBox、聚合直播与有声书。内置 10/14-Tap 4K RTX 显卡超分、四层全场景跳过广告、GPU 色彩护眼预设、引力场探索、观看历史仪表盘与 Smooth SMTC 品牌适配，零 Electron、零 FFmpeg 依赖。" />
-  <meta name="keywords" content="XoDouyin,MyDouyin,抖音电脑版,B站客户端,YouTube客户端,红果短剧电脑版,TVBox桌面版,RTX超分,跳过广告,Smooth适配,原生视频播放器" />
+  <title>XoDouyin — 自研 Rust xo-player 0.9.0 · 原生 4K 超分与智能去广告桌面影音终端</title>
+  <meta name="description" content="XoDouyin（Kian0-cell/MyDouyin）采用 Go + MyGo 原生桌面外壳与自研 Rust xo-player 0.9.0 播放内核，单窗口集成抖音、B站、YouTube、红果短剧、TikTok、TVBox、聚合直播与有声书。内置共享 D3D11 10/14-Tap 旗舰 4K 超分、真 10-bit HDR10/HLG ACES 色调映射、双线程异步解码、Enhanced-FLV 4K 蓝光直播、四层全场景去广告、144Hz 丝滑弹幕与 Ctrl+Shift+D 极客诊断 OSD，零 Electron、零 FFmpeg 依赖。" />
+  <meta name="keywords" content="XoDouyin,MyDouyin,xo-player,Rust播放器,抖音电脑版,B站客户端,YouTube客户端,红果短剧电脑版,TVBox桌面版,14-Tap 4K超分,HDR10色调映射,跳过广告,Smooth适配" />
   <link rel="icon" type="image/png" href="xodouyin-logo.png" />
   <link rel="apple-touch-icon" href="xodouyin-logo.png" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="XoDouyin" />
-  <meta property="og:title" content="XoDouyin — 原生 4K 超分与全场景去广告多平台桌面影音终端" />
-  <meta property="og:description" content="纯 Go 原生内核 · 内置 10/14-Tap RTX/D3D11 4K 超分 · 四层有标记+无标记全场景去广告 · 10+ 平台单窗口聚合 · 完美适配 Windows Smooth SMTC 媒体卡片。" />
+  <meta property="og:title" content="XoDouyin — 自研 Rust xo-player 0.9.0 · 4K 超分与真 HDR10 多平台桌面影音终端" />
+  <meta property="og:description" content="自研 Rust xo-player 0.9.0 内核 · 10/14-Tap 旗舰 4K 超分 & 真 HDR10/HLG ACES 色调映射 · 双线程异步预解 & 事件唤醒 · Enhanced-FLV 直播追帧 · 四层全场景去广告 · 10+ 平台单窗口聚合。" />
   <meta property="og:image" content="xodouyin-logo.png" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -57,18 +57,20 @@
       <div>
         <div class="eyebrow">
           <span class="live-dot"></span>
-          <span>开源原生客户端</span>
+          <span>自研 Rust 内核</span>
+          <span class="mono" style="color:var(--text)">xo-player 0.9.0</span>
+          <span>·</span>
           <span class="mono" style="color:var(--text)" data-live-ver>最新版</span>
           <span>· 零 Electron · 零 FFmpeg</span>
         </div>
 
         <h1>
-          为极致观影重铸的<br />
-          <span class="accent-word">4K 超分</span>与<span class="cyan-word">零广告</span>桌面终端
+          自研 Rust 内核驱动的<br />
+          <span class="accent-word">4K 超分</span>与<span class="cyan-word">真 HDR</span>桌面终端
         </h1>
 
         <p class="hero-desc">
-          <strong>XoDouyin</strong> 由纯 Go 原生引擎驱动，一个极速轻量窗口聚合抖音、B站、YouTube、红果短剧、TikTok、TVBox、聚合直播与有声书。内置 <strong>10/14-Tap RTX/D3D11 4K 超分</strong>、<strong>四层全场景跳过广告</strong>、<strong>GPU 色彩护眼</strong> 与 <strong>Windows Smooth SMTC 品牌适配</strong>。
+          <strong>XoDouyin</strong> 采用 <strong>Go + MyGo 原生界面 + 100% 纯 Rust 自研 <code class="mono">xo-player 0.9.0</code> 播放内核</strong>，单窗口聚合抖音、B站、YouTube、红果短剧、TikTok、TVBox、聚合直播与有声书。内置 <strong>10/14-Tap 旗舰 4K 超分</strong>、<strong>真 10-bit HDR10/HLG 色调映射</strong>、<strong>双线程异步预解 &amp; 事件唤醒</strong>、<strong>Enhanced-FLV 直播追帧</strong> 与 <strong>四层智能去广告</strong>。
         </p>
 
         <div class="hero-ctas">
@@ -87,16 +89,16 @@
 
         <div class="trust-strip">
           <div class="trust-item">
-            <strong>全平台覆盖</strong>
-            <span>Windows 10/11 · macOS 13+ · iOS</span>
+            <strong>100% 纯 Rust 播放</strong>
+            <span>xo-player 0.9.0 · 共享 D3D11 + WASAPI</span>
           </div>
           <div class="trust-item">
-            <strong>硬件直出解码</strong>
-            <span>Media Foundation / AVFoundation</span>
+            <strong>全平台覆盖</strong>
+            <span>Windows · macOS · iOS 26 Liquid Glass</span>
           </div>
           <div class="trust-item">
             <strong>边缘高速热更新</strong>
-            <span>内置多源竞速与增量补丁更新</span>
+            <span>Cloudflare R2 满速直连与增量补丁</span>
           </div>
         </div>
       </div>
@@ -106,9 +108,9 @@
         <div class="orb-console-head">
           <div class="orb-console-title">
             <img src="xodouyin-logo.png" alt="" width="22" height="22" style="border-radius:6px" />
-            <strong style="font-size:13.5px">XoDouyin Runtime Core</strong>
+            <strong style="font-size:13.5px">Xo Rust · xo-player 0.9.0</strong>
           </div>
-          <span id="orb-badge" class="orb-status-badge">GPU · 4K 60fps</span>
+          <span id="orb-badge" class="orb-status-badge">RUST · 4K HDR10</span>
         </div>
 
         <div class="orb-stage">
@@ -116,8 +118,8 @@
             <canvas id="orb-canvas"></canvas>
           </div>
           <div class="orb-telemetry">
-            <div id="orb-state-name" class="orb-state-name">RTX VSR + 14-Tap RCAS 超分引擎</div>
-            <div id="orb-state-sub" class="orb-state-sub">硬件升频叠加 2D Hessian 边缘收细与噪声死区重建，清晰度提升 4.75× 且零砂纸颗粒。</div>
+            <div id="orb-state-name" class="orb-state-name">Rust 14-Tap 旗舰 4K + HDR10 ACES</div>
+            <div id="orb-state-sub" class="orb-state-sub">进程级共享 D3D11 设备 + 双线程异步预解 + 真 10-bit PQ/HLG 色调映射，清晰度跃升 4.75× 且高光不过曝。</div>
             <div id="orb-chips" class="orb-metrics-mini"></div>
           </div>
         </div>
@@ -125,31 +127,31 @@
         <div class="orb-mode-pills">
           <button class="orb-mode-btn active" type="button" data-orb="vsr">
             <span class="orb-mode-dot" style="background:#06b6d4"></span>
-            <span>4K 显卡超分</span>
+            <span>4K 超分 &amp; HDR10</span>
           </button>
           <button class="orb-mode-btn" type="button" data-orb="adskip">
             <span class="orb-mode-dot" style="background:#f59e0b"></span>
-            <span>四层智能去广告</span>
+            <span>双线程异步 &amp; 直播</span>
           </button>
           <button class="orb-mode-btn" type="button" data-orb="smooth">
             <span class="orb-mode-dot" style="background:#fe2c55"></span>
-            <span>Smooth SMTC 适配</span>
+            <span>四层去广告 &amp; SMTC</span>
           </button>
           <button class="orb-mode-btn" type="button" data-orb="audio">
             <span class="orb-mode-dot" style="background:#8b5cf6"></span>
-            <span>10段 EQ &amp; 保调倍速</span>
+            <span>WASAPI 音频自愈</span>
           </button>
         </div>
 
         <div class="orb-chat-box">
           <div id="orb-chat-log" class="orb-chat-log">
-            <strong>智能体向导：</strong>点击下方任意特性标签，查看 XoDouyin 自研底层技术实现。
+            <strong>内核向导：</strong>点击下方任意标签，查看自研 Rust <code class="mono">xo-player 0.9.0</code> 的 11 项底层突破。
           </div>
           <div class="orb-prompts">
-            <button class="prompt-pill" type="button" data-qa="ad">无标记广告怎么跳？</button>
-            <button class="prompt-pill" type="button" data-qa="vsr">超分为何不糊？</button>
-            <button class="prompt-pill" type="button" data-qa="smooth">Smooth 图标适配</button>
-            <button class="prompt-pill" type="button" data-qa="speed">解码有多快？</button>
+            <button class="prompt-pill" type="button" data-qa="vsr">14-Tap 与真 HDR10</button>
+            <button class="prompt-pill" type="button" data-qa="speed">双线程与零轮询</button>
+            <button class="prompt-pill" type="button" data-qa="ad">Enhanced-FLV 直播</button>
+            <button class="prompt-pill" type="button" data-qa="smooth">热插拔与 TDR 自愈</button>
           </div>
         </div>
       </aside>
@@ -162,38 +164,38 @@
       <div class="kpi-grid reveal">
         <article class="spotlight-card" style="--spot-color:#06b6d4">
           <div class="kpi-label">
-            <span>4K 超分实测清晰度</span>
-            <span class="kpi-badge cyan">RTX / D3D11</span>
+            <span>4K 超分 &amp; 真 HDR10</span>
+            <span class="kpi-badge cyan">RUST D3D11</span>
           </div>
-          <div class="kpi-num" style="color:var(--cyan)">4.75×</div>
-          <p class="kpi-desc">10/14-Tap 2D Hessian 边缘收细 + 全向 RCAS，平坦噪点背景降噪 35%</p>
+          <div class="kpi-num" style="color:var(--cyan)">14-Tap</div>
+          <p class="kpi-desc">共享 D3D11 + 10/14-Tap 4K &amp; 5-Tap 4K RCAS 快路径，叠加 BT.2020 ACES 色调映射</p>
         </article>
 
         <article class="spotlight-card" style="--spot-color:#f59e0b">
           <div class="kpi-label">
-            <span>全场景跳过广告</span>
-            <span class="kpi-badge amber">4-LAYER</span>
+            <span>全栈 Rust 内核突破</span>
+            <span class="kpi-badge amber">XO 0.9.0</span>
           </div>
-          <div class="kpi-num" style="color:var(--amber)">4 层</div>
-          <p class="kpi-desc">进度条章节 + 弹幕/评论空降雷达 + 字幕口播扫描 + 社区空降库，策略全自选</p>
+          <div class="kpi-num" style="color:var(--amber)">11 项</div>
+          <p class="kpi-desc">双线程异步预解、事件零轮询、Enhanced-FLV 追帧、蓝牙热插拔与 TDR 休眠自愈全落地</p>
         </article>
 
         <article class="spotlight-card" style="--spot-color:#fe2c55">
           <div class="kpi-label">
-            <span>同分辨率切集复用</span>
-            <span class="kpi-badge crimson">WARM VSR</span>
+            <span>高刷弹幕 &amp; 事件唤醒</span>
+            <span class="kpi-badge crimson">ZERO POLL</span>
           </div>
-          <div class="kpi-num" style="color:var(--crimson)">0 ms</div>
-          <p class="kpi-desc">进程级共享着色器池 + 1 槽温热 RTX 管线复用 + 三区 RAM 极速解码缓存</p>
+          <div class="kpi-num" style="color:var(--crimson)">144 Hz</div>
+          <p class="kpi-desc">高精单调时钟插值告别弹幕掉帧，Condvar 事件唤醒实现待机 0% 轮询与 4ms 级响应</p>
         </article>
 
         <article class="spotlight-card" style="--spot-color:#10b981">
           <div class="kpi-label">
             <span>单窗口原生聚合</span>
-            <span class="kpi-badge emerald">NATIVE GO</span>
+            <span class="kpi-badge emerald">10+ MODES</span>
           </div>
           <div class="kpi-num" style="color:var(--emerald)">10+</div>
-          <p class="kpi-desc">抖音、B站、YouTube、红果、TikTok、TVBox、直播与有声书一站畅看</p>
+          <p class="kpi-desc">抖音、B站、YouTube、红果、TikTok、TVBox、四平台直播与有声书一站畅看</p>
         </article>
       </div>
     </div>
@@ -216,15 +218,15 @@
             <div class="card-icon" style="color:var(--cyan);border-color:var(--cyan-border);background:var(--cyan-soft)">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M7 10l3-3 2 2 5-5"/></svg>
             </div>
-            <h3>内置显卡超分 v3 &amp; GPU 色彩护眼管线</h3>
-            <p>无需安装 mpv 或 FFmpeg：直接驱动 NVIDIA RTX VSR / Intel VSR / 通用 D3D11 硬件升频（&lt;1K 最高 4×、1K/2K 直拉 4K），并叠加自研 10-Tap 极速与 14-Tap 极致着色器；同管线零开销内置「标准 / 鲜艳通透 / 电影质感 / 深夜护眼」4 档实时调色，关闭超分也能独立生效。</p>
+            <h3>自研 Rust `xo-player 0.9.0` · 10/14-Tap 4K 超分 &amp; 真 HDR10</h3>
+            <p>Windows 端已 100% 告别旧版 Go 播放器：全局共享多线程 D3D11 设备预编译 6 套 HLSL 着色器，支持 <strong>10-Tap 极速 4K</strong>、<strong>14-Tap 旗舰 4K</strong>、<strong>5-Tap 原生 4K RCAS 快路径</strong>与 <strong>10-bit P010 HDR10/HLG → BT.709 ACES 电影级色调映射</strong>，同管线零开销叠加 4 档色彩护眼预设并支持 TDR / 休眠唤醒自愈。</p>
           </div>
           <div class="tag-list">
-            <span class="spec-tag">RTX VSR / Intel VSR</span>
-            <span class="spec-tag">10-Tap 4K 60fps</span>
-            <span class="spec-tag">14-Tap 双尺度极致</span>
-            <span class="spec-tag">左原画｜右超分对比</span>
-            <span class="spec-tag">深夜暖色滤蓝光</span>
+            <span class="spec-tag">共享 D3D11 零重建</span>
+            <span class="spec-tag">14-Tap 旗舰 4K</span>
+            <span class="spec-tag">HDR10/HLG ACES</span>
+            <span class="spec-tag">5-Tap 4K RCAS</span>
+            <span class="spec-tag">TDR 休眠唤醒自愈</span>
           </div>
         </article>
 
@@ -233,13 +235,13 @@
             <div class="card-icon" style="color:var(--amber);border-color:var(--amber-border);background:var(--amber-soft)">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
             </div>
-            <h3>四层全场景智能跳过广告</h3>
-            <p>进度条有章节标记本地 0ms 识别；博主没标进度条也能通过弹幕热度尖峰、热评空降坐标与字幕口播话术精准揪出恰饭段。每层开关与跳过策略全由你自由选择，跳完自带 5 秒一键撤销。</p>
+            <h3>四层全场景跳过广告 &amp; 极客诊断 OSD</h3>
+            <p>进度条章节标记、弹幕/热评空降雷达、WinRT OCR 字幕口播与社区空降库四层齐发，跳完 5 秒可撤销；按 <code class="mono">Ctrl+Shift+D</code> 随时呼出极客性能诊断浮层，实时查看渲染 FPS、丢帧、DXVA/HDR 格式、GPU 毫秒耗时、预解队列与 A/V 同步偏差。</p>
           </div>
           <div class="tag-list">
-            <span class="spec-tag">有标记章节广告</span>
-            <span class="spec-tag">无标记弹幕雷达</span>
-            <span class="spec-tag">自定义广告词库</span>
+            <span class="spec-tag">四层全场景去广告</span>
+            <span class="spec-tag">WinRT OCR 字幕</span>
+            <span class="spec-tag">Ctrl+Shift+D 诊断 OSD</span>
             <span class="spec-tag">作者片头记忆</span>
           </div>
         </article>
@@ -283,14 +285,14 @@
             <div class="card-icon" style="color:var(--emerald);border-color:var(--emerald-border);background:var(--emerald-soft)">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
             </div>
-            <h3>三区 RAM 极速解码与高帧流畅同步</h3>
-            <p>自研 <code class="mono">rangeStream</code> 首部 256 KiB / 尾部 512 KiB <code class="mono">moov</code> / 滑窗三区内存缓存 + 64 KiB 首包瞬发拆流，配合 24/25/30/50/60/90/120fps 半帧精确同步与 4 槽防丢帧环形缓冲，拖动进度条与刷视频零卡顿。</p>
+            <h3>双线程异步预解、事件唤醒与 Enhanced-FLV 直播</h3>
+            <p>独立 <code class="mono">xo-decode</code> 线程配合 6 槽私享 GPU 预备池提前解码 4 帧视频与 20 块音频，Go 渲染端通过 Rust Condvar 零轮询唤醒；原生支持 Enhanced-FLV（HEVC <code class="mono">hvc1</code> / AV1 <code class="mono">av01</code>）与 HLS 内存喂流、CDN 指数退避断流自愈及 1.06× 无感追帧，长按快进与 `-5s` 快退均精准不卡顿。</p>
           </div>
           <div class="tag-list">
-            <span class="spec-tag">首帧 4ms 唤醒</span>
-            <span class="spec-tag">4× MP4 拆流吞吐</span>
-            <span class="spec-tag">24–120fps 精准同步</span>
-            <span class="spec-tag">智能零裁剪无黑边</span>
+            <span class="spec-tag">双线程异步预解</span>
+            <span class="spec-tag">Condvar 零轮询</span>
+            <span class="spec-tag">Enhanced-FLV 4K 直播</span>
+            <span class="spec-tag">WSOLA 2s 低延迟追帧</span>
           </div>
         </article>
 
@@ -299,14 +301,14 @@
             <div class="card-icon" style="color:var(--cyan);border-color:var(--cyan-border);background:var(--cyan-soft)">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
             </div>
-            <h3>发烧级音频 EQ、弹幕智能合并与高阶操控</h3>
-            <p>内置 10 段均衡器与顶级调音预设；长按方向键倍速播放保持人声原调不变尖；支持按作者记住倍速、逐帧微调（<code class="mono">, / .</code>）、一键无损截图（<code class="mono">Shift+S</code>）、A-B 片段循环、睡眠定时与重复弹幕智能合并（显示 <code class="mono">×N</code>）。</p>
+            <h3>WASAPI 响度均衡、热插拔自愈与 144Hz 丝滑弹幕</h3>
+            <p>内置 10 段 EQ、WSOLA 原声保调倍速与 <strong>Auto-Level 动态 RMS 响度均衡</strong>，插拔耳机或切换蓝牙音箱毫秒级自动重建不断流；高刷单调插值时钟让弹幕在 144Hz/240Hz 屏上丝滑移动，底部升级为悬浮居中发弹幕、精简工具箱与带 <code class="mono">0:00 - X:XX</code> 时长胶囊的精细进度条。</p>
           </div>
           <div class="tag-list">
-            <span class="spec-tag">10段 EQ 预设</span>
-            <span class="spec-tag">长按加速原声保调</span>
-            <span class="spec-tag">弹幕合并 ×N</span>
-            <span class="spec-tag">浏览器式多标签页</span>
+            <span class="spec-tag">Auto-Level 响度均衡</span>
+            <span class="spec-tag">耳机/蓝牙热插拔自愈</span>
+            <span class="spec-tag">144Hz 丝滑弹幕</span>
+            <span class="spec-tag">0:00-X:XX 进度胶囊</span>
           </div>
         </article>
       </div>
@@ -410,11 +412,11 @@
               <button class="keycap" type="button" data-kbd="Space × 2" data-title="❤️ 双击空格无停顿点赞" data-sub="智能区分单击暂停与双击点赞，绝不再出现先停顿再点赞的割裂感">
                 <kbd>Space×2</kbd><span>无停顿点赞</span>
               </button>
-              <button class="keycap" type="button" data-kbd="Hold →" data-title="⚡ 长按 2.0× 原声保调加速" data-sub="原子级 SetSpeedAndPitch 同步锁调，人声自然不尖锐，松手秒回原速">
-                <kbd>长按 →</kbd><span>保调快进</span>
+              <button class="keycap" type="button" data-kbd="Hold →" data-title="⚡ 长按 2.5× 零卡顿原声保调加速" data-sub="Rust 时钟无缝重锚 + 6 槽异步 GPU 预解池，按下加速与松手回常速丝滑无停顿，人声自然不变尖">
+                <kbd>长按 →</kbd><span>丝滑保调加速</span>
               </button>
-              <button class="keycap" type="button" data-kbd="Shift + K" data-title="⚡ 一键快跳恰饭 (+30s / 下一章)" data-sub="若身处广告段直接跳至结尾，否则跳下一章节或 +30s，5 秒可撤销">
-                <kbd>Shift+K</kbd><span>快跳恰饭</span>
+              <button class="keycap" type="button" data-kbd="Ctrl+Shift+D" data-title="📊 极客性能诊断 OSD 已开启" data-sub="实时透出 xo-player 0.9.0 渲染 FPS、掉帧、DXVA/HDR 格式、GPU 耗时、4 帧队列与 A/V 同步偏差">
+                <kbd>Ctrl+Shift+D</kbd><span>极客诊断 OSD</span>
               </button>
               <button class="keycap" type="button" data-kbd=", / ." data-title="🎞 逐帧精准微调 (±1 帧)" data-sub="自动匹配片源 24/30/60fps 帧间隔，暂停逐帧检视高光细节">
                 <kbd>, / .</kbd><span>逐帧步进</span>
@@ -500,9 +502,9 @@
           <div class="chart-header">
             <div>
               <h3>视频切集首帧渲染延迟演进</h3>
-              <p>从 v0.3.46 到 v0.3.51，通过三区 RAM 缓存 + 0ms 共享着色器 + 温热 VSR 复用下降 90%</p>
+              <p>从 v0.3.46 到 xo-player 0.9.0，通过共享 D3D11 + 双线程异步预解 + Condvar 事件唤醒下降 93%</p>
             </div>
-            <span class="kpi-badge cyan">-90% LATENCY</span>
+            <span class="kpi-badge cyan">-93% LATENCY</span>
           </div>
           <div class="chart-svg-wrap">
             <div id="chart-lat"></div>
@@ -559,24 +561,24 @@
           </div>
           <div class="changelog-list">
             <div class="cl-item">
+              <div class="cl-head"><span class="cl-ver">v0.3.72</span><span class="cl-date">2027-01-02</span></div>
+              <p>自研 Rust 播放内核跃升至 xo-player 0.9.0（11 项底层优化全落地）：共享 D3D11 + 14-Tap 旗舰 4K / 5-Tap 4K RCAS、真 10-bit HDR10/HLG ACES 色调映射、双线程异步 6 槽预解、Condvar 零轮询唤醒、Enhanced-FLV 4K 直播与 WSOLA 追帧、蓝牙热插拔 &amp; TDR 休眠自愈、Auto-Level 响度均衡、Ctrl+Shift+D 极客诊断 OSD、144Hz 弹幕与精准无卡顿快退/长按加速。</p>
+            </div>
+            <div class="cl-item">
+              <div class="cl-head"><span class="cl-ver">v0.3.71</span><span class="cl-date">2027-01-01</span></div>
+              <p>升级 144Hz 高刷插值弹幕时钟告别弹幕掉帧；大幅加速直播与点播起播解析并消除直播周期卡顿；底部升级悬浮居中发弹幕、精简工具箱与进度条 0:00-X:XX 胶囊时长显示。</p>
+            </div>
+            <div class="cl-item">
+              <div class="cl-head"><span class="cl-ver">v0.3.70</span><span class="cl-date">2027-01-01</span></div>
+              <p>Windows 端彻底移除旧版 Go mfEngine，100% 切换自研 Rust xo-player；接入 HLS/FLV 内存喂流与 B 站/YouTube 双轨 DASH，修复 4K/P010/BGRX 黑屏与抖音直播封面卡死问题。</p>
+            </div>
+            <div class="cl-item">
               <div class="cl-head"><span class="cl-ver">v0.3.52</span><span class="cl-date">2026-12-27</span></div>
               <p>免 AI 三层字幕检测（平台官方字幕直取 + Windows WinRT 原生硬字幕 OCR 识别与全片快扫）、全新非液态玻璃官网与 Cloudflare R2 全球满速更新源接入。</p>
             </div>
             <div class="cl-item">
               <div class="cl-head"><span class="cl-ver">v0.3.51</span><span class="cl-date">2026-12-27</span></div>
               <p>四层全场景智能跳过广告（有标记+无标记）、GPU 色彩与深夜护眼预设、按作者记倍速、逐帧微调、高清截图、Smooth SMTC 品牌 Logo 适配。</p>
-            </div>
-            <div class="cl-item">
-              <div class="cl-head"><span class="cl-ver">v0.3.50</span><span class="cl-date">2026-12-27</span></div>
-              <p>修复非 8 对齐流黑屏加载、0ms 温热 RTX VSR 管线复用、4× MP4 拆流吞吐，全面升级深浅模式对比度。</p>
-            </div>
-            <div class="cl-item">
-              <div class="cl-head"><span class="cl-ver">v0.3.48 – v0.3.49</span><span class="cl-date">2026-12-27</span></div>
-              <p>重铸 10-Tap 4K 与 14-Tap 极致 GPU 超分着色器（清晰度 4.75×），上线三区 RAM 解码缓存与 3 档目标分辨率。</p>
-            </div>
-            <div class="cl-item">
-              <div class="cl-head"><span class="cl-ver">v0.3.46 – v0.3.47</span><span class="cl-date">2026-12-26</span></div>
-              <p>引力场三环轨道与观看历史 EvilCharts 仪表盘大升级；修复长按加速变调实现原子级原声保调。</p>
             </div>
           </div>
         </div>

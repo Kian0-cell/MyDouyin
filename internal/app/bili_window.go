@@ -1290,10 +1290,21 @@ func (bw *biliWindow) registerShortcuts(c *ui.Context, root ui.Element, blocked 
 			c.OnShortcut(k.mods, k.key, back)
 		}
 		forward := func() {
+			_ = anyKeyDown(c, a.bound(actSeekForward).combos)
 			if !c.ShortcutRepeated() && !bw.fwd.held {
 				bw.fwd.held = true
 				bw.fwd.downAt = c.Now()
 				c.After(boostHoldDelay)
+				return
+			}
+			if c.ShortcutRepeated() && !bw.fwd.held && !bw.fwd.boosted && !bp.finished && a.holdForward == holdBoost {
+				bw.fwd.held = true
+				bw.fwd.downAt = c.Now().Add(-boostHoldDelay)
+				bw.fwd.boosted = true
+				bw.applyRate()
+				if bp.paused {
+					a.biliTogglePlayFor(bp)
+				}
 			}
 		}
 		for _, k := range a.bound(actSeekForward).combos {

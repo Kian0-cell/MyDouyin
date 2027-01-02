@@ -192,37 +192,37 @@
 
     const states = {
       vsr: {
-        badge: "GPU · 4K 60fps",
-        title: "RTX VSR + 14-Tap RCAS 超分引擎",
-        sub: "硬件升频叠加 2D Hessian 边缘收细与噪声死区重建，清晰度提升 4.75× 且零砂纸颗粒。",
-        chips: ["1080P→4K", "<0.8ms", "0ms 温热复用"],
+        badge: "RUST · 4K HDR10",
+        title: "Rust 14-Tap 旗舰 4K + HDR10 ACES",
+        sub: "全局共享 D3D11 设备预编译 6 套 HLSL 着色器，10/14-Tap 4K 超分叠加 10-bit PQ/HLG → BT.709 ACES 电影级色调映射。",
+        chips: ["14-Tap 旗舰 4K", "5-Tap 4K RCAS", "HDR10/HLG ACES"],
         rgb: [6, 182, 212],
         hex: "#06b6d4",
         speed: 1.25
       },
       adskip: {
-        badge: "SHIELD · 4-LAYER",
-        title: "四层全场景跳过广告引擎",
-        sub: "同时识别进度条章节标记与无标记口播恰饭（弹幕/热评空降坐标 + 字幕扫描），自动跳过且 5 秒可撤销。",
-        chips: ["章节+弹幕", "评论+字幕", "社区库联动"],
+        badge: "ASYNC · ZERO POLL",
+        title: "双线程异步预解 & Enhanced-FLV 直播",
+        sub: "独立 xo-decode 线程配合 6 槽 GPU 预备池预解 4 帧，Condvar 零轮询唤醒；原生支持 HEVC/AV1 4K 直播断流自愈与 1.06× 无感追帧。",
+        chips: ["6槽异步预解", "Condvar 零轮询", "Enhanced-FLV 追帧"],
         rgb: [245, 158, 11],
         hex: "#f59e0b",
         speed: 1.5
       },
       smooth: {
-        badge: "SMTC · SMOOTH",
-        title: "Windows SMTC & Smooth 原生适配",
-        sub: "主动通过 WinRT 推送高清 PNG 品牌 Logo 与视频封面，Smooth 悬浮卡片彻底告别灰色 X 并自动提取主题色。",
-        chips: ["PNG 品牌 Logo", "WebP 自动转码", "多媒体键同步"],
+        badge: "SHIELD · SMTC",
+        title: "四层去广告 + Smooth SMTC & 诊断 OSD",
+        sub: "章节/弹幕/热评/WinRT OCR 字幕四层去广告，推送高清 PNG Logo 适配 Smooth 卡片，Ctrl+Shift+D 随时查看实时性能 OSD。",
+        chips: ["四层去广告", "Smooth PNG Logo", "Ctrl+Shift+D OSD"],
         rgb: [254, 44, 85],
         hex: "#fe2c55",
         speed: 1.0
       },
       audio: {
-        badge: "AUDIO · 10-BAND",
-        title: "10 段顶级 EQ 与原声保调倍速",
-        sub: "内置影院/人声/Hi-Fi 等预设一键切换，长按方向键 2.0×/3.0× 加速保持人声原调不尖锐。",
-        chips: ["10段均衡器", "WSOLA 保调", "按作者记倍速"],
+        badge: "WASAPI · AUTO-HEAL",
+        title: "WASAPI 响度均衡、保调倍速与热插拔自愈",
+        sub: "内置 10 段 EQ、WSOLA 保调变速与 Auto-Level 动态 RMS 响度均衡；插拔耳机/切蓝牙与显卡 TDR 休眠唤醒均自动无感重建。",
+        chips: ["Auto-Level 均衡", "蓝牙热插拔自愈", "TDR 唤醒自愈"],
         rgb: [139, 92, 246],
         hex: "#8b5cf6",
         speed: 1.35
@@ -260,10 +260,10 @@
 
     // Interactive Q&A prompt explorer
     const qaAnswers = {
-      ad: "<strong>四层去广告原理：</strong>第 1 层本地扫描进度条章节（0 延迟）；第 2 层用弹幕密度尖峰 + 评论「空降 02:35」时间码定位无标记恰饭；第 3 层扫字幕带货话术；第 4 层打通 B站/YouTube 社区空降库，所有策略全由你自由选择。",
-      vsr: "<strong>内置超分为什么更清晰？</strong>无需安装 mpv 或 FFmpeg：直接调用显卡 RTX/Intel/D3D11 硬件升频，再经 10-Tap/14-Tap 2D Hessian 边缘收细与全向 RCAS 重建，并支持标准/鲜艳/电影/深夜护眼 4 档色彩预设。",
-      smooth: "<strong>为什么能适配 fursonek/smooth？</strong>XoDouyin 在 Windows SMTC 通道主动构造 WinRT PNG 位图流，默认推送品牌 Logo（也可切换当前模式 Logo 或视频封面），让 Smooth 立即显示高清图标并自动取色。",
-      speed: "<strong>零 Electron 有多轻快？</strong>全栈纯 Go + 原生硬件解码（Media Foundation / AVFoundation），三区 RAM 缓存预读 moov、首包 64 KiB 即播、同分辨率切视频 0ms 复用 RTX 管线。"
+      vsr: "<strong>14-Tap 旗舰 4K 与真 HDR10 原理：</strong>自研 Rust <code class='mono'>xo-player 0.9.0</code> 复用全局共享多线程 D3D11 设备，零拷贝接收 DXVA NV12/P010 硬解帧，解析 BT.2020 + ST.2084 PQ / HLG 元数据走 ACES 电影级色调映射，再经 10/14-Tap 超分或原生 4K 5-Tap RCAS 直出。",
+      speed: "<strong>双线程异步预解与零轮询有多快？</strong>独立 <code class='mono'>xo-decode</code> 线程提前解码并 GPU 预备 4 帧视频与 20 块音频；Go 端通过 Rust <code class='mono'>XoPlayerSessionWait</code> Condvar 事件驱动唤醒，待机 0% 轮询 CPU，长按 2.5× 加速与 -5s 快退均精准丝滑。",
+      ad: "<strong>Enhanced-FLV 4K 直播为何不断流不积压？</strong>内置纯 Rust 内存喂流器直接解析 AVC / HEVC (<code class='mono'>hvc1</code>) / AV1 (<code class='mono'>av01</code>) 与 HLS，断连自动指数退避重连，并按缓冲水位动态微调 WSOLA 速率（1.06×/0.96×）稳住 2 秒低延迟。",
+      smooth: "<strong>拔耳机或合盖休眠黑屏怎么解决？</strong>WASAPI 捕获 <code class='mono'>AUDCLNT_E_DEVICE_INVALIDATED</code> 毫秒级自动重建音频输出，D3D11 捕获 <code class='mono'>GetDeviceRemovedReason()</code> 自动重建共享 GPU 上下文，切蓝牙、拔耳机、休眠唤醒全程 0 中断。"
     };
     const chatLog = document.getElementById("orb-chat-log");
     let typingTimer = null;
@@ -659,10 +659,10 @@
           "智能弹幕合并去重、直播间发弹幕、评论动图与作者主页一键直达"
         ],
         specs: [
-          ["解码引擎", "原生 Media Foundation / AVF"],
-          ["超分管线", "10/14-Tap 4K RCAS"],
-          ["网络链路", "国内直连 + 边缘预热"],
-          ["桌面集成", "Smooth SMTC Logo 适配"]
+          ["解码引擎", "Rust xo-player 0.9.0 / AVF"],
+          ["超分管线", "10/14-Tap 4K + HDR10 ACES"],
+          ["弹幕与操控", "144Hz 弹幕 + 0:00-X:XX 胶囊"],
+          ["桌面集成", "Smooth SMTC + Ctrl+Shift+D"]
         ]
       },
       bili: {
@@ -676,10 +676,10 @@
           "支持听视频后台模式、按 UP 主记住专属倍速、多窗口并排看番"
         ],
         specs: [
-          ["最高规格", "4K 60fps / 120fps"],
-          ["弹幕系统", "Protobuf 分段 + 合并去重"],
-          ["空降引擎", "SponsorBlock + 弹幕雷达"],
-          ["网络链路", "国内直连 + CDN 优选"]
+          ["播放引擎", "Rust 双轨 DASH 同步硬解"],
+          ["最高规格", "4K 60/120fps + 真 HDR10"],
+          ["弹幕系统", "144Hz 插值 + 分段合并去重"],
+          ["空降引擎", "SponsorBlock + 弹幕雷达"]
         ]
       },
       youtube: {
@@ -762,9 +762,9 @@
         ],
         specs: [
           ["聚合平台", "抖音 / B站 / 虎牙 / 斗鱼 / Twitch"],
-          ["观赛模式", "多路分屏 + 独立音量"],
-          ["交互体验", "全屏右侧极速换台抽屉"],
-          ["数据迁移", "关注列表支持导出同步"]
+          ["流封装", "Enhanced-FLV (HEVC/AV1) + HLS"],
+          ["弱网自愈", "指数退避重连 + 1.06× 无感追帧"],
+          ["交互体验", "多路分屏 + 右侧极速换台抽屉"]
         ]
       },
       audio: {
@@ -864,16 +864,16 @@
       });
     }
 
-    // Chart 2: Decode & Switch Latency Curve (v0.3.46 -> v0.3.51)
+    // Chart 2: Decode & Switch Latency Curve (v0.3.46 -> xo-player 0.9.0)
     const c2 = document.getElementById("chart-lat");
     const tip2 = document.getElementById("tip-lat");
     if (c2) {
       const pts = [
-        { ver: "v0.3.46", ms: 185, note: "旧版冷切换" },
-        { ver: "v0.3.48", ms: 120, note: "10-Tap GPU 重构" },
+        { ver: "v0.3.46", ms: 185, note: "旧版 Go 冷切换" },
         { ver: "v0.3.49", ms: 46, note: "三区 RAM + 共享着色器" },
-        { ver: "v0.3.50", ms: 20, note: "0ms VSR 温热复用 + 4× Split" },
-        { ver: "v0.3.51", ms: 18, note: "全场景去广告 + 零开销色彩管线" }
+        { ver: "v0.3.52", ms: 20, note: "0ms 温热 VSR + WinRT OCR" },
+        { ver: "v0.3.70", ms: 16, note: "100% 纯 Rust xo-player 接管" },
+        { ver: "xo 0.9.0", ms: 12, note: "共享 D3D11 + 双线程异步 + 事件零轮询" }
       ];
       const W = 460, H = 200, padL = 40, padB = 34, padT = 18, padR = 22;
       const plotW = W - padL - padR, plotH = H - padT - padB;

@@ -31,7 +31,10 @@ func nativePlayerSessionSetRateMilli(_ uint64, _ uint32)     {}
 func nativePlayerSessionSetVolumeMilli(_ uint64, _ uint32)   {}
 func nativePlayerSessionSetMuted(_ uint64, _ bool)           {}
 func nativePlayerSessionSetLoop(_ uint64, _ bool)            {}
-func nativePlayerSessionPoll(_ uint64, _ *FramePacket) bool  { return false }
+func nativePlayerSessionPoll(_ uint64, _ *FramePacket) bool { return false }
+func nativePlayerSessionWait(_, _ uint64, _, _ uint32, _ *FramePacket) (bool, bool) {
+	return false, false
+}
 func nativePlayerSessionReadBack(_ uint64, _ []byte) (int, int, int, bool) {
 	return 0, 0, 0, false
 }

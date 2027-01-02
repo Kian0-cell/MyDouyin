@@ -335,10 +335,81 @@ impl WsolaTempo {
     }
 }
 
-/// Complete real-time audio processing chain combining WSOLA tempo + 10-band EQ + volume limiter.
+/// EBU R128-inspired real-time dynamic RMS loudness normalizer + soft compressor (`#9`).
+/// Smoothly evens out volume swings between quiet and loud short videos / live rooms
+/// without pumping or clipping (targets ~-16 LUFS / 0.16 RMS, max +12 dB boost).
+pub struct LoudnessNormalizer {
+    pub enabled: bool,
+    target_rms: f32,
+    rms_sq_env: f32,
+    current_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    env_coeff: f32,
+}
+
+impl LoudnessNormalizer {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(8_000)) as f32;
+        Self {
+            enabled: false,
+            target_rms: 0.16, // ~ -16 dBFS / LUFS sweet spot
+            rms_sq_env: 0.16 * 0.16,
+            current_gain: 1.0,
+            // Fast downward attack (~15ms) catches sudden loud bursts; gentle upward release (~450ms) avoids pumping.
+            attack_coeff: (-1.0 / (0.015 * sr)).exp(),
+            release_coeff: (-1.0 / (0.45 * sr)).exp(),
+            env_coeff: (-1.0 / (0.25 * sr)).exp(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rms_sq_env = self.target_rms * self.target_rms;
+        self.current_gain = 1.0;
+    }
+
+    pub fn current_gain_db(&self) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        20.0 * self.current_gain.max(1e-4).log10()
+    }
+
+    pub fn process_in_place(&mut self, interleaved: &mut [f32]) {
+        if !self.enabled || interleaved.is_empty() {
+            return;
+        }
+        let frames = interleaved.len() / 2;
+        for f in 0..frames {
+            let l = interleaved[f * 2];
+            let r = interleaved[f * 2 + 1];
+            let sq = 0.5 * (l * l + r * r);
+            self.rms_sq_env = self.env_coeff * self.rms_sq_env + (1.0 - self.env_coeff) * sq;
+            let rms = self.rms_sq_env.sqrt();
+            // Gate near-silence (< -48 dBFS) so background noise floor is never boosted!
+            let desired = if rms > 0.004 {
+                (self.target_rms / rms).clamp(0.20, 3.98) // -14 dB .. +12 dB
+            } else {
+                1.0
+            };
+            let coeff = if desired < self.current_gain {
+                self.attack_coeff
+            } else {
+                self.release_coeff
+            };
+            self.current_gain = coeff * self.current_gain + (1.0 - coeff) * desired;
+            interleaved[f * 2] = soft_limit((l * self.current_gain) as f64) as f32;
+            interleaved[f * 2 + 1] = soft_limit((r * self.current_gain) as f64) as f32;
+        }
+    }
+}
+
+/// Complete real-time audio processing chain combining WSOLA tempo + 10-band EQ +
+/// Auto-Level loudness normalizer + soft limiter.
 pub struct AudioDspChain {
     pub eq: TenBandEq,
     pub tempo: WsolaTempo,
+    pub loudness: LoudnessNormalizer,
     pub volume: f32,
 }
 
@@ -347,12 +418,14 @@ impl AudioDspChain {
         Self {
             eq: TenBandEq::new(sample_rate, channels, EqConfig::default()),
             tempo: WsolaTempo::new(sample_rate, channels, 1.0),
+            loudness: LoudnessNormalizer::new(sample_rate),
             volume: 1.0,
         }
     }
 
     pub fn process(&mut self, interleaved: &[f32]) -> Vec<f32> {
         let mut out = self.tempo.process(interleaved);
+        self.loudness.process_in_place(&mut out);
         self.eq.process_in_place(&mut out, self.volume);
         out
     }
@@ -441,5 +514,36 @@ mod tests {
         assert_eq!(harman.preamp_db, -1.5);
         assert_eq!(harman.bands[0], 3.5);
         assert_eq!(harman.bands[7], 3.0);
+    }
+
+    #[test]
+    fn loudness_normalizer_boosts_quiet_and_tames_loud_signals() {
+        let sr = 48_000u32;
+        let frames = 48_000usize; // 1.0 s
+        let make_sine = |amp: f32| -> Vec<f32> {
+            let mut pcm = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = amp * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            pcm
+        };
+
+        let mut norm_q = LoudnessNormalizer::new(sr);
+        norm_q.enabled = true;
+        let mut quiet = make_sine(0.05);
+        let q_before = rms(&quiet[frames..]);
+        norm_q.process_in_place(&mut quiet);
+        let q_after = rms(&quiet[frames..]);
+        assert!(q_after > q_before * 2.0, "expected quiet signal boosted: {q_before:.4} -> {q_after:.4}");
+
+        let mut norm_l = LoudnessNormalizer::new(sr);
+        norm_l.enabled = true;
+        let mut loud = make_sine(0.85);
+        let l_before = rms(&loud[frames..]);
+        norm_l.process_in_place(&mut loud);
+        let l_after = rms(&loud[frames..]);
+        assert!(l_after < l_before * 0.5, "expected loud signal attenuated: {l_before:.4} -> {l_after:.4}");
     }
 }

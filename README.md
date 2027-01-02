@@ -28,11 +28,11 @@
 
 **简体中文** · [English](README.en.md)
 
-[![最新版本](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![最新版本](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![Xo Rust Engine](https://img.shields.io/badge/Xo%20Rust-xo--player%200.9.0-dea584?style=flat-square&logo=rust&logoColor=white) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[下载最新版](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [端侧兼容矩阵](#端侧与平台兼容矩阵) · [模式目录与详细文档](#内置模式与插件导航目录) · [安装与部署](#快速下载与安装) · [全局特性](#全局能力与快捷键概览) · [性能实测](#性能与资源占用亮点) · [更新日志](CHANGELOG.md) · [路线图](ROADMAP.md)
+**[官网与在线实验室](https://xodouyin.pages.dev/)** · **[下载最新版](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [自研 Rust 内核](#自研-rust-xo-core-与-xo-player-090-播放内核) · [端侧兼容矩阵](#端侧与平台兼容矩阵) · [模式目录](#内置模式与插件导航目录) · [安装与部署](#快速下载与安装) · [全局特性](#全局能力与快捷键概览) · [性能实测](#性能与资源占用亮点) · [更新日志](CHANGELOG.md)
 
 <br>
 
@@ -40,7 +40,7 @@
 
 </div>
 
-**XoDouyin** 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**，并提供深度适配 **iOS 26 Liquid Glass** 的原生 SwiftUI 客户端。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp，视频直走系统硬件解码管线，国内平台直连与海外代理自动隔离。
+**XoDouyin** 采用 **Go + [MyGo](https://github.com/egoist/mygo) 原生桌面外壳 + 自研 Rust 内核（`xo-core` + `xo-player 0.9.0`）** 架构，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**，并提供深度适配 **iOS 26 Liquid Glass** 的原生 SwiftUI 客户端。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp；Windows 端现已全面切换为 **100% 纯 Rust `xo-player 0.9.0` 音视频管线**（原生 DXVA 硬解 + D3D11 10/14-Tap 4K 超分 + 真 10-bit HDR10/HLG ACES 色调映射 + WASAPI 10 段 EQ/保调变速/响度均衡），国内平台直连与海外代理自动隔离。
 
 > [!IMPORTANT]
 > XoDouyin 是个人开源增强项目，与抖音、红果短剧、番茄小说、TikTok、字节跳动、哔哩哔哩、YouTube / Google、人人视频、虎牙直播、斗鱼直播及喜马拉雅没有任何官方关联。所有数据仅存于本地，零遥测收集；请仅使用个人账号并遵守对应平台条款。
@@ -53,7 +53,7 @@
 
 | 端侧 / 平台 | 架构与系统要求 | 界面与解码管线 | 详细说明 |
 | --- | --- | --- | --- |
-| **Windows 桌面端** | Windows 10 / 11（`x64` / `ARM64`） | Media Foundation + D3D11 硬解（无 FFmpeg），内置免外置播放器 **D3D11 硬件超分（RTX VSR / Intel VSR / 通用高质量）+ GPU FidelityFX CAS 1K/2K→4K 实时升频与状态徽章**、自定义左上角品牌名与后台 0% GPU 省电 | [全局与诊断](guides/global-and-shortcuts.md) |
+| **Windows 桌面端** | Windows 10 / 11（`x64` / `ARM64`） | **100% 纯 Rust 自研 `xo-player 0.9.0`**（DXVA 硬解 + 共享 D3D11 设备 + 双线程异步预解 + 事件驱动零轮询 + **10/14-Tap 旗舰 4K 超分 / 5-Tap 4K RCAS + 真 10-bit HDR10/HLG ACES 色调映射** + WASAPI 10 段 EQ/WSOLA 保调变速/Auto-Level 响度均衡/热插拔自愈 + TDR 唤醒自愈 + `Ctrl+Shift+D` 极客诊断 OSD），零 FFmpeg 依赖，后台 0% GPU 省电 | [自研内核文档](xo/README.md) · [全局与诊断](guides/global-and-shortcuts.md) |
 | **macOS 桌面端** | macOS 13 Ventura 及以上（`Apple Silicon` / `Intel`） | AVFoundation 原生零写盘硬解（1080p 约 65 MB），支持自定义左上角品牌名与应用内增量更新 | [全局与 FAQ](guides/global-and-shortcuts.md) |
 | **Linux 桌面端** | `x86_64` 发行版包或源码编译（实验性） | MyGo（OpenGL）+ GStreamer（VA-API / NVDEC）+ WebKitGTK 4.1 | [Linux 源码构建](guides/global-and-shortcuts.md#五linux-从源码编译与运行实验性) |
 | **iOS 原生端（iPhone / iPad）** | iOS 17.0+ / 深度适配 **iOS 26 Liquid Glass**（`arm64` 未签名 IPA，支持自签 / TrollStore） | SwiftUI 原生液态玻璃界面 + 内嵌 Go 核心（`libmydouyincore.a`）+ AVPlayer 原生硬解，支持抖音 / B 站 / 红果 / TVBox、原画直播、全平台引力场、动态表情/实况评论图、系统分享、离线刷屏与国内 DoH/DNS 加速 | [iOS 源码与构建](ios/) · [Releases 下载](https://github.com/Kian0-cell/MyDouyin/releases/latest) |
@@ -83,12 +83,26 @@
 
 ---
 
+## 自研 Rust `xo-core` 与 `xo-player 0.9.0` 播放内核
+
+Windows 桌面端已彻底移除旧版 Go `mfEngine`，全部点播、直播、B 站/YouTube 双轨 DASH、HLS（`.m3u8`）、Enhanced-FLV 与本地文件统一由自研 Rust 动态库 **`xo_core.dll`（`xo-player 0.9.0`）** 驱动（详见 [xo/README.md](xo/README.md)）：
+
+| 维度 | 底层突破（`xo-player 0.9.0` 全 11 项优化） | 观影体验收益 |
+| --- | --- | --- |
+| **画质与超分** | 进程级共享多线程 D3D11 设备（`#1`）、**10-Tap 极速 4K / 14-Tap 旗舰 4K / 5-Tap 原生 4K RCAS 快路径**（`#2`）、**真 10-bit HDR10（PQ）/ HLG → BT.709 ACES 电影级色调映射**（`#7`） | 切视频零重建 GPU、4K HDR 色彩通透不过曝不死黑、支持 4 档 GPU 护眼/电影预设 |
+| **解码与调度** | **双线程异步预解流水线**（`xo-decode` 独立线程 + 6 槽私享 GPU 预备池 + 4 帧视频 / 20 块音频预解队列，`#3`）+ **Condvar 事件驱动零轮询唤醒**（`#4`）+ **GOP 精准快跳 Seek & 无卡顿长按倍速时钟重锚** | 2K/4K 60fps 与长按 `→` 2.5×/3.0× 加速丝滑零掉帧，`-5s/+5s` 精准落帧不回弹，待机 0% 轮询 CPU |
+| **直播与弱网** | **Enhanced-FLV（HEVC `hvc1` / AV1 `av01`）+ HLS 内存喂流器**（`#6`）、**CDN 指数退避无缝自愈重连** + **LiveBytePipe 水位自适应 WSOLA 无感追帧**（`1.00× ↔ 1.06× / 0.96×`，`#5`） | 抖音 / B 站 / 聚合直播 4K 蓝光原画直出，弱网断连无黑屏，直播延迟稳定在 2 秒左右且不跳画不变声 |
+| **音频与健壮性** | **WASAPI 10 段 EQ + WSOLA 原声保调变速 + Auto-Level 动态 RMS 响度均衡**（`#9`）+ **耳机/蓝牙热插拔毫秒级自愈**（`#8`）+ **D3D11 TDR / 休眠唤醒自动重建自愈**（`#10`） | 刷短视频音量始终平稳舒适，切蓝牙/拔耳机 0 中断，合盖休眠唤醒告别黑屏 |
+| **交互与诊断** | **高刷插值 144Hz/240Hz 丝滑弹幕** + **悬浮居中发弹幕与极简底部控条** + **全新进度条与 `0:00 - X:XX` 胶囊时长徽章** + **`Ctrl+Shift+D` 极客性能诊断 OSD**（`#11`） | 弹幕无掉帧拖影、进度微调更顺手，实时透出渲染 FPS、掉帧、DXVA 格式、GPU 耗时、队列深度与 A/V 偏差 |
+
+---
+
 ## XoDouyin 独家增强功能与自定义玩法
 
-- **免外置播放器 · Windows 内置 D3D11 硬件超分 + GPU FidelityFX CAS（1K/2K→4K）**：自动识别 NVIDIA RTX VSR / Intel VSR / 通用高质量 VideoProcessor，覆盖 480P / 720P / 1080P（2×）与 2K 1440P（1.5×）全分辨率实时升频至 4K，叠加内置 HLSL GPU FidelityFX CAS 自适应锐化（柔和 / 标准 / 强劲三档实时切换，`<16ms` 生效）。播放器右上角配有**实时超分状态徽章**（如 `RTX超分 2K→4K · CAS`），点击可现场切换强度、模式或 2K 升频开关。
-- **自定义左上角品牌名称**：默认显示 `XoDouyin`，可在 **设置 → 外观与窗口 → 左上角品牌名称** 自由改为任意名称（如 `XXDouyin`），实时生效并支持一键还原。
+- **免外置播放器 · 自研 Rust `xo-player 0.9.0` 10/14-Tap 4K 超分 + 真 HDR10/HLG 色调映射**：基于共享 D3D11 多线程设备与零拷贝 NT 共享表面，覆盖 480P / 720P / 1080P / 2K 实时升频至 4K，原生 4K 片源自动走 5-Tap RCAS 轻锐化快路径；支持 **10-Tap 极速 4K** 与 **14-Tap 旗舰 4K** 实时切换、4 档 GPU 色彩/护眼预设，右上角配有可点击的**实时超分状态胶囊**与 `Ctrl+Shift+D` **极客诊断浮层**。
+- **自定义左上角品牌名称 & 胶囊级精细 UI**：默认显示 `XoDouyin`，可在 **设置 → 外观与窗口 → 左上角品牌名称** 自由修改；底部播放栏升级为悬浮居中发弹幕、精简工具箱与带 `0:00 - X:XX` 时长胶囊的高精度进度条；设置页支持一键胶囊开关切换右侧操作栏、音量均衡与诊断浮层。
 - **iOS 26 液态玻璃原生客户端（独立直连）**：SwiftUI 液态玻璃原生界面 + 内嵌纯 Go 核心（`libmydouyincore.a`），无需电脑挂后台；支持抖音 / 红果短剧（含手机号验证码登录与自动连刷）/ B 站 / TVBox、原画质液态玻璃直播间、全平台引力场搜索、半透明液态玻璃评论区（作者头像跳转、评论图预览、动态表情包播放、实况图查看与下载）、原生系统分享与离线连刷。
-- **智能无黑边防裁切与双端播放加速**：桌面端（`0.96` 阈值）与 iOS 端（`0.95` 阈值）智能比例防裁切字幕；国内 DoH/DNS 解析加速与 512 KiB 缓冲池 + 4 帧渲染环路，缓解高码率 2K/4K 卡顿并提升起播速度。
+- **四层全场景智能跳过广告 & Windows Smooth SMTC 适配**：同时支持进度条章节、弹幕/热评空降雷达、WinRT OCR 字幕口播与社区空降库四层去广告；主动向 Windows SMTC（兼容 `fursonek/smooth`）推送高清 PNG 品牌 Logo 与视频封面。
 
 ---
 
@@ -104,9 +118,9 @@
 xattr -dr com.apple.quarantine /Applications/XoDouyin.app
 ```
 
-- **Windows 10 / 11（`x64` / `ARM64`）**：从 Releases 下载 `XoDouyin-setup-<版本>-amd64.exe` 或免安装压缩包直接运行。
+- **Windows 10 / 11（`x64` / `ARM64`）**：从 [官网 R2 极速通道](https://xodouyin.pages.dev/#download) 或 Releases 下载 `XoDouyin-setup-<版本>-amd64.exe` 或免安装压缩包直接运行。
 
-  Windows 版内置 D3D11 硬件超分与 Media Foundation 硬解，无需 FFmpeg、mpv、yt-dlp 或 HEIF 扩展；播红果短剧缺少 HEVC 解码器时在播放页点 **一键安装** 即可获取微软官方免费 HEVC 扩展。
+  Windows 版内置自研 Rust `xo_core.dll`（`xo-player 0.9.0`）全套音视频硬解、D3D11 10/14-Tap 4K 超分、HDR10/HLG 色调映射与 WASAPI 音频引擎，无需 FFmpeg、mpv、yt-dlp 或 HEIF 扩展；播红果短剧缺少 HEVC 解码器时在播放页点 **一键安装** 即可获取微软官方免费 HEVC 扩展。
 
 - **Linux（`x86_64`，实验性）**：从 Releases 下载 `.deb` / `.rpm` / `.tar.gz` 安装（依赖 GTK3、WebKitGTK 4.1 与 GStreamer 插件）。
 
@@ -159,13 +173,16 @@ mkdir -p data && chown 10001:10001 data && docker compose up -d --build
 
 ## 从源码构建与测试
 
-需要 **Go 1.27.3+**（通过 `go tool mygo` 调用内置 MyGo 工具链）：
+需要 **Go 1.27.3+**（通过 `go tool mygo` 调用内置 MyGo 工具链）；Windows 端若修改自研 Rust 内核（`xo/`）还需安装 **Rust 1.85+ (`cargo`)**：
 
 ```sh
-# 本地开发运行
+# 1. 构建并测试自研 Rust 内核与 xo-player 0.9.0（Windows）
+cd xo && cargo test -p xo-player -p xo-server -p xo-ffi && cargo build --release -p xo-ffi
+
+# 2. 本地开发运行 Go + MyGo 桌面端
 go run .
 
-# 运行单元测试与仓库不变量校验
+# 3. 运行 Go 单元测试与仓库不变量校验
 go test -short . ./internal/...
 ```
 

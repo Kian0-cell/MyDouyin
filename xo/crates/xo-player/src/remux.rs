@@ -203,6 +203,13 @@ pub struct FlvDemuxer {
 }
 
 impl FlvDemuxer {
+    /// Resets framing state for seamless HTTP-FLV CDN reconnects so the next
+    /// connection's `FLV` header and sequence headers parse cleanly.
+    pub fn reset_for_reconnect(&mut self) {
+        self.buf.clear();
+        self.header_parsed = false;
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Vec<FlvMediaFrame> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -239,31 +246,85 @@ impl FlvDemuxer {
 
             match tag_type {
                 9 if payload.len() >= 5 => {
-                    let frame_type = (payload[0] >> 4) & 0x0F;
-                    let codec_id = payload[0] & 0x0F;
-                    let avc_pkt_type = payload[1];
-                    let cts_raw = ((payload[2] as i32) << 16)
-                        | ((payload[3] as i32) << 8)
-                        | (payload[4] as i32);
-                    // Sign-extend 24-bit CTS
-                    let cts_ms = if (cts_raw & 0x80_0000) != 0 {
-                        cts_raw | !0xFF_FFFF
+                    let is_ex = (payload[0] & 0x80) != 0;
+                    if is_ex {
+                        // Enhanced-FLV (E-FLV): Douyin / Bilibili 4K HEVC (`hvc1`) / AV1 (`av01`) live streams!
+                        let frame_type = (payload[0] >> 4) & 0x07;
+                        let pkt_type = payload[0] & 0x0F;
+                        let fourcc = &payload[1..5];
+                        let codec_id = match fourcc {
+                            b"hvc1" => 12u8, // HEVC
+                            b"av01" => 13u8, // AV1
+                            b"avc1" => 7u8,  // H.264
+                            _ => 0u8,
+                        };
+                        if codec_id != 0 {
+                            match pkt_type {
+                                0 => {
+                                    // PacketTypeSequenceStart: AVCC / HVCC / av1C config record
+                                    out.push(FlvMediaFrame::VideoConfig {
+                                        codec_id,
+                                        data: payload[5..].to_vec(),
+                                    });
+                                }
+                                1 if payload.len() >= 8 => {
+                                    // PacketTypeCodedFrames: 24-bit signed CompositionTime + coded frame
+                                    let cts_raw = ((payload[5] as i32) << 16)
+                                        | ((payload[6] as i32) << 8)
+                                        | (payload[7] as i32);
+                                    let cts_ms = if (cts_raw & 0x80_0000) != 0 {
+                                        cts_raw | !0xFF_FFFF
+                                    } else {
+                                        cts_raw
+                                    };
+                                    out.push(FlvMediaFrame::VideoFrame {
+                                        codec_id,
+                                        keyframe: frame_type == 1,
+                                        dts_ms,
+                                        cts_ms,
+                                        data: payload[8..].to_vec(),
+                                    });
+                                }
+                                3 => {
+                                    // PacketTypeCodedFramesX: zero CompositionTime offset
+                                    out.push(FlvMediaFrame::VideoFrame {
+                                        codec_id,
+                                        keyframe: frame_type == 1,
+                                        dts_ms,
+                                        cts_ms: 0,
+                                        data: payload[5..].to_vec(),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
                     } else {
-                        cts_raw
-                    };
-                    if avc_pkt_type == 0 {
-                        out.push(FlvMediaFrame::VideoConfig {
-                            codec_id,
-                            data: payload[5..].to_vec(),
-                        });
-                    } else if avc_pkt_type == 1 {
-                        out.push(FlvMediaFrame::VideoFrame {
-                            codec_id,
-                            keyframe: frame_type == 1,
-                            dts_ms,
-                            cts_ms,
-                            data: payload[5..].to_vec(),
-                        });
+                        let frame_type = (payload[0] >> 4) & 0x0F;
+                        let codec_id = payload[0] & 0x0F;
+                        let avc_pkt_type = payload[1];
+                        let cts_raw = ((payload[2] as i32) << 16)
+                            | ((payload[3] as i32) << 8)
+                            | (payload[4] as i32);
+                        // Sign-extend 24-bit CTS
+                        let cts_ms = if (cts_raw & 0x80_0000) != 0 {
+                            cts_raw | !0xFF_FFFF
+                        } else {
+                            cts_raw
+                        };
+                        if avc_pkt_type == 0 {
+                            out.push(FlvMediaFrame::VideoConfig {
+                                codec_id,
+                                data: payload[5..].to_vec(),
+                            });
+                        } else if avc_pkt_type == 1 {
+                            out.push(FlvMediaFrame::VideoFrame {
+                                codec_id,
+                                keyframe: frame_type == 1,
+                                dts_ms,
+                                cts_ms,
+                                data: payload[5..].to_vec(),
+                            });
+                        }
                     }
                 }
                 8 if payload.len() >= 2 => {

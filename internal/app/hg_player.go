@@ -3341,30 +3341,24 @@ func (a *app) hgProgress(c *ui.Context, hp *hgPlayer, at, dur time.Duration) {
 				p.AnimationFrameRate(progressFPS)
 			}
 		}
-		h := float32(3)
-		if hot {
-			h = 5
-		}
-		y := r.Y + r.H/2 - h/2
-		p.Fill(ui.Rect{X: r.X - 1, Y: y - 1, W: r.W + 2, H: h + 2}, ui.RGBA(0, 0, 0, 0.25), h/2+1)
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: h}, ui.RGBA(255, 255, 255, 0.3), h/2)
-		if hot && !hp.dragging && pointer > f {
-			p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
-		}
-		p.Fill(ui.Rect{X: r.X, Y: y, W: r.W * f, H: h}, accent, h/2)
-		if hot {
-			const k = 13
-			p.Fill(ui.Rect{X: r.X + r.W*f - k/2, Y: y + h/2 - k/2, W: k, H: k}, white, k/2)
-		}
+		y, h := drawModernProgressTrack(p, r, f, pointer, hot, hp.dragging, accent)
+		drawModernProgressKnob(p, r, y, h, f, hot, accent)
 	})
-	if hot && dur > 0 && w > 0 {
+	if dur > 0 && w > 0 {
+		shownCur := at
+		if hp.dragging {
+			shownCur = time.Duration(float64(dur) * float64(hp.dragAt))
+		}
 		bar.Children(func() {
-			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			var fr *media.Frames
-			if !a.pipOn {
-				fr = hp.pb.Frames
+			progressRangePill(c, "hg-progress-range", w, pointer, hot, shownCur, dur)
+			if hot {
+				hoverAt := time.Duration(float64(dur) * float64(pointer))
+				var fr *media.Frames
+				if !a.pipOn {
+					fr = hp.pb.Frames
+				}
+				seekTipWithTotal(c, a.hg.img, fr, w, pointer, hoverAt, dur, clock(hoverAt))
 			}
-			seekTip(c, a.hg.img, fr, w, pointer, hoverAt, clock(hoverAt))
 		})
 	}
 }

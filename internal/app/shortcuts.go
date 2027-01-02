@@ -1748,11 +1748,28 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 		c.OnShortcut(k.mods, k.key, back)
 	}
 	forward := func() {
+		// Arm mygo's held-key listener immediately on the initial KeyDown frame
+		// so a release or hold transition is never missed!
+		_ = anyKeyDown(c, a.bound(actSeekForward).combos)
 		if !c.ShortcutRepeated() && !a.fwd.held {
 			a.fwd.held = true
 			a.fwd.fromPip = pip
 			a.fwd.downAt = c.Now()
 			c.After(boostHoldDelay)
+			return
+		}
+		// If OS auto-repeat fires while holding → after any transient state reset,
+		// enter long-press boost directly instead of dropping the hold!
+		if c.ShortcutRepeated() && !a.fwd.held && !a.fwd.boosted && !finished && a.holdForward == holdBoost {
+			a.fwd.held = true
+			a.fwd.fromPip = pip
+			a.fwd.downAt = c.Now().Add(-boostHoldDelay)
+			a.fwd.boosted = true
+			a.applyRate()
+			if resume := a.playPause(false, false); canResume && resume != nil {
+				resume()
+			}
+			a.redraw()
 		}
 	}
 	for _, k := range a.bound(actSeekForward).combos {
@@ -1910,6 +1927,7 @@ func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
 // and renders the live built-in GPU Super-Resolution badge in the top-right corner on Windows.
 func (a *app) boostBadge(c *ui.Context) {
 	a.superResBadge(c)
+	a.playerDiagOSD(c)
 	if !a.fwd.boosted {
 		return
 	}

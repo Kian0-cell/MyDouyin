@@ -1212,6 +1212,7 @@ type PlayerConfig struct {
 	EQ                  PlayerEQConfig       `json:"eq"`
 	Tempo               float64              `json:"tempo"`
 	Volume              float32              `json:"volume"`
+	LoudnessNorm        bool                 `json:"loudnessNorm"`
 	SMTCArtworkMode     string               `json:"smtcArtworkMode"`
 }
 
@@ -1252,14 +1253,32 @@ type PlayerCapabilities struct {
 	RemuxFormats []string `json:"remuxFormats"`
 }
 
+// LivePlayerDiagnostics matches xo_player::LivePlayerDiagnostics.
+type LivePlayerDiagnostics struct {
+	RenderFPS         float32 `json:"renderFps"`
+	DroppedFrames     uint64  `json:"droppedFrames"`
+	DecodeMode        string  `json:"decodeMode"`
+	SRPipeline        string  `json:"srPipeline"`
+	Resolution        string  `json:"resolution"`
+	GPURenderUs       uint32  `json:"gpuRenderUs"`
+	AVSyncMs          float32 `json:"avSyncMs"`
+	LiveBufferKB      uint32  `json:"liveBufferKb"`
+	LiveCatchupRate   float32 `json:"liveCatchupRate"`
+	VideoQueueDepth   uint32  `json:"videoQueueDepth"`
+	LoudnessGainDB    float32 `json:"loudnessGainDb"`
+	AsyncDecodeActive bool    `json:"asyncDecodeActive"`
+	EventWakeActive   bool    `json:"eventWakeActive"`
+}
+
 // PlayerTelemetry matches xo_player::PlayerTelemetry.
 type PlayerTelemetry struct {
-	SMTCUpdates           uint64 `json:"smtcUpdates"`
-	OCRCalls              uint64 `json:"ocrCalls"`
-	DSPFramesProcessed    uint64 `json:"dspFramesProcessed"`
-	RemuxPacketsProcessed uint64 `json:"remuxPacketsProcessed"`
-	ActiveSessions        int    `json:"activeSessions"`
-	FramesRendered        uint64 `json:"framesRendered"`
+	SMTCUpdates           uint64                `json:"smtcUpdates"`
+	OCRCalls              uint64                `json:"ocrCalls"`
+	DSPFramesProcessed    uint64                `json:"dspFramesProcessed"`
+	RemuxPacketsProcessed uint64                `json:"remuxPacketsProcessed"`
+	ActiveSessions        int                   `json:"activeSessions"`
+	FramesRendered        uint64                `json:"framesRendered"`
+	Live                  LivePlayerDiagnostics `json:"live"`
 }
 
 // FramePacket matches xo_player::session::XoFramePacket (C-ABI flat struct).
@@ -1326,10 +1345,20 @@ func (r *Runtime) PlayerStatus(ctx context.Context) (PlayerStatus, error) {
 // LivePlayerStatus returns the cached xo-player status without blocking the UI thread,
 // refreshing asynchronously when stale (> 10s).
 func (r *Runtime) LivePlayerStatus(onUpdated func()) PlayerStatus {
+	return r.LivePlayerStatusFresh(10*time.Second, onUpdated)
+}
+
+// LivePlayerStatusFresh returns cached xo-player status, triggering a non-blocking
+// background refresh whenever the snapshot is older than maxAge (used by the live
+// Geek OSD diagnostics overlay at ~500ms cadence).
+func (r *Runtime) LivePlayerStatusFresh(maxAge time.Duration, onUpdated func()) PlayerStatus {
+	if maxAge <= 0 {
+		maxAge = 500 * time.Millisecond
+	}
 	r.mu.Lock()
 	active := r.active
 	st := r.lastPlayer
-	stale := time.Since(r.lastPlayerAt) > 10*time.Second
+	stale := time.Since(r.lastPlayerAt) > maxAge
 	busy := r.playerBusy
 	if active && stale && !busy {
 		r.playerBusy = true
@@ -1515,6 +1544,17 @@ func (r *Runtime) PlayerSessionPoll(id uint64) (FramePacket, bool) {
 		return FramePacket{}, false
 	}
 	return pkt, true
+}
+func (r *Runtime) PlayerSessionWait(id, lastSeq uint64, lastState, timeoutMs uint32) (FramePacket, bool, bool) {
+	var pkt FramePacket
+	ok, supported := nativePlayerSessionWait(id, lastSeq, lastState, timeoutMs, &pkt)
+	if !supported {
+		return FramePacket{}, false, false
+	}
+	if !ok {
+		return FramePacket{}, false, true
+	}
+	return pkt, true, true
 }
 func (r *Runtime) PlayerSessionReadBack(id uint64, dst []byte) (int, int, int, bool) {
 	return nativePlayerSessionReadBack(id, dst)

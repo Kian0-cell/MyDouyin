@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+#[cfg(not(target_os = "windows"))]
+use crate::LivePlayerDiagnostics;
 use crate::XoPlayerEngine;
 
 /// Flat C-ABI frame snapshot returned by `XoPlayerSessionPoll` (zero JSON, zero allocations).
@@ -31,10 +33,10 @@ pub struct XoFramePacket {
 
 #[cfg(target_os = "windows")]
 pub use crate::session_win::{
-    active_session_count, close_session, open_dual_session, open_memory_session, open_session,
-    pause_session, play_session, poll_session, readback_session, seek_session, session_error,
-    set_session_loop, set_session_muted, set_session_rate, set_session_volume,
-    total_frames_rendered,
+    active_session_count, close_session, live_telemetry_snapshot, open_dual_session,
+    open_memory_session, open_session, pause_session, play_session, poll_session,
+    readback_session, seek_session, session_error, set_session_loop, set_session_muted,
+    set_session_rate, set_session_volume, total_frames_rendered, wait_session,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -68,6 +70,19 @@ pub fn set_session_loop(_id: u64, _loop_on: bool) {}
 #[cfg(not(target_os = "windows"))]
 pub fn poll_session(_id: u64) -> Option<XoFramePacket> {
     None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn wait_session(
+    _id: u64,
+    _last_seq: u64,
+    _last_state: u32,
+    _timeout_ms: u32,
+) -> Option<XoFramePacket> {
+    None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn live_telemetry_snapshot() -> LivePlayerDiagnostics {
+    LivePlayerDiagnostics::default()
 }
 #[cfg(not(target_os = "windows"))]
 pub fn readback_session(_id: u64, _dst: &mut [u8]) -> Option<(u32, u32, usize)> {

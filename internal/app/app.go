@@ -1102,6 +1102,7 @@ type app struct {
 	superResMenuOpen        bool
 	superResBadgeOpacity    float64
 	superResBadgeOpacitySet bool
+	diagOSDOpen             bool // #11 Geek Diagnostics OSD overlay (Ctrl+Shift+D)
 	targetFPS               int // 0=auto (24/25/30/50/60/90/120fps), or explicit 25/30/50/60/90/120
 	smartBorderlessOff      bool
 	ttRegion             string
@@ -2688,6 +2689,7 @@ func (a *app) setLoudnessNorm(on bool) {
 	a.loudnessNorm = on
 	loudnessNormNow.Store(on)
 	a.setVolume(a.volume, a.muted) // each player sets its sound with loudnessNormNow
+	a.syncXoRustPlayer()
 }
 
 // toggleLater puts v in 稍后再看, or takes it out: at once on screen, then

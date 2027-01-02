@@ -18,7 +18,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Pure-Rust Windows video/audio playback engine (xo-player 0.8.0).
+// Pure-Rust Windows video/audio playback engine (xo-player 0.9.0).
 // Classic Go mfEngine has been completely removed on Windows: 100% of local
 // files, HTTP/HTTPS VOD, loopback proxy streams, HLS (.m3u8) live/VOD, HTTP-FLV
 // live streams, Dual-Track DASH (Bilibili/YouTube), and in-memory OpenData run
@@ -54,6 +54,8 @@ type xoEngine struct {
 	clockAt        time.Time
 	clockInit      bool
 	lastReportedUs int64
+	seekHoldSeq    uint64
+	seekHoldUntil  time.Time
 	surfaces       map[uint64]*scene.Surface // keyed by NativeID; holds duplicated NT handles owned by Go GC
 	stopTicker     chan struct{}
 	lastFrameAt    atomic.Int64
@@ -94,11 +96,98 @@ func newEngine(s source) (media.Engine, error) {
 	return e, nil
 }
 
+type waitXoBridge interface {
+	Wait(id, lastSeq uint64, lastState, timeoutMs uint32) (pkt XoFramePacket, ok bool, supported bool)
+}
+
 func (e *xoEngine) wakePump() {
-	ticker := time.NewTicker(4 * time.Millisecond)
-	defer ticker.Stop()
 	var seenSeq uint64
 	var seenState uint32
+
+	handlePacket := func(pkt XoFramePacket, wake func()) {
+		now := time.Now()
+		e.mu.Lock()
+		if !e.closed {
+			e.lastPkt = pkt
+			e.syncClockLocked(pkt, now)
+		}
+		e.mu.Unlock()
+		if pkt.FrameSeq != seenSeq || pkt.State != seenState {
+			seenSeq = pkt.FrameSeq
+			seenState = pkt.State
+			if wake != nil {
+				wake()
+			}
+		}
+	}
+
+	checkUnseen := func(playing bool, onUnseen func()) {
+		if playing {
+			lastNs := e.lastFrameAt.Load()
+			if lastNs > 0 && time.Since(time.Unix(0, lastNs)) > unseenIdleThreshold {
+				if e.unseen.CompareAndSwap(false, true) && onUnseen != nil {
+					go onUnseen()
+				}
+			}
+		}
+	}
+
+	// #4 Event-driven zero-polling wakeup: block on Rust Condvar until a new
+	// video frame or state transition arrives (with 200ms heartbeat for unseen check).
+	if wb, hasWait := e.bridge.(waitXoBridge); hasWait {
+		for {
+			select {
+			case <-e.stopTicker:
+				return
+			default:
+			}
+			e.mu.Lock()
+			if e.closed {
+				e.mu.Unlock()
+				return
+			}
+			id := e.id
+			wake := e.wake
+			playing := e.playing
+			onUnseen := e.onUnseen
+			e.mu.Unlock()
+
+			checkUnseen(playing, onUnseen)
+
+			pkt, ok, supported := wb.Wait(id, seenSeq, seenState, 200)
+			if !supported {
+				break
+			}
+			if !ok {
+				// Session closed or removed on Rust side; exit cleanly if Go closed too.
+				e.mu.Lock()
+				closed := e.closed
+				e.mu.Unlock()
+				if closed {
+					return
+				}
+				select {
+				case <-e.stopTicker:
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
+			}
+			// Refresh wake callback in case SetWake was called while Wait blocked.
+			e.mu.Lock()
+			if e.closed {
+				e.mu.Unlock()
+				return
+			}
+			wake = e.wake
+			e.mu.Unlock()
+			handlePacket(pkt, wake)
+		}
+	}
+
+	// Fallback 4ms ticker only for unit-test stub bridges that don't implement Wait().
+	ticker := time.NewTicker(4 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-e.stopTicker:
@@ -115,34 +204,13 @@ func (e *xoEngine) wakePump() {
 			onUnseen := e.onUnseen
 			e.mu.Unlock()
 
-			// Track unseen state when no UI frame has pulled pictures for >2s while playing.
-			if playing {
-				lastNs := e.lastFrameAt.Load()
-				if lastNs > 0 && time.Since(time.Unix(0, lastNs)) > unseenIdleThreshold {
-					if e.unseen.CompareAndSwap(false, true) && onUnseen != nil {
-						go onUnseen()
-					}
-				}
-			}
+			checkUnseen(playing, onUnseen)
 
 			pkt, ok := e.bridge.Poll(id)
 			if !ok {
 				continue
 			}
-			now := time.Now()
-			e.mu.Lock()
-			if !e.closed {
-				e.lastPkt = pkt
-				e.syncClockLocked(pkt, now)
-			}
-			e.mu.Unlock()
-			if pkt.FrameSeq != seenSeq || pkt.State != seenState {
-				seenSeq = pkt.FrameSeq
-				seenState = pkt.State
-				if wake != nil {
-					wake()
-				}
-			}
+			handlePacket(pkt, wake)
 		}
 	}
 }
@@ -226,6 +294,12 @@ func (e *xoEngine) publishLiveStats(pkt XoFramePacket) {
 		w, h := int(pkt.Width), int(pkt.Height)
 		tag := formatResTag(w, h)
 		if mode != SuperResOff {
+			badge := fmt.Sprintf("Xo Rust 10-Tap %s", tag)
+			backend := fmt.Sprintf("Xo Rust D3D11 10-Tap 极速 (%s)", strengthLabel(strength))
+			if strength == SuperResUltra {
+				badge = fmt.Sprintf("Xo Rust 14-Tap 旗舰 %s", tag)
+				backend = "Xo Rust D3D11 14-Tap 旗舰 4K (双轴 Lanczos3 + HDR10)"
+			}
 			setActiveSuperResStats(SuperResStats{
 				Active:    true,
 				Mode:      mode,
@@ -235,8 +309,8 @@ func (e *xoEngine) publishLiveStats(pkt XoFramePacket) {
 				OutW:      w,
 				OutH:      h,
 				CASActive: true,
-				Badge:     fmt.Sprintf("Xo Rust 超分 %s", tag),
-				Backend:   fmt.Sprintf("Xo Rust D3D11 10/14-Tap (%s)", strengthLabel(strength)),
+				Badge:     badge,
+				Backend:   backend,
 			})
 		} else {
 			setActiveSuperResStats(SuperResStats{
@@ -445,6 +519,13 @@ func (e *xoEngine) syncClockLocked(pkt XoFramePacket, now time.Time) {
 	if pkt.PositionUs < 0 {
 		return
 	}
+	if !e.seekHoldUntil.IsZero() {
+		if pkt.FrameSeq == e.seekHoldSeq && now.Before(e.seekHoldUntil) {
+			// Ignore stale pre-seek packets while Rust is executing SetCurrentPosition + fast-skip.
+			return
+		}
+		e.seekHoldUntil = time.Time{}
+	}
 	reported := time.Duration(pkt.PositionUs) * time.Microsecond
 	if !e.clockInit {
 		if pkt.State == 1 || pkt.PositionUs > 0 {
@@ -535,6 +616,8 @@ func (e *xoEngine) Seek(d time.Duration) {
 	e.clockAt = now
 	e.clockInit = true
 	e.lastReportedUs = d.Microseconds()
+	e.seekHoldSeq = e.lastPkt.FrameSeq
+	e.seekHoldUntil = now.Add(800 * time.Millisecond)
 	id := e.id
 	e.mu.Unlock()
 	if id != 0 {

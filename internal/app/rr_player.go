@@ -2200,26 +2200,20 @@ func (a *app) rrProgress(c *ui.Context, rp *rrPlayer, at, dur time.Duration) {
 				p.AnimationFrameRate(progressFPS)
 			}
 		}
-		h := float32(3)
-		if hot {
-			h = 5
-		}
-		y := rect.Y + rect.H/2 - h/2
-		p.Fill(ui.Rect{X: rect.X - 1, Y: y - 1, W: rect.W + 2, H: h + 2}, ui.RGBA(0, 0, 0, 0.25), h/2+1)
-		p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W, H: h}, ui.RGBA(255, 255, 255, 0.3), h/2)
-		if hot && !rp.dragging && pointer > f {
-			p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
-		}
-		p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W * f, H: h}, accent, h/2)
-		if hot {
-			const k = 13
-			p.Fill(ui.Rect{X: rect.X + rect.W*f - k/2, Y: y + h/2 - k/2, W: k, H: k}, white, k/2)
-		}
+		y, h := drawModernProgressTrack(p, rect, f, pointer, hot, rp.dragging, accent)
+		drawModernProgressKnob(p, rect, y, h, f, hot, accent)
 	})
-	if hot && dur > 0 && w > 0 {
+	if dur > 0 && w > 0 {
+		shownCur := at
+		if rp.dragging {
+			shownCur = time.Duration(float64(dur) * float64(rp.dragAt))
+		}
 		bar.Children(func() {
-			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // 人人 gives no preview frames
+			progressRangePill(c, "rr-progress-range", w, pointer, hot, shownCur, dur)
+			if hot {
+				hoverAt := time.Duration(float64(dur) * float64(pointer))
+				seekTipWithTotal(c, nil, nil, w, pointer, hoverAt, dur, biliClock(hoverAt)) // 人人 gives no preview frames
+			}
 		})
 	}
 }

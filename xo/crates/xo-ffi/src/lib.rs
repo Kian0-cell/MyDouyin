@@ -396,6 +396,27 @@ pub extern "C" fn XoPlayerSessionPoll(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSessionWait(
+    id: u64,
+    last_seq: u64,
+    last_state: u32,
+    timeout_ms: u32,
+    out: *mut xo_player::session::XoFramePacket,
+) -> c_int {
+    if out.is_null() {
+        return 0;
+    }
+    catch_unwind(|| match xo_player::session::wait_session(id, last_seq, last_state, timeout_ms) {
+        Some(pkt) => {
+            unsafe { *out = pkt };
+            1
+        }
+        None => 0,
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn XoPlayerSessionReadBack(
     id: u64,
     dst: *mut u8,
@@ -436,7 +457,7 @@ struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 24] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 25] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -459,6 +480,7 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 24] = [
     ExportPtr(XoPlayerSessionSetMuted as *const ()),
     ExportPtr(XoPlayerSessionSetLoop as *const ()),
     ExportPtr(XoPlayerSessionPoll as *const ()),
+    ExportPtr(XoPlayerSessionWait as *const ()),
     ExportPtr(XoPlayerSessionReadBack as *const ()),
     ExportPtr(XoPlayerSessionError as *const ()),
 ];

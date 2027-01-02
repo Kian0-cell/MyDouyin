@@ -2692,23 +2692,20 @@ func (a *app) tvProgress(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
 				p.AnimationFrameRate(progressFPS)
 			}
 		}
-		h := onOff(hot, float32(5), 3)
-		y := rect.Y + rect.H/2 - h/2
-		p.Fill(ui.Rect{X: rect.X - 1, Y: y - 1, W: rect.W + 2, H: h + 2}, ui.RGBA(0, 0, 0, 0.25), h/2+1)
-		p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W, H: h}, ui.RGBA(255, 255, 255, 0.3), h/2)
-		if hot && !tp.dragging && pointer > f {
-			p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W * pointer, H: h}, ui.RGBA(255, 255, 255, 0.5), h/2)
-		}
-		p.Fill(ui.Rect{X: rect.X, Y: y, W: rect.W * f, H: h}, accent, h/2)
-		if hot {
-			const k = 13
-			p.Fill(ui.Rect{X: rect.X + rect.W*f - k/2, Y: y + h/2 - k/2, W: k, H: k}, white, k/2)
-		}
+		y, h := drawModernProgressTrack(p, rect, f, pointer, hot, tp.dragging, accent)
+		drawModernProgressKnob(p, rect, y, h, f, hot, accent)
 	})
-	if hot && dur > 0 && w > 0 {
+	if dur > 0 && w > 0 {
+		shownCur := at
+		if tp.dragging {
+			shownCur = time.Duration(float64(dur) * float64(tp.dragAt))
+		}
 		bar.Children(func() {
-			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // TVBox sources give no preview frames
+			progressRangePill(c, "tv-progress-range", w, pointer, hot, shownCur, dur)
+			if hot {
+				hoverAt := time.Duration(float64(dur) * float64(pointer))
+				seekTipWithTotal(c, nil, nil, w, pointer, hoverAt, dur, biliClock(hoverAt)) // TVBox sources give no preview frames
+			}
 		})
 	}
 }

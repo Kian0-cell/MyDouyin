@@ -49,6 +49,8 @@ pub struct PlayerConfig {
     pub tempo: f64,
     #[serde(default = "default_volume")]
     pub volume: f32,
+    #[serde(default)]
+    pub loudness_norm: bool,
     #[serde(default = "default_smtc_mode")]
     pub smtc_artwork_mode: String,
 }
@@ -71,6 +73,7 @@ impl Default for PlayerConfig {
             eq: EqConfig::default(),
             tempo: 1.0,
             volume: 1.0,
+            loudness_norm: false,
             smtc_artwork_mode: default_smtc_mode(),
         }
     }
@@ -90,6 +93,24 @@ pub struct PlayerCapabilities {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LivePlayerDiagnostics {
+    pub render_fps: f32,
+    pub dropped_frames: u64,
+    pub decode_mode: String,
+    pub sr_pipeline: String,
+    pub resolution: String,
+    pub gpu_render_us: u32,
+    pub av_sync_ms: f32,
+    pub live_buffer_kb: u32,
+    pub live_catchup_rate: f32,
+    pub video_queue_depth: u32,
+    pub loudness_gain_db: f32,
+    pub async_decode_active: bool,
+    pub event_wake_active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayerTelemetry {
     pub smtc_updates: u64,
     pub ocr_calls: u64,
@@ -97,6 +118,8 @@ pub struct PlayerTelemetry {
     pub remux_packets_processed: u64,
     pub active_sessions: usize,
     pub frames_rendered: u64,
+    #[serde(default)]
+    pub live: LivePlayerDiagnostics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,7 +170,7 @@ impl XoPlayerEngine {
 
     pub fn backend_label(&self) -> String {
         if self.is_enabled() {
-            "xo-player-rust 0.8 (Pure-Rust MF+HLS/FLV+DualDASH+D3D11-10/14Tap+WASAPI+SMTC+OCR)".into()
+            "xo-player-rust 0.9.0 (SharedD3D11+AsyncDecode+EventWake+14Tap4K+HDR10+E-FLV+AutoLevel)".into()
         } else {
             "standby".into()
         }
@@ -196,6 +219,7 @@ impl XoPlayerEngine {
                 remux_packets_processed: self.remux_packets.load(Ordering::Relaxed),
                 active_sessions: session::active_session_count(),
                 frames_rendered: session::total_frames_rendered(),
+                live: session::live_telemetry_snapshot(),
             },
         }
     }
@@ -216,6 +240,7 @@ impl XoPlayerEngine {
             let mut dsp = self.dsp.lock();
             dsp.eq.set_config(next.eq.clone());
             dsp.tempo.set_tempo(next.tempo);
+            dsp.loudness.enabled = next.loudness_norm;
             dsp.volume = next.volume;
         }
         *self.config.write() = next.clone();

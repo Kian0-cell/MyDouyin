@@ -1996,11 +1996,20 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 				}
 				ui.Box(c).Absolute().Left(max(0, fillW-6)).Top(1).Size(12, 12).Radius(6).Background(white)
 			}
-			if px, _, over := bar.PointerPosition(); (over || yp.dragging) && dur > 0 && w > 0 {
-				pointer := min(1, max(0, px/w))
+			px, _, over := bar.PointerPosition()
+			hot := over || yp.dragging
+			pointer := float32(0)
+			if w > 0 {
+				pointer = min(1, max(0, px/w))
 				if yp.dragging {
 					pointer = yp.dragAt
 				}
+			}
+			if dur > 0 && w > 0 {
+				shownCur := time.Duration(float64(dur) * float64(frac))
+				progressRangePill(c, "yt-progress-range", w, pointer, hot, shownCur, dur)
+			}
+			if hot && dur > 0 && w > 0 {
 				hoverAt := time.Duration(float64(dur) * float64(pointer))
 				text := formatClock(hoverAt)
 				if rewinds {
@@ -2016,7 +2025,7 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 				if yp.session != nil && !a.pipOn {
 					fr = yp.session.Frames
 				}
-				seekTip(c, a.yt.img, fr, w, pointer, hoverAt, text)
+				seekTipWithTotal(c, a.yt.img, fr, w, pointer, hoverAt, dur, text)
 			}
 		})
 

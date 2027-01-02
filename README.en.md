@@ -28,11 +28,11 @@
 
 [简体中文](README.md) · **English**
 
-[![Latest Release](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=latest&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/Kian0-cell/MyDouyin?style=flat-square&label=latest&color=fe2c55)](https://github.com/Kian0-cell/MyDouyin/releases/latest) ![Xo Rust Engine](https://img.shields.io/badge/Xo%20Rust-xo--player%200.9.0-dea584?style=flat-square&logo=rust&logoColor=white) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square) ![iOS 17–26+ Liquid Glass](https://img.shields.io/badge/iOS%2017--26%2B-Liquid%20Glass%20IPA-000000?style=flat-square&logo=apple&logoColor=white) ![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-API%2022%2B-3ddc84?style=flat-square&logo=android&logoColor=white) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[Download Latest](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [Platforms](#platform-and-endpoint-compatibility) · [Modes & Guides](#supported-modes-and-guide-directory) · [Install](#quick-download-and-installation) · [Global Features](#global-features-and-shortcuts) · [Performance](#measured-performance-highlights) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md)
+**[Official Website](https://xodouyin.pages.dev/)** · **[Download Latest](https://github.com/Kian0-cell/MyDouyin/releases/latest)** · [Rust `xo-player 0.9.0`](#self-developed-rust-xo-core--xo-player-090) · [Platforms](#platform-and-endpoint-compatibility) · [Modes & Guides](#supported-modes-and-guide-directory) · [Install](#quick-download-and-installation) · [Global Features](#global-features-and-shortcuts) · [Changelog](CHANGELOG.md)
 
 <br>
 
@@ -40,7 +40,7 @@
 
 </div>
 
-**XoDouyin** is built with Go and [MyGo](https://github.com/egoist/mygo), unifying **Douyin, Hongguo Short Dramas, TikTok, bilibili, YouTube, Renren Video, MyTV (TVBox), Fanqie Novel, 4-Platform Multi-Live, and Ximalaya** plus an on-demand **Plugin Market** inside one native binary, alongside a native **iOS 26 Liquid Glass** SwiftUI client. It requires no Electron, no Android emulator, no FFmpeg, and no Node / Deno / yt-dlp. Videos decode through native OS hardware pipelines, and domestic direct connections stay strictly isolated from the overseas proxy.
+**XoDouyin** combines a native **Go + [MyGo](https://github.com/egoist/mygo) desktop UI** with our **self-developed Rust core (`xo-core` + `xo-player 0.9.0`)**, unifying **Douyin, Hongguo Short Dramas, TikTok, bilibili, YouTube, Renren Video, MyTV (TVBox), Fanqie Novel, 4-Platform Multi-Live, and Ximalaya** plus an on-demand **Plugin Market** inside one native binary, alongside a native **iOS 26 Liquid Glass** SwiftUI client. Zero Electron, zero Android emulator, zero FFmpeg, and zero Node / Deno / yt-dlp. On Windows, playback is now **100% pure-Rust `xo-player 0.9.0`** (DXVA hardware decode + shared D3D11 10/14-Tap 4K super-resolution + true 10-bit HDR10/HLG ACES tone mapping + WASAPI 10-band EQ/WSOLA/Auto-Level loudness).
 
 > [!IMPORTANT]
 > XoDouyin is an independent open-source enhanced client unaffiliated with Douyin, Hongguo, Fanqie Novel, TikTok, ByteDance, bilibili, YouTube / Google, Renren Video, Huya, Douyu, or Ximalaya. All data stays local with zero telemetry. Use only with your own accounts and follow each platform's terms of service.
@@ -53,7 +53,7 @@
 
 | Platform / Endpoint | Requirements | UI and media pipeline | Guide |
 | --- | --- | --- | --- |
-| **Windows Desktop** | Windows 10 / 11 (`x64` / `ARM64`) | Media Foundation + D3D11 hardware decode (no FFmpeg), built-in **D3D11 Hardware Super-Resolution (RTX VSR / Intel VSR / Universal HQ) + GPU FidelityFX CAS 1K/2K→4K upscaling with live status badge**, custom top-left brand title, 0% background GPU decode | [Global & Diagnostics](guides/en/global-and-shortcuts.md) |
+| **Windows Desktop** | Windows 10 / 11 (`x64` / `ARM64`) | **100% Pure-Rust `xo-player 0.9.0`** (DXVA HW decode + shared D3D11 context + dual-thread async decode + event-driven wakeup + **10/14-Tap 4K SR / 5-Tap 4K RCAS + true 10-bit HDR10/HLG ACES tone mapping** + WASAPI 10-band EQ / WSOLA / Auto-Level loudness / hot-plug auto-recovery + D3D11 TDR wake recovery + `Ctrl+Shift+D` Geek OSD), zero FFmpeg, 0% background GPU | [Rust Core Docs](xo/README.md) · [Global & Diagnostics](guides/en/global-and-shortcuts.md) |
 | **macOS Desktop** | macOS 13 Ventura or later (`Apple Silicon` / `Intel`) | Native AVFoundation zero-disk-cache decode (~65 MB at 1080p) with custom brand title and in-app updates | [Global & FAQ](guides/en/global-and-shortcuts.md) |
 | **Linux Desktop** | `x86_64` packages or build from source (experimental) | MyGo (OpenGL) + GStreamer (VA-API / NVDEC) + WebKitGTK 4.1 | [Linux Source Build](guides/en/global-and-shortcuts.md#5-linux-source-build-experimental) |
 | **iOS Native App (iPhone / iPad)** | iOS 17.0+ / optimized for **iOS 26 Liquid Glass** (`arm64` unsigned IPA for TrollStore / sideloading) | Native SwiftUI Liquid Glass UI + embedded Go core (`libmydouyincore.a`) + AVPlayer hardware decode; supports Douyin, bilibili, Hongguo (SMS login), TVBox, original-quality live rooms, multi-platform Gravity Field, animated stickers/Live Photos, native share & domestic DoH/DNS acceleration | [iOS Source](ios/) · [Releases](https://github.com/Kian0-cell/MyDouyin/releases/latest) |
@@ -83,12 +83,24 @@ Desktop organizes the ten built-in modes into six content groups (`Cmd+1`–`Cmd
 
 ---
 
+## Self-Developed Rust `xo-core` & `xo-player 0.9.0`
+
+The legacy Go `mfEngine` has been completely removed on Windows. All VOD, live streams, Bilibili/YouTube Dual-Track DASH, HLS (`.m3u8`), Enhanced-FLV, and local playback now run natively on our Rust engine **`xo_core.dll` (`xo-player 0.9.0`)** (see [xo/README.md](xo/README.md)):
+
+- **Shared D3D11 & Flagship 4K Super-Resolution (`#1`, `#2`, `#7`)**: Process-wide multithreaded D3D11 device + 6 precompiled HLSL shaders (**10-Tap Fast 4K**, **14-Tap Flagship 4K**, **5-Tap Native 4K RCAS** fast path) and **true 10-bit HDR10 (PQ) / HLG → BT.709 ACES filmic tone mapping**.
+- **Dual-Thread Async Decode & Zero-Polling Wakeup (`#3`, `#4`)**: Dedicated `xo-decode` worker with 6-slot GPU staging pool (4-frame video / 20-chunk audio lookahead), Condvar-driven `XoPlayerSessionWait` wakeup (0% idle CPU), frame-accurate fast-skip seeking, and glitch-free long-press speed-boost clock re-anchoring.
+- **Enhanced-FLV / HLS Live & Adaptive WSOLA Catchup (`#5`, `#6`)**: Native `hvc1` (HEVC) / `av01` (AV1) Enhanced-FLV & HLS in-memory `IMFByteStream` feeder with exponential-backoff CDN auto-reconnect and live buffer-level WSOLA catchup (`1.00× ↔ 1.06× / 0.96×`).
+- **WASAPI Audio DSP & Auto-Recovery (`#8`, `#9`, `#10`)**: 10-band EQ, pitch-preserving WSOLA tempo, Auto-Level dynamic RMS loudness normalizer, millisecond headphone/Bluetooth hot-plug recovery, and automatic D3D11 TDR / sleep-wake recovery.
+- **High-Refresh UI & Geek OSD (`#11`)**: 144Hz/240Hz interpolated danmaku rendering, floating centered danmaku composer, upgraded progress bar with `0:00 - X:XX` duration capsule, and live **`Ctrl+Shift+D` Geek Diagnostics OSD**.
+
+---
+
 ## XoDouyin exclusive enhancements
 
-- **Built-in Windows D3D11 Hardware Super-Resolution + GPU FidelityFX CAS (1K/2K → 4K, zero external player)**: Automatically selects NVIDIA RTX VSR, Intel VSR, or Universal HQ D3D11 VideoProcessor, upscaling 480P / 720P / 1080P (2×) and 2K 1440P (1.5×) streams directly to 4K with an HLSL GPU FidelityFX CAS adaptive sharpening pass (Light / Medium / Strong, live `<16ms` switching). Includes a clickable **live super-resolution status badge** in the top-right corner (`RTX超分 2K→4K · CAS`).
-- **Customizable top-left brand title**: Defaults to `XoDouyin` and can be renamed live to any custom label (e.g. `XXDouyin`) under **Settings > Appearance & Window**.
+- **100% Pure-Rust `xo-player 0.9.0` 10/14-Tap 4K Super-Resolution + True HDR10/HLG**: Zero external player or FFmpeg required. Supports live switching between **10-Tap Fast 4K**, **14-Tap Flagship 4K**, and 4 GPU color/eye-care presets with a clickable top-right status badge and `Ctrl+Shift+D` Geek Diagnostics OSD.
+- **Customizable top-left brand title & capsule UI**: Defaults to `XoDouyin` and can be renamed live under **Settings > Appearance & Window**; includes centered floating danmaku input, compact toolbar, upgraded seek bar with `0:00 - X:XX` capsule, and capsule toggles in Settings.
 - **Native iOS 26 Liquid Glass client (standalone)**: SwiftUI Liquid Glass app embedding the Go core (`libmydouyincore.a`) for direct standalone playback across Douyin, Hongguo (with SMS login & auto-swipe episodes), bilibili, and TVBox—featuring original-quality live rooms, multi-platform Gravity Field search, translucent Liquid Glass comments (author avatars, animated stickers, Live Photo viewer/save), native share sheet, and offline TikTok-style swipe.
-- **Subtitle-safe smart borderless & domestic DoH/DNS acceleration**: Tight `0.96` (desktop) / `0.95` (iOS) aspect thresholds prevent cropping burned-in subtitles; domestic DoH/DNS resolution, 512 KiB proxy buffers, and 4-frame D3D11 ring improve high-bitrate 2K/4K smoothness.
+- **4-layer ad skipping & Windows Smooth SMTC**: Combines chapter markers, danmaku/comment radar, WinRT OCR subtitle scanning, and community SponsorBlock; pushes crisp PNG brand logos & artwork to Windows SMTC (`fursonek/smooth`).
 
 ---
 
@@ -159,13 +171,16 @@ Full benchmarks live in [PERFORMANCE.md](PERFORMANCE.md); release history lives 
 
 ## Build from source and test
 
-Requires **Go 1.27.3+** (invokes the bundled MyGo toolchain via `go tool mygo`):
+Requires **Go 1.27.3+** (invokes the bundled MyGo toolchain via `go tool mygo`) and **Rust 1.85+ (`cargo`)** when modifying `xo/` on Windows:
 
 ```sh
-# Run locally in development
+# 1. Build & test the self-developed Rust core + xo-player 0.9.0 (Windows)
+cd xo && cargo test -p xo-player -p xo-server -p xo-ffi && cargo build --release -p xo-ffi
+
+# 2. Run locally in development
 go run .
 
-# Run unit tests and repository invariants
+# 3. Run unit tests and repository invariants
 go test -short . ./internal/...
 ```
 

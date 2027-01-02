@@ -188,6 +188,58 @@ float4 PSMain(PSIn i) : SV_TARGET {
 }
 "#;
 
+/// Fast 5-Tap Native 4K/2K RCAS + Color Preset Pixel Shader (`ps_5_0`).
+/// Used when input is already >= 2K/4K without upscaling (cuts 4K 60fps shader texture
+/// fetches by 65% vs 14-Tap Lanczos while preserving crisp contrast-adaptive sharpening!).
+pub const HLSL_SR_4K_RCAS_PS: &str = r#"
+Texture2D srcTex : register(t0);
+SamplerState linSamp : register(s0);
+
+cbuffer SrParams : register(b0) {
+    float2 texelSize;
+    float sharpness;
+    float colorMode;
+};
+
+struct PSIn {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+float3 applyColorPreset(float3 c, float mode) {
+    if (mode > 0.5 && mode < 1.5) {
+        float l = luma(c);
+        c = lerp(float3(l, l, l), c, 1.14);
+        c = saturate((c - 0.5) * 1.05 + 0.5);
+    } else if (mode >= 1.5 && mode < 2.5) {
+        c = saturate(pow(max(c, 0.0), 1.04) * float3(1.02, 1.00, 0.96));
+    } else if (mode >= 2.5) {
+        c = saturate(c * float3(1.03, 0.98, 0.88));
+    }
+    return c;
+}
+
+float4 PSMain(PSIn i) : SV_TARGET {
+    float2 t = texelSize;
+    float3 c = srcTex.Sample(linSamp, i.uv).rgb;
+    float3 n = srcTex.Sample(linSamp, i.uv + float2( 0.0, -t.y)).rgb;
+    float3 s = srcTex.Sample(linSamp, i.uv + float2( 0.0,  t.y)).rgb;
+    float3 w = srcTex.Sample(linSamp, i.uv + float2(-t.x,  0.0)).rgb;
+    float3 e = srcTex.Sample(linSamp, i.uv + float2( t.x,  0.0)).rgb;
+
+    float3 minC = min(c, min(min(n, s), min(w, e)));
+    float3 maxC = max(c, max(max(n, s), max(w, e)));
+    // Adaptive contrast weight (prevents ringing on already-sharp high-contrast 4K edges)
+    float3 lobe = min(minC, 1.0 - maxC) / max(maxC, 1e-4);
+    float wRcas = clamp(min(lobe.r, min(lobe.g, lobe.b)), 0.0, 0.25) * saturate(sharpness) * 1.6;
+    float3 blur = 0.25 * (n + s + w + e);
+    float3 sharp = clamp(c + (c - blur) * (wRcas * 4.0), minC, maxC);
+    return float4(applyColorPreset(saturate(sharp), colorMode), 1.0);
+}
+"#;
+
 #[cfg(target_os = "windows")]
 pub fn probe_d3d11_super_res() -> D3d11SrProbe {
     use windows::core::Interface;
