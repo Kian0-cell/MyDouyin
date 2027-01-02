@@ -3,7 +3,9 @@ package app
 import (
 	"fmt"
 	"math"
+	"time"
 
+	"douyin/internal/xo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -177,28 +179,177 @@ func (m dyScaleMode) isDefault() bool { return m == dyScaleFit }
 
 // renderStageVideo paints the stage video using the active dyScale mode and
 // any Ctrl/Cmd+Wheel zoom & pan (#455, #484), strictly clipping enlarged frames
-// to the stage bounds. When dyScale is at its default (适应) with no custom zoom,
-// defaultFit allows Smart Borderless (智能无黑边) to eliminate narrow black bars
-// without cropping subtitles.
+// to the stage bounds.
 func (a *app) renderStageVideo(c *ui.Context, vp videoPlayer, defaultFit ui.Fit, viewport ui.Element, radius float32) {
+	a.renderStageVideoSized(c, vp, defaultFit, viewport, 0, 0, radius)
+}
+
+// renderStageVideoSized is renderStageVideo with explicit feed metadata dimensions
+// (fallbackW, fallbackH) so Frame 0 after switching videos immediately fills the
+// stage with zero bordered flash while DXVA decodes the opening frame.
+func (a *app) renderStageVideoSized(c *ui.Context, vp videoPlayer, defaultFit ui.Fit, viewport ui.Element, fallbackW, fallbackH int, radius float32) {
 	st := a.dyZoom()
 	if st.crop != nil && a.renderSmartCrop(c, vp, viewport, radius) {
+		xo.SetSmartWarp(1, 1)
 		return
 	}
+	if a.dyScale.isDefault() && !a.hasCustomZoom() {
+		if a.renderAutoLandscapeCrop(c, vp, viewport, radius) {
+			return
+		}
+		a.renderSmartAnimatedVideo(c, &a.mainVideo, vp, defaultFit, viewport, fallbackW, fallbackH, radius)
+		return
+	}
+	xo.SetSmartWarp(1, 1)
 	zoom := a.effectiveVideoZoom()
 	fit := a.dyScale.fit()
-	if a.dyScale.isDefault() && !a.hasCustomZoom() {
-		fit = defaultFit
+	renderScaledVideoWithPanAnchored(c, &a.mainVideo, vp, fit, zoom, &st.panX, &st.panY, viewport, radius, 0.5)
+}
+
+// renderSmartVideo paints a video player (used by B站 / YouTube) with the same
+// 0%-crop GPU non-linear panorama / smooth zoom Smart Borderless animation.
+func (a *app) renderSmartVideo(c *ui.Context, surface *nativeSurface, vp videoPlayer, defaultFit ui.Fit, viewport ui.Element, fallbackW, fallbackH int, radius float32) {
+	a.renderSmartAnimatedVideo(c, surface, vp, defaultFit, viewport, fallbackW, fallbackH, radius)
+}
+
+// renderSmartAnimatedVideo animates smoothly between ui.Contain, 0%-crop GPU
+// non-linear panorama (ui.FillBox + xo.SetSmartWarp center-1:1 shader), and
+// uniform ui.Cover (mild / force_cover).
+//
+// Crucially, it animates a normalized blend `smartT` in [0, 1] starting at
+// t=0ms when the comments drawer opens/closes (using LayoutBounds to determine
+// the target axis), so at t=180ms when the comments drawer finishes retracting,
+// the video is ALREADY 100% edge-to-edge with ZERO trailing black bars!
+func (a *app) renderSmartAnimatedVideo(c *ui.Context, surface *nativeSurface, vp videoPlayer, defaultFit ui.Fit, viewport ui.Element, fallbackW, fallbackH int, radius float32) {
+	if !viewport.Valid() || vp == nil {
+		xo.SetSmartWarp(1, 1)
+		surface.videoFit(c, vp, defaultFit, ui.Element{}, radius).Fill().Fit(defaultFit)
+		return
 	}
-	renderScaledVideoWithPan(c, &a.mainVideo, vp, fit, zoom, &st.panX, &st.panY, viewport, radius)
+	b := viewport.Bounds()
+	lb := viewport.LayoutBounds()
+	if b.W <= 0 || b.H <= 0 {
+		b = lb
+	}
+	if lb.W <= 0 || lb.H <= 0 {
+		lb = b
+	}
+	vidW, vidH := vp.Size()
+	if vidW <= 0 || vidH <= 0 {
+		vidW, vidH = fallbackW, fallbackH
+	}
+	mode := a.borderlessMode()
+	if b.W <= 0 || b.H <= 0 || vidW <= 0 || vidH <= 0 {
+		xo.SetSmartWarp(1, 1)
+		surface.videoFit(c, vp, defaultFit, ui.Element{}, radius).Fill().Fit(defaultFit)
+		return
+	}
+
+	wantSmart := float32(0)
+	wantCover := float32(0)
+	if defaultFit == ui.FillBox {
+		wantSmart = 1
+	} else if defaultFit == ui.Cover {
+		wantSmart = 1
+		wantCover = 1
+	}
+
+	lastVP := ui.Local(viewport, "sbf-vp", func() videoPlayer { return nil })
+	lastMode := ui.Local(viewport, "sbf-mode", func() string { return mode })
+	dur := videoSheetMotion.Duration // exact 180ms lockstep with comments drawer open/close
+	snap := false
+	if *lastVP != vp {
+		*lastVP = vp
+		*lastMode = mode
+		snap = true // instant Frame-0 snap on video switch (zero bordered flash!)
+	} else if *lastMode != mode {
+		*lastMode = mode
+		dur = 260 * time.Millisecond // smooth visible glide when switching mode in Settings
+	}
+	if snap {
+		viewport.Jump("sbf-t", wantSmart)
+		viewport.Jump("sbf-cm", wantCover)
+	}
+	anim := ui.Animation{Duration: dur, Ease: smoothstep}
+	smartT := viewport.AnimateTo("sbf-t", wantSmart, anim)
+	coverMix := viewport.AnimateTo("sbf-cm", wantCover, anim)
+
+	containS := min(b.W/float32(vidW), b.H/float32(vidH))
+	containW := float32(vidW) * containS
+	containH := float32(vidH) * containS
+
+	// FillBox (0%-crop GPU panorama) only expands along the target gap axis of
+	// the final layout bounds so during a comments-close slide (1440 -> 1760 -> 1900)
+	// the picture scales up cleanly 1:1 until crossing 1760, then glides seamlessly
+	// edge-to-edge and finishes at 1900x990 at the EXACT millisecond comments close!
+	vidAR := float32(vidW) / float32(vidH)
+	targetAR := lb.W / lb.H
+	fillW, fillH := containW, containH
+	if targetAR >= vidAR {
+		if b.W > containW {
+			fillW = b.W
+		}
+	} else {
+		if b.H > containH {
+			fillH = b.H
+		}
+	}
+	coverS := max(b.W/float32(vidW), b.H/float32(vidH))
+	coverW, coverH := float32(vidW)*coverS, float32(vidH)*coverS
+
+	targetW := fillW + (coverW-fillW)*coverMix
+	targetH := fillH + (coverH-fillH)*coverMix
+	curW := containW + (targetW-containW)*smartT
+	curH := containH + (targetH-containH)*smartT
+
+	// Update GPU non-linear panorama warp so center stays exact 1:1 while edges fill smoothly.
+	warpX, warpY := float32(1), float32(1)
+	if curW > 0 && curH > 0 {
+		curAR := curW / curH
+		if curAR > vidAR*1.001 {
+			warpX = curAR / vidAR
+		} else if vidAR > curAR*1.001 {
+			warpY = vidAR / curAR
+		}
+	}
+	xo.SetSmartWarp(warpX, warpY)
+
+	// Fast path 1: untouched Contain (portrait, off mode, comments open after transition).
+	if smartT < 0.001 || (math.Abs(float64(curW-containW)) < 0.5 && math.Abs(float64(curH-containH)) < 0.5) {
+		surface.videoFit(c, vp, ui.Contain, ui.Element{}, radius).Fill().Fit(ui.Contain)
+		return
+	}
+
+	// Fast path 2: settled 0%-crop GPU panorama (smart_full). Using .Fill().Fit(ui.FillBox)
+	// tracks the exact current-frame viewport size with zero 1-frame Bounds() lag!
+	if smartT >= 0.999 && coverMix <= 0.001 && math.Abs(float64(curW-b.W)) < 0.5 && math.Abs(float64(curH-b.H)) < 0.5 {
+		surface.videoFit(c, vp, ui.FillBox, ui.Element{}, radius).Fill().Fit(ui.FillBox)
+		return
+	}
+
+	// Render clipped stage box with exact animated (curW, curH) centered in stage.
+	stage := ui.Box(c.Key("dy-scale-stage")).Fill().Clip().PassThrough()
+	stage.Draw(func(p *ui.Painter, r ui.Rect) {
+		if math.Abs(float64(r.W-b.W)) > 0.5 || math.Abs(float64(r.H-b.H)) > 0.5 {
+			p.After(0)
+		}
+	})
+	stage.Children(func() {
+		el := surface.videoFit(c, vp, ui.FillBox, stage, radius).Fit(ui.FillBox)
+		el.Absolute().Left((b.W-curW)/2).Top((b.H-curH)/2).Size(curW, curH)
+	})
 }
 
 func renderScaledVideo(c *ui.Context, surface *nativeSurface, vp videoPlayer, mode dyScaleMode, viewport ui.Element, radius float32) {
 	opt := mode.option()
-	renderScaledVideoWithPan(c, surface, vp, opt.fit, opt.zoom, nil, nil, viewport, radius)
+	renderScaledVideoWithPanAnchored(c, surface, vp, opt.fit, opt.zoom, nil, nil, viewport, radius, 0.5)
 }
 
 func renderScaledVideoWithPan(c *ui.Context, surface *nativeSurface, vp videoPlayer, fit ui.Fit, zoom float32, panX, panY *float32, viewport ui.Element, radius float32) {
+	renderScaledVideoWithPanAnchored(c, surface, vp, fit, zoom, panX, panY, viewport, radius, 0.5)
+}
+
+func renderScaledVideoWithPanAnchored(c *ui.Context, surface *nativeSurface, vp videoPlayer, fit ui.Fit, zoom float32, panX, panY *float32, viewport ui.Element, radius, vAnchor float32) {
 	if zoom <= 1 {
 		if panX != nil {
 			*panX = 0
@@ -209,15 +360,25 @@ func renderScaledVideoWithPan(c *ui.Context, surface *nativeSurface, vp videoPla
 		surface.videoFit(c, vp, fit, ui.Element{}, radius).Fill().Fit(fit)
 		return
 	}
+	if vAnchor <= 0 || vAnchor >= 1 {
+		vAnchor = 0.5
+	}
 	stage := ui.Box(c.Key("dy-scale-stage")).Fill().Clip().PassThrough()
-	last := stage.LayoutBounds()
-	if (last.W <= 0 || last.H <= 0) && viewport.Valid() {
-		if b := viewport.Bounds(); b.W > 0 && b.H > 0 {
-			last = b
-		}
+	// Prefer live animated visual Bounds() over static LayoutBounds() so during
+	// the 180ms comments-drawer Width transition the zoomed video tracks the
+	// actual shrinking/expanding width frame-by-frame with zero black-bar flash!
+	var last ui.Rect
+	if viewport.Valid() {
+		last = viewport.Bounds()
+	}
+	if last.W <= 0 || last.H <= 0 {
+		last = stage.Bounds()
+	}
+	if last.W <= 0 || last.H <= 0 {
+		last = stage.LayoutBounds()
 	}
 	stage.Draw(func(p *ui.Painter, r ui.Rect) {
-		if r.W != last.W || r.H != last.H {
+		if math.Abs(float64(r.W-last.W)) > 0.5 || math.Abs(float64(r.H-last.H)) > 0.5 {
 			p.After(0)
 		}
 	})
@@ -225,14 +386,16 @@ func renderScaledVideoWithPan(c *ui.Context, surface *nativeSurface, vp videoPla
 		el := surface.videoFit(c, vp, fit, stage, radius).Fit(fit)
 		if last.W > 0 && last.H > 0 {
 			zw, zh := last.W*zoom, last.H*zoom
+			overY := max(0, zh-last.H)
 			var ox, oy float32
 			if panX != nil && panY != nil {
-				limitX, limitY := max(0, (zw-last.W)/2), max(0, (zh-last.H)/2)
+				limitX := max(0, (zw-last.W)/2)
+				minOY, maxOY := -overY*(1-vAnchor), overY*vAnchor
 				*panX = max(-limitX, min(*panX, limitX))
-				*panY = max(-limitY, min(*panY, limitY))
+				*panY = max(minOY, min(*panY, maxOY))
 				ox, oy = *panX, *panY
 			}
-			el.Absolute().Left((last.W-zw)/2+ox).Top((last.H-zh)/2+oy).Size(zw, zh)
+			el.Absolute().Left((last.W-zw)/2+ox).Top((last.H-zh)*vAnchor+oy).Size(zw, zh)
 		} else {
 			el.Fill()
 		}

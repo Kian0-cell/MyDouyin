@@ -38,6 +38,8 @@ var (
 	procSessionWait       *syscall.LazyProc
 	procSessionReadBack   *syscall.LazyProc
 	procSessionError      *syscall.LazyProc
+	procPlayerSetWarp     *syscall.LazyProc
+	procPlayerSetSrLive   *syscall.LazyProc
 )
 
 func candidateDLLPaths() []string {
@@ -143,6 +145,8 @@ func loadDLL() (string, error) {
 		procSessionWait = d.NewProc("XoPlayerSessionWait")
 		procSessionReadBack = d.NewProc("XoPlayerSessionReadBack")
 		procSessionError = d.NewProc("XoPlayerSessionError")
+		procPlayerSetWarp = d.NewProc("XoPlayerSetSmartWarp")
+		procPlayerSetSrLive = d.NewProc("XoPlayerSetSrLive")
 		return p, nil
 	}
 	return "", errors.New("xo_core.dll not found")
@@ -401,4 +405,23 @@ func nativePlayerSessionError(id uint64) string {
 	}
 	ptr, _, _ := procSessionError.Call(uintptr(id))
 	return takeRustString(ptr)
+}
+
+func nativePlayerSetSmartWarp(wxMilli, wyMilli uint32) {
+	if procPlayerSetWarp != nil && procPlayerSetWarp.Find() == nil {
+		_, _, _ = procPlayerSetWarp.Call(uintptr(wxMilli), uintptr(wyMilli))
+	}
+}
+
+func nativePlayerSetSrLive(mode, sharpMilli, colorMode, splitMilli, targetMode, upscale2K uint32) {
+	if procPlayerSetSrLive != nil && procPlayerSetSrLive.Find() == nil {
+		_, _, _ = procPlayerSetSrLive.Call(
+			uintptr(mode),
+			uintptr(sharpMilli),
+			uintptr(colorMode),
+			uintptr(splitMilli),
+			uintptr(targetMode),
+			uintptr(upscale2K),
+		)
+	}
 }

@@ -2799,8 +2799,22 @@ func (a *app) stage(c *ui.Context, p *page) {
 		// With 沉浸播放 off the bar stays through playback: it sits under the
 		// picture, not over the bottom of it where subtitles are (#901). In
 		// 沉浸播放 it comes and goes, and the picture keeps the whole stage.
+		picBounds := bounds
+		// Compute target layout bounds (instant on comments open/close!) so
+		// Smart Borderless begins transitioning at t=0ms in exact 180ms lockstep
+		// with the comments drawer instead of waiting until the drawer finishes closing.
+		targetPicBounds := stageBounds
+		if targetPicBounds.W <= 0 || targetPicBounds.H <= 0 {
+			targetPicBounds = bounds
+		}
 		if a.keepOverlay && !a.clear && !s.v.IsAlbum() {
 			picture.Bottom(barH)
+			if picBounds.H > barH {
+				picBounds.H -= barH
+			}
+			if targetPicBounds.H > barH {
+				targetPicBounds.H -= barH
+			}
 			ui.Box(c.Key("bar-dock")).Absolute().Left(0).Right(0).Bottom(0).Height(barH).Background(ui.RGB(0, 0, 0)).PassThrough()
 		}
 		overBar := over && bounds.H > 0 && py >= bounds.H-barH-6
@@ -2849,13 +2863,13 @@ func (a *app) stage(c *ui.Context, p *page) {
 			} else if s.v.IsAlbum() {
 				a.albumPicture(c, s, &a.mainVideo, radius)
 			} else {
-				fit := a.stageMediaFit(s, bounds)
+				fit := a.stageMediaFit(s, targetPicBounds)
 				effectiveFit := a.dyScale.fit()
 				if a.dyScale.isDefault() && !a.hasCustomZoom() {
 					effectiveFit = fit
 				}
 				if s.vp != nil {
-					a.renderStageVideo(c, s.vp, fit, picture, radius)
+					a.renderStageVideoSized(c, s.vp, fit, picture, s.v.W, s.v.H, radius)
 				}
 				if !videoPictureReady(s.vp) {
 					a.playbackCover(c, a.img.get(s.v.Poster), effectiveFit)
@@ -2863,7 +2877,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 			}
 			slideFit := a.dyScale.fit()
 			if a.dyScale.isDefault() && !a.hasCustomZoom() {
-				slideFit = a.stageMediaFit(s, bounds)
+				slideFit = a.stageMediaFit(s, targetPicBounds)
 			}
 			a.slideInFit(c, s, s.v.Poster, a.img, bounds.H, slideFit)
 			a.drawLikeHeart(c, s, bounds)
@@ -2997,7 +3011,13 @@ func (a *app) stage(c *ui.Context, p *page) {
 					if a.caption(c, p, s, bounds.H-barH, alpha, wantControls) {
 						overlayHovered = true
 					}
-					if !s.v.IsReplay() && a.rail(c, p, s, bounds.H-barH, alpha, wantControls) {
+					railH := bounds.H - barH
+					if _, insetY := a.stageMediaInsets(s, picBounds); insetY > 0 {
+						if videoH := picBounds.H - 2*insetY; videoH > 0 && videoH < railH {
+							railH = videoH
+						}
+					}
+					if !s.v.IsReplay() && a.rail(c, p, s, railH, alpha, wantControls) {
 						overlayHovered = true
 					}
 				})
@@ -3066,19 +3086,73 @@ func (a *app) stageMediaDims(s *slot) (w, h int) {
 	return w, h
 }
 
-// stageMediaFit computes Zero-Crop Smart Borderless fit for Douyin/TikTok videos.
-func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
+const (
+	borderlessSmartFull  = "smart_full"  // default: landscape aspect-locked full cover + auto baked-in bar crop; portrait untouched
+	borderlessMild       = "mild"        // light <=8% landscape borderless trim; portrait untouched
+	borderlessForceCover = "force_cover" // aggressive aspect-locked full cover for all landscape videos
+	borderlessOff        = "off"         // strict ui.Contain everywhere
+)
+
+func normalizeBorderlessMode(mode string, legacyOff bool) string {
+	if legacyOff && mode == "" {
+		return borderlessOff
+	}
+	switch mode {
+	case borderlessMild, borderlessForceCover, borderlessOff:
+		return mode
+	default:
+		return borderlessSmartFull
+	}
+}
+
+func (a *app) borderlessMode() string {
 	if a.smartBorderlessOff {
+		return borderlessOff
+	}
+	return normalizeBorderlessMode(a.smartBorderlessMode, a.smartBorderlessOff)
+}
+
+func (a *app) setBorderlessMode(mode string) {
+	m := normalizeBorderlessMode(mode, false)
+	a.smartBorderlessMode = m
+	a.smartBorderlessOff = m == borderlessOff
+	a.redraw()
+}
+
+func (a *app) borderlessModeLabel() string {
+	switch a.borderlessMode() {
+	case borderlessMild:
+		return "轻度无黑边"
+	case borderlessForceCover:
+		return "强制铺满"
+	case borderlessOff:
+		return "已关闭"
+	default:
+		return "智能全覆盖"
+	}
+}
+
+func (a *app) sidePanelCoversStage() bool {
+	return a.mainSheet() != nil || (a.liveChat != nil && !a.liveChat.hidden)
+}
+
+// stageMediaFit computes distortion-free aspect-locked fit for Douyin/TikTok videos.
+// Whenever a side drawer (comments, author works, subtitles, or live chat) is open,
+// playback strictly stays ui.Contain so the picture never stretches or crops during
+// or after the drawer transition. Portrait videos ALWAYS remain untouched (ui.Contain).
+func (a *app) stageMediaFit(s *slot, bounds ui.Rect) ui.Fit {
+	if a.sidePanelCoversStage() {
 		return ui.Contain
 	}
 	w, h := a.stageMediaDims(s)
-	return stageVideoFit(bounds, w, h)
+	return stageVideoFitMode(bounds, w, h, a.borderlessMode())
 }
 
-// smartVideoFit computes Zero-Crop Smart Borderless fit for any videoPlayer
+// smartVideoFit computes distortion-free fit for any videoPlayer
 // (used across B站 & YouTube players as well).
 func (a *app) smartVideoFit(bounds ui.Rect, vp videoPlayer, fallbackW, fallbackH int) ui.Fit {
-	if a.smartBorderlessOff {
+	mode := a.borderlessMode()
+	if mode == borderlessOff {
 		return ui.Contain
 	}
 	var w, h int
@@ -3088,18 +3162,33 @@ func (a *app) smartVideoFit(bounds ui.Rect, vp videoPlayer, fallbackW, fallbackH
 	if w <= 0 || h <= 0 {
 		w, h = fallbackW, fallbackH
 	}
-	return stageVideoFit(bounds, w, h)
+	return stageVideoFitMode(bounds, w, h, mode)
 }
 
-// stageVideoFit uses Zero-Crop Smart Borderless 3.0 (ui.FillBox) whenever the
-// video and stage share the same orientation and their aspect ratio differs by
-// at most 14% (landscape) or 12% (portrait in narrow/split stage). This cleanly
-// removes thin pillarboxes/letterboxes (e.g. 16:9 video in 16:10 screens or
-// maximized desktop windows with top/bottom chrome) with ZERO cropping of
-// subtitles or subjects, while keeping 4:3, 21:9 ultrawide, and portrait-in-wide
-// stages strictly ui.Contain so nothing ever looks stretched.
+// stageVideoFit uses the default Smart Borderless 4.0 mode (borderlessSmartFull).
 func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
-	if bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
+	return stageVideoFitMode(bounds, vidW, vidH, borderlessSmartFull)
+}
+
+// stageVideoFitMode controls Smart Borderless framing for landscape videos.
+// Portrait & square videos (vidH >= vidW) ALWAYS remain strictly ui.Contain.
+//   - smart_full (default): 0%-crop GPU non-linear center-1:1 panorama (ui.FillBox
+//     paired with xo-player cubic edge-warp shader) for landscape videos within
+//     arRatio <= 1.25 — zero black bars, zero top/bottom title or subtitle crop,
+//     true 1:1 center aspect ratio! Extreme gaps (> 1.25) safely stay ui.Contain.
+//   - mild: uniform ui.Cover only when ratio gap <= 6% (<= 3% per side).
+//   - force_cover: uniform ui.Cover full-bleed edge crop for all landscape videos.
+//   - off: strict ui.Contain with original margins.
+func stageVideoFitMode(bounds ui.Rect, vidW, vidH int, mode string) ui.Fit {
+	if mode == borderlessOff || bounds.W <= 0 || bounds.H <= 0 || vidW <= 0 || vidH <= 0 {
+		return ui.Contain
+	}
+	// Never alter portrait or square videos: keep strict original framing!
+	if vidH >= vidW {
+		return ui.Contain
+	}
+	// Only apply borderless modes when stage is also landscape (same orientation).
+	if bounds.W <= bounds.H {
 		return ui.Contain
 	}
 	vidAR := float32(vidW) / float32(vidH)
@@ -3115,13 +3204,17 @@ func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
 	if !hasGap {
 		return ui.Contain
 	}
-	// Landscape video in landscape stage (e.g. 16:9 in 16:10 or desktop chrome).
-	if vidW > vidH && bounds.W > bounds.H && arRatio <= 1.14 {
-		return ui.FillBox
-	}
-	// Portrait video in portrait/narrow split stage.
-	if vidH > vidW && bounds.H > bounds.W && arRatio <= 1.12 {
-		return ui.FillBox
+	switch mode {
+	case borderlessMild:
+		if arRatio <= 1.06 {
+			return ui.Cover
+		}
+	case borderlessForceCover:
+		return ui.Cover
+	case borderlessSmartFull:
+		if arRatio <= 1.25 {
+			return ui.FillBox
+		}
 	}
 	return ui.Contain
 }
@@ -3129,12 +3222,14 @@ func stageVideoFit(bounds ui.Rect, vidW, vidH int) ui.Fit {
 // stageMediaInsets returns the horizontal and vertical margins of the
 // media frame inside the stage box (0, 0 when Smart Borderless fills the stage).
 func (a *app) stageMediaInsets(s *slot, bounds ui.Rect) (insetX, insetY float32) {
-	if a.smartBorderlessOff {
-		w, h := a.stageMediaDims(s)
+	w, h := a.stageMediaDims(s)
+	if a.sidePanelCoversStage() {
 		return stageContainInsets(bounds, w, h)
 	}
-	w, h := a.stageMediaDims(s)
-	return stageVideoInsets(bounds, w, h)
+	if stageVideoFitMode(bounds, w, h, a.borderlessMode()) != ui.Contain {
+		return 0, 0
+	}
+	return stageContainInsets(bounds, w, h)
 }
 
 // stageVideoInsets computes the pillarbox/letterbox margins of a fitted media
@@ -3271,7 +3366,12 @@ func (a *app) slideInFit(c *ui.Context, to any, cover string, img *images, h flo
 		}{{sl.from, -off * t}, {cover, off * (1 - t)}} {
 			page := ui.Box(c).Absolute().Left(0).Right(0).Top(it.y).Height(h)
 			if bmp := img.get(it.url); bmp != nil {
-				page.Children(func() { ui.Image(c, bmp).Fill().Fit(fit) })
+				imgFit := fit
+				if bw, bh := bmp.Size(); bh >= bw {
+					// Never stretch or crop portrait/square covers during slide transition!
+					imgFit = ui.Contain
+				}
+				page.Children(func() { ui.Image(c, bmp).Fill().Fit(imgFit) })
 			}
 		}
 	})
@@ -3564,16 +3664,19 @@ func (a *app) captionDesc(c *ui.Context, p *page, s *slot, descText string, plai
 			}
 		}
 		if compact {
-			ui.Row(c).AlignItems(ui.Center).Children(collapsed)
+			ui.Row(c).MaxWidth(440).AlignItems(ui.Center).Gap(6).Children(collapsed)
 		} else {
-			collapsed()
+			// Constrain collapsed caption to a clean ~440px reading column so long
+			// descriptions never sprawl edge-to-edge across widescreen stages; clicking
+			// 展开 smoothly expands to full reading width.
+			ui.Column(c.Key("caption-desc-box:" + s.v.ID)).MaxWidth(440).Gap(4).Children(collapsed)
 		}
 		return
 	}
 
 	// Leave space for the author, the collapse button and the box padding.
 	maxH := max(float32(20), min(280, stageH*0.42, stageH-80))
-	box := ui.Column(c.Key("caption-unfolded:"+s.v.ID)).FillWidth().Gap(6).Padding(8, 10).Radius(10).
+	box := ui.Column(c.Key("caption-unfolded:"+s.v.ID)).FillWidth().MaxWidth(620).Gap(6).Padding(8, 10).Radius(10).
 		HandleInput(func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputScroll {
 				a.descScrollHit = true
@@ -3606,15 +3709,16 @@ func (a *app) captionDesc(c *ui.Context, p *page, s *slot, descText string, plai
 }
 
 func captionToggleButton(c *ui.Context, key, label string, hovered *bool) bool {
-	btn := ui.ButtonBase(c.Key(key)).Height(22).PaddingX(8).Radius(6).AlignItems(ui.Center).
-		AlignSelf(ui.Start).FocusRing(false).Label(tl(label))
+	btn := ui.ButtonBase(c.Key(key)).Height(22).PaddingX(10).Radius(11).AlignItems(ui.Center).
+		AlignSelf(ui.Start).FocusRing(false).Label(tl(label)).
+		Border(1, ui.RGBA(255, 255, 255, 0.16))
 	over := btn.Hovered()
 	if over && hovered != nil {
 		*hovered = true
 	}
-	btn.Background(ui.RGBA(255, 255, 255, onOff[float32](over, 0.24, 0.14))).Children(func() {
-		ui.Text(c, tl(label)).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).
-			TextShadow(0, 1, 2, ui.RGBA(0, 0, 0, 0.9)).SingleLine()
+	btn.Background(ui.RGBA(255, 255, 255, onOff[float32](over, 0.26, 0.15))).Children(func() {
+		ui.Text(c, tl(label)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(white).
+			TextShadow(0, 1, 2, ui.RGBA(0, 0, 0, 0.85)).SingleLine()
 	})
 	return btn.Clicked()
 }
@@ -3688,7 +3792,11 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 		}
 		showClock := reserve(108)
 		danmaku := reserve(84)
-		fieldWidth := min(300, max(168, w*0.24))
+		maxFieldW := float32(300)
+		if a.mainSheet() != nil || w < 1100 {
+			maxFieldW = 240
+		}
+		fieldWidth := min(maxFieldW, max(156, w*0.23))
 		input := reserve(fieldWidth + gap*2)
 		subtitle := reserve(54)
 		toggles := reserve(onOff(ordered, float32(210), 146))
@@ -6373,14 +6481,20 @@ type sideDrag struct {
 // commentsMaxW, measured from where the press began (d); a double click sets
 // *w to 0, the default's. It reports whether it is pressed.
 func sideResizer(c *ui.Context, key, label string, w *float32, d *sideDrag, panelW float32, right bool) bool {
-	strip := ui.Box(c.Key(key)).Absolute().Top(0).Bottom(0).Width(8).ZIndex(10).
-		Cursor(ui.CursorResizeEW).Label(tl(label))
+	strip := ui.Box(c.Key(key)).Absolute().Top(0).Bottom(0).Width(8).ZIndex(10).Center().
+		Cursor(ui.CursorResizeEW).Label(tl(label)).Tooltip(tl("拖拽调整宽度，双击还原默认"))
 	grow := float32(-1) // dragged left, a panel at the right widens
 	if right {
 		strip.Right(0)
 		grow = 1
 	} else {
 		strip.Left(0)
+	}
+	if strip.Hovered() || d.on {
+		handleCol := onOff(d.on, pal.accent, pal.faint.Alpha(0.55))
+		strip.Children(func() {
+			ui.Box(c).Width(3).Height(40).Radius(2).Background(handleCol)
+		})
 	}
 	if strip.DoubleClicked() {
 		*w = 0
@@ -6591,6 +6705,7 @@ func (a *app) sheetTabsRow(c *ui.Context, sh *sheet, panelW float32) {
 		x := row.AnimateTo("bar", barX, ui.Animation{Duration: 260 * time.Millisecond, Ease: smoothstep})
 		ui.Box(c.Key("bar")).Absolute().Bottom(padB).Left(x).Width(barW).Height(2).Radius(1).Background(pal.accent)
 	})
+	ui.Box(c.Key("sheet-tabs-divider")).FillWidth().Height(1).Background(pal.cardBorder.Alpha(0.75))
 }
 
 // commentList is the comments tab: 大家都在搜, the comments a page at a time,
@@ -6677,42 +6792,57 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 				cm := sh.items[r.ci]
 				padBottom := float32(12)
 				if cm.Replies > 0 {
-					padBottom = 4
+					padBottom = 6
 				}
-				rowEl := ui.Row(c).Padding(12, cmPadX, padBottom, cmPadX).Gap(cmGap).AlignItems(ui.Start)
+				wrap := ui.Column(c).FillWidth().AlignItems(ui.Stretch)
 				bg := sh.commentRowColor(i, cm.ID)
-				if bg == (ui.Color{}) && rowEl.Hovered() {
-					bg = pal.hover.Alpha(0.55)
+				if bg == (ui.Color{}) && wrap.Hovered() {
+					bg = pal.hover.Alpha(0.45)
 				}
 				if bg != (ui.Color{}) {
-					rowEl.Background(bg)
+					wrap.Background(bg)
 				}
-				rowEl.Children(func() {
-					a.commentAvatar(c, cm, cmAvatar)
-					ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-						a.commentText(c, sh, cm, captionText, false, cm.ID)
+				wrap.Children(func() {
+					ui.Row(c).Padding(12, cmPadX, padBottom, cmPadX).Gap(cmGap).AlignItems(ui.Start).Children(func() {
+						a.commentAvatar(c, cm, cmAvatar)
+						ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+							a.commentText(c, sh, cm, captionText, false, cm.ID)
+						})
 					})
+					if cm.Replies == 0 {
+						ui.Box(c).Height(1).Margin(0, cmPadX, 0, cmReplyIndent).Background(pal.cardBorder.Alpha(0.45))
+					}
 				})
 			case rowReply:
 				cm := sh.items[r.ci]
 				th := sh.threads[cm.ID]
 				rep := th.items[r.ri]
-				indent := cmReplyIndent - 10 + float32(min(r.depth, 4))*14
-				ui.Row(c).Background(sh.commentRowColor(i, rep.ID)).Padding(6, cmPadX, 4, indent).Gap(8).AlignItems(ui.Start).Children(func() {
-					// Subtle 2px vertical thread guide line connecting sub-replies to parent.
-					ui.Box(c).Width(2).Height(28).Radius(1).Background(pal.cardBorder)
-					a.commentAvatar(c, rep, cmReplyAvatar)
-					ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-						a.commentText(c, sh, rep, captionText, true, cm.ID)
+				indent := cmReplyIndent - 8 + float32(min(r.depth, 4))*12
+				rowBg := sh.commentRowColor(i, rep.ID)
+				if rowBg == (ui.Color{}) {
+					rowBg = pal.hover.Alpha(0.28)
+				}
+				ui.Row(c).Padding(3, cmPadX, 3, indent).AlignItems(ui.Stretch).Children(func() {
+					// Full-height adaptive thread guide line spanning the entire reply block.
+					ui.Box(c).Width(2).FillHeight().Radius(1).Background(pal.accent.Alpha(0.32))
+					ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Margin(0, 0, 0, 8).Padding(7, 10).Radius(8).Gap(8).
+						Background(rowBg).AlignItems(ui.Start).Children(func() {
+						a.commentAvatar(c, rep, cmReplyAvatar)
+						ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+							a.commentText(c, sh, rep, captionText, true, cm.ID)
+						})
 					})
 				})
 			case rowReplyActions:
 				cm := sh.items[r.ci]
-				ui.Column(c).Padding(4, cmPadX, 12, cmReplyIndent).Gap(2).Children(func() {
-					a.replyThreadActions(c, sh, cm)
+				ui.Column(c).FillWidth().AlignItems(ui.Stretch).Children(func() {
+					ui.Column(c).Padding(4, cmPadX, 10, cmReplyIndent).Gap(2).Children(func() {
+						a.replyThreadActions(c, sh, cm)
+					})
+					ui.Box(c).Height(1).Margin(0, cmPadX, 0, cmReplyIndent).Background(pal.cardBorder.Alpha(0.45))
 				})
 			case rowFooter:
-				foot := ui.Row(c.Key("comment-foot")).Padding(12, 16, 12+listFade, 16).Justify(ui.Center).Children(func() {
+				foot := ui.Row(c.Key("comment-foot")).Padding(14, 16, 14+listFade, 16).Justify(ui.Center).Children(func() {
 					switch {
 					case sh.fetching:
 						ui.Text(c, tl("载入中…")).FontSize(12).TextColor(pal.faint)
@@ -6723,6 +6853,18 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 								if ui.Button(c.Key("retry"), tl("重试")).Clicked() {
 									a.moreComments(sh)
 								}
+							}
+						})
+					case sh.cmFilter != cmFilterDefault && len(order) == 0 && len(sh.items) > 0:
+						ui.Column(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, tl("当前已加载评论中暂无匹配项")).FontSize(12.5).TextColor(pal.muted)
+							resetBtn := ui.ButtonBase(c.Key("reset-cm-filter")).Height(28).PaddingX(14).Radius(14).Center().
+								FocusRing(false).Background(pal.accent.Alpha(0.14)).Border(1, pal.accent.Alpha(0.4)).Label(tl("查看全部评论"))
+							resetBtn.Children(func() {
+								ui.Text(c, tl("查看全部评论")).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine()
+							})
+							if resetBtn.Clicked() {
+								sh.cmFilter = cmFilterDefault
 							}
 						})
 					case !sh.done:
@@ -6855,8 +6997,25 @@ func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32,
 				a.toggleCommentTranslation(sh, cm)
 			}
 		}
+		if strings.TrimSpace(cm.Text) != "" {
+			cpb := ui.ButtonBase(c.Key("copy:" + cm.ID)).PaddingX(5).Height(24).Radius(6).Center().FocusRing(false).
+				Label(tl("复制评论")).Tooltip(tl("复制评论内容"))
+			if cpb.Hovered() {
+				cpb.Background(pal.hover)
+			}
+			cpb.Children(func() {
+				ui.Icon(c, iconCopy).Size(12.5, 12.5).TextColor(onOff(cpb.Hovered(), pal.text, pal.faint))
+			})
+			if cpb.Clicked() {
+				writeClipboardText(cm.Text)
+				a.toast = "已复制评论内容"
+			}
+		}
 		if rootID != "" {
-			rb := ui.ButtonBase(c.Key("reply:" + cm.ID)).PaddingX(6).Height(26).Radius(6).Center().FocusRing(false).Label(tl("回复"))
+			rb := ui.ButtonBase(c.Key("reply:" + cm.ID)).PaddingX(6).Height(24).Radius(6).Center().FocusRing(false).Label(tl("回复"))
+			if rb.Hovered() {
+				rb.Background(pal.hover)
+			}
 			rb.Children(func() {
 				ui.Text(c, tl("回复")).FontSize(cmSmall).TextColor(onOff(rb.Hovered(), pal.text, pal.faint))
 			})
@@ -6869,23 +7028,31 @@ func (a *app) commentText(c *ui.Context, sh *sheet, cm dy.Comment, size float32,
 			}
 		}
 		if rootID != "" && !a.isTikTok() && sh.v.ID != "" && sh.v.Live == nil {
-			shb := ui.ButtonBase(c.Key("share:" + cm.ID)).Row().Gap(3).PaddingX(6).Height(26).Radius(6).AlignItems(ui.Center).FocusRing(false).
+			shb := ui.ButtonBase(c.Key("share:" + cm.ID)).Row().Gap(3).PaddingX(6).Height(24).Radius(6).AlignItems(ui.Center).FocusRing(false).
 				Label(tl("分享" + cm.Author + "的评论"))
+			if shb.Hovered() {
+				shb.Background(pal.hover)
+			}
 			color := onOff(shb.Hovered(), pal.text, pal.faint)
 			shb.Children(func() {
-				ui.Icon(c, iconShare).Size(13, 13).TextColor(color)
+				ui.Icon(c, iconShare).Size(12.5, 12.5).TextColor(color)
 				ui.Text(c, tl("分享")).FontSize(cmSmall).TextColor(color)
 			})
 			if shb.Clicked() {
 				a.openCommentShare(sh.v, cm)
 			}
 		}
-		b := ui.ButtonBase(c.Key("like:" + cm.ID)).Row().Gap(4).PaddingX(6).Height(26).Radius(6).AlignItems(ui.Center).FocusRing(false).
+		b := ui.ButtonBase(c.Key("like:" + cm.ID)).Row().Gap(4).PaddingX(7).Height(24).Radius(12).AlignItems(ui.Center).FocusRing(false).
 			Label(tl(onOff(cm.Liked, "取消赞评论", "赞评论")))
+		if cm.Liked {
+			b.Background(pal.accent.Alpha(0.12))
+		} else if b.Hovered() {
+			b.Background(pal.hover)
+		}
 		color := onOff(cm.Liked, pal.accent, onOff(b.Hovered(), pal.text, pal.faint))
 		b.Children(func() {
-			ui.Icon(c, onOff(cm.Liked, iconHeartFill, iconHeart)).Size(14, 14).TextColor(color)
-			ui.Text(c, tl(count(cm.Likes))).FontSize(cmSmall).TextColor(color)
+			ui.Icon(c, onOff(cm.Liked, iconHeartFill, iconHeart)).Size(13.5, 13.5).TextColor(color)
+			ui.Text(c, tl(count(cm.Likes))).FontSize(cmSmall).FontWeight(boldWeight(onOff(cm.Liked, 600, 400))).TextColor(color)
 		})
 		if sh.liking[cm.ID] {
 			b.Opacity(0.5)
@@ -7102,34 +7269,52 @@ func (a *app) searchPromptBar(c *ui.Context, p dy.SearchPrompt) {
 	})
 }
 
-// commentFilterBar renders a solid zero-glass capsule filter/sort bar atop comments.
+// commentFilterBar renders a solid zero-glass capsule filter/sort bar atop comments
+// with live match counters for author and image filters.
 func (a *app) commentFilterBar(c *ui.Context, sh *sheet) {
-	ui.Row(c.Key("comment-filters")).Padding(0, 12, 8, 12).Gap(6).AlignItems(ui.Center).Children(func() {
-		pill := func(key, label string, f commentFilter) {
-			on := sh.cmFilter == f
-			b := ui.ButtonBase(c.Key("cmflt-"+key)).Height(24).PaddingX(9).Radius(12).Center().FocusRing(false).
-				Role(ui.RoleSwitch).Checked(on).Label(tl(label))
-			bg := onOff(on, pal.accent, pal.hover)
-			if !on && b.Hovered() {
-				bg = pal.cardBorder
-			}
-			b.Background(bg).Children(func() {
-				ui.Text(c, tl(label)).FontSize(11.5).FontWeight(boldWeight(onOff(on, 600, 500))).
-					TextColor(onOff(on, white, pal.muted)).SingleLine()
-			})
-			if b.Clicked() {
-				if on && f != cmFilterDefault {
-					sh.cmFilter = cmFilterDefault
-				} else {
-					sh.cmFilter = f
+	var authorCnt, picCnt int
+	for _, cm := range sh.items {
+		if (cm.AuthorID != "" && cm.AuthorID == sh.v.AuthorID) ||
+			(cm.AuthorHandle != "" && cm.AuthorHandle == sh.v.AuthorHandle) {
+			authorCnt++
+		}
+		if len(cm.Pics) > 0 {
+			picCnt++
+		}
+	}
+	ui.Column(c.Key("comment-filters-wrap")).FillWidth().AlignItems(ui.Stretch).Children(func() {
+		ui.Row(c.Key("comment-filters")).Wrap().Padding(8, 14, 8, 14).Gap(6).AlignItems(ui.Center).Children(func() {
+			pill := func(key, label string, badge int, f commentFilter) {
+				on := sh.cmFilter == f
+				text := tl(label)
+				if badge > 0 {
+					text = fmt.Sprintf("%s %d", text, badge)
+				}
+				b := ui.ButtonBase(c.Key("cmflt-"+key)).Height(24).PaddingX(10).Radius(12).Center().FocusRing(false).
+					Role(ui.RoleSwitch).Checked(on).Label(tl(label))
+				bg := onOff(on, pal.accent, pal.hover)
+				if !on && b.Hovered() {
+					bg = pal.cardBorder
+				}
+				b.Background(bg).Children(func() {
+					ui.Text(c, text).FontSize(11.5).FontWeight(boldWeight(onOff(on, 600, 500))).
+						TextColor(onOff(on, white, pal.muted)).SingleLine()
+				})
+				if b.Clicked() {
+					if on && f != cmFilterDefault {
+						sh.cmFilter = cmFilterDefault
+					} else {
+						sh.cmFilter = f
+					}
 				}
 			}
-		}
-		pill("default", "默认", cmFilterDefault)
-		pill("latest", "最新", cmFilterLatest)
-		pill("hot", "高赞", cmFilterHot)
-		pill("author", "仅看作者", cmFilterAuthor)
-		pill("pics", "带图", cmFilterPics)
+			pill("default", "默认", 0, cmFilterDefault)
+			pill("latest", "最新", 0, cmFilterLatest)
+			pill("hot", "高赞", 0, cmFilterHot)
+			pill("author", "仅看作者", authorCnt, cmFilterAuthor)
+			pill("pics", "带图", picCnt, cmFilterPics)
+		})
+		ui.Box(c).FillWidth().Height(1).Background(pal.cardBorder.Alpha(0.5))
 	})
 }
 

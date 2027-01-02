@@ -1768,7 +1768,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		picture.Children(func() {
 			fit := a.smartVideoFit(bounds, yp.pl.vp, 16, 9)
 			if yp.pl.vp != nil {
-				a.mainVideo.videoFit(c, yp.pl.vp, fit, ui.Element{}, radius).Fill().Fit(fit)
+				a.renderSmartVideo(c, &a.mainVideo, yp.pl.vp, fit, picture, 16, 9, radius)
 			}
 			if !videoPictureReady(yp.pl.vp) && y != nil && y.img != nil && yp.video.Cover != "" {
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(0, 0, 0)).PassThrough().Children(func() {

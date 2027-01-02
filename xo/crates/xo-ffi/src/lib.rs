@@ -451,13 +451,39 @@ pub extern "C" fn XoPlayerSessionError(id: u64) -> *mut c_char {
     to_c_string(msg)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSetSmartWarp(wx_milli: u32, wy_milli: u32) {
+    let _ = catch_unwind(|| xo_player::session::set_smart_warp(wx_milli, wy_milli));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn XoPlayerSetSrLive(
+    mode: u32,
+    sharpness_milli: u32,
+    color_mode: u32,
+    split_milli: u32,
+    target_mode: u32,
+    upscale_2k: u32,
+) {
+    let _ = catch_unwind(|| {
+        xo_player::session::set_sr_live(
+            mode,
+            sharpness_milli,
+            color_mode,
+            split_milli,
+            target_mode,
+            upscale_2k,
+        )
+    });
+}
+
 // Keep all C-ABI entry points anchored so LTO / staticlib dead-code passes never drop them.
 #[repr(transparent)]
 struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 25] = [
+static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 27] = [
     ExportPtr(MyDouyinCoreStart as *const ()),
     ExportPtr(MyDouyinCoreStop as *const ()),
     ExportPtr(MyDouyinCoreTrim as *const ()),
@@ -483,6 +509,8 @@ static XO_ABI_EXPORTS_ANCHOR: [ExportPtr; 25] = [
     ExportPtr(XoPlayerSessionWait as *const ()),
     ExportPtr(XoPlayerSessionReadBack as *const ()),
     ExportPtr(XoPlayerSessionError as *const ()),
+    ExportPtr(XoPlayerSetSmartWarp as *const ()),
+    ExportPtr(XoPlayerSetSrLive as *const ()),
 ];
 
 #[cfg(test)]

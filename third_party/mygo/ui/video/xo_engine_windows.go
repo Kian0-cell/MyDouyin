@@ -296,7 +296,7 @@ func (e *xoEngine) publishLiveStats(pkt XoFramePacket) {
 		if mode != SuperResOff {
 			badge := fmt.Sprintf("Xo Rust 10-Tap %s", tag)
 			backend := fmt.Sprintf("Xo Rust D3D11 10-Tap 极速 (%s)", strengthLabel(strength))
-			if strength == SuperResUltra {
+			if GetSuperResTap14() || strength == SuperResUltra {
 				badge = fmt.Sprintf("Xo Rust 14-Tap 旗舰 %s", tag)
 				backend = "Xo Rust D3D11 14-Tap 旗舰 4K (双轴 Lanczos3 + HDR10)"
 			}
@@ -405,11 +405,16 @@ func (e *xoEngine) snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGB
 	e.mu.Lock()
 	id := e.id
 	closed := e.closed
+	curW, curH := int(e.lastPkt.Width), int(e.lastPkt.Height)
 	e.mu.Unlock()
 	if closed || id == 0 {
 		return nil
 	}
-	buf := make([]byte, 3840*2160*4)
+	need := curW * curH * 4
+	if need <= 0 || need > 3840*2160*4 {
+		need = 3840 * 2160 * 4
+	}
+	buf := make([]byte, need)
 	w, h, n, ok := e.bridge.ReadBack(id, buf)
 	if !ok || w <= 0 || h <= 0 || n < w*h*4 {
 		return nil
@@ -417,6 +422,26 @@ func (e *xoEngine) snapshotBandRGBA(y0Frac, y1Frac float64, maxW int) *image.RGB
 	y0 := max(0, min(h-1, int(math.Floor(y0Frac*float64(h)))))
 	y1 := max(y0+1, min(h, int(math.Ceil(y1Frac*float64(h)))))
 	bh := y1 - y0
+	if maxW > 0 && w > maxW {
+		dstW := maxW
+		dstH := max(1, (bh*dstW+w/2)/w)
+		out := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+		for dy := range dstH {
+			sy := y0 + (dy*bh)/dstH
+			srow := sy * w * 4
+			drow := dy * out.Stride
+			for dx := range dstW {
+				sx := (dx * w) / dstW
+				si := srow + sx*4
+				di := drow + dx*4
+				out.Pix[di] = buf[si]
+				out.Pix[di+1] = buf[si+1]
+				out.Pix[di+2] = buf[si+2]
+				out.Pix[di+3] = buf[si+3]
+			}
+		}
+		return out
+	}
 	out := image.NewRGBA(image.Rect(0, 0, w, bh))
 	srcStart := y0 * w * 4
 	srcEnd := y1 * w * 4

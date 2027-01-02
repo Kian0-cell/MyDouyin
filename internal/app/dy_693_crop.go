@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"douyin/internal/media"
+	"douyin/internal/xo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -181,6 +182,146 @@ func (a *app) renderSmartCrop(c *ui.Context, vp videoPlayer, viewport ui.Element
 	clip.Children(func() {
 		a.mainVideo.videoFit(c, vp, ui.Contain, clip, radius).Fit(ui.Contain).
 			Absolute().Left(-left*scale).Top(-top*scale).Size(fw*scale, fh*scale)
+	})
+	return true
+}
+
+// renderAutoLandscapeCrop automatically detects and removes baked-in black/gray
+// bars on landscape videos when Smart Borderless 4.0 (smart_full / force_cover)
+// is active and no side sheet is open. Portrait videos are strictly untouched.
+// Always uses uniform aspect-locked scaling (0% stretching) and silently falls
+// back to normal ui.Cover when no baked-in bars exist or sampling is unavailable.
+func (a *app) renderAutoLandscapeCrop(c *ui.Context, vp videoPlayer, viewport ui.Element, radius float32) bool {
+	mode := a.borderlessMode()
+	if (mode != borderlessSmartFull && mode != borderlessForceCover) || a.sidePanelCoversStage() {
+		return false
+	}
+	if !viewport.Valid() || vp == nil {
+		return false
+	}
+	w, h := vp.Size()
+	// Strictly never alter portrait or square videos!
+	if w <= 0 || h <= 0 || h >= w {
+		return false
+	}
+	stage := viewport.Bounds()
+	if stage.W <= 0 || stage.H <= 0 {
+		stage = viewport.LayoutBounds()
+	}
+	if stage.W <= 0 || stage.H <= 0 || stage.W <= stage.H {
+		return false
+	}
+
+	s := &a.autoCrop
+	if s.player != vp {
+		*s = dyCropState{player: vp}
+	}
+	// Sample quietly at a gentle 2.0s cadence (zero toast if backend cannot sample).
+	if s.pending != nil {
+		select {
+		case img := <-s.pending:
+			s.pending = nil
+			s.observe(img)
+		default:
+			c.After(80 * time.Millisecond)
+		}
+	} else if !c.Now().Before(s.next) {
+		s.next = c.Now().Add(2000 * time.Millisecond)
+		if p, ok := vp.(*streamPlayer); ok {
+			if src, ok := p.engine.(*media.SourcePlayer); ok {
+				s.observe(src.CurrentImage())
+			} else if reader, ok := any(p.live).(interface{ SampleFrame() *image.RGBA }); ok && p.live != nil {
+				result := make(chan *image.RGBA, 1)
+				s.pending = result
+				go func() { result <- reader.SampleFrame() }()
+				c.After(80 * time.Millisecond)
+			}
+		}
+	}
+
+	if s.active.Empty() || s.active == s.frame {
+		return false
+	}
+	box, size := s.active.Sub(s.frame.Min), s.frame.Size()
+	if size.X <= 0 || size.Y <= 0 {
+		return false
+	}
+	// Only activate when real baked-in bars account for >= 4% along width or height.
+	barWFrac := float32(size.X-box.Dx()) / float32(size.X)
+	barHFrac := float32(size.Y-box.Dy()) / float32(size.Y)
+	if barWFrac < 0.04 && barHFrac < 0.04 {
+		return false
+	}
+
+	o := a.videoRotation.of(vp)
+	if o.flipH {
+		box = image.Rect(size.X-box.Max.X, box.Min.Y, size.X-box.Min.X, box.Max.Y)
+	}
+	if o.flipV {
+		box = image.Rect(box.Min.X, size.Y-box.Max.Y, box.Max.X, size.Y-box.Min.Y)
+	}
+	for range o.turns {
+		box = image.Rect(size.Y-box.Max.Y, box.Min.X, size.Y-box.Min.Y, box.Max.X)
+		size.X, size.Y = size.Y, size.X
+		w, h = h, w
+	}
+	fw, fh := float32(w), float32(h)
+	sx, sy := fw/float32(size.X), fh/float32(size.Y)
+	cw, ch := float32(box.Dx())*sx, float32(box.Dy())*sy
+	if cw <= 0 || ch <= 0 || ch >= cw {
+		return false
+	}
+	baseScale := min(stage.W/fw, stage.H/fh)
+	fitScale := min(stage.W/cw, stage.H/ch)
+	coverScale := max(stage.W/cw, stage.H/ch)
+	// Trim baked-in black bars cleanly. In smart_full, avoid cropping top/bottom
+	// content by using non-linear GPU panorama (xo.SetSmartWarp) when remaining
+	// gap <= 1.25; in force_cover, zoom uniformly edge-to-edge.
+	targetScaleX, targetScaleY := fitScale, fitScale
+	if mode == borderlessForceCover {
+		targetScaleX, targetScaleY = coverScale, coverScale
+	} else if mode == borderlessSmartFull && fitScale > 0 && coverScale/fitScale <= 1.25 {
+		targetScaleX = stage.W / cw
+		targetScaleY = stage.H / ch
+	}
+	targetRelX, targetRelY := float32(1), float32(1)
+	if baseScale > 0 {
+		targetRelX = targetScaleX / baseScale
+		targetRelY = targetScaleY / baseScale
+	}
+	anim := ui.Animation{Duration: 260 * time.Millisecond, Ease: smoothstep}
+	animRelX := viewport.AnimateTo("sbf-rw", targetRelX, anim)
+	animRelY := viewport.AnimateTo("sbf-rh", targetRelY, anim)
+	scaleX, scaleY := baseScale*animRelX, baseScale*animRelY
+	warpX, warpY := float32(1), float32(1)
+	if scaleY > 0 && scaleX > scaleY*1.001 {
+		warpX = scaleX / scaleY
+	} else if scaleX > 0 && scaleY > scaleX*1.001 {
+		warpY = scaleY / scaleX
+	}
+	xo.SetSmartWarp(warpX, warpY)
+
+	left, top := float32(box.Min.X)*sx, float32(box.Min.Y)*sy
+	tx := float32(1)
+	if targetRelX > 1.001 {
+		tx = max(0, min(1, (animRelX-1)/(targetRelX-1)))
+	}
+	ty := float32(1)
+	if targetRelY > 1.001 {
+		ty = max(0, min(1, (animRelY-1)/(targetRelY-1)))
+	}
+	clipW, clipH := cw*scaleX, ch*scaleY
+	fullW, fullH := fw*scaleX, fh*scaleY
+	oxContain := (stage.W - fullW) / 2
+	oyContain := (stage.H - fullH) / 2
+	oxCrop := (stage.W-clipW)/2 - left*scaleX
+	oyCrop := (stage.H-clipH)/2 - top*scaleY
+	ox := oxContain + (oxCrop-oxContain)*tx
+	oy := oyContain + (oyCrop-oyContain)*ty
+	clip := ui.Box(c.Key("dy-auto-crop")).Absolute().Top(0).Left(0).Size(stage.W, stage.H).Clip().PassThrough()
+	clip.Children(func() {
+		a.mainVideo.videoFit(c, vp, ui.FillBox, clip, radius).Fit(ui.FillBox).
+			Absolute().Left(ox).Top(oy).Size(fullW, fullH)
 	})
 	return true
 }

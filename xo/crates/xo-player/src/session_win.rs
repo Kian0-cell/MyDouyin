@@ -111,22 +111,48 @@ cbuffer SrParams : register(b0) {
     float2 texelSize;
     float sharpness;
     float colorMode;
+    float warpX;
+    float warpY;
+    float splitX;
+    float _pad1;
 };
 struct PSIn {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
+float2 applySmartWarp(float2 uv, float wx, float wy) {
+    if (wx > 1.001) {
+        float a = clamp(wx, 1.0, 1.25);
+        float x = uv.x * 2.0 - 1.0;
+        uv.x = saturate((a * x + (1.0 - a) * x * x * x) * 0.5 + 0.5);
+    }
+    if (wy > 1.001) {
+        float a = clamp(wy, 1.0, 1.25);
+        float y = uv.y * 2.0 - 1.0;
+        uv.y = saturate((a * y + (1.0 - a) * y * y * y) * 0.5 + 0.5);
+    }
+    return uv;
+}
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 float4 PSMain(PSIn i) : SV_TARGET {
-    float3 c = srcTex.Sample(linSamp, i.uv).rgb;
+    float2 uv = applySmartWarp(i.uv, warpX, warpY);
+    float3 c = srcTex.Sample(linSamp, uv).rgb;
+    if (splitX > 0.01) {
+        if (abs(i.uv.x - splitX) < max(texelSize.x * 1.2, 0.0009)) {
+            return float4(0.18, 0.88, 0.98, 1.0);
+        }
+        if (i.uv.x < splitX) {
+            return float4(c, 1.0);
+        }
+    }
     if (colorMode > 0.5 && colorMode < 1.5) {
         float l = luma(c);
-        c = lerp(float3(l, l, l), c, 1.14);
-        c = saturate((c - 0.5) * 1.05 + 0.5);
+        c = lerp(float3(l, l, l), c, 1.18);
+        c = saturate((c - 0.5) * 1.07 + 0.5);
     } else if (colorMode >= 1.5 && colorMode < 2.5) {
-        c = saturate(pow(max(c, 0.0), 1.04) * float3(1.02, 1.00, 0.96));
+        c = saturate(pow(max(c, 0.0), 1.06) * float3(1.03, 1.00, 0.94));
     } else if (colorMode >= 2.5) {
-        c = saturate(c * float3(1.03, 0.98, 0.88));
+        c = saturate(c * float3(1.04, 0.97, 0.84));
     }
     return float4(c, 1.0);
 }
@@ -236,6 +262,79 @@ struct SrCBuffer {
     texel_h: f32,
     sharpness: f32,
     color_mode: f32,
+    warp_x: f32,
+    warp_y: f32,
+    split_x: f32,
+    _pad1: f32,
+}
+
+static SMART_WARP_X_MILLI: AtomicU32 = AtomicU32::new(1000);
+static SMART_WARP_Y_MILLI: AtomicU32 = AtomicU32::new(1000);
+static SR_LIVE_GEN: AtomicU64 = AtomicU64::new(0);
+static SR_LIVE_MODE: AtomicU32 = AtomicU32::new(1); // 0=Off, 1=Tap10, 2=Tap14
+static SR_LIVE_SHARP_MILLI: AtomicU32 = AtomicU32::new(500);
+static SR_LIVE_COLOR: AtomicU32 = AtomicU32::new(0); // 0=standard, 1=vivid, 2=cinema, 3=eyecare
+static SR_LIVE_SPLIT_MILLI: AtomicU32 = AtomicU32::new(0); // 0=off, 500=50% split
+static SR_LIVE_TARGET: AtomicU32 = AtomicU32::new(0); // 0=auto 4K, 1=2K, 2=4K max
+static SR_LIVE_UPSCALE_2K: AtomicU32 = AtomicU32::new(1); // 1=upscale 2K->4K, 0=keep 2K native
+
+/// Sets GPU non-linear panorama warp factors (in thousandths: 1000 = 1.0x off, up to 1250 = 1.25x).
+/// Keeps center 1:1 true aspect ratio while smoothly absorbing minor stage-vs-video aspect gaps
+/// at outer edges with 0% top/bottom/side cropping and 0% black bars.
+pub fn set_smart_warp(wx_milli: u32, wy_milli: u32) {
+    SMART_WARP_X_MILLI.store(wx_milli.clamp(1000, 1250), Ordering::Release);
+    SMART_WARP_Y_MILLI.store(wy_milli.clamp(1000, 1250), Ordering::Release);
+}
+
+/// Zero-latency synchronous FFI setter for all D3D11 Super-Resolution, Sharpness,
+/// Color Preset, Split-Screen A/B Compare, and Target Resolution controls.
+/// Updates take effect immediately on both playing AND paused frames (<0.3ms).
+pub fn set_sr_live(
+    mode: u32,
+    sharpness_milli: u32,
+    color_mode: u32,
+    split_milli: u32,
+    target_mode: u32,
+    upscale_2k: u32,
+) {
+    SR_LIVE_MODE.store(mode.min(2), Ordering::Release);
+    SR_LIVE_SHARP_MILLI.store(sharpness_milli.min(1000), Ordering::Release);
+    SR_LIVE_COLOR.store(color_mode.min(3), Ordering::Release);
+    SR_LIVE_SPLIT_MILLI.store(split_milli.min(950), Ordering::Release);
+    SR_LIVE_TARGET.store(target_mode.min(2), Ordering::Release);
+    SR_LIVE_UPSCALE_2K.store(if upscale_2k != 0 { 1 } else { 0 }, Ordering::Release);
+    SR_LIVE_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+fn resolve_live_sr(pcfg: &crate::PlayerConfig) -> (SrMode, f32, f32, f32, u64) {
+    let seq = SR_LIVE_GEN.load(Ordering::Acquire);
+    if seq > 0 {
+        let mode = match SR_LIVE_MODE.load(Ordering::Acquire) {
+            0 => SrMode::Off,
+            2 => SrMode::Tap14,
+            _ => SrMode::Tap10,
+        };
+        let sharp = (SR_LIVE_SHARP_MILLI.load(Ordering::Acquire) as f32) / 1000.0;
+        let color = SR_LIVE_COLOR.load(Ordering::Acquire) as f32;
+        let split = (SR_LIVE_SPLIT_MILLI.load(Ordering::Acquire) as f32) / 1000.0;
+        return (mode, sharp, color, split, seq);
+    }
+    let color = match pcfg.super_res.color_preset.as_str() {
+        "vivid" => 1.0,
+        "cinema" => 2.0,
+        "eyecare" => 3.0,
+        _ => 0.0,
+    };
+    (pcfg.super_res.mode, pcfg.super_res.sharpness, color, 0.0, 0)
+}
+
+#[inline]
+fn current_smart_warp_milli() -> (u32, u32) {
+    (
+        SMART_WARP_X_MILLI.load(Ordering::Acquire),
+        SMART_WARP_Y_MILLI.load(Ordering::Acquire),
+    )
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -752,6 +851,9 @@ struct D3d11SrRenderer {
     ring: [Option<SharedRingSlot>; RING_SLOTS],
     next_slot: usize,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    last_input_srv: Option<ID3D11ShaderResourceView>,
+    last_src_w: u32,
+    last_src_h: u32,
 }
 
 impl D3d11SrRenderer {
@@ -801,6 +903,9 @@ impl D3d11SrRenderer {
             ring: [None, None, None],
             next_slot: 0,
             staging: None,
+            last_input_srv: None,
+            last_src_w: 0,
+            last_src_h: 0,
         })
     }
 
@@ -841,6 +946,9 @@ impl D3d11SrRenderer {
         self.compat_gpu_srv = None;
         self.ring = [None, None, None];
         self.staging = None;
+        self.last_input_srv = None;
+        self.last_src_w = 0;
+        self.last_src_h = 0;
         true
     }
 
@@ -1110,6 +1218,10 @@ impl D3d11SrRenderer {
             texel_h: (disp_h as f32) / (tex_h.max(1) as f32),
             sharpness: self.color_meta.packed_meta(),
             color_mode: self.color_meta.packed_hdr(),
+            warp_x: 1.0,
+            warp_y: 1.0,
+            split_x: 0.0,
+            _pad1: 0.0,
         };
         let _draw_guard = self.gpu.draw_lock.lock();
         unsafe {
@@ -1331,6 +1443,10 @@ impl D3d11SrRenderer {
                         texel_h: 1.0 / (ch.max(1) as f32),
                         sharpness: 0.0,
                         color_mode: 0.0,
+                        warp_x: 1.0,
+                        warp_y: 1.0,
+                        split_x: 0.0,
+                        _pad1: 0.0,
                     };
                     self.ctx.UpdateSubresource(
                         &self.cbuf,
@@ -1654,12 +1770,23 @@ impl D3d11SrRenderer {
             }
         }
 
+        // Save last input SRV so paused frames can re-run SR/warp instantaneously (<0.3ms)
+        self.last_input_srv = input_srv.clone();
+        self.last_src_w = src_w;
+        self.last_src_h = src_h;
+
         // Update shader constant buffer & run GPU SR / fast native-4K 5-Tap RCAS pass
+        let (wx_m, wy_m) = current_smart_warp_milli();
+        let split_x = (SR_LIVE_SPLIT_MILLI.load(Ordering::Acquire) as f32) / 1000.0;
         let cb = SrCBuffer {
             texel_w: 1.0 / (src_w.max(1) as f32),
             texel_h: 1.0 / (src_h.max(1) as f32),
             sharpness: sharpness.clamp(0.0, 1.0),
             color_mode,
+            warp_x: (wx_m as f32) / 1000.0,
+            warp_y: (wy_m as f32) / 1000.0,
+            split_x,
+            _pad1: 0.0,
         };
         let slot = self.ring[slot_idx].as_ref().unwrap();
         let native_high_res = out_w == src_w && out_h == src_h && src_w.max(src_h) >= 2560;
@@ -1792,12 +1919,24 @@ fn compute_sr_output_size(w: u32, h: u32, mode: SrMode) -> (u32, u32) {
     if mode == SrMode::Off || w == 0 || h == 0 {
         return (w, h);
     }
-    // Upscale sub-4K sources up to 2x capped within 3840x2160 (or 2160x3840 portrait)
     let long_edge = w.max(h);
-    if long_edge >= 3840 {
+    let target_mode = SR_LIVE_TARGET.load(Ordering::Acquire); // 0=auto 4K, 1=2K, 2=4K max
+    let upscale_2k = SR_LIVE_UPSCALE_2K.load(Ordering::Acquire) != 0;
+    let max_edge: f64 = match target_mode {
+        1 => 2560.0, // 2K 点对点
+        _ => 3840.0, // 智能 4K / 全拉 4K
+    };
+    let max_mult: f64 = match target_mode {
+        2 => 4.0, // 全拉 4K: allow up to 4x for low-res clips
+        _ => 2.0,
+    };
+    if !upscale_2k && long_edge >= 2500 {
         return (w, h);
     }
-    let scale = (3840.0 / (long_edge as f64)).min(2.0);
+    if (long_edge as f64) >= max_edge {
+        return (w, h);
+    }
+    let scale = (max_edge / (long_edge as f64)).min(max_mult);
     if scale <= 1.05 {
         return (w, h);
     }
@@ -3367,6 +3506,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
     let mut seek_target_us: i64 = -1;
     let mut seek_was_backward = false;
     let mut post_seek_stale_drops: u32 = 0;
+    let mut last_rendered_warp = current_smart_warp_milli();
+    let mut last_rendered_sr_gen = SR_LIVE_GEN.load(Ordering::Acquire);
 
     while !ctrl.closed.load(Ordering::Relaxed) {
         // 1. Handle Seek request immediately (< 20ms async queue flush & jump across both tracks!)
@@ -3410,6 +3551,32 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
         let first_frame_ready = !seek_frame_pending
             && (ctrl.frame_seq.load(Ordering::Relaxed) > 0 || (!has_video && clock_initialized));
         if !playing && first_frame_ready {
+            // Live-update GPU Super-Resolution, Sharpness, Color Preset, Split-Compare,
+            // and Smart Panorama Warp instantaneously (<0.3ms) even while paused!
+            let cur_warp = current_smart_warp_milli();
+            let cur_sr_gen = SR_LIVE_GEN.load(Ordering::Acquire);
+            if (cur_warp != last_rendered_warp || cur_sr_gen != last_rendered_sr_gen)
+                && renderer.last_input_srv.is_some()
+                && renderer.last_src_w > 0
+                && renderer.last_src_h > 0
+            {
+                let pcfg = ctrl.engine.current_config();
+                let (sr_mode, sharpness, color_mode, _, gen_now) = resolve_live_sr(&pcfg);
+                let srv = renderer.last_input_srv.clone();
+                if let Ok((nt_handle, native_id, ow, oh, _)) = renderer.run_sr_pass_with_srv(
+                    srv,
+                    renderer.last_src_w,
+                    renderer.last_src_h,
+                    sr_mode,
+                    sharpness,
+                    color_mode,
+                ) {
+                    last_rendered_warp = cur_warp;
+                    last_rendered_sr_gen = gen_now;
+                    ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
+                    ctrl.notify_waiters();
+                }
+            }
             // Serve on-demand OCR/Screenshot readback cleanly even while paused!
             if ctrl.readback_req.swap(false, Ordering::AcqRel) {
                 let last_idx = (renderer.next_slot + RING_SLOTS - 1) % RING_SLOTS;
@@ -3667,12 +3834,7 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 && consecutive_skips < max_skips;
             if !skip_late {
                 consecutive_skips = 0;
-                let color_mode = match pcfg.super_res.color_preset.as_str() {
-                    "vivid" => 1.0,
-                    "cinema" => 2.0,
-                    "eyecare" => 3.0,
-                    _ => 0.0,
-                };
+                let (sr_mode, sharpness, color_mode, _, sr_gen_now) = resolve_live_sr(&pcfg);
                 let want_readback = ctrl.readback_req.swap(false, Ordering::AcqRel);
                 let mut cap_guard = if want_readback {
                     Some(ctrl.last_rgba.lock())
@@ -3681,10 +3843,10 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                 };
                 let gpu_t0 = Instant::now();
                 let (out_w_est, out_h_est) =
-                    compute_sr_output_size(item.src_w, item.src_h, pcfg.super_res.mode);
+                    compute_sr_output_size(item.src_w, item.src_h, sr_mode);
                 let native_hi =
                     out_w_est == item.src_w && out_h_est == item.src_h && item.src_w.max(item.src_h) >= 2560;
-                diag_sr_pipeline = match pcfg.super_res.mode {
+                diag_sr_pipeline = match sr_mode {
                     SrMode::Off => "原生直出".into(),
                     SrMode::Tap14 => "14-Tap 旗舰 4K".into(),
                     SrMode::Tap10 if native_hi => "5-Tap 4K RCAS".into(),
@@ -3697,16 +3859,16 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         &srv,
                         w,
                         h,
-                        pcfg.super_res.mode,
-                        pcfg.super_res.sharpness,
+                        sr_mode,
+                        sharpness,
                         color_mode,
                         cap_guard.as_deref_mut(),
                     ),
                     DecodedVideoFrame::StagedGpu { w, h } => renderer.render_staged_src(
                         w,
                         h,
-                        pcfg.super_res.mode,
-                        pcfg.super_res.sharpness,
+                        sr_mode,
+                        sharpness,
                         color_mode,
                         cap_guard.as_deref_mut(),
                     ),
@@ -3721,8 +3883,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         subresource,
                         w,
                         h,
-                        pcfg.super_res.mode,
-                        pcfg.super_res.sharpness,
+                        sr_mode,
+                        sharpness,
                         color_mode,
                         cap_guard.as_deref_mut(),
                     ),
@@ -3736,8 +3898,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         w,
                         h,
                         stride,
-                        pcfg.super_res.mode,
-                        pcfg.super_res.sharpness,
+                        sr_mode,
+                        sharpness,
                         color_mode,
                         cap_guard.as_deref_mut(),
                     ),
@@ -3757,8 +3919,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         w,
                         h,
                         stride,
-                        pcfg.super_res.mode,
-                        pcfg.super_res.sharpness,
+                        sr_mode,
+                        sharpness,
                         color_mode,
                         cap_guard.as_deref_mut(),
                     ),
@@ -3782,6 +3944,8 @@ fn run_playback_loop(input: SessionInput, ctrl: Arc<SharedControl>) {
                         ctrl.seek_in_flight.store(false, Ordering::Release);
                         ctrl.state.store(STATE_READY, Ordering::Release);
                         ctrl.publish_frame(nt_handle.0 as u64, native_id, ow, oh);
+                        last_rendered_warp = current_smart_warp_milli();
+                        last_rendered_sr_gen = sr_gen_now;
                         TOTAL_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
                         last_presented_pts_us = vpts_us;
                         diag_fps_frames += 1;

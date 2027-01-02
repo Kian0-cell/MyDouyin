@@ -450,8 +450,8 @@ func (a *app) insertCommentEmoji(sh *sheet, name string) {
 
 func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 	d := &sh.draft
-	ui.Box(c).Height(1).Background(pal.hover)
-	wrap := ui.Column(c.Key("comment-compose")).Padding(8, 12, 12, 12).Gap(6).
+	ui.Box(c).FillWidth().Height(1).Background(pal.cardBorder.Alpha(0.75))
+	wrap := ui.Column(c.Key("comment-compose")).Padding(10, 14, 12, 14).Gap(6).
 		Background(pal.raised)
 
 	if !a.signedIn {

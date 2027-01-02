@@ -1105,6 +1105,8 @@ type app struct {
 	diagOSDOpen             bool // #11 Geek Diagnostics OSD overlay (Ctrl+Shift+D)
 	targetFPS               int // 0=auto (24/25/30/50/60/90/120fps), or explicit 25/30/50/60/90/120
 	smartBorderlessOff      bool
+	smartBorderlessMode     string      // "", "smart_full" (default), "mild", "force_cover", "off"
+	autoCrop                dyCropState // background baked-in black-bar detector for Smart Full Cover
 	ttRegion             string
 	ttRegionCustomOpen   bool
 	ttRegionDraft        string

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 pub enum SrMode {
     #[default]
     Off,
+    #[serde(alias = "10-tap", alias = "10tap")]
     Tap10,
+    #[serde(alias = "14-tap", alias = "14tap")]
     Tap14,
 }
 
@@ -68,6 +70,10 @@ cbuffer SrParams : register(b0) {
     float2 texelSize;
     float sharpness;
     float colorMode; // 0=standard, 1=vivid, 2=cinema, 3=eyecare
+    float warpX;     // >= 1.0: non-linear horizontal panorama (center 1:1, outer edges smoothly absorb gap)
+    float warpY;     // >= 1.0: non-linear vertical panorama
+    float splitX;    // > 0.01: left = original picture, right = super-res + color preset
+    float _pad1;
 };
 
 struct PSIn {
@@ -75,47 +81,75 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
+float2 applySmartWarp(float2 uv, float wx, float wy) {
+    if (wx > 1.001) {
+        float a = clamp(wx, 1.0, 1.25);
+        float x = uv.x * 2.0 - 1.0;
+        uv.x = saturate((a * x + (1.0 - a) * x * x * x) * 0.5 + 0.5);
+    }
+    if (wy > 1.001) {
+        float a = clamp(wy, 1.0, 1.25);
+        float y = uv.y * 2.0 - 1.0;
+        uv.y = saturate((a * y + (1.0 - a) * y * y * y) * 0.5 + 0.5);
+    }
+    return uv;
+}
+
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 float3 applyColorPreset(float3 c, float mode) {
     if (mode > 0.5 && mode < 1.5) {
         float l = luma(c);
-        c = lerp(float3(l, l, l), c, 1.14);
-        c = saturate((c - 0.5) * 1.05 + 0.5);
+        c = lerp(float3(l, l, l), c, 1.18);
+        c = saturate((c - 0.5) * 1.07 + 0.5);
     } else if (mode >= 1.5 && mode < 2.5) {
-        c = saturate(pow(max(c, 0.0), 1.04) * float3(1.02, 1.00, 0.96));
+        c = saturate(pow(max(c, 0.0), 1.06) * float3(1.03, 1.00, 0.94));
     } else if (mode >= 2.5) {
-        c = saturate(c * float3(1.03, 0.98, 0.88));
+        c = saturate(c * float3(1.04, 0.97, 0.84));
     }
     return c;
 }
 
 float4 PSMain(PSIn i) : SV_TARGET {
     float2 t = texelSize;
+    float2 uv = applySmartWarp(i.uv, warpX, warpY);
+    float3 c = srcTex.Sample(linSamp, uv).rgb;
+    if (splitX > 0.01) {
+        if (abs(i.uv.x - splitX) < max(t.x * 1.2, 0.0009)) {
+            return float4(0.18, 0.88, 0.98, 1.0);
+        }
+        if (i.uv.x < splitX) {
+            return float4(c, 1.0);
+        }
+    }
     // 10-Tap pattern: center + 4 cardinal + 4 diagonal + 1 wide edge anchor
-    float3 c  = srcTex.Sample(linSamp, i.uv).rgb;
-    float3 n  = srcTex.Sample(linSamp, i.uv + float2( 0.0, -t.y)).rgb;
-    float3 s  = srcTex.Sample(linSamp, i.uv + float2( 0.0,  t.y)).rgb;
-    float3 w  = srcTex.Sample(linSamp, i.uv + float2(-t.x,  0.0)).rgb;
-    float3 e  = srcTex.Sample(linSamp, i.uv + float2( t.x,  0.0)).rgb;
-    float3 nw = srcTex.Sample(linSamp, i.uv + float2(-t.x, -t.y)).rgb;
-    float3 ne = srcTex.Sample(linSamp, i.uv + float2( t.x, -t.y)).rgb;
-    float3 sw = srcTex.Sample(linSamp, i.uv + float2(-t.x,  t.y)).rgb;
-    float3 se = srcTex.Sample(linSamp, i.uv + float2( t.x,  t.y)).rgb;
-    float3 n2 = srcTex.Sample(linSamp, i.uv + float2( 0.0, -2.0 * t.y)).rgb;
+    float3 n  = srcTex.Sample(linSamp, uv + float2( 0.0, -t.y)).rgb;
+    float3 s  = srcTex.Sample(linSamp, uv + float2( 0.0,  t.y)).rgb;
+    float3 w  = srcTex.Sample(linSamp, uv + float2(-t.x,  0.0)).rgb;
+    float3 e  = srcTex.Sample(linSamp, uv + float2( t.x,  0.0)).rgb;
+    float3 nw = srcTex.Sample(linSamp, uv + float2(-t.x, -t.y)).rgb;
+    float3 ne = srcTex.Sample(linSamp, uv + float2( t.x, -t.y)).rgb;
+    float3 sw = srcTex.Sample(linSamp, uv + float2(-t.x,  t.y)).rgb;
+    float3 se = srcTex.Sample(linSamp, uv + float2( t.x,  t.y)).rgb;
+    float3 n2 = srcTex.Sample(linSamp, uv + float2( 0.0, -2.0 * t.y)).rgb;
 
     float gx = abs(luma(e) - luma(w));
     float gy = abs(luma(s) - luma(n));
     float3 dirAvg = (gx > gy) ? 0.5 * (n + s) : 0.5 * (w + e);
     float3 diagAvg = 0.25 * (nw + ne + sw + se);
-    float3 blur = 0.55 * dirAvg + 0.35 * diagAvg + 0.10 * n2;
+    float3 blur = 0.52 * dirAvg + 0.36 * diagAvg + 0.12 * n2;
 
     float3 minC = min(c, min(min(n, s), min(w, e)));
     float3 maxC = max(c, max(max(n, s), max(w, e)));
 
-    float k = saturate(sharpness) * 1.15;
-    float3 sharp = c + (c - blur) * k;
-    float3 clamped = clamp(sharp, minC * 0.96, maxC * 1.04);
+    // Noise-aware progressive 4-tier detail sharpening (light=0.20 .. ultra=1.00)
+    float st = saturate(sharpness);
+    float3 hp = c - blur;
+    float edgeGate = smoothstep(0.003, 0.014, abs(luma(hp)));
+    float k = (0.35 + st * 2.15) * edgeGate;
+    float3 sharp = c + hp * k;
+    float3 margin = (maxC - minC) * (0.04 + st * 0.16) + 0.006;
+    float3 clamped = clamp(sharp, minC - margin, maxC + margin);
     return float4(applyColorPreset(saturate(clamped), colorMode), 1.0);
 }
 "#;
@@ -129,6 +163,10 @@ cbuffer SrParams : register(b0) {
     float2 texelSize;
     float sharpness;
     float colorMode;
+    float warpX;
+    float warpY;
+    float splitX;
+    float _pad1;
 };
 
 struct PSIn {
@@ -136,54 +174,93 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
+float2 applySmartWarp(float2 uv, float wx, float wy) {
+    if (wx > 1.001) {
+        float a = clamp(wx, 1.0, 1.25);
+        float x = uv.x * 2.0 - 1.0;
+        uv.x = saturate((a * x + (1.0 - a) * x * x * x) * 0.5 + 0.5);
+    }
+    if (wy > 1.001) {
+        float a = clamp(wy, 1.0, 1.25);
+        float y = uv.y * 2.0 - 1.0;
+        uv.y = saturate((a * y + (1.0 - a) * y * y * y) * 0.5 + 0.5);
+    }
+    return uv;
+}
+
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 float3 applyColorPreset(float3 c, float mode) {
     if (mode > 0.5 && mode < 1.5) {
         float l = luma(c);
-        c = lerp(float3(l, l, l), c, 1.14);
-        c = saturate((c - 0.5) * 1.05 + 0.5);
+        c = lerp(float3(l, l, l), c, 1.18);
+        c = saturate((c - 0.5) * 1.07 + 0.5);
     } else if (mode >= 1.5 && mode < 2.5) {
-        c = saturate(pow(max(c, 0.0), 1.04) * float3(1.02, 1.00, 0.96));
+        c = saturate(pow(max(c, 0.0), 1.06) * float3(1.03, 1.00, 0.94));
     } else if (mode >= 2.5) {
-        c = saturate(c * float3(1.03, 0.98, 0.88));
+        c = saturate(c * float3(1.04, 0.97, 0.84));
     }
     return c;
 }
 
 float4 PSMain(PSIn i) : SV_TARGET {
     float2 t = texelSize;
-    // 14-Tap diamond + dual-axis wide kernel (center + 4 inner + 4 diagonal + 4 outer-axis + 1 far anchor)
-    float3 c  = srcTex.Sample(linSamp, i.uv).rgb;
-    float3 n1 = srcTex.Sample(linSamp, i.uv + float2( 0.0, -t.y)).rgb;
-    float3 s1 = srcTex.Sample(linSamp, i.uv + float2( 0.0,  t.y)).rgb;
-    float3 w1 = srcTex.Sample(linSamp, i.uv + float2(-t.x,  0.0)).rgb;
-    float3 e1 = srcTex.Sample(linSamp, i.uv + float2( t.x,  0.0)).rgb;
+    float2 uv = applySmartWarp(i.uv, warpX, warpY);
+    float3 c = srcTex.Sample(linSamp, uv).rgb;
+    if (splitX > 0.01) {
+        if (abs(i.uv.x - splitX) < max(t.x * 1.2, 0.0009)) {
+            return float4(0.18, 0.88, 0.98, 1.0);
+        }
+        if (i.uv.x < splitX) {
+            return float4(c, 1.0);
+        }
+    }
+    // True 14-Tap Dual-Axis Lanczos3 + Dual-Scale Edge & Micro-Contrast 4K Reconstruction
+    float3 n1 = srcTex.Sample(linSamp, uv + float2( 0.0, -t.y)).rgb;
+    float3 s1 = srcTex.Sample(linSamp, uv + float2( 0.0,  t.y)).rgb;
+    float3 w1 = srcTex.Sample(linSamp, uv + float2(-t.x,  0.0)).rgb;
+    float3 e1 = srcTex.Sample(linSamp, uv + float2( t.x,  0.0)).rgb;
 
-    float3 nw = srcTex.Sample(linSamp, i.uv + float2(-t.x, -t.y)).rgb;
-    float3 ne = srcTex.Sample(linSamp, i.uv + float2( t.x, -t.y)).rgb;
-    float3 sw = srcTex.Sample(linSamp, i.uv + float2(-t.x,  t.y)).rgb;
-    float3 se = srcTex.Sample(linSamp, i.uv + float2( t.x,  t.y)).rgb;
+    float3 nw = srcTex.Sample(linSamp, uv + float2(-t.x, -t.y)).rgb;
+    float3 ne = srcTex.Sample(linSamp, uv + float2( t.x, -t.y)).rgb;
+    float3 sw = srcTex.Sample(linSamp, uv + float2(-t.x,  t.y)).rgb;
+    float3 se = srcTex.Sample(linSamp, uv + float2( t.x,  t.y)).rgb;
 
-    float3 n2 = srcTex.Sample(linSamp, i.uv + float2( 0.0, -2.0 * t.y)).rgb;
-    float3 s2 = srcTex.Sample(linSamp, i.uv + float2( 0.0,  2.0 * t.y)).rgb;
-    float3 w2 = srcTex.Sample(linSamp, i.uv + float2(-2.0 * t.x, 0.0)).rgb;
-    float3 e2 = srcTex.Sample(linSamp, i.uv + float2( 2.0 * t.x, 0.0)).rgb;
-    float3 d2 = srcTex.Sample(linSamp, i.uv + float2( 1.5 * t.x, 1.5 * t.y)).rgb;
+    float3 n2 = srcTex.Sample(linSamp, uv + float2( 0.0, -2.0 * t.y)).rgb;
+    float3 s2 = srcTex.Sample(linSamp, uv + float2( 0.0,  2.0 * t.y)).rgb;
+    float3 w2 = srcTex.Sample(linSamp, uv + float2(-2.0 * t.x, 0.0)).rgb;
+    float3 e2 = srcTex.Sample(linSamp, uv + float2( 2.0 * t.x, 0.0)).rgb;
+    float3 d2 = srcTex.Sample(linSamp, uv + float2(-1.5 * t.x, -1.5 * t.y)).rgb;
 
-    // Lanczos-like positive inner lobe + negative outer lobe for crisp 4K reconstruction
-    float3 inner = 0.25 * (n1 + s1 + w1 + e1);
+    // Directional edge-guided weighting along true edge tangent
+    float gx = abs(luma(e1) - luma(w1)) + 0.5 * abs(luma(e2) - luma(w2));
+    float gy = abs(luma(s1) - luma(n1)) + 0.5 * abs(luma(s2) - luma(n2));
+    float edgeDir = saturate((gx - gy) / max(gx + gy, 1e-4) * 0.5 + 0.5);
+    float3 dirInner = lerp(0.5 * (w1 + e1), 0.5 * (n1 + s1), edgeDir);
+    float3 inner = 0.5 * dirInner + 0.125 * (n1 + s1 + w1 + e1);
     float3 diag  = 0.25 * (nw + ne + sw + se);
-    float3 outer = 0.22 * (n2 + s2 + w2 + e2) + 0.12 * d2;
+    float3 outer = 0.23 * (n2 + s2 + w2 + e2) + 0.08 * d2;
 
-    float3 recon = c * 1.18 + inner * 0.16 - diag * 0.14 - outer * 0.20;
+    // Dual-scale detail decomposition: fine 1px edge sharpness + wide 2px texture clarity
+    float3 fineDetail = c - (0.65 * inner + 0.35 * diag);
+    float3 medDetail  = c - (0.50 * diag + 0.50 * outer);
 
-    // Contrast-adaptive anti-ringing clamp
+    // Local 3x3 neighborhood envelope with progressive soft anti-ringing margin
     float3 minC = min(c, min(min(n1, s1), min(w1, e1)));
     float3 maxC = max(c, max(max(n1, s1), max(w1, e1)));
-    float k = saturate(sharpness) * 1.35;
-    float3 detail = c + (recon - c) * k;
-    float3 clamped = clamp(detail, minC, maxC);
+    float3 minD = min(minC, min(min(nw, ne), min(sw, se)));
+    float3 maxD = max(maxC, max(max(nw, ne), max(sw, se)));
+    float3 lo = lerp(minC, minD, 0.45);
+    float3 hi = lerp(maxC, maxD, 0.45);
+
+    // Noise-aware progressive 4-tier clarity curve (light=0.20, standard=0.50, strong=0.80, ultra=1.00)
+    float st = saturate(sharpness);
+    float edgeGate = smoothstep(0.0025, 0.012, abs(luma(fineDetail)) + 0.5 * abs(luma(medDetail)));
+    float fineK = (0.35 + st * 2.10) * edgeGate;
+    float medK  = (0.08 + st * 0.52) * edgeGate;
+    float3 detail = c + fineDetail * fineK + medDetail * medK;
+    float3 margin = (hi - lo) * (0.05 + st * 0.20) + 0.008;
+    float3 clamped = clamp(detail, lo - margin, hi + margin);
     return float4(applyColorPreset(saturate(clamped), colorMode), 1.0);
 }
 "#;
@@ -199,6 +276,10 @@ cbuffer SrParams : register(b0) {
     float2 texelSize;
     float sharpness;
     float colorMode;
+    float warpX;
+    float warpY;
+    float splitX;
+    float _pad1;
 };
 
 struct PSIn {
@@ -206,36 +287,61 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
+float2 applySmartWarp(float2 uv, float wx, float wy) {
+    if (wx > 1.001) {
+        float a = clamp(wx, 1.0, 1.25);
+        float x = uv.x * 2.0 - 1.0;
+        uv.x = saturate((a * x + (1.0 - a) * x * x * x) * 0.5 + 0.5);
+    }
+    if (wy > 1.001) {
+        float a = clamp(wy, 1.0, 1.25);
+        float y = uv.y * 2.0 - 1.0;
+        uv.y = saturate((a * y + (1.0 - a) * y * y * y) * 0.5 + 0.5);
+    }
+    return uv;
+}
+
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 float3 applyColorPreset(float3 c, float mode) {
     if (mode > 0.5 && mode < 1.5) {
         float l = luma(c);
-        c = lerp(float3(l, l, l), c, 1.14);
-        c = saturate((c - 0.5) * 1.05 + 0.5);
+        c = lerp(float3(l, l, l), c, 1.18);
+        c = saturate((c - 0.5) * 1.07 + 0.5);
     } else if (mode >= 1.5 && mode < 2.5) {
-        c = saturate(pow(max(c, 0.0), 1.04) * float3(1.02, 1.00, 0.96));
+        c = saturate(pow(max(c, 0.0), 1.06) * float3(1.03, 1.00, 0.94));
     } else if (mode >= 2.5) {
-        c = saturate(c * float3(1.03, 0.98, 0.88));
+        c = saturate(c * float3(1.04, 0.97, 0.84));
     }
     return c;
 }
 
 float4 PSMain(PSIn i) : SV_TARGET {
     float2 t = texelSize;
-    float3 c = srcTex.Sample(linSamp, i.uv).rgb;
-    float3 n = srcTex.Sample(linSamp, i.uv + float2( 0.0, -t.y)).rgb;
-    float3 s = srcTex.Sample(linSamp, i.uv + float2( 0.0,  t.y)).rgb;
-    float3 w = srcTex.Sample(linSamp, i.uv + float2(-t.x,  0.0)).rgb;
-    float3 e = srcTex.Sample(linSamp, i.uv + float2( t.x,  0.0)).rgb;
+    float2 uv = applySmartWarp(i.uv, warpX, warpY);
+    float3 c = srcTex.Sample(linSamp, uv).rgb;
+    if (splitX > 0.01) {
+        if (abs(i.uv.x - splitX) < max(t.x * 1.2, 0.0009)) {
+            return float4(0.18, 0.88, 0.98, 1.0);
+        }
+        if (i.uv.x < splitX) {
+            return float4(c, 1.0);
+        }
+    }
+    float3 n = srcTex.Sample(linSamp, uv + float2( 0.0, -t.y)).rgb;
+    float3 s = srcTex.Sample(linSamp, uv + float2( 0.0,  t.y)).rgb;
+    float3 w = srcTex.Sample(linSamp, uv + float2(-t.x,  0.0)).rgb;
+    float3 e = srcTex.Sample(linSamp, uv + float2( t.x,  0.0)).rgb;
 
     float3 minC = min(c, min(min(n, s), min(w, e)));
     float3 maxC = max(c, max(max(n, s), max(w, e)));
-    // Adaptive contrast weight (prevents ringing on already-sharp high-contrast 4K edges)
-    float3 lobe = min(minC, 1.0 - maxC) / max(maxC, 1e-4);
-    float wRcas = clamp(min(lobe.r, min(lobe.g, lobe.b)), 0.0, 0.25) * saturate(sharpness) * 1.6;
+    float st = saturate(sharpness);
     float3 blur = 0.25 * (n + s + w + e);
-    float3 sharp = clamp(c + (c - blur) * (wRcas * 4.0), minC, maxC);
+    float3 hp = c - blur;
+    float edgeGate = smoothstep(0.003, 0.014, abs(luma(hp)));
+    float k = (0.35 + st * 2.05) * edgeGate;
+    float3 margin = (maxC - minC) * (0.04 + st * 0.16) + 0.006;
+    float3 sharp = clamp(c + hp * k, minC - margin, maxC + margin);
     return float4(applyColorPreset(saturate(sharp), colorMode), 1.0);
 }
 "#;

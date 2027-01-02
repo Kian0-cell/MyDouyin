@@ -38,4 +38,6 @@ func nativePlayerSessionWait(_, _ uint64, _, _ uint32, _ *FramePacket) (bool, bo
 func nativePlayerSessionReadBack(_ uint64, _ []byte) (int, int, int, bool) {
 	return 0, 0, 0, false
 }
-func nativePlayerSessionError(_ uint64) string { return "" }
+func nativePlayerSessionError(_ uint64) string      { return "" }
+func nativePlayerSetSmartWarp(_, _ uint32)                {}
+func nativePlayerSetSrLive(_, _, _, _, _, _ uint32)       {}

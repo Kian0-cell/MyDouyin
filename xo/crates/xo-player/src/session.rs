@@ -36,7 +36,8 @@ pub use crate::session_win::{
     active_session_count, close_session, live_telemetry_snapshot, open_dual_session,
     open_memory_session, open_session, pause_session, play_session, poll_session,
     readback_session, seek_session, session_error, set_session_loop, set_session_muted,
-    set_session_rate, set_session_volume, total_frames_rendered, wait_session,
+    set_session_rate, set_session_volume, set_smart_warp, set_sr_live, total_frames_rendered,
+    wait_session,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -67,6 +68,10 @@ pub fn set_session_volume(_id: u64, _vol: f64) {}
 pub fn set_session_muted(_id: u64, _muted: bool) {}
 #[cfg(not(target_os = "windows"))]
 pub fn set_session_loop(_id: u64, _loop_on: bool) {}
+#[cfg(not(target_os = "windows"))]
+pub fn set_smart_warp(_wx_milli: u32, _wy_milli: u32) {}
+#[cfg(not(target_os = "windows"))]
+pub fn set_sr_live(_m: u32, _s: u32, _c: u32, _sp: u32, _t: u32, _u2k: u32) {}
 #[cfg(not(target_os = "windows"))]
 pub fn poll_session(_id: u64) -> Option<XoFramePacket> {
     None

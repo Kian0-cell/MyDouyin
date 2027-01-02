@@ -185,7 +185,8 @@ type settings struct {
 	SuperResSkip2K         bool          `json:"superResSkip2K,omitempty"`        // when true, only upscale <=1080p; default false (upscales 1K & 2K -> 4K)
 	SuperResBadgeOpacity   *float64      `json:"superResBadgeOpacity,omitempty"`  // top-right badge opacity 0.0..1.0; nil defaults to 0.85
 	TargetFPS              int           `json:"targetFPS,omitempty"`             // 0=auto (24/25/30/50/60/90/120fps), or 25/30/50/60/90/120
-	DisableSmartBorderless bool          `json:"disableSmartBorderless,omitempty"` // when true, disable zero-crop smart borderless fill; default false (ON)
+	DisableSmartBorderless bool          `json:"disableSmartBorderless,omitempty"` // legacy off switch; mirrored with SmartBorderlessMode == "off"
+	SmartBorderlessMode    string        `json:"smartBorderlessMode,omitempty"`    // "smart_full" (default), "mild", "force_cover", or "off"
 	BrandTitle            string        `json:"brandTitle,omitempty"`            // custom top-left brand name (default "XoDouyin")
 	TikTokRegion          string        `json:"tiktokRegion,omitempty"`          // e.g. "US", "JP", "GB"
 	TikTokAutoTranslate   *bool         `json:"tiktokAutoTranslate,omitempty"`   // nil or true auto-translates TikTok captions & comments (#1190)
@@ -583,6 +584,7 @@ func (s settings) equal(other settings) bool {
 		eqBadgeOpacityPtr(s.SuperResBadgeOpacity, other.SuperResBadgeOpacity) &&
 		s.TargetFPS == other.TargetFPS &&
 		s.DisableSmartBorderless == other.DisableSmartBorderless &&
+		s.SmartBorderlessMode == other.SmartBorderlessMode &&
 		s.BrandTitle == other.BrandTitle &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.TikTokAutoTranslate, other.TikTokAutoTranslate, true) &&
@@ -1474,7 +1476,8 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	}
 	a.targetFPS = uivideo.NormalizeTargetFPS(s.TargetFPS)
 	uivideo.SetTargetFPS(a.targetFPS)
-	a.smartBorderlessOff = s.DisableSmartBorderless
+	a.smartBorderlessMode = normalizeBorderlessMode(s.SmartBorderlessMode, s.DisableSmartBorderless)
+	a.smartBorderlessOff = a.smartBorderlessMode == borderlessOff
 	if s.BrandTitle != "" {
 		a.brandTitle = strings.TrimSpace(s.BrandTitle)
 	}
@@ -1722,7 +1725,8 @@ func (a *app) current() settings {
 		SuperResSkip2K:         a.superResSkip2K,
 		SuperResBadgeOpacity:   badgeOpacityPtr,
 		TargetFPS:              uivideo.NormalizeTargetFPS(a.targetFPS),
-		DisableSmartBorderless: a.smartBorderlessOff,
+		DisableSmartBorderless: a.borderlessMode() == borderlessOff,
+		SmartBorderlessMode:    a.borderlessMode(),
 		BrandTitle:            strings.TrimSpace(a.brandTitle),
 		TikTokRegion:          region,
 		TikTokAutoTranslate:   onOff(!a.ttAutoTransSet || a.ttAutoTranslate, (*bool)(nil), new(false)),
@@ -4371,7 +4375,8 @@ func (a *app) settingsWatchEngineStrip(c *ui.Context) {
 			srStatus = st.Badge
 		}
 	}
-	borderOn := !a.smartBorderlessOff
+	borderMode := a.borderlessMode()
+	borderOn := borderMode != borderlessOff
 	adSkipOn := a.adSkip.cfg.Enabled == nil || *a.adSkip.cfg.Enabled
 
 	tile := func(key, title, status string, on bool, tint ui.Color, onClick func()) {
@@ -4408,8 +4413,12 @@ func (a *app) settingsWatchEngineStrip(c *ui.Context) {
 			a.applySuperResMode()
 			a.saveSettings()
 		})
-		tile("eng-border", "智能无黑边", onOff(borderOn, "零裁剪已开启", "已关闭"), borderOn, pal.accent, func() {
-			a.smartBorderlessOff = borderOn
+		tile("eng-border", "智能无黑边", a.borderlessModeLabel(), borderOn, pal.accent, func() {
+			if borderOn {
+				a.setBorderlessMode(borderlessOff)
+			} else {
+				a.setBorderlessMode(borderlessSmartFull)
+			}
 			a.saveSettings()
 		})
 		tile("eng-adskip", "智能跳广告", onOff(adSkipOn, "四层检测已开启", "已关闭"), adSkipOn, tvOKColor, func() {
@@ -4645,10 +4654,58 @@ func (a *app) settingsLookBody(s *settingsUI) {
 				a.dockAwayMode = modes[slices.Index(labels, v)]
 			})
 		})
-		s.row("智能无黑边", "横屏/竖屏视频在比例相近（≤14%）的窗口下自动零裁切消除细微黑边，不裁剪字幕与人物（默认开启）", func() {
-			on := !a.smartBorderlessOff
-			if ui.Switch(c.Key("smartBorderless"), &on).Label(tl("智能无黑边开关")).Changed() {
-				a.smartBorderlessOff = !on
+		s.row("智能无黑边", "智能全覆盖：横屏 0 裁剪无黑边（GPU 非线性中心 1:1 全景适配，完整保留顶部标题与底部字幕 + 自动切除烤死黑边）；轻度无黑边：小幅等比裁边；强制铺满：全部横屏铺满；竖屏与开评论保持原比例", func() {
+			modes := []string{borderlessSmartFull, borderlessMild, borderlessForceCover, borderlessOff}
+			labels := []string{"智能全覆盖", "轻度无黑边", "强制铺满", onOff(uiEnglish.Load(), "Off", "关闭")}
+			curMode := a.borderlessMode()
+			railBg := onOff(pal.dark, ui.Hex("#0e121c"), ui.Hex("#eff2f8"))
+			railBd := onOff(pal.dark, ui.RGBA(255, 255, 255, 0.10), ui.RGBA(15, 23, 42, 0.09))
+			track := ui.Row(c.Key("smart-borderless-pills")).Padding(3).Gap(3).Radius(16).AlignItems(ui.Center).
+				Background(railBg).Border(1, railBd)
+			pillX, pillW := float32(-1), float32(0)
+			targetX := ui.Local(track, "sb-target-x", func() float32 { return -1 })
+			targetW := ui.Local(track, "sb-target-w", func() float32 { return 0 })
+			inited := ui.Local(track, "sb-inited", func() bool { return false })
+			track.Children(func() {
+				// Sliding animated accent capsule painted strictly behind flow buttons via ZIndex(-1).
+				if *targetW > 4 {
+					dur := onOff(*inited, 220*time.Millisecond, time.Duration(0))
+					ax := track.AnimateTo("sb-pill-x", *targetX, ui.Animation{Duration: dur, Ease: smoothstep})
+					aw := track.AnimateTo("sb-pill-w", *targetW, ui.Animation{Duration: dur, Ease: smoothstep})
+					*inited = true
+					ui.Box(c.Key("sb-active-pill")).Absolute().Top(3).Left(ax).Width(aw).Height(26).Radius(13).
+						ZIndex(-1).Background(pal.accent).PassThrough()
+				}
+				for i, m := range modes {
+					on := curMode == m
+					b := ui.ButtonBase(c.Key("sb-mode-"+m)).Height(26).PaddingX(11).Radius(13).Center().
+						FocusRing(false).Role(ui.RoleSwitch).Checked(on).Label(tl("智能无黑边：" + labels[i]))
+					if on && *targetW <= 4 {
+						b.Background(pal.accent)
+					} else if !on && b.Hovered() {
+						b.Background(onOff(pal.dark, ui.RGBA(255, 255, 255, 0.08), ui.RGBA(15, 23, 42, 0.06)))
+					}
+					b.Children(func() {
+						ui.Text(c, tl(labels[i])).FontSize(11.5).FontWeight(boldWeight(onOff(on, 600, 500))).
+							TextColor(onOff(on, white, pal.muted)).SingleLine()
+					})
+					if on {
+						if bb, tb := b.Bounds(), track.Bounds(); bb.W > 0 && tb.W > 0 {
+							pillX, pillW = bb.X-tb.X, bb.W
+						} else {
+							c.AnimationFrame()
+						}
+					}
+					if b.Clicked() && !on {
+						a.setBorderlessMode(m)
+					}
+				}
+			})
+			if pillX >= 0 && pillW > 0 {
+				if math.Abs(float64(*targetX-pillX)) > 0.5 || math.Abs(float64(*targetW-pillW)) > 0.5 {
+					*targetX, *targetW = pillX, pillW
+					c.AnimationFrame()
+				}
 			}
 		})
 		a.edgeDockRow(s)
@@ -5409,15 +5466,18 @@ func (a *app) syncXoRustPlayer() {
 	} else if a.superResStrength == "ultra" && srMode != "off" {
 		srMode = "tap14"
 	}
-	sharpness := float32(0.55)
+	sharpness := float32(0.50)
 	switch a.superResStrength {
 	case "light":
-		sharpness = 0.35
+		sharpness = 0.20
 	case "strong":
-		sharpness = 0.78
+		sharpness = 0.80
 	case "ultra":
-		sharpness = 0.92
+		sharpness = 1.00
 	}
+	colorPreset := normalizeVideoColorPreset(a.videoColorPreset)
+	// Push live D3D11 shader controls synchronously (<0.3ms immediate refresh even while paused!)
+	xo.SetSrLive(srMode, sharpness, colorPreset, uivideo.GetSuperResSplitCompare(), a.superResTarget, !a.superResSkip2K)
 	eq := a.eq
 	spd := a.speedOf(a.mode)
 	if spd <= 0 {
@@ -5446,9 +5506,19 @@ func (a *app) syncXoRustPlayer() {
 		SMTCArtworkMode: normalizeSMTCArtworkMode(a.smtcArtworkMode),
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = xo.Default().UpdatePlayerConfig(ctx, cfg)
+		for attempt := range 2 {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := xo.Default().UpdatePlayerConfig(ctx, cfg)
+			cancel()
+			if err == nil {
+				return
+			}
+			if attempt == 0 {
+				time.Sleep(400 * time.Millisecond)
+			} else {
+				log.Printf("xo: UpdatePlayerConfig(sr=%s) failed: %v", cfg.SuperRes.Mode, err)
+			}
+		}
 	}()
 }
 

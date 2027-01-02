@@ -11,60 +11,67 @@ import (
 func TestStageVideoInsetsCalculation(t *testing.T) {
 	t.Parallel()
 
-	// 16:9 landscape video in a maximized 16:9 desktop stage (1816x968 -> fitW=1720.9, 94.8% >= 90%)
-	// uses Zero-Crop Smart Borderless (ui.FillBox) so thin side black bars disappear with 0% subtitle crop.
+	// Smart Full Cover (default borderlessSmartFull):
+	// 0%-crop GPU non-linear center-1:1 panorama (ui.FillBox + xo.SetSmartWarp)
+	// for landscape videos in landscape stages within arRatio <= 1.25 (ZERO black
+	// bars, ZERO top/bottom title or subtitle clipping, true 1:1 center!).
 	if got := stageVideoFit(ui.Rect{W: 1816, H: 968}, 960, 540); got != ui.FillBox {
-		t.Fatalf("maximized 16:9 desktop stage: got fit=%v, want ui.FillBox", got)
+		t.Fatalf("smart_full maximized 16:9 stage: got fit=%v, want ui.FillBox (0%% crop GPU panorama)", got)
+	}
+	if got := stageVideoFit(ui.Rect{W: 1280, H: 700}, 1920, 1080); got != ui.FillBox {
+		t.Fatalf("smart_full 1280x700 16:9 stage: got fit=%v, want ui.FillBox", got)
 	}
 	if ix, iy := stageVideoInsets(ui.Rect{W: 1816, H: 968}, 960, 540); ix != 0 || iy != 0 {
-		t.Fatalf("maximized 16:9 Smart Borderless: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+		t.Fatalf("smart_full maximized 16:9 insets: got (%.2f, %.2f), want (0, 0)", ix, iy)
 	}
-
-	// 16:9 landscape video in an almost-matching stage (1280x700 -> fitW=1244.4 >= 90% of 1280)
-	// uses Zero-Crop Smart Borderless (ui.FillBox, inset=0,0).
-	if got := stageVideoFit(ui.Rect{W: 1280, H: 700}, 1920, 1080); got != ui.FillBox {
-		t.Fatalf("near-matching 16:9 landscape: got fit=%v, want ui.FillBox", got)
-	}
-	ix, iy := stageVideoInsets(ui.Rect{W: 1280, H: 700}, 1920, 1080)
-	if ix != 0 || iy != 0 {
-		t.Fatalf("Smart Borderless 16:9 landscape: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
-	}
-
-	// 16:9 landscape video in a true 2:1 ultrawide stage (1400x700 -> fitW=1244.4, 88.9% < 90%)
-	// stays ui.Contain so faces are never distorted and burned-in subtitles are never cropped.
-	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1920, 1080); got != ui.Contain {
-		t.Fatalf("wide 2:1 stage with 16:9 landscape: got fit=%v, want ui.Contain", got)
-	}
-	ix, iy = stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1920, 1080)
-	wantWideX := float32((1400 - 700*16.0/9.0) / 2)
-	if math.Abs(float64(ix-wantWideX)) > 0.5 || iy != 0 {
-		t.Fatalf("wide 2:1 stage 16:9 landscape: got inset=(%.2f, %.2f), want (%.2f, 0)", ix, iy, wantWideX)
-	}
-
-	// 4:3 landscape video in a wide stage stays ui.Contain and returns exact horizontal inset for danmaku.
+	// Extreme ratio gap (> 1.25, e.g. 4:3 in 2:1 ultrawide): falls back to ui.Contain in smart_full.
 	if got := stageVideoFit(ui.Rect{W: 1400, H: 700}, 1440, 1080); got != ui.Contain {
-		t.Fatalf("4:3 landscape: got fit=%v, want ui.Contain", got)
-	}
-	ix, iy = stageVideoInsets(ui.Rect{W: 1400, H: 700}, 1440, 1080)
-	wantX := float32((1400 - 700*4.0/3.0) / 2)
-	if math.Abs(float64(ix-wantX)) > 0.5 || iy != 0 {
-		t.Fatalf("4:3 landscape: got inset=(%.2f, %.2f), want (%.2f, 0)", ix, iy, wantX)
+		t.Fatalf("smart_full 4:3 in 2:1 stage (arRatio=1.5 > 1.25): got fit=%v, want ui.Contain", got)
 	}
 
-	// 9:16 portrait and 1:1 square videos stay full-width so the bottom bar isn't cramped.
-	ix, iy = stageVideoInsets(ui.Rect{W: 1280, H: 820}, 1080, 1920)
-	if ix != 0 || iy != 0 {
-		t.Fatalf("portrait video: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+	// Force Cover mode uses uniform aspect-locked ui.Cover (NEVER ui.FillBox stretching!).
+	if got := stageVideoFitMode(ui.Rect{W: 1816, H: 968}, 960, 540, borderlessForceCover); got != ui.Cover {
+		t.Fatalf("force_cover 16:9 stage: got fit=%v, want ui.Cover", got)
 	}
-	ix, iy = stageVideoInsets(ui.Rect{W: 1190, H: 700}, 1080, 1080)
-	if ix != 0 || iy != 0 {
-		t.Fatalf("square video: got inset=(%.2f, %.2f), want (0, 0)", ix, iy)
+	if got := stageVideoFitMode(ui.Rect{W: 1400, H: 700}, 1440, 1080, borderlessForceCover); got != ui.Cover {
+		t.Fatalf("force_cover 4:3 in 2:1 stage: got fit=%v, want ui.Cover", got)
 	}
 
-	// 16:9 landscape video in a narrow stage (e.g. right comments open) is letterboxed.
-	ix, iy = stageVideoInsets(ui.Rect{W: 800, H: 760}, 1920, 1080)
-	if ix != 0 || math.Abs(float64(iy-155)) > 0.5 {
-		t.Fatalf("letterboxed landscape: got inset=(%.2f, %.2f), want (0, 155)", ix, iy)
+	// Mild mode restricts uniform Cover to <= 6% ratio difference (<=3% per side).
+	if got := stageVideoFitMode(ui.Rect{W: 1400, H: 700}, 1920, 1080, borderlessMild); got != ui.Contain {
+		t.Fatalf("mild mode on 2:1 stage: got fit=%v, want ui.Contain", got)
+	}
+	if got := stageVideoFitMode(ui.Rect{W: 1280, H: 700}, 1920, 1080, borderlessMild); got != ui.Cover {
+		t.Fatalf("mild mode on 1280x700 16:9 (arRatio=1.028 <= 1.06): got fit=%v, want ui.Cover", got)
+	}
+
+	// Off mode stays strictly ui.Contain.
+	if got := stageVideoFitMode(ui.Rect{W: 1280, H: 700}, 1920, 1080, borderlessOff); got != ui.Contain {
+		t.Fatalf("off mode: got fit=%v, want ui.Contain", got)
+	}
+
+	// Portrait 9:16 and 1:1 square videos MUST stay strictly untouched (ui.Contain)!
+	if got := stageVideoFit(ui.Rect{W: 1280, H: 820}, 1080, 1920); got != ui.Contain {
+		t.Fatalf("portrait video in wide stage: got fit=%v, want ui.Contain", got)
+	}
+	if got := stageVideoFit(ui.Rect{W: 560, H: 900}, 1080, 1920); got != ui.Contain {
+		t.Fatalf("portrait video in narrow portrait stage: got fit=%v, want ui.Contain", got)
+	}
+	if got := stageVideoFit(ui.Rect{W: 1190, H: 700}, 1080, 1080); got != ui.Contain {
+		t.Fatalf("square video: got fit=%v, want ui.Contain", got)
+	}
+
+	// Opening comments sheet forces strict ui.Contain (smoothly animated in 180ms lockstep).
+	aWithSheet := &app{sheet: &sheet{}}
+	s16x9 := &slot{v: dy.Video{W: 1920, H: 1080}}
+	if got := aWithSheet.stageMediaFit(s16x9, ui.Rect{W: 1440, H: 878}); got != ui.Contain {
+		t.Fatalf("stageMediaFit with open comments sheet (1440x878): got %v, want ui.Contain", got)
+	}
+	// Landscape 16:9 in a portrait/tall narrow stage (e.g. narrow comments-open window) is letterboxed.
+	ix, iy := stageVideoInsets(ui.Rect{W: 700, H: 760}, 1920, 1080)
+	wantY := float32((760 - 700*9.0/16.0) / 2)
+	if ix != 0 || math.Abs(float64(iy-wantY)) > 0.5 {
+		t.Fatalf("letterboxed landscape in tall stage: got inset=(%.2f, %.2f), want (0, %.2f)", ix, iy, wantY)
 	}
 }
 
@@ -164,5 +171,42 @@ func TestSuperResBadgeOpacityRoundTrip(t *testing.T) {
 	third.loadSettings(sf)
 	if math.Abs(third.badgeOpacity()-0.35) > 1e-6 {
 		t.Fatalf("reloaded 35%% opacity = %v, want 0.35", third.badgeOpacity())
+	}
+}
+
+func TestCollapsedCaptionWidthAndExpand(t *testing.T) {
+	t.Parallel()
+	p := stub("推荐", 1)
+	s := p.list[0]
+	s.v.Desc = "反差感最强的穿搭风格里，一定有看起来端庄正统的学院风 SENSTREET「风格与造型解析」本期带你了解经典又百变的学院风着装，既能演绎端庄精致的优等生形象，也能衬托出叛逆危险的另一面 #时尚 #学院风"
+	a := withRoots(&app{pages: []*page{p}})
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Size(1920, 960).Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.caption(c, p, s, 900, 1, true)
+		})
+	}, 1920, 960)
+	tt.Frame()
+	tt.Frame()
+
+	expandBtn, ok := tt.Find("展开")
+	if !ok {
+		t.Fatalf("expected long caption on 1920px stage to wrap within compact width and show 展开 button; texts=%q", tt.Texts())
+	}
+	if expandBtn.X > 100 {
+		t.Fatalf("expected 展开 button aligned on the left, got X=%.1f", expandBtn.X)
+	}
+	descRect, ok := tt.Find(s.v.Desc)
+	if !ok {
+		t.Fatalf("missing caption description text; texts=%q", tt.Texts())
+	}
+	if descRect.W > 460 {
+		t.Fatalf("collapsed caption too wide on 1920px stage: got W=%.1f, want <= 460", descRect.W)
+	}
+	if err := tt.Click("展开"); err != nil {
+		t.Fatalf("click 展开 failed: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("收起"); !ok {
+		t.Fatalf("expected 收起 button after expanding caption")
 	}
 }

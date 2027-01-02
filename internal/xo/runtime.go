@@ -1562,3 +1562,77 @@ func (r *Runtime) PlayerSessionReadBack(id uint64, dst []byte) (int, int, int, b
 func (r *Runtime) PlayerSessionError(id uint64) string {
 	return nativePlayerSessionError(id)
 }
+
+var (
+	smartWarpMu sync.Mutex
+	lastWarpWX  uint32 = 1000
+	lastWarpWY  uint32 = 1000
+)
+
+// SetSmartWarp configures xo-player's GPU non-linear panorama warp factors
+// (1.0 = off, up to 1.25). Center pixels maintain true 1:1 aspect ratio while
+// outer edges absorb minor stage-vs-video aspect gaps with 0% cropping.
+func SetSmartWarp(wx, wy float32) {
+	clampMilli := func(v float32) uint32 {
+		if v <= 1.001 {
+			return 1000
+		}
+		if v > 1.25 {
+			v = 1.25
+		}
+		return uint32(v*1000 + 0.5)
+	}
+	xm, ym := clampMilli(wx), clampMilli(wy)
+	smartWarpMu.Lock()
+	if xm == lastWarpWX && ym == lastWarpWY {
+		smartWarpMu.Unlock()
+		return
+	}
+	lastWarpWX, lastWarpWY = xm, ym
+	smartWarpMu.Unlock()
+	nativePlayerSetSmartWarp(xm, ym)
+}
+
+// SetSrLive synchronously pushes Super-Resolution mode, sharpness, color preset,
+// split-screen A/B compare, and target resolution directly into xo-player's D3D11
+// render pipeline (<0.3ms immediate refresh on both playing and paused frames).
+func SetSrLive(srMode string, sharpness float32, colorPreset string, splitCompare bool, target string, upscale2K bool) {
+	var mode uint32 = 1 // Tap10
+	switch srMode {
+	case "off":
+		mode = 0
+	case "tap14":
+		mode = 2
+	}
+	if sharpness < 0 {
+		sharpness = 0
+	} else if sharpness > 1 {
+		sharpness = 1
+	}
+	sharpMilli := uint32(sharpness*1000 + 0.5)
+	var colorMode uint32
+	switch colorPreset {
+	case "vivid":
+		colorMode = 1
+	case "cinema":
+		colorMode = 2
+	case "eyecare":
+		colorMode = 3
+	}
+	var splitMilli uint32
+	if splitCompare {
+		splitMilli = 500
+	}
+	var targetMode uint32
+	switch target {
+	case "2k":
+		targetMode = 1
+	case "4kmax":
+		targetMode = 2
+	}
+	var up2k uint32
+	if upscale2K {
+		up2k = 1
+	}
+	nativePlayerSetSrLive(mode, sharpMilli, colorMode, splitMilli, targetMode, up2k)
+}

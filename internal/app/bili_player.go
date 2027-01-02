@@ -2615,7 +2615,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 			}
 			fit := a.smartVideoFit(bounds, bp.pl.vp, 16, 9)
 			if bp.pl.vp != nil {
-				surface.videoFit(c, bp.pl.vp, fit, ui.Element{}, radius).Fill().Fit(fit)
+				a.renderSmartVideo(c, surface, bp.pl.vp, fit, picture, 16, 9, radius)
 			}
 			if !videoPictureReady(bp.pl.vp) && b != nil && b.img != nil && bp.video.Cover != "" {
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(0, 0, 0)).PassThrough().Children(func() {

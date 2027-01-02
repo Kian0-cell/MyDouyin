@@ -1046,7 +1046,36 @@ func mfDirectProxyCalls() uint64 { return video.DirectProxyCalls() }
 func (l *Live) UsePixels() error { return nil }
 
 func (l *Live) Snapshot() (*image.RGBA, error) {
-	return nil, errors.New("media: Windows video renders directly in the window")
+	if !l.lockOpen() {
+		return nil, errors.New("media: player closed")
+	}
+	vp := l.unlockPinned()
+	defer l.unpin()
+	native, ok := vp.(*ui.VideoPlayer)
+	if !ok || native == nil {
+		return nil, errors.New("media: snapshot unavailable for current player")
+	}
+	img := video.Snapshot(native)
+	if img == nil {
+		return nil, errors.New("media: no frame ready for snapshot")
+	}
+	return img, nil
+}
+
+// SampleFrame reads a compact <=320px RGBA thumbnail of the active decoded frame
+// on Windows via xo-player's on-demand GPU readback for automatic baked-in
+// black-bar detection (dy_693_crop.go). Must run off the UI thread.
+func (l *Live) SampleFrame() *image.RGBA {
+	if !l.lockOpen() {
+		return nil
+	}
+	vp := l.unlockPinned()
+	defer l.unpin()
+	native, ok := vp.(*ui.VideoPlayer)
+	if !ok || native == nil {
+		return nil
+	}
+	return video.SnapshotBand(native, 0, 1, 320)
 }
 
 // ensureMTAAnchor keeps at least one OS thread initialized in the process COM

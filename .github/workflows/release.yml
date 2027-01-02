@@ -103,10 +103,27 @@ jobs:
             echo "[R2 SKIP] CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not configured."
           fi
 
+      - name: Extract Single-Version Release Notes
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          tag = os.environ.get("RELEASE_TAG", "").strip()
+          src = pathlib.Path("RELEASE_NOTES.md").read_text(encoding="utf-8")
+          # Extract ONLY the matching "## vX.Y.Z" section so each GitHub Release shows only its own notes
+          pat = re.compile(r"^##\s+" + re.escape(tag) + r"\b.*?(?=^##\s+v|\Z)", re.M | re.S)
+          m = pat.search(src)
+          body = m.group(0).strip() if m else src.strip()
+          pathlib.Path("release-body.md").write_text(body + "\n", encoding="utf-8")
+          print(f"Extracted {len(body)} chars for {tag}")
+          PY
+
       - name: Create / Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           name: XoDouyin ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
-          body_path: RELEASE_NOTES.md
+          body_path: release-body.md
           files: all-dist/*

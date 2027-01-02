@@ -311,10 +311,13 @@ func (a *app) applySuperResMode() {
 	uivideo.SetSuperResUpscale2K(!a.superResSkip2K)
 	if m == "off" {
 		a.xoPlayerSRMode = "off"
-	} else if st == "ultra" {
+		uivideo.SetSuperResTap14(false)
+	} else if normalizeXoPlayerSRMode(a.xoPlayerSRMode) == "tap14" || st == "ultra" {
 		a.xoPlayerSRMode = "tap14"
-	} else if a.xoPlayerSRMode == "off" || a.xoPlayerSRMode == "" {
+		uivideo.SetSuperResTap14(true)
+	} else {
 		a.xoPlayerSRMode = "tap10"
+		uivideo.SetSuperResTap14(false)
 	}
 	a.syncXoRustPlayer()
 }
@@ -557,6 +560,21 @@ func (a *app) superResBadge(c *ui.Context) {
 	if a.theater {
 		topPad = 16
 	}
+	if enabled && uivideo.GetSuperResSplitCompare() {
+		// Floating A/B split-compare header labels straddling the GPU cyan divider line.
+		srTag := onOff(normalizeXoPlayerSRMode(a.xoPlayerSRMode) == "tap14" || a.superResStrength == "ultra", "14-Tap 旗舰超分", "10-Tap 超分增强")
+		ui.Row(c.Key("vsr-split-labels")).Absolute().Top(topPad).Left(0).Right(0).Justify(ui.Center).
+			AlignItems(ui.Center).Gap(18).PassThrough().ZIndex(20).Children(func() {
+			ui.Box(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
+				Background(ui.RGBA(12, 16, 22, 0.74)).Border(1, ui.RGBA(255, 255, 255, 0.22)).Children(func() {
+				ui.Text(c, tl("◀ 左 · 真原画")).FontSize(11).FontWeight(700).TextColor(ui.RGBA(255, 255, 255, 0.88)).SingleLine()
+			})
+			ui.Box(c).Height(24).PaddingX(10).Radius(12).AlignItems(ui.Center).
+				Background(ui.RGBA(8, 34, 44, 0.84)).Border(1, ui.RGBA(34, 211, 238, 0.65)).Children(func() {
+				ui.Text(c, tl("右 · "+srTag+" ▶")).FontSize(11).FontWeight(700).TextColor(ui.RGB(207, 250, 254)).SingleLine()
+			})
+		})
+	}
 	wrap := ui.Column(c.Key("vsr-badge-wrap")).Absolute().Top(topPad).Right(14).AlignItems(ui.End).Gap(6).ZIndex(22)
 	wrap.Children(func() {
 		bg := ui.RGBA(12, 16, 22, 0.62)
@@ -588,12 +606,12 @@ func (a *app) superResBadge(c *ui.Context) {
 				drawStatusOrb(c, "vsr-badge-orb", 9, dotColor, enabled && st.Active)
 				ui.Text(c, tl(label)).FontSize(11).FontWeight(700).TextColor(textColor).SingleLine()
 				if enabled && st.Active && st.CASActive {
-					chipText := "RCAS"
-					if a.superResStrength == "ultra" {
-						chipText = "极致"
-					}
-					ui.Box(c).Padding(1, 5).Radius(4).Background(ui.RGBA(34, 211, 238, 0.22)).Children(func() {
-						ui.Text(c, tl(chipText)).FontSize(9).FontWeight(700).TextColor(ui.RGB(103, 232, 249)).SingleLine()
+					is14 := normalizeXoPlayerSRMode(a.xoPlayerSRMode) == "tap14" || a.superResStrength == "ultra"
+					chipText := onOff(is14, "14-Tap", "RCAS")
+					chipBg := onOff(is14, ui.RGBA(168, 85, 247, 0.28), ui.RGBA(34, 211, 238, 0.22))
+					chipInk := onOff(is14, ui.RGB(233, 213, 255), ui.RGB(103, 232, 249))
+					ui.Box(c).Padding(1, 5).Radius(4).Background(chipBg).Children(func() {
+						ui.Text(c, tl(chipText)).FontSize(9).FontWeight(700).TextColor(chipInk).SingleLine()
 					})
 				}
 			})
@@ -657,6 +675,36 @@ func (a *app) superResBadge(c *ui.Context) {
 				})
 
 				if a.superResMode != "off" {
+					ui.Text(c, tl("Xo Rust D3D11 着色器抽头")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.78))
+					is14 := normalizeXoPlayerSRMode(a.xoPlayerSRMode) == "tap14"
+					ui.Row(c).Gap(5).Children(func() {
+						tapBtn := func(id, name string, active bool) {
+							b := attachTactileSpring(ui.ButtonBase(c.Key("vsr-tap:"+id)).Height(24).Grow(1).Radius(7).
+								Center().FocusRing(false).Label(tl("超分管线："+name)), 1.03, 0.96, 1)
+							if active {
+								b.Background(ui.RGBA(168, 85, 247, 0.28)).Border(1, ui.RGBA(192, 132, 252, 0.85))
+							} else {
+								b.Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+							}
+							b.Children(func() {
+								ui.Text(c, tl(name)).FontSize(11).FontWeight(onOff(active, 700, 500)).
+									TextColor(onOff(active, white, ui.RGBA(255, 255, 255, 0.80))).SingleLine()
+							})
+							if b.Clicked() && !active {
+								a.xoPlayerSRMode = id
+								if id == "tap14" {
+									a.superResStrength = "ultra"
+								} else if a.superResStrength == "ultra" {
+									a.superResStrength = "medium"
+								}
+								a.applySuperResMode()
+								a.saveSettings()
+								a.toast = "已切换超分管线：" + name
+							}
+						}
+						tapBtn("tap10", "10-Tap 极速 4K", !is14)
+						tapBtn("tap14", "14-Tap 旗舰 4K", is14)
+					})
 					ui.Text(c, tl("清晰度与边缘细节精修")).FontSize(11).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.78))
 					strengths := []struct{ id, name string }{
 						{"light", "轻度"},
@@ -680,6 +728,9 @@ func (a *app) superResBadge(c *ui.Context) {
 							})
 							if b.Clicked() {
 								a.superResStrength = s.id
+								if s.id == "ultra" {
+									a.xoPlayerSRMode = "tap14"
+								}
 								a.applySuperResMode()
 								a.saveSettings()
 								a.toast = "超分细节精修：" + s.name
@@ -751,7 +802,8 @@ func (a *app) superResBadge(c *ui.Context) {
 						})
 						if b.Clicked() {
 							uivideo.SetSuperResSplitCompare(!splitOn)
-							a.toast = onOff(!splitOn, "已开启左右对比：左半屏原画 ｜ 右半屏超分增强", "已关闭左右对比（全屏超分）")
+							a.syncXoRustPlayer()
+							a.toast = onOff(!splitOn, "已开启左右对比：左半屏真原画 ｜ 右半屏超分增强", "已关闭左右对比（全屏超分）")
 						}
 					})
 				}

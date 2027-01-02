@@ -79,6 +79,7 @@ var (
 	superResTarget   atomic.Int32
 	videoColorPreset atomic.Int32
 	superRes2K       atomic.Bool
+	superResTap14    atomic.Bool
 	superResSplit    atomic.Bool
 	superResGen      atomic.Uint64
 	superResStats    atomic.Value // SuperResStats
@@ -174,6 +175,33 @@ func SetSuperResMode(m SuperResMode) {
 // GetSuperResMode returns the current built-in GPU super-resolution mode.
 func GetSuperResMode() SuperResMode {
 	return SuperResMode(superResMode.Load())
+}
+
+// SetSuperResTap14 selects whether the active Rust xo-player D3D11 super-resolution
+// pipeline runs the 14-Tap Dual-Axis Lanczos3 flagship 4K shader instead of 10-Tap,
+// and immediately updates the live badge metadata even while paused.
+func SetSuperResTap14(on bool) {
+	changed := superResTap14.Swap(on) != on
+	if changed {
+		bumpSuperResGen()
+	}
+	st := ActiveSuperResStats()
+	if st.Active && st.OutW > 0 && st.OutH > 0 {
+		tag := formatResTag(st.OutW, st.OutH)
+		if on {
+			st.Badge = "Xo Rust 14-Tap 旗舰 " + tag
+			st.Backend = "Xo Rust D3D11 14-Tap 旗舰 4K (双轴 Lanczos3 + HDR10)"
+		} else {
+			st.Badge = "Xo Rust 10-Tap " + tag
+			st.Backend = "Xo Rust D3D11 10-Tap 极速 (" + strengthLabel(st.Strength) + ")"
+		}
+		setActiveSuperResStats(st)
+	}
+}
+
+// GetSuperResTap14 reports whether 14-Tap Flagship 4K super-resolution is active.
+func GetSuperResTap14() bool {
+	return superResTap14.Load()
 }
 
 // SetSuperResStrength changes the live GPU CAS sharpening & detail recovery intensity.
